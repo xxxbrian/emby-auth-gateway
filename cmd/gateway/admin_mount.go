@@ -14,6 +14,7 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminui"
+	"github.com/xxxbrian/emby-auth-gateway/internal/history"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 
 	"github.com/pocketbase/pocketbase/apis"
@@ -29,6 +30,9 @@ type adminConfig struct {
 	MatchMediaIdentity func(stored, itemType, name, seriesID string) bool
 	AuditRetentionDays int
 	MediaBufferEnabled func() bool
+	HistoryRetention   history.Retention
+	History            adminapi.HistoryReader
+	HistoryStatus      func() history.Status
 }
 
 var newAdminAPIForMount = adminapi.New
@@ -42,7 +46,29 @@ func adminConfigFromEnv() adminConfig {
 	}
 	return adminConfig{
 		AuditRetentionDays: days,
+		HistoryRetention:   historyRetentionFromEnv(os.LookupEnv),
 	}
+}
+
+// historyRetentionFromEnv reads GATEWAY_ADMIN_HISTORY_{MINUTE,HOUR,PLAYBACK,STREAM}_DAYS.
+// 0 keeps rows forever; invalid or negative values keep the default.
+func historyRetentionFromEnv(lookup func(string) (string, bool)) history.Retention {
+	ret := history.DefaultRetention()
+	for name, dst := range map[string]*time.Duration{
+		"GATEWAY_ADMIN_HISTORY_MINUTE_DAYS":   &ret.Minute,
+		"GATEWAY_ADMIN_HISTORY_HOUR_DAYS":     &ret.Hour,
+		"GATEWAY_ADMIN_HISTORY_PLAYBACK_DAYS": &ret.Playback,
+		"GATEWAY_ADMIN_HISTORY_STREAM_DAYS":   &ret.Stream,
+	} {
+		v, ok := lookup(name)
+		if !ok {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 && n <= 36500 {
+			*dst = time.Duration(n) * 24 * time.Hour
+		}
+	}
+	return ret
 }
 
 // mountAdmin always mounts the admin API and SPA.
@@ -94,6 +120,8 @@ func mountAdmin(
 		ActiveMediaLoad:     activeMediaLoad,
 		StartedAt:           startedAt,
 		BootID:              bootID,
+		History:             cfg.History,
+		HistoryStatus:       cfg.HistoryStatus,
 	})
 	if err != nil {
 		return err

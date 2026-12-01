@@ -12,6 +12,7 @@ import (
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/history"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbsetup"
@@ -129,6 +130,15 @@ var newCLIAppForRun = newCLIApp
 var (
 	mediaBufferStartupDepsForServe = productionMediaBufferStartupDeps
 	startTelemetryForServe         = func(registry *telemetry.Registry) { go registry.Start(context.Background()) }
+	// History recording is best-effort and stops with the app.
+	startHistoryForServe = func(app core.App, recorder *history.Recorder) {
+		ctx, cancel := context.WithCancel(context.Background())
+		app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
+			cancel()
+			return e.Next()
+		})
+		go recorder.Run(ctx)
+	}
 	newGatewayServerForServe       = gateway.NewServer
 	mountGatewayRoutesForServe     = mountGatewayRoutes
 	mountAdminForServe             = mountAdmin
@@ -323,6 +333,10 @@ func newGatewayApp() *pocketbase.PocketBase {
 		mountGatewayRoutesForServe(e.Router, webHandler, gw, webReady)
 
 		adminCfg := adminConfigFromEnv()
+		recorder := history.NewRecorder(e.App, registry, adminCfg.HistoryRetention)
+		adminCfg.History = history.NewReader(e.App, adminCfg.HistoryRetention)
+		adminCfg.HistoryStatus = recorder.Status
+		startHistoryForServe(e.App, recorder)
 		adminCfg.Media = adminmedia.New(gw)
 		adminCfg.MatchMediaIdentity = gateway.MediaFingerprintMatches
 		adminCfg.MediaBufferEnabled = func() bool { return mediaBuffer != nil }

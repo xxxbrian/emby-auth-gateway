@@ -18,6 +18,7 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
+	"github.com/xxxbrian/emby-auth-gateway/internal/history"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 	"github.com/xxxbrian/emby-auth-gateway/internal/version"
@@ -57,6 +58,10 @@ type Config struct {
 	BootID          string
 	LoginLimit      *adminauth.RateLimiter
 	APILimit        *adminauth.RateLimiter
+	// History serves persisted admin history; nil disables the history routes.
+	History HistoryReader
+	// HistoryStatus reports the history recorder; optional.
+	HistoryStatus func() history.Status
 }
 
 // Server is the admin API handler set.
@@ -79,7 +84,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.LoginLimit = adminauth.NewRateLimiter(20, time.Minute)
 	}
 	if cfg.APILimit == nil {
-		cfg.APILimit = adminauth.NewRateLimiter(120, time.Minute)
+		cfg.APILimit = adminauth.NewRateLimiter(600, time.Minute)
 	}
 	if cfg.MediaLimit == nil {
 		cfg.MediaLimit = adminauth.NewRateLimiter(240, time.Minute)
@@ -112,6 +117,13 @@ func (s *Server) Mount(r *router.Router[*core.RequestEvent]) {
 	g.POST("/session/reauth", s.withAuthWrite(s.handleSessionReauth))
 
 	g.GET("/overview", s.withAuth(s.handleOverview))
+	g.GET("/live", s.withAuth(s.handleLive))
+	g.GET("/history/metrics", s.withAuth(s.handleHistoryMetrics))
+	g.GET("/history/summary", s.withAuth(s.handleHistorySummary))
+	g.GET("/history/playbacks", s.withAuth(s.handleHistoryPlaybacks))
+	g.GET("/history/playbacks/{id}", s.withAuth(s.handleHistoryPlayback))
+	g.GET("/history/streams", s.withAuth(s.handleHistoryStreams))
+	g.GET("/history/status", s.withAuth(s.handleHistoryStatus))
 	g.GET("/metrics/stream", s.withAuth(s.handleMetricsStream))
 	g.GET("/users", s.withAuth(s.handleListUsers))
 	g.GET("/users/{id}", s.withAuth(s.handleGetUser))
@@ -502,6 +514,10 @@ func (s *Server) handlePlaybacks(e *core.RequestEvent) error {
 }
 
 func (s *Server) handleTransfers(e *core.RequestEvent) error {
+	return e.JSON(http.StatusOK, map[string]any{"items": s.activeTransfers()})
+}
+
+func (s *Server) activeTransfers() []adminTransfer {
 	var items []telemetry.Transfer
 	if s.cfg.Telemetry != nil {
 		items = s.cfg.Telemetry.ActiveTransfers()
@@ -528,7 +544,7 @@ func (s *Server) handleTransfers(e *core.RequestEvent) error {
 	for i := range items {
 		responseItems[i] = newAdminTransfer(items[i])
 	}
-	return e.JSON(http.StatusOK, map[string]any{"items": responseItems})
+	return responseItems
 }
 
 func (s *Server) handleAudit(e *core.RequestEvent) error {
