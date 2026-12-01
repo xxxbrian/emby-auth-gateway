@@ -301,7 +301,10 @@ func TestMetadataConcurrencyIsBounded(t *testing.T) {
 	}
 }
 
-func TestMetadataCancellationReleasesPendingReads(t *testing.T) {
+func TestMetadataCancellationReleasesPendingReadsAfterFetchBound(t *testing.T) {
+	old := fetchTimeout
+	fetchTimeout = 60 * time.Millisecond
+	defer func() { fetchTimeout = old }()
 	r := stub()
 	r.read = func(ctx context.Context, _ string, _ []string, _ bool) ([]byte, int, error) {
 		<-ctx.Done()
@@ -314,8 +317,18 @@ func TestMetadataCancellationReleasesPendingReads(t *testing.T) {
 	if err != nil || items[0].Status != "unavailable" {
 		t.Fatalf("cancelled items=%+v err=%v", items, err)
 	}
-	if len(s.pending) != 0 || len(s.metadataSlots) != 0 {
-		t.Fatal("cancelled metadata retained work")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		pending := len(s.pending)
+		s.mu.Unlock()
+		if pending == 0 && len(s.metadataSlots) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("detached metadata fetch retained work past its bound")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	r.read = func(context.Context, string, []string, bool) ([]byte, int, error) {
 		return []byte(`{"Items":[{"Id":"b","Name":"Still available"}]}`), 200, nil
@@ -323,5 +336,37 @@ func TestMetadataCancellationReleasesPendingReads(t *testing.T) {
 	items, err = s.Items(context.Background(), "source-a", []string{"b"}, false)
 	if err != nil || items[0].Status != "available" {
 		t.Fatalf("request after cancel=%+v err=%v", items, err)
+	}
+}
+
+func TestSlowMetadataFetchFillsCacheAfterRequesterGivesUp(t *testing.T) {
+	r := stub()
+	release := make(chan struct{})
+	r.read = func(ctx context.Context, _ string, _ []string, _ bool) ([]byte, int, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, 503, ctx.Err()
+		}
+		return []byte(`{"Id":"slow","Name":"Slow catalogue"}`), 200, nil
+	}
+	s := New(r)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	items, err := s.Items(ctx, "source-a", []string{"slow"}, true)
+	cancel()
+	if err != nil || items[0].Status != "unavailable" {
+		t.Fatalf("first wait = %+v %v", items, err)
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		items, err = s.Items(context.Background(), "source-a", []string{"slow"}, true)
+		if err == nil && items[0].Status == "available" && items[0].Name == "Slow catalogue" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slow fetch never reached the cache: %+v %v", items, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

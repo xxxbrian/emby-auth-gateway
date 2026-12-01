@@ -19,7 +19,7 @@ func TestAdminMediaReadUsesSharedIdentityAndReadOnlyEndpoints(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/emby/Users/backend-user/Items":
-			if r.URL.Query().Get("Ids") != "one,two" || r.URL.Query().Get("EnableUserData") != "false" {
+			if r.URL.Query().Get("Ids") != "one,two" || r.URL.Query().Get("EnableUserData") != "false" || r.URL.Query().Has("Recursive") {
 				t.Errorf("query=%v", r.URL.Query())
 			}
 			fmt.Fprint(w, `{"Items":[{"Id":"one","Name":"Movie"}]}`)

@@ -22,8 +22,15 @@ const (
 	maxCacheBytes      = 8 << 20
 	maxImageEntries    = 64
 	maxImageCacheBytes = 16 << 20
-	requestTimeout     = 3 * time.Second
+	// A requester waits at most waitTimeout for metadata. The upstream fetch
+	// itself is detached from the requester and bounded by fetchTimeout, so a
+	// slow catalogue still fills the cache for the next request instead of
+	// failing every attempt at the same deadline.
+	waitTimeout = 8 * time.Second
 )
+
+// fetchTimeout bounds one detached upstream metadata fetch (var for tests).
+var fetchTimeout = 15 * time.Second
 
 var ErrInvalid = errors.New("invalid media request")
 
@@ -153,7 +160,7 @@ func (s *Service) Items(ctx context.Context, source string, ids []string, detail
 	if err != nil || detail && len(ids) != 1 || source != "" && !ValidID(source) {
 		return nil, ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, waitTimeout)
 	defer cancel()
 	current, err := s.SourceRef(ctx)
 	if err != nil {
@@ -164,7 +171,7 @@ func (s *Service) Items(ctx context.Context, source string, ids []string, detail
 	}
 	keys := make([]string, len(ids))
 	needed := make([]string, 0, len(ids))
-	waits := make([]chan struct{}, 0, len(ids))
+	waits := make([]chan struct{}, 0, len(ids)+1)
 	now := s.now()
 	s.mu.Lock()
 	for i, id := range ids {
@@ -188,7 +195,14 @@ func (s *Service) Items(ctx context.Context, source string, ids []string, detail
 	}
 	s.mu.Unlock()
 	if len(needed) > 0 {
-		s.fetch(ctx, source, needed, detail)
+		done := make(chan struct{})
+		waits = append(waits, done)
+		fetchCtx, fetchCancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+		go func() {
+			defer close(done)
+			defer fetchCancel()
+			s.fetch(fetchCtx, source, needed, detail)
+		}()
 	}
 	for _, wait := range waits {
 		select {
@@ -301,7 +315,7 @@ func (s *Service) Image(ctx context.Context, source, id, kind, size string) ([]b
 	if !ValidID(id) || source != "" && !ValidID(source) || (kind != "Primary" && kind != "Thumb" && kind != "Backdrop") || (size != "small" && size != "large") {
 		return nil, "", 400
 	}
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, waitTimeout)
 	defer cancel()
 	current, err := s.SourceRef(ctx)
 	if err != nil {

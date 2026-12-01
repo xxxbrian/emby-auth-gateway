@@ -55,7 +55,9 @@ func (s *Server) AdminMediaItems(ctx context.Context, sourceRef string, ids []st
 		// Season/episode and parent image references are standard DTO fields.
 		// Fields accepts ItemFields enum names, not arbitrary DTO properties.
 		fields := "PrimaryImageAspectRatio"
-		q := url.Values{"Ids": {strings.Join(ids, ",")}, "Recursive": {"true"}, "EnableUserData": {"false"}, "EnableImages": {"true"}, "ImageTypeLimit": {"1"}, "Limit": {strconv.Itoa(len(ids))}}
+		// Ids already names the exact items; some servers answer Ids together
+		// with Recursive=true with an empty page, so Recursive is not sent.
+		q := url.Values{"Ids": {strings.Join(ids, ",")}, "EnableUserData": {"false"}, "EnableImages": {"true"}, "ImageTypeLimit": {"1"}, "Limit": {strconv.Itoa(len(ids))}}
 		if detail {
 			path += "/" + url.PathEscape(ids[0])
 			// The dedicated item endpoint returns the full BaseItemDto; its
