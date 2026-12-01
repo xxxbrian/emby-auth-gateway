@@ -1,158 +1,115 @@
 <script lang="ts">
-    import { completeMfa, login, requestMfaOtp } from '../lib/api';
+  import { Languages } from '../lib/icons';
+  import { ApiError, otpStep, passwordStep, requestOtp, signIn } from '../lib/api/client.svelte';
+  import { i18n, setLocale, t } from '../lib/i18n/index.svelte';
+  import Button from '../lib/components/ui/Button.svelte';
 
-    let identity = $state('');
-    let password = $state('');
-    let otp = $state('');
-    let otpId = $state('');
-    let mfaId = $state('');
-    let step = $state<'password' | 'otp'>('password');
-    let error = $state('');
-    let loading = $state(false);
-    let otpHint = $state('');
+  let identity = $state('');
+  let password = $state('');
+  let otp = $state('');
+  let mfaId = $state<string | null>(null);
+  let otpId = $state<string | null>(null);
+  let hint = $state('');
+  let error = $state('');
+  let busy = $state(false);
 
-    async function handlePasswordSubmit(e: Event) {
-        e.preventDefault();
-        error = '';
-        loading = true;
-        try {
-            const result = await login(identity, password);
-            if (result.status === 'mfa') {
-                mfaId = result.mfaId;
-                // Auto-request OTP when identity looks like an email (superuser identity).
-                if (identity.includes('@')) {
-                    try {
-                        const req = await requestMfaOtp(identity);
-                        otpId = req.otpId;
-                        otpHint = `OTP sent to ${identity}`;
-                    } catch (otpErr) {
-                        // Still show OTP step; user can retry send.
-                        otpHint = otpErr instanceof Error ? otpErr.message : String(otpErr);
-                    }
-                } else {
-                    otpHint = 'Enter the one-time password from your email.';
-                }
-                step = 'otp';
-                return;
-            }
-        } catch (err) {
-            error = err instanceof Error ? err.message : String(err);
-        } finally {
-            loading = false;
-        }
+  function message(err: unknown): string {
+    if (err instanceof ApiError && err.status === 429) return t('login.rate_limited');
+    if (err instanceof ApiError && err.status === 400) return t('login.invalid');
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  async function sendOtp() {
+    if (!identity.includes('@')) {
+      hint = t('login.otp_manual');
+      return;
     }
-
-    async function handleOtpSubmit(e: Event) {
-        e.preventDefault();
-        error = '';
-        loading = true;
-        try {
-            let id = otpId;
-            if (!id) {
-                if (!identity.includes('@')) {
-                    throw new Error('Email required to request OTP');
-                }
-                const req = await requestMfaOtp(identity);
-                id = req.otpId;
-                otpId = id;
-            }
-            await completeMfa(mfaId, id, otp);
-        } catch (err) {
-            error = err instanceof Error ? err.message : String(err);
-        } finally {
-            loading = false;
-        }
+    try {
+      otpId = await requestOtp(identity);
+      hint = t('login.otp_sent', { email: identity });
+    } catch (err) {
+      hint = message(err);
     }
+  }
 
-    async function resendOtp() {
-        error = '';
-        loading = true;
-        try {
-            if (!identity.includes('@')) {
-                throw new Error('Email required to request OTP');
-            }
-            const req = await requestMfaOtp(identity);
-            otpId = req.otpId;
-            otpHint = `OTP sent to ${identity}`;
-        } catch (err) {
-            error = err instanceof Error ? err.message : String(err);
-        } finally {
-            loading = false;
-        }
+  async function submitPassword(e: SubmitEvent) {
+    e.preventDefault();
+    busy = true;
+    error = '';
+    try {
+      const res = await passwordStep(identity.trim(), password);
+      if (res.kind === 'mfa') {
+        mfaId = res.mfaId;
+        await sendOtp();
+      } else {
+        await signIn(res.token);
+      }
+    } catch (err) {
+      error = message(err);
+    } finally {
+      busy = false;
     }
+  }
 
-    function backToPassword() {
-        step = 'password';
-        mfaId = '';
-        otpId = '';
-        otp = '';
-        otpHint = '';
-        error = '';
+  async function submitOtp(e: SubmitEvent) {
+    e.preventDefault();
+    busy = true;
+    error = '';
+    try {
+      if (!otpId) await sendOtp();
+      if (!otpId) throw new Error(t('login.otp_missing'));
+      await signIn(await otpStep(otpId, otp.trim(), mfaId!));
+    } catch (err) {
+      error = message(err);
+    } finally {
+      busy = false;
     }
+  }
+
+  function back() {
+    mfaId = otpId = null;
+    otp = hint = error = '';
+  }
 </script>
 
-<div class="login-container">
-    {#if step === 'password'}
-        <form class="login-box panel" onsubmit={handlePasswordSubmit}>
-            <h2 class="mb-4" style="margin-top: 0;">Emby Auth Gateway</h2>
-            
-            {#if error}
-                <div class="error-message">{error}</div>
-            {/if}
-
-            <div class="mb-4">
-                <label class="text-sm text-secondary mb-2" style="display: block" for="identity">Admin Email</label>
-                <input type="text" id="identity" bind:value={identity} required autocomplete="username" />
-            </div>
-            
-            <div class="mb-4">
-                <label class="text-sm text-secondary mb-2" style="display: block" for="password">Password</label>
-                <input type="password" id="password" bind:value={password} required autocomplete="current-password" />
-            </div>
-
-            <button type="submit" style="width: 100%" disabled={loading}>
-                {loading ? 'Authenticating...' : 'Sign In'}
-            </button>
+<div class="flex min-h-dvh flex-col items-center justify-center px-4 py-10">
+  <div class="w-full max-w-xs">
+    <p class="mb-10 text-center text-[17px] font-semibold tracking-tight text-ink">Gateway</p>
+    <h1 class="mb-6 text-lg font-medium">{mfaId ? t('login.mfa_title') : t('login.title')}</h1>
+    <div>
+      {#if !mfaId}
+        <form class="space-y-4" onsubmit={submitPassword}>
+          <div>
+            <label class="label" for="identity">{t('login.email')}</label>
+            <input id="identity" class="field" type="text" autocomplete="username" required bind:value={identity} />
+          </div>
+          <div>
+            <label class="label" for="password">{t('login.password')}</label>
+            <input id="password" class="field" type="password" autocomplete="current-password" required bind:value={password} />
+          </div>
+          {#if error}<p class="border-l-2 border-critical pl-3 text-[13px] text-critical-ink" role="alert" data-testid="login-error">{error}</p>{/if}
+          <Button type="submit" variant="primary" class="w-full" loading={busy}>{t('login.submit')}</Button>
         </form>
-    {:else}
-        <form class="login-box panel" onsubmit={handleOtpSubmit}>
-            <h2 class="mb-4" style="margin-top: 0;">Two-factor authentication</h2>
-
-            {#if error}
-                <div class="error-message">{error}</div>
-            {/if}
-            {#if otpHint}
-                <div class="text-sm text-secondary mb-4">{otpHint}</div>
-            {/if}
-
-            <div class="mb-4">
-                <label class="text-sm text-secondary mb-2" style="display: block" for="otp">One-time password</label>
-                <input type="text" id="otp" bind:value={otp} required autocomplete="one-time-code" inputmode="numeric" />
-            </div>
-
-            <button type="submit" style="width: 100%" disabled={loading} class="mb-2">
-                {loading ? 'Verifying...' : 'Verify OTP'}
-            </button>
-            <button type="button" class="secondary" style="width: 100%" disabled={loading} onclick={resendOtp}>
-                Resend OTP
-            </button>
-            <button type="button" class="secondary" style="width: 100%; margin-top: 0.5rem" disabled={loading} onclick={backToPassword}>
-                Back
-            </button>
+      {:else}
+        <form class="space-y-4" onsubmit={submitOtp}>
+          <div>
+            <label class="label" for="otp">{t('login.otp')}</label>
+            <input id="otp" class="field mono-num tracking-widest" inputmode="numeric" autocomplete="one-time-code" required bind:value={otp} />
+            {#if hint}<p class="hint">{hint}</p>{/if}
+          </div>
+          {#if error}<p class="border-l-2 border-critical pl-3 text-[13px] text-critical-ink" role="alert" data-testid="login-error">{error}</p>{/if}
+          <Button type="submit" variant="primary" class="w-full" loading={busy}>{t('login.verify')}</Button>
+          <div class="flex justify-between text-xs">
+            <button type="button" class="link" onclick={back}>{t('common.back')}</button>
+            <button type="button" class="link" onclick={sendOtp}>{t('login.resend')}</button>
+          </div>
         </form>
-    {/if}
+      {/if}
+    </div>
+    <div class="mt-6 flex justify-center">
+      <button type="button" class="inline-flex items-center gap-1.5 text-xs text-ink-3 hover:text-ink" onclick={() => setLocale(i18n.locale === 'zh' ? 'en' : 'zh')}>
+        <Languages class="size-3.5" />{i18n.locale === 'zh' ? 'English' : '中文'}
+      </button>
+    </div>
+  </div>
 </div>
-
-<style>
-    .login-container {
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        min-height: 100vh;
-        background-color: var(--bg-color);
-    }
-    .login-box {
-        width: 100%;
-        max-width: 400px;
-    }
-</style>

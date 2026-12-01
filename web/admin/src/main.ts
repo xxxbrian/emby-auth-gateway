@@ -1,13 +1,10 @@
 import { mount } from 'svelte';
+import './app.css';
 import App from './App.svelte';
+import { applyTheme } from './lib/ui.svelte';
+import { applyLocale } from './lib/i18n/index.svelte';
 
-const target = document.getElementById('app');
-if (!target) {
-  throw new Error('Missing #app mount element');
-}
+applyTheme();
+applyLocale();
 
-const app = mount(App, {
-  target,
-});
-
-export default app;
+export default mount(App, { target: document.getElementById('app')! });

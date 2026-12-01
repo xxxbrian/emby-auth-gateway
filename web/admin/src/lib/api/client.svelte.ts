@@ -1,0 +1,189 @@
+import type { ReauthResponse, Session } from './types';
+
+const ADMIN_API = '/admin/api/v1';
+const PB_AUTH = '/api/collections/_superusers';
+
+/** Structured API error carrying HTTP status and the backend error code. */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code?: string,
+    readonly data?: Record<string, { message?: string }>,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+type AuthState = { status: 'loading' } | { status: 'anonymous' } | { status: 'authenticated'; session: Session };
+
+/** Session state. The CSRF token lives in memory only; nothing is persisted. */
+export const auth = $state<{ value: AuthState }>({ value: { status: 'loading' } });
+let csrf: string | null = null;
+const sessionListeners = new Set<() => void>();
+
+export function onSessionEnd(fn: () => void): () => void {
+  sessionListeners.add(fn);
+  return () => sessionListeners.delete(fn);
+}
+
+function setSession(session: Session | null) {
+  csrf = session?.csrf ?? null;
+  if (session) {
+    auth.value = { status: 'authenticated', session };
+  } else {
+    const was = auth.value.status === 'authenticated';
+    auth.value = { status: 'anonymous' };
+    if (was) sessionListeners.forEach((fn) => fn());
+  }
+}
+
+async function readJSON(res: Response): Promise<any> {
+  if (res.status === 204) return null;
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function errorFrom(res: Response, body: any): ApiError {
+  const message = (body && (body.message as string)) || `HTTP ${res.status}`;
+  return new ApiError(res.status, message.replace(/\.$/, ''), body?.error, body?.data);
+}
+
+export interface RequestOptions extends Omit<RequestInit, 'body'> {
+  body?: unknown;
+  query?: Record<string, string | number | boolean | null | undefined>;
+  reauth?: string;
+}
+
+/** Calls /admin/api/v1. Writes carry the CSRF token; any 401 ends the session. */
+export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const method = (opts.method || 'GET').toUpperCase();
+  const headers: Record<string, string> = { ...(opts.headers as Record<string, string>) };
+  let url = ADMIN_API + path;
+  if (opts.query) {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts.query)) {
+      if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+    }
+    const s = q.toString();
+    if (s) url += (url.includes('?') ? '&' : '?') + s;
+  }
+  let body: BodyInit | undefined;
+  if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(opts.body);
+  }
+  if (method !== 'GET' && method !== 'HEAD' && csrf) headers['X-CSRF-Token'] = csrf;
+  if (opts.reauth) headers['X-Admin-Reauth'] = opts.reauth;
+  const res = await fetch(url, { ...opts, method, headers, body, credentials: 'include' });
+  const data = await readJSON(res);
+  if (res.status === 401) {
+    setSession(null);
+    throw new ApiError(401, 'Unauthorized', 'unauthorized');
+  }
+  if (!res.ok) throw errorFrom(res, data);
+  return data as T;
+}
+
+export async function checkSession(): Promise<void> {
+  try {
+    const res = await fetch(`${ADMIN_API}/session`, { credentials: 'include' });
+    setSession(res.ok ? ((await res.json()) as Session) : null);
+  } catch {
+    setSession(null);
+  }
+}
+
+async function exchange(token: string): Promise<Session> {
+  const res = await fetch(`${ADMIN_API}/session`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+    credentials: 'include',
+  });
+  const data = await readJSON(res);
+  if (!res.ok) throw errorFrom(res, data);
+  setSession(data as Session);
+  return data as Session;
+}
+
+export type PasswordResult = { kind: 'token'; token: string } | { kind: 'mfa'; mfaId: string };
+
+/** PocketBase superuser password step (may require a second factor). */
+export async function passwordStep(identity: string, password: string): Promise<PasswordResult> {
+  const res = await fetch(`${PB_AUTH}/auth-with-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ identity, password }),
+  });
+  const data = await readJSON(res);
+  if (!res.ok) {
+    if (data?.mfaId) return { kind: 'mfa', mfaId: data.mfaId };
+    throw errorFrom(res, data);
+  }
+  if (!data?.token) throw new ApiError(500, 'No token returned');
+  return { kind: 'token', token: data.token };
+}
+
+export async function requestOtp(email: string): Promise<string> {
+  const res = await fetch(`${PB_AUTH}/request-otp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+  const data = await readJSON(res);
+  if (!res.ok || !data?.otpId) throw errorFrom(res, data);
+  return data.otpId as string;
+}
+
+export async function otpStep(otpId: string, otp: string, mfaId: string): Promise<string> {
+  const res = await fetch(`${PB_AUTH}/auth-with-otp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ otpId, password: otp, mfaId }),
+  });
+  const data = await readJSON(res);
+  if (!res.ok || !data?.token) throw errorFrom(res, data);
+  return data.token as string;
+}
+
+/** Exchanges a fresh superuser token for the admin session cookie. */
+export const signIn = exchange;
+
+/**
+ * Exchanges a fresh superuser token for a single-use reauth ticket. The server
+ * replaces the admin session, so the CSRF token is refreshed as well.
+ */
+export async function reauthTicket(token: string): Promise<string> {
+  const res = await fetch(`${ADMIN_API}/session/reauth`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(csrf ? { 'X-CSRF-Token': csrf } : {}) },
+    body: JSON.stringify({ token }),
+    credentials: 'include',
+  });
+  const data = (await readJSON(res)) as ReauthResponse | null;
+  if (!res.ok || !data) throw errorFrom(res, data);
+  setSession(data);
+  return data.reauth_ticket;
+}
+
+export async function signOut(): Promise<void> {
+  try {
+    await fetch(`${ADMIN_API}/session/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: csrf ? { 'X-CSRF-Token': csrf } : {},
+    });
+  } catch {
+    // best effort
+  }
+  setSession(null);
+}
+
+export function currentEmail(): string {
+  return auth.value.status === 'authenticated' ? auth.value.session.email || auth.value.session.superuser_id : '';
+}

@@ -1,81 +1,86 @@
 <script lang="ts">
-    import { onMount, tick } from 'svelte';
-    import Router from 'svelte-spa-router';
-    import { session, initialized, checkSession, logout } from './lib/api';
-    import MediaItemDrawer from './lib/MediaItemDrawer.svelte';
-    import Login from './pages/Login.svelte';
-    import Overview from './pages/Overview.svelte';
-    import Users from './pages/Users.svelte';
-    import Activity from './pages/Activity.svelte';
-    import Buffer from './pages/Buffer.svelte';
-    import Transcoding from './pages/Transcoding.svelte';
-    import Subtitles from './pages/Subtitles.svelte';
-    import Traffic from './pages/Traffic.svelte';
-    import System from './pages/System.svelte';
+  import { onMount } from 'svelte';
+  import { QueryClientProvider } from '@tanstack/svelte-query';
+  import { LoaderCircle } from './lib/icons';
+  import { auth, checkSession } from './lib/api/client.svelte';
+  import { queryClient } from './lib/api/queries';
+  import { router } from './lib/router.svelte';
+  import { startLive, stopLive } from './lib/live.svelte';
+  import { t } from './lib/i18n/index.svelte';
+  import Shell from './lib/components/layout/Shell.svelte';
+  import MediaSheet from './lib/components/media/MediaSheet.svelte';
+  import ToastHost from './lib/components/ui/ToastHost.svelte';
+  import ConfirmHost from './lib/components/ui/ConfirmHost.svelte';
+  import Login from './pages/Login.svelte';
+  import type { Component } from 'svelte';
+  import type { RouteName } from './lib/router.svelte';
 
-    import './app.css';
-
-    const routes: Record<string, typeof Overview> = {
-        '/': Overview,
-        '/users': Users,
-        '/activity': Activity,
-        '/buffer': Buffer,
-        '/transcoding': Transcoding,
-        '/subtitles': Subtitles,
-        '/traffic': Traffic,
-        '/system': System,
-        '*': Overview
-    };
-
-    let currentPath = $state('/');
-
-    function updatePath() {
-        let hash = window.location.hash;
-        if (hash.startsWith('#')) hash = hash.substring(1);
-        if (hash.includes('?')) hash = hash.split('?')[0];
-        const nextPath = hash || '/';
-        const changed = currentPath !== nextPath;
-        currentPath = nextPath;
-        if (changed) tick().then(() => document.querySelectorAll<HTMLElement>('.main-content, .page-body').forEach(element => element.scrollTo(0, 0)));
-    }
-
-    onMount(() => {
-        checkSession();
-        updatePath();
+  // Pages load on demand so the first paint only needs the shell.
+  const pages: Record<RouteName, () => Promise<{ default: Component<any> }>> = {
+    overview: () => import('./pages/Overview.svelte'),
+    playback: () => import('./pages/Playback.svelte'),
+    performance: () => import('./pages/Performance.svelte'),
+    traffic: () => import('./pages/Traffic.svelte'),
+    users: () => import('./pages/Users.svelte'),
+    user: () => import('./pages/UserDetail.svelte'),
+    system: () => import('./pages/System.svelte'),
+    notfound: () => import('./pages/NotFound.svelte'),
+  };
+  let Page = $state<Component<any> | null>(null);
+  let pageName = $state<RouteName | null>(null);
+  $effect(() => {
+    const name = router.route.name;
+    let current = true;
+    void pages[name]().then((m) => {
+      if (!current) return;
+      Page = m.default;
+      pageName = name;
     });
+    return () => {
+      current = false;
+    };
+  });
+
+  onMount(() => {
+    void checkSession();
+  });
+
+  let authed = $derived(auth.value.status === 'authenticated');
+  $effect(() => {
+    if (authed) startLive();
+    else stopLive();
+  });
+
+  // Scroll to top when the page (not just its query) changes.
+  let lastPath = '';
+  $effect(() => {
+    const p = router.route.path;
+    if (p !== lastPath) {
+      lastPath = p;
+      window.scrollTo({ top: 0 });
+    }
+  });
 </script>
 
-<svelte:window onhashchange={updatePath} />
-
-{#if !$initialized}
-    <div style="display: flex; justify-content: center; align-items: center; height: 100vh;">
-        Loading...
-    </div>
-{:else if !$session}
-    <Login />
+{#if auth.value.status === 'loading'}
+  <div class="flex min-h-dvh items-center justify-center text-ink-3" role="status" aria-label={t('common.loading')}>
+    <LoaderCircle class="size-5 animate-spin" />
+  </div>
+{:else if auth.value.status === 'anonymous'}
+  <Login />
 {:else}
-    <div class="app-container">
-        <aside class="sidebar">
-            <div class="sidebar-title">Admin</div>
-            <nav class="sidebar-nav">
-                <a href="#/" class="nav-link {currentPath === '/' ? 'active' : ''}">Overview</a>
-                <a href="#/users" class="nav-link {currentPath === '/users' ? 'active' : ''}">Users</a>
-                <a href="#/activity" class="nav-link {currentPath === '/activity' ? 'active' : ''}">Activity</a>
-                <a href="#/buffer" class="nav-link {currentPath === '/buffer' ? 'active' : ''}">Buffer</a>
-                <a href="#/transcoding" class="nav-link {currentPath === '/transcoding' ? 'active' : ''}">Transcoding</a>
-                <a href="#/subtitles" class="nav-link {currentPath === '/subtitles' ? 'active' : ''}">Web subtitles</a>
-                <a href="#/traffic" class="nav-link {currentPath === '/traffic' ? 'active' : ''}">Traffic</a>
-                <a href="#/system" class="nav-link {currentPath === '/system' ? 'active' : ''}">System</a>
-            </nav>
-            <div class="sidebar-footer">
-                <div class="text-sm text-secondary" style="word-break: break-all;">{$session.email || $session.superuser_id || 'superuser'}</div>
-                <button class="secondary sidebar-logout" onclick={logout}>Logout</button>
-            </div>
-        </aside>
-
-        <main class="main-content">
-            <Router {routes} />
-        </main>
-    </div>
-    <MediaItemDrawer />
+  <QueryClientProvider client={queryClient}>
+    <Shell>
+      {#key router.route.name === 'user' ? `user:${router.route.params.id}` : router.route.name}
+        {#if Page && pageName === router.route.name}
+          <Page id={router.route.params.id} />
+        {:else}
+          <div class="flex justify-center py-24 text-ink-3" role="status" aria-label={t('common.loading')}><LoaderCircle class="size-5 animate-spin" /></div>
+        {/if}
+      {/key}
+    </Shell>
+    <MediaSheet />
+  </QueryClientProvider>
 {/if}
+<ToastHost />
+<ConfirmHost />

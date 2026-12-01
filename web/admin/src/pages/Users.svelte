@@ -1,365 +1,159 @@
 <script lang="ts">
-    import { onMount, onDestroy } from 'svelte';
-    import { apiRequest } from '../lib/api';
-    import MediaItemCell from '../lib/MediaItemCell.svelte';
-    import type { UserMediaItem, UserMediaPage, UserMediaView } from '../lib/user-media-types';
-    import type { CreateUserBody, ItemsResponse, PasswordBody, RevokeResponse, UserDTO } from '../lib/types';
+  import { createQuery } from '@tanstack/svelte-query';
+  import { DropdownMenu } from 'bits-ui';
+  import { Plus, Search, Ellipsis, KeyRound, LogOut, UserX, UserCheck, ChevronRight } from '../lib/icons';
+  import PageHeader from '../lib/components/layout/PageHeader.svelte';
+  import Tabs from '../lib/components/ui/Tabs.svelte';
+  import Button from '../lib/components/ui/Button.svelte';
+  import Badge from '../lib/components/ui/Badge.svelte';
+  import Modal from '../lib/components/ui/Modal.svelte';
+  import EmptyState from '../lib/components/ui/EmptyState.svelte';
+  import ErrorState from '../lib/components/ui/ErrorState.svelte';
+  import SessionsList from './users/SessionsList.svelte';
+  import PasswordModal from './users/PasswordModal.svelte';
+  import { revokeAll, toggleUser } from './users/UserActions';
+  import { api, ApiError } from '../lib/api/client.svelte';
+  import { queryClient } from '../lib/api/queries';
+  import type { ClientSession, User } from '../lib/api/types';
+  import { live } from '../lib/live.svelte';
+  import { relative } from '../lib/format';
+  import { errorText, toast } from '../lib/ui.svelte';
+  import { t } from '../lib/i18n/index.svelte';
+  import { href, router, setQuery } from '../lib/router.svelte';
 
-    let users = $state<UserDTO[]>([]);
-    let loading = $state(true);
-    let error = $state<string | null>(null);
+  let tab = $derived(router.route.query.get('tab') === 'sessions' ? 'sessions' : 'users');
+  let search = $state('');
 
-    let showCreate = $state(false);
-    let newUsername = $state('');
-    let newPassword = $state('');
-    let newSyntheticId = $state('');
-    let createError = $state<string | null>(null);
-    let createLoading = $state(false);
+  const users = createQuery(() => ({ queryKey: ['users'], queryFn: ({ signal }) => api<{ items: User[] }>('/users', { signal }) }));
+  const sessions = createQuery(() => ({ queryKey: ['sessions', ''], queryFn: ({ signal }) => api<{ items: ClientSession[] }>('/sessions', { signal }) }));
 
-    let resetUserId = $state<string | null>(null);
-    let resetPasswordValue = $state('');
+  let activeByUser = $derived.by(() => {
+    const m = new Map<string, number>();
+    for (const s of sessions.data?.items ?? []) if (s.active) m.set(s.gateway_user_id, (m.get(s.gateway_user_id) ?? 0) + 1);
+    return m;
+  });
+  let watching = $derived(new Set(live.frame?.playbacks.map((p) => p.user_id) ?? []));
+  let rows = $derived((users.data?.items ?? []).filter((u) => !search || `${u.username} ${u.synthetic_user_id}`.toLowerCase().includes(search.toLowerCase())));
 
-    let mediaUserId = $state<string | null>(null);
-    let mediaView = $state<UserMediaView>('recent');
-    let mediaRows = $state<UserMediaItem[]>([]);
-    let mediaLoading = $state(false);
-    let mediaError = $state<string | null>(null);
-    let mediaCursor = $state('');
-    let mediaHasMore = $state(false);
-    let mediaAbort: AbortController | null = null;
-    let mediaTrigger: HTMLButtonElement | null = null;
-    let mediaUserName = $derived(users.find(user => user.id === mediaUserId)?.username || mediaUserId || '');
+  // Create user
+  let creating = $state(false);
+  let form = $state({ username: '', password: '', synthetic: '' });
+  let syntheticTouched = $state(false);
+  let createError = $state('');
+  let busy = $state(false);
+  let pwdUser = $state<User | null>(null);
 
-    function mediaURL() {
-        const q = new URLSearchParams(window.location.hash.split('?')[1] || '');
-        q.delete('user_id'); q.delete('user_view');
-        if (mediaUserId) { q.set('user_id', mediaUserId); q.set('user_view', mediaView); }
-        window.history.replaceState(null, '', `#/users${q.size ? `?${q}` : ''}`);
+  function openCreate() {
+    form = { username: '', password: '', synthetic: '' };
+    syntheticTouched = false;
+    createError = '';
+    creating = true;
+  }
+  function onUsername(v: string) {
+    form.username = v;
+    if (!syntheticTouched) form.synthetic = v.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+  }
+  async function create(e: SubmitEvent) {
+    e.preventDefault();
+    busy = true;
+    createError = '';
+    try {
+      const u = await api<User>('/users', { method: 'POST', body: { username: form.username.trim(), password: form.password, synthetic_user_id: form.synthetic.trim() } });
+      toast('success', t('users.created', { name: u.username }));
+      creating = false;
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+    } catch (err) {
+      createError = err instanceof ApiError && err.status === 409 ? t('users.exists') : err instanceof ApiError && err.data?.password ? t('users.password_short') : errorText(err);
+    } finally {
+      busy = false;
     }
-    async function loadUserMedia(append = false) {
-        if (!mediaUserId) return;
-        mediaAbort?.abort(); const ctrl = new AbortController(); mediaAbort = ctrl;
-        const id = mediaUserId;
-        const q = new URLSearchParams({ view: mediaView, limit: '50' });
-        if (append && mediaCursor) q.set('cursor', mediaCursor);
-        mediaLoading = true;
-        try {
-            const page = await apiRequest<UserMediaPage>(`/users/${encodeURIComponent(id)}/media?${q}`, { signal: ctrl.signal });
-            if (ctrl.signal.aborted) return;
-            mediaRows = append ? [...new Map([...mediaRows, ...(page.items || [])].map(row => [row.id, row])).values()] : page.items || [];
-            mediaCursor = page.next_cursor || ''; mediaHasMore = !!page.has_more; mediaError = null;
-        } catch (err) { if (!ctrl.signal.aborted) mediaError = err instanceof Error ? err.message : String(err); }
-        finally { if (!ctrl.signal.aborted) mediaLoading = false; }
-    }
-    function selectMediaUser(id: string, trigger?: HTMLButtonElement) {
-        mediaUserId = id; mediaView = 'recent'; mediaRows = []; mediaCursor = ''; mediaHasMore = false;
-        mediaTrigger = trigger || null; mediaURL(); loadUserMedia();
-    }
-    function setMediaView(view: UserMediaView) {
-        mediaView = view; mediaRows = []; mediaCursor = ''; mediaHasMore = false;
-        mediaURL(); loadUserMedia();
-    }
-    function closeMedia() {
-        mediaAbort?.abort(); mediaUserId = null; mediaRows = []; mediaLoading = false; mediaError = null;
-        mediaURL(); mediaTrigger?.focus();
-    }
-    function fmtPosition(ticks: number): string {
-        const seconds = Math.max(0, Math.floor(ticks / 10_000_000));
-        const hours = Math.floor(seconds / 3600);
-        return `${hours ? `${hours}:` : ''}${hours ? String(Math.floor(seconds % 3600 / 60)).padStart(2, '0') : Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-    }
-    function mediaProgress(row: UserMediaItem) { return row.runtime_ticks > 0 ? Math.min(100, Math.max(0, row.position_ticks / row.runtime_ticks * 100)) : 0; }
-
-    async function loadUsers() {
-        try {
-            const data = await apiRequest<ItemsResponse<UserDTO>>('/users');
-            users = data.items || [];
-            error = null;
-        } catch (err) {
-            error = err instanceof Error ? err.message : String(err);
-        } finally {
-            loading = false;
-        }
-    }
-
-    onMount(() => {
-        loadUsers();
-        const q = new URLSearchParams(window.location.hash.split('?')[1] || '');
-        if (q.get('user_id')) {
-            mediaUserId = q.get('user_id');
-            const view = q.get('user_view');
-            mediaView = view === 'resume' || view === 'favorites' ? view : 'recent';
-            loadUserMedia();
-        }
-    });
-    onDestroy(() => mediaAbort?.abort());
-
-    async function handleCreate(e: Event) {
-        e.preventDefault();
-        createError = null;
-        createLoading = true;
-        try {
-            const body: CreateUserBody = {
-                username: newUsername,
-                password: newPassword,
-                synthetic_user_id: newSyntheticId,
-            };
-            await apiRequest<UserDTO>('/users', {
-                method: 'POST',
-                body: JSON.stringify(body),
-            });
-            showCreate = false;
-            newUsername = '';
-            newPassword = '';
-            newSyntheticId = '';
-            await loadUsers();
-        } catch (err) {
-            createError = err instanceof Error ? err.message : String(err);
-        } finally {
-            createLoading = false;
-        }
-    }
-
-    async function toggleEnable(user: UserDTO) {
-        if (!confirm(`${user.enabled ? 'Disable' : 'Enable'} user ${user.username}?`)) return;
-        try {
-            await apiRequest(`/users/${user.id}/${user.enabled ? 'disable' : 'enable'}`, { method: 'POST' });
-            await loadUsers();
-        } catch (err) {
-            alert(err instanceof Error ? err.message : String(err));
-        }
-    }
-
-    async function handleResetPassword(e: Event) {
-        e.preventDefault();
-        if (!resetPasswordValue || !resetUserId) return;
-        try {
-            const body: PasswordBody = { password: resetPasswordValue };
-            await apiRequest(`/users/${resetUserId}/password`, {
-                method: 'POST',
-                body: JSON.stringify(body),
-            });
-            resetUserId = null;
-            resetPasswordValue = '';
-            alert('Password reset.');
-        } catch (err) {
-            alert(err instanceof Error ? err.message : String(err));
-        }
-    }
-
-    async function revokeSessions(id: string) {
-        if (!confirm('Revoke all sessions for this user?')) return;
-        try {
-            const res = await apiRequest<RevokeResponse>(`/users/${id}/sessions/revoke-all`, { method: 'POST' });
-            alert(`Revoked ${res.revoked || 0} sessions`);
-        } catch (err) {
-            alert(err instanceof Error ? err.message : String(err));
-        }
-    }
-
-    function fmtTime(v: string | undefined): string {
-        if (!v) return '-';
-        try { return new Date(v).toLocaleString(); } catch { return String(v); }
-    }
+  }
 </script>
 
-<div class="page-header">
-    <h1 class="page-title">Users</h1>
-    <button onclick={() => showCreate = true}>Create User</button>
+<PageHeader title={t('users.title')}>
+  {#snippet actions()}
+    <Button variant="primary" onclick={openCreate}>{#snippet icon()}<Plus class="size-4" />{/snippet}{t('users.create')}</Button>
+  {/snippet}
+</PageHeader>
+
+<div class="mb-4">
+  <Tabs
+    label={t('users.title')}
+    value={tab}
+    onchange={(id) => setQuery({ tab: id === 'users' ? null : id })}
+    items={[
+      { id: 'users', label: t('users.tab.users'), count: users.data?.items.length ?? null },
+      { id: 'sessions', label: t('users.tab.sessions'), count: sessions.data?.items.filter((s) => s.active).length ?? null },
+    ]}
+  />
 </div>
 
-<div class="page-body">
-    {#if error}
-        <div class="error-message">{error}</div>
-    {/if}
-
-    {#if loading}
-        <div class="text-secondary">Loading…</div>
-    {:else if users.length === 0}
-        <div class="text-secondary">No users found.</div>
-    {:else}
-        <div class="table-container panel users-table-wrap" style="padding: 0;">
-            <table class="users-table">
-                <thead>
-                    <tr>
-                        <th>Username</th>
-                        <th>Status</th>
-                        <th class="col-optional">ID</th>
-                        <th class="col-optional">Synthetic ID</th>
-                        <th class="col-optional">Created</th>
-                        <th style="text-align: right;">Actions</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {#each users as user}
-                        <tr>
-                            <td><button type="button" class="user-media-link truncate" title={user.username} aria-label={`View media for ${user.username}`} onclick={(e) => selectMediaUser(user.id, e.currentTarget)}>{user.username}</button></td>
-                            <td>
-                                <span class={user.enabled ? 'status-ok' : 'status-err'}>
-                                    {user.enabled ? 'Enabled' : 'Disabled'}
-                                </span>
-                            </td>
-                            <td class="col-optional">
-                                <div class="mono truncate" style="max-width: 120px;" title={user.id}>{user.id}</div>
-                            </td>
-                            <td class="col-optional">
-                                <div class="mono text-secondary truncate" style="max-width: 160px;" title={user.synthetic_user_id || '-'}>{user.synthetic_user_id || '-'}</div>
-                            </td>
-                            <td class="col-optional">{fmtTime(user.created)}</td>
-                            <td>
-                                <div class="flex gap-2 justify-end user-actions">
-                                    <button class="secondary text-xs" onclick={() => toggleEnable(user)}>
-                                        {user.enabled ? 'Disable' : 'Enable'}
-                                    </button>
-                                    <button class="secondary text-xs" onclick={() => resetUserId = user.id}>Pwd</button>
-                                    <button class="secondary text-xs" onclick={() => revokeSessions(user.id)}>Kick</button>
-                                </div>
-                            </td>
-                        </tr>
-                    {/each}
-                </tbody>
-            </table>
-        </div>
-    {/if}
-    {#if mediaUserId}
-        <section class="panel user-media-panel" aria-label={`Media for ${mediaUserName}`}>
-            <div class="user-media-header"><div><h2>{mediaUserName} · Media</h2><p class="text-secondary text-sm">Playback progress and favorites saved for this Gateway user.</p></div><button type="button" class="secondary" onclick={closeMedia}>Close media</button></div>
-            <div class="user-media-header">
-                <div class="segmented-control" aria-label="User media view">
-                    {#each [{ id: 'recent', label: 'Recently played' }, { id: 'resume', label: 'Continue watching' }, { id: 'favorites', label: 'Favorites' }] as tab}
-                        <button type="button" class="tab {mediaView === tab.id ? 'active' : ''}" aria-pressed={mediaView === tab.id} onclick={() => setMediaView(tab.id as UserMediaView)}>{tab.label}</button>
-                    {/each}
-                </div>
-                <button type="button" class="secondary" onclick={() => loadUserMedia()} disabled={mediaLoading}>Refresh media</button>
-            </div>
-            {#if mediaError}<div class="error-message" role="alert">{mediaError}</div>{/if}
-            <div class="user-media-list">
-                {#if mediaRows.length === 0}<p class="text-secondary">{mediaLoading ? 'Loading media…' : mediaView === 'favorites' ? 'No favorites saved for this user.' : mediaView === 'resume' ? 'Nothing to continue watching.' : 'No recently played media.'}</p>{/if}
-                {#each mediaRows as row (row.id)}
-                    <div class="user-media-row">
-                        <div class="user-media-resource"><MediaItemCell itemId={row.item_id} fallbackName={row.item_name} sourceRef={row.source_ref} userId={mediaUserId} localState={{ position_ticks: row.position_ticks, runtime_ticks: row.runtime_ticks, played: row.played, is_favorite: row.is_favorite, last_played_at: row.last_played_at }} />{#if row.orphaned}<span class="text-xs status-warn">Resource no longer available</span>{:else if row.metadata_status === 'identity_mismatch'}<span class="text-xs status-warn">Resource no longer matches the saved playback</span>{/if}</div>
-                        <div class="user-media-progress">
-                            <div class="text-sm">{row.played ? 'Watched' : fmtPosition(row.position_ticks)}{#if row.runtime_ticks > 0 && !row.played}<span class="text-secondary"> / {fmtPosition(row.runtime_ticks)}</span>{/if}</div>
-                            {#if row.runtime_ticks > 0}<progress max="100" value={row.played ? 100 : mediaProgress(row)} aria-label={`Playback progress for ${row.item_name || row.item_id}`}></progress>{:else if !row.played}<div class="text-secondary text-xs">Duration unavailable</div>{/if}
-                        </div>
-                        <div class="user-media-status">{#if row.is_favorite}<span class="status-ok text-sm">Favorite</span>{/if}<div class="text-secondary text-xs">{row.last_played_at ? fmtTime(row.last_played_at) : 'Not played yet'}</div></div>
-                    </div>
-                {/each}
-            </div>
-            <div class="user-media-header media-page-footer"><span class="text-secondary text-xs">{mediaRows.length} resources loaded</span>{#if mediaHasMore}<button type="button" class="secondary" onclick={() => loadUserMedia(true)} disabled={mediaLoading}>{mediaLoading ? 'Loading…' : 'Load more media'}</button>{/if}</div>
-        </section>
-    {/if}
-</div>
-
-{#if showCreate}
-    <div class="overlay" onclick={() => showCreate = false}>
-        <div class="drawer" onclick={(e) => e.stopPropagation()}>
-            <div class="drawer-header">
-                <h3 class="drawer-title">Create User</h3>
-                <button class="icon" onclick={() => showCreate = false}>✕</button>
-            </div>
-            <div class="drawer-body">
-                {#if createError}
-                    <div class="error-message">{createError}</div>
-                {/if}
-                <form id="create-user-form" onsubmit={handleCreate}>
-                    <div class="mb-4">
-                        <label class="text-sm text-secondary block mb-2" for="username">Username</label>
-                        <input type="text" id="username" bind:value={newUsername} required />
-                    </div>
-                    <div class="mb-4">
-                        <label class="text-sm text-secondary block mb-2" for="password">Password</label>
-                        <input type="password" id="password" bind:value={newPassword} required />
-                    </div>
-                    <div class="mb-4">
-                        <label class="text-sm text-secondary block mb-2" for="syn_id">Synthetic User ID</label>
-                        <input type="text" id="syn_id" bind:value={newSyntheticId} required />
-                    </div>
-                </form>
-            </div>
-            <div class="drawer-footer">
-                <button class="secondary" onclick={() => showCreate = false}>Cancel</button>
-                <button type="submit" form="create-user-form" disabled={createLoading}>{createLoading ? 'Saving…' : 'Save User'}</button>
-            </div>
-        </div>
-    </div>
+{#if tab === 'sessions'}
+  <SessionsList />
+{:else}
+  <div class="relative mb-3 max-w-md">
+    <Search class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-ink-3" />
+    <input class="field pl-9" type="search" placeholder={t('users.search')} aria-label={t('users.search')} bind:value={search} />
+  </div>
+  {#if users.error && !users.data}
+    <ErrorState error={users.error} onretry={() => users.refetch()} />
+  {:else if users.isPending}
+    <div class="card h-48 animate-pulse"></div>
+  {:else if !rows.length}
+    <div class="card"><EmptyState title={search ? t('users.no_match') : t('users.none')} /></div>
+  {:else}
+    <ul class="card divide-y divide-line" aria-label={t('users.tab.users')}>
+      {#each rows as u (u.id)}
+        <li class="flex items-center gap-3 px-4 py-3 sm:px-5">
+          <a href={href(`/users/${encodeURIComponent(u.id)}`)} class="group flex min-w-0 flex-1 items-center gap-3">
+            <span class="flex size-9 shrink-0 items-center justify-center border border-line-strong font-mono text-xs text-ink-2 uppercase">{u.username.slice(0, 1)}</span>
+            <span class="min-w-0">
+              <span class="flex items-center gap-2">
+                <span class="truncate text-sm font-medium group-hover:underline">{u.username}</span>
+                {#if watching.has(u.id)}<Badge tone="accent">{t('users.watching')}</Badge>{/if}
+              </span>
+              <span class="block truncate text-xs text-ink-3">{u.synthetic_user_id} · {t('users.created_at', { time: relative(u.created) })}</span>
+            </span>
+          </a>
+          <span class="hidden text-xs text-ink-3 sm:block">{t('users.devices_n', { n: activeByUser.get(u.id) ?? 0 })}</span>
+          {#if u.enabled}<Badge tone="good" dot>{t('users.enabled')}</Badge>{:else}<Badge tone="neutral" dot>{t('users.disabled')}</Badge>{/if}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger class="inline-flex size-8 items-center justify-center text-ink-3 hover:bg-hover hover:text-ink" aria-label={t('users.actions_for', { name: u.username })}>
+              <Ellipsis class="size-4" />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content align="end" sideOffset={4} class="z-50 min-w-52 border border-line bg-surface p-1">
+                <DropdownMenu.Item class="flex h-8 cursor-pointer items-center gap-2 px-2 text-sm outline-none data-highlighted:bg-hover" onSelect={() => (pwdUser = u)}><KeyRound class="size-4" />{t('users.reset_password')}</DropdownMenu.Item>
+                <DropdownMenu.Item class="flex h-8 cursor-pointer items-center gap-2 px-2 text-sm outline-none data-highlighted:bg-hover" onSelect={() => revokeAll(u)}><LogOut class="size-4" />{t('users.revoke_all')}</DropdownMenu.Item>
+                <DropdownMenu.Separator class="my-1 h-px bg-line" />
+                <DropdownMenu.Item class="flex h-8 cursor-pointer items-center gap-2 px-2 text-sm outline-none data-highlighted:bg-hover {u.enabled ? 'text-critical-ink' : ''}" onSelect={() => toggleUser(u)}>
+                  {#if u.enabled}<UserX class="size-4" />{t('users.disable')}{:else}<UserCheck class="size-4" />{t('users.enable')}{/if}
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+          <a href={href(`/users/${encodeURIComponent(u.id)}`)} class="hidden text-ink-3 hover:text-ink sm:block" aria-label={t('users.open', { name: u.username })}><ChevronRight class="size-4" /></a>
+        </li>
+      {/each}
+    </ul>
+  {/if}
 {/if}
 
-{#if resetUserId}
-    <div class="overlay" onclick={() => resetUserId = null}>
-        <div class="drawer" style="width: 350px;" onclick={(e) => e.stopPropagation()}>
-            <div class="drawer-header">
-                <h3 class="drawer-title">Reset Password</h3>
-                <button class="icon" onclick={() => resetUserId = null}>✕</button>
-            </div>
-            <div class="drawer-body">
-                <form id="reset-pwd-form" onsubmit={handleResetPassword}>
-                    <div class="mb-4">
-                        <label class="text-sm text-secondary block mb-2" for="new_pwd">New Password</label>
-                        <input type="password" id="new_pwd" placeholder="New password" bind:value={resetPasswordValue} required />
-                    </div>
-                </form>
-            </div>
-            <div class="drawer-footer">
-                <button class="secondary" onclick={() => resetUserId = null}>Cancel</button>
-                <button type="submit" form="reset-pwd-form">Reset Password</button>
-            </div>
-        </div>
+<Modal open={creating} onclose={() => (creating = false)} title={t('users.create')}>
+  <form id="create-user" class="space-y-4" onsubmit={create}>
+    <div><label class="label" for="username">{t('users.username')}</label><input id="username" class="field" autocomplete="off" required maxlength="255" value={form.username} oninput={(e) => onUsername(e.currentTarget.value)} /></div>
+    <div><label class="label" for="password">{t('users.password')}</label><input id="password" class="field" type="password" autocomplete="new-password" required minlength="8" bind:value={form.password} /></div>
+    <div>
+      <label class="label" for="syn_id">{t('users.synthetic')}</label>
+      <input id="syn_id" class="field font-mono" required maxlength="80" value={form.synthetic} oninput={(e) => { syntheticTouched = true; form.synthetic = e.currentTarget.value; }} />
+      <p class="hint">{t('users.synthetic_hint')}</p>
     </div>
-{/if}
+    {#if createError}<p class="border-l-2 border-critical py-0.5 pl-3 text-[13px] text-critical-ink" role="alert">{createError}</p>{/if}
+  </form>
+  {#snippet footer()}
+    <Button onclick={() => (creating = false)}>{t('common.cancel')}</Button>
+    <Button variant="primary" type="submit" form="create-user" loading={busy}>{t('users.create_submit')}</Button>
+  {/snippet}
+</Modal>
 
-<style>
-    .user-media-link { background:none; border:0; padding:0; color:var(--text-primary); text-align:left; font-weight:500; text-decoration:underline; text-underline-offset:3px; }
-    .user-media-link:hover { background:none; color:var(--accent-hover); }
-    .user-media-panel { margin-top:20px; }
-    .user-media-header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:16px; }
-    .user-media-header h2 { margin:0; font-size:17px; font-weight:500; }
-    .user-media-header p { margin:6px 0 0; }
-    .user-media-row { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(130px,.8fr) minmax(100px,.7fr); gap:20px; align-items:center; padding:14px 0; border-bottom:1px solid var(--border-color); }
-    .user-media-resource { min-width:0; }
-    .user-media-progress progress { display:block; width:100%; height:5px; margin-top:8px; border:0; border-radius:2px; background:var(--border-color); accent-color:var(--accent-hover); }
-    .user-media-progress progress::-webkit-progress-bar { background:var(--border-color); border-radius:2px; }
-    .user-media-progress progress::-webkit-progress-value { background:var(--accent-hover); border-radius:2px; }
-    .media-page-footer { margin:16px 0 0; }
-    .justify-end { justify-content: flex-end; }
-    .block { display: block; }
-    .users-table {
-        width: 100%;
-        min-width: 0;
-    }
-    .user-actions {
-        flex-wrap: wrap;
-    }
-    .truncate {
-        display: block;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        max-width: 140px;
-    }
-    @media (max-width: 768px) {
-        .user-media-row { grid-template-columns:minmax(0,1fr) 110px; gap:12px; }
-        .user-media-status { grid-column:1/-1; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
-        .user-media-header .segmented-control { flex-wrap:wrap; }
-        .users-table-wrap {
-            overflow-x: hidden;
-        }
-        .users-table .col-optional {
-            display: none;
-        }
-        .users-table th,
-        .users-table td {
-            padding: 8px 6px;
-        }
-        .user-actions {
-            gap: 0.25rem;
-        }
-        .user-actions button {
-            padding: 2px 8px;
-            font-size: 11px;
-        }
-        .truncate {
-            max-width: 110px;
-        }
-    }
-</style>
+<PasswordModal user={pwdUser} onclose={() => (pwdUser = null)} />

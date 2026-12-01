@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import fs from 'node:fs/promises';
-import type { TranscodingPage } from '../src/lib/types';
+import type { TranscodeJobs as TranscodingPage } from '../src/lib/api/types';
 
 const base = process.env.AUDIO_E2E_BASE || 'http://127.0.0.1:18093';
 type MediaVideo = HTMLVideoElement & { webkitAudioDecodedByteCount?: number };
