@@ -1240,6 +1240,10 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	eventName := playbackEventName(rel)
 	s.noteWebSubtitlePlayback(r, rel, session, details.PlaySessionID)
 	audioPlayID, audioPaused := s.noteAudioPlayback(rel, session, details)
+	paused := audioPaused
+	if audioPlayID == "" && details.IsPaused != nil {
+		paused = *details.IsPaused
+	}
 	sourceRef := s.localMediaSource(r.Context())
 	if audioPlayID != "" && s.cfg.Transcoder != nil {
 		sourceRef = s.cfg.Transcoder.SourceRef(session.GatewayTokenHash, audioPlayID)
@@ -1258,7 +1262,9 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 		PositionTicks: details.PositionTicks,
 		PlaybackEvent: eventName,
 		PlaySessionID: audioPlayID,
-		IsPaused:      audioPaused,
+		IsPaused:      paused,
+		PlayMethod:    details.PlayMethod,
+		RunTimeTicks:  max(0, details.RunTimeTicks),
 	})
 	key := playbackGuardKey{GatewayTokenHash: session.GatewayTokenHash, ItemID: details.ItemID}
 	if active, auditEligible := s.playbackGuards.suppress(key); active {
@@ -1384,6 +1390,9 @@ func mergePlaybackDetails(details, queryDetails playbackDetails) playbackDetails
 	if details.PlaySessionID == "" {
 		details.PlaySessionID = queryDetails.PlaySessionID
 	}
+	if details.PlayMethod == "" {
+		details.PlayMethod = queryDetails.PlayMethod
+	}
 	if details.IsPaused == nil {
 		details.IsPaused = queryDetails.IsPaused
 	}
@@ -1407,6 +1416,7 @@ func mergePlaybackDetails(details, queryDetails playbackDetails) playbackDetails
 type playbackDetails struct {
 	ItemID               string
 	PlaySessionID        string
+	PlayMethod           string
 	IsPaused             *bool
 	PositionTicks        int64
 	HasPositionTicks     bool
@@ -1434,6 +1444,9 @@ func playbackDetailsFromJSON(obj map[string]any) playbackDetails {
 		details.ItemID, _ = stringField(item, "Id")
 	}
 	details.PlaySessionID, _ = stringField(obj, "PlaySessionId")
+	if method, ok := stringField(obj, "PlayMethod"); ok {
+		details.PlayMethod = normalizePlayMethod(method)
+	}
 	if paused, ok := boolField(obj, "IsPaused"); ok {
 		details.IsPaused = &paused
 	}
@@ -1481,6 +1494,7 @@ func playbackDetailsFromValues(values url.Values) playbackDetails {
 	details := playbackDetails{}
 	details.ItemID = firstValue(values, "ItemId", "ItemID", "Item.Id", "Id")
 	details.PlaySessionID = firstValue(values, "PlaySessionId", "PlaySessionID")
+	details.PlayMethod = normalizePlayMethod(firstValue(values, "PlayMethod"))
 	if paused, ok := boolValue(values, "IsPaused"); ok {
 		details.IsPaused = &paused
 	}
@@ -1499,6 +1513,20 @@ func playbackDetailsFromValues(values url.Values) playbackDetails {
 		details.PlayedPercentage = &percentage
 	}
 	return details
+}
+
+// normalizePlayMethod maps a client-reported PlayMethod to a bounded value.
+func normalizePlayMethod(method string) string {
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "directplay":
+		return "DirectPlay"
+	case "directstream":
+		return "DirectStream"
+	case "transcode":
+		return "Transcode"
+	default:
+		return ""
+	}
 }
 
 func firstValue(values url.Values, names ...string) string {
@@ -1901,7 +1929,7 @@ func (s *Server) copyBufferedMediaResponseOrAbort(w http.ResponseWriter, r *http
 		}
 	}
 	if handle != nil {
-		handle.End(result.Err)
+		handle.End(transferError(r, result.Err))
 	}
 	if live != nil {
 		s.mediaBufferLive.OfferCompletion(telemetry.MediaBufferCompletion{
@@ -1986,7 +2014,7 @@ func (s *Server) copyMediaReaderOrAbort(w http.ResponseWriter, r *http.Request, 
 			MediaMode: mediaMode,
 			Method:    method,
 		})
-		defer func() { handle.End(copyErr) }()
+		defer func() { handle.End(transferError(r, copyErr)) }()
 	}
 	dst := newCountedWriter(w, s.meter, handle)
 	src = newCountedReader(src, s.meter, handle)
@@ -2000,6 +2028,17 @@ func (s *Server) copyMediaReaderOrAbort(w http.ResponseWriter, r *http.Request, 
 		s.auditMediaCopyFailure(r, rel, upstreamStatus, session, result)
 	}
 	panic(http.ErrAbortHandler)
+}
+
+// transferError is the error recorded for a finished media transfer. A
+// client that went away (seek, stop, closed player) is normal playback
+// behaviour, not a gateway failure, and matches how audit logs exclude
+// client cancellations.
+func transferError(r *http.Request, err error) error {
+	if err == nil || r.Context().Err() != nil {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) abortProxyBody(r *http.Request, rel string, session *Session, err error) {

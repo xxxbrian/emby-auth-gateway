@@ -193,7 +193,8 @@ func (s *Server) handleAudioRoute(w http.ResponseWriter, r *http.Request, rel st
 			SessionID: session.GatewayTokenHash, UserID: session.GatewayUserID, Username: session.GatewayUsername,
 			Device: session.Device, ItemID: parts[1], MediaMode: observe.MediaHLS, Method: r.Method,
 		})
-		defer func() { transfer.End(r.Context().Err()) }()
+		// ServeContent reports no error; a client leaving is not a failure.
+		defer func() { transfer.End(nil) }()
 	}
 	http.ServeContent(newCountedWriter(w, s.meter, transfer), r, file, time.Time{}, reader)
 	return true
