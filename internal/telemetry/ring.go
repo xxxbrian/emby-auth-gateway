@@ -12,6 +12,12 @@ type counters struct {
 	UserdataFails int64
 	OverlayFails  int64
 	PlaybacksMax  int64 // gauge sample: max active playbacks observed in bucket
+
+	// Upstream request latency (managed backend requests only).
+	UpstreamRequests     int64
+	UpstreamErrors       int64
+	UpstreamLatencySumMS int64
+	UpstreamLatencyMaxMS int64
 }
 
 func (c *counters) add(o counters) {
@@ -24,6 +30,12 @@ func (c *counters) add(o counters) {
 	c.OverlayFails += o.OverlayFails
 	if o.PlaybacksMax > c.PlaybacksMax {
 		c.PlaybacksMax = o.PlaybacksMax
+	}
+	c.UpstreamRequests += o.UpstreamRequests
+	c.UpstreamErrors += o.UpstreamErrors
+	c.UpstreamLatencySumMS += o.UpstreamLatencySumMS
+	if o.UpstreamLatencyMaxMS > c.UpstreamLatencyMaxMS {
+		c.UpstreamLatencyMaxMS = o.UpstreamLatencyMaxMS
 	}
 }
 
@@ -146,4 +158,14 @@ func (r *timeRing) series(now time.Time, n int, extract func(counters) float64) 
 		out = append(out, SeriesPoint{T: ts, V: extract(r.slots[idx])})
 	}
 	return out
+}
+
+// at returns the counters stored for the absolute unit containing t, if the
+// ring still retains it. It never advances the ring.
+func (r *timeRing) at(t time.Time) (counters, bool) {
+	idx, ok := r.slotIndex(r.unit(t))
+	if !ok {
+		return counters{}, false
+	}
+	return r.slots[idx], true
 }

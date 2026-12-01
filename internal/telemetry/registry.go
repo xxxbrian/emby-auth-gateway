@@ -333,6 +333,15 @@ func (r *Registry) Snapshot() Snapshot {
 
 // SnapshotWindow returns a race-safe metrics snapshot with series for the given window.
 func (r *Registry) SnapshotWindow(window SeriesWindow) Snapshot {
+	return r.snapshot(window, true)
+}
+
+// LiveSnapshot returns the current-state snapshot without chart series.
+func (r *Registry) LiveSnapshot() Snapshot {
+	return r.snapshot(Window15m, false)
+}
+
+func (r *Registry) snapshot(window SeriesWindow, withSeries bool) Snapshot {
 	if r == nil {
 		return Snapshot{}
 	}
@@ -392,8 +401,10 @@ func (r *Registry) SnapshotWindow(window SeriesWindow) Snapshot {
 			Goroutines: goroutines,
 			HeapBytes:  ms.HeapAlloc,
 		},
-		Series:      r.buildSeriesLocked(now, window),
 		Transcoding: audio,
+	}
+	if withSeries {
+		snap.Series = r.buildSeriesLocked(now, window)
 	}
 	return snap
 }
@@ -603,6 +614,23 @@ func (r *Registry) recordReliabilityLocked(at time.Time, ev observe.Event) {
 }
 
 func (r *Registry) recordUpstreamLocked(at time.Time, ev observe.Event) {
+	failed := isErrorOutcome(ev) || isErrorStatus(ev.StatusClass)
+	latency := ev.DurationMS
+	if latency < 0 {
+		latency = 0
+	}
+	latencyFn := func(c *counters) {
+		c.UpstreamRequests++
+		c.UpstreamLatencySumMS += latency
+		if latency > c.UpstreamLatencyMaxMS {
+			c.UpstreamLatencyMaxMS = latency
+		}
+		if failed {
+			c.UpstreamErrors++
+		}
+	}
+	r.sec.add(at, latencyFn)
+	r.min.add(at, latencyFn)
 	r.upstream.LastStatusClass = ev.StatusClass
 	r.upstream.LastLatencyMS = ev.DurationMS
 	if isErrorOutcome(ev) || isErrorStatus(ev.StatusClass) {
@@ -696,6 +724,12 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 		p.PositionTicks = ev.PositionTicks
 	}
 	p.IsPaused = ev.IsPaused
+	if ev.PlayMethod != "" {
+		p.PlayMethod = ev.PlayMethod
+	}
+	if ev.RunTimeTicks > 0 {
+		p.RunTimeTicks = ev.RunTimeTicks
+	}
 	p.Transcoding = nil
 	if ev.PlaySessionID != "" {
 		p.Transcoding = &TranscodingReference{BootID: r.bootID, JobID: ev.PlaySessionID}

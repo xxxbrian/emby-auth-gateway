@@ -138,6 +138,8 @@ type Playback struct {
 	ItemID        string                `json:"item_id"`
 	ItemName      string                `json:"item_name,omitempty"`
 	PositionTicks int64                 `json:"position_ticks"`
+	RunTimeTicks  int64                 `json:"runtime_ticks,omitempty"`
+	PlayMethod    string                `json:"play_method,omitempty"`
 	IsPaused      bool                  `json:"is_paused"`
 	LastSeen      time.Time             `json:"last_seen"`
 	StartedAt     time.Time             `json:"started_at"`

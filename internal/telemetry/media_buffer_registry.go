@@ -57,9 +57,11 @@ type MediaBufferPeaks struct {
 	CloseJoinStallCount     int               `json:"close_join_stall_count"`
 	WarningStreams          int               `json:"warning_streams"`
 	CriticalStreams         int               `json:"critical_streams"`
+	OwnedBytes              int64             `json:"-"` // durable history only
 }
 
 func (p *MediaBufferPeaks) observe(a MediaBufferAggregate) {
+	p.OwnedBytes = max(p.OwnedBytes, a.OwnedBytes)
 	if healthRank(a.Health) > healthRank(p.Health) {
 		p.Health = a.Health
 	}
