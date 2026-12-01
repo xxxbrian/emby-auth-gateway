@@ -182,7 +182,7 @@ func TestA_ApplicationIDValidator(t *testing.T) {
 		snapshot.byName[name], snapshot.byID[c.Id] = c, c
 	}
 	snapshot.byName["audit_logs"].Id = snapshot.byName["gateway_sessions"].Id
-	if _, err := canonicalIDs(snapshot, users); !errors.Is(err, ErrUnsupportedSchema) {
+	if _, err := canonicalIDs(snapshot, users, requiredNames); !errors.Is(err, ErrUnsupportedSchema) {
 		t.Fatalf("duplicate id = %v", err)
 	}
 }
@@ -365,7 +365,7 @@ func TestFreshIDCollisionRetriesAndRefetchesRelations(t *testing.T) {
 	}
 	old := generateApplicationID
 	defer func() { generateApplicationID = old }()
-	ids := []string{"occupied", "collision_id", "fresh_id_one", "fresh_id_two", "fresh_id_three", "fresh_id_four", "fresh_id_five", "fresh_id_six", "fresh_id_seven", "fresh_id_eight", "fresh_id_nine", "fresh_id_ten"}
+	ids := []string{"occupied", "collision_id", "fresh_id_one", "fresh_id_two", "fresh_id_three", "fresh_id_four", "fresh_id_five", "fresh_id_six", "fresh_id_seven", "fresh_id_eight", "fresh_id_nine", "fresh_id_ten", "fresh_id_eleven", "fresh_id_twelve", "fresh_id_thirteen"}
 	generateApplicationID = func() string { id := ids[0]; ids = ids[1:]; return id }
 	if err := Ensure(app); err != nil {
 		t.Fatal(err)
