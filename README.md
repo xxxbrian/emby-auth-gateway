@@ -410,6 +410,8 @@ docker pull ghcr.io/xxxbrian/emby-auth-gateway:latest
 
 Images are built for `linux/amd64` and `linux/arm64`. GitHub Releases also include Linux and macOS binary archives plus `checksums.txt`.
 
+The gateway is unix-only: it uses `golang.org/x/sys/unix` for file locking, no-follow opens and process control, and Windows builds are not supported. Every file that imports it is constrained with `//go:build unix` (or a `_linux`/`_darwin` file suffix), and there are no non-unix stubs.
+
 Publishing a GitHub Release automatically builds the Docker image and release binaries. The release workflow can also be run manually for an existing tag, with an option to control whether the image is tagged as `latest`.
 
 ## Verification
