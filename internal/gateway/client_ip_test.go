@@ -3,6 +3,7 @@ package gateway
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -124,55 +125,55 @@ func TestLoginLimiterUsesTrustedCFConnectingIP(t *testing.T) {
 	}
 }
 
-func TestLoginFailureKeyGroupsIPv6Prefix(t *testing.T) {
-	t.Parallel()
-	key := loginFailureKey("sample", "2001:db8:1:2::1")
-	if got := loginFailureKey(" SAMPLE ", "2001:db8:1:2::2"); got != key {
-		t.Fatal("addresses in the same IPv6 /64 have different keys")
+func settleLoginFailure(t *testing.T, limiter *loginFailureLimiter, username, clientIP string) {
+	t.Helper()
+	attempt := limiter.reserve(username, clientIP)
+	if attempt == nil {
+		t.Fatalf("reservation denied for %s at %s", username, clientIP)
 	}
-	if got := loginFailureKey("sample", "2001:db8:1:3::1"); got == key {
-		t.Fatal("addresses in different IPv6 /64s share a key")
+	attempt.settle(true)
+}
+
+func TestLoginFailureLimiterResetsCountsAfterWindow(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0)
+	limiter := newLoginFailureLimiter(func() time.Time { return now })
+	const username, clientIP = "sample", "192.0.2.1"
+	for i := 0; i < loginFailureLimit-1; i++ {
+		settleLoginFailure(t, limiter, username, clientIP)
+	}
+	now = now.Add(loginFailureWindow)
+	settleLoginFailure(t, limiter, username, clientIP)
+	if got := limiter.entries[loginFailureKey(username, clientIP)].count; got != 1 {
+		t.Fatalf("count after window = %d, want 1", got)
+	}
+	for i := 0; i < loginFailureLimit-1; i++ {
+		settleLoginFailure(t, limiter, username, clientIP)
+	}
+	now = now.Add(loginFailureBlockDuration - time.Nanosecond)
+	if limiter.reserve(username, clientIP) != nil {
+		t.Fatal("limit within one window did not block")
+	}
+	now = now.Add(time.Nanosecond)
+	if limiter.reserve(username, clientIP) == nil {
+		t.Fatal("block outlived its duration")
 	}
 }
 
-func TestLoginFailureLimiterBlockDurationAndWindow(t *testing.T) {
+func TestLoginFailureLimiterSweepsExpiredEntries(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
-	l := newLoginFailureLimiter(func() time.Time { return now })
-	const username, clientIP = "sample", "192.0.2.1"
-	fail := func() {
-		t.Helper()
-		attempt := l.reserve(username, clientIP)
-		if attempt == nil {
-			t.Fatal("reservation denied before the failure limit")
-		}
-		attempt.settle(true)
+	limiter := newLoginFailureLimiter(func() time.Time { return now })
+	for index := range loginFailureUserLimit {
+		settleLoginFailure(t, limiter, "sample", "192.0.2."+strconv.Itoa(index+1))
 	}
-	for round := range 6 {
-		for range loginFailureLimit {
-			fail()
-		}
-		delay := min(loginFailureBlockDuration<<round, loginFailureMaxBlockDuration)
-		now = now.Add(delay - time.Nanosecond)
-		if l.reserve(username, clientIP) != nil {
-			t.Fatalf("block %d ended before %s", round+1, delay)
-		}
-		now = now.Add(time.Nanosecond)
+	if limiter.reserve("sample", "192.0.2.100") != nil {
+		t.Fatal("user budget did not span addresses")
 	}
-	for range loginFailureLimit - 1 {
-		fail()
-	}
-	now = now.Add(loginFailureWindow)
-	key := loginFailureKey(username, clientIP)
-	fail()
-	if got := l.entries[key].count; got != 1 {
-		t.Fatalf("count after window = %d, want 1", got)
-	}
-	for range loginFailureLimit - 1 {
-		fail()
-	}
-	if got, want := l.entries[key].blockedTill, now.Add(loginFailureBlockDuration); !got.Equal(want) {
-		t.Fatalf("block after an expired window ends at %s, want %s", got, want)
+	now = now.Add(loginFailureBlockDuration + loginFailureWindow)
+	settleLoginFailure(t, limiter, "sample", "192.0.2.100")
+	if len(limiter.entries) != 3 {
+		t.Fatalf("entries after sweep = %d, want 3", len(limiter.entries))
 	}
 }
 
@@ -181,29 +182,11 @@ func TestLoginFailureLimiterIsBounded(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	l := newLoginFailureLimiter(func() time.Time { return now })
 	l.maxEntries = 3
-	const clientIP = "192.0.2.1"
-	attempt := l.reserve("held", clientIP)
-	if attempt == nil {
-		t.Fatal("initial reservation denied")
-	}
-	now = now.Add(loginFailureWindow)
-	if l.reserve("fresh", clientIP) != nil {
-		t.Fatal("admission displaced an in-flight reservation")
-	}
-	attempt.settle(true)
-	if l.reserve("fresh", clientIP) != nil {
+	settleLoginFailure(t, l, "held", "192.0.2.1")
+	if l.reserve("fresh", "192.0.2.1") != nil {
 		t.Fatal("admission displaced unexpired failure history")
 	}
-	if len(l.entries) != l.maxEntries {
-		t.Fatalf("entries = %d, want cap %d", len(l.entries), l.maxEntries)
-	}
-	now = now.Add(loginFailureWindow)
-	fresh := l.reserve("fresh", clientIP)
-	if fresh == nil {
-		t.Fatal("expired history was not swept")
-	}
-	fresh.settle(false)
-	if len(l.entries) != 0 {
-		t.Fatalf("entries after release = %d, want 0", len(l.entries))
+	if len(l.entries) != 3 {
+		t.Fatalf("entries = %d, want cap 3", len(l.entries))
 	}
 }

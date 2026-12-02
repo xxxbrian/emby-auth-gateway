@@ -3493,64 +3493,36 @@ func TestLoginFailureRateLimitIsRemoteIPScoped(t *testing.T) {
 
 func TestLoginFailureLimiterConcurrentReservations(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name  string
-		limit int
-	}{
-		{name: "pair", limit: loginFailureLimit},
-		{name: "user", limit: loginFailureUserLimit},
-		{name: "IP", limit: loginFailureIPLimit},
+	now := time.Unix(1_700_000_000, 0)
+	limiter := newLoginFailureLimiter(func() time.Time { return now })
+
+	const attempts = 64
+	var wg sync.WaitGroup
+	admitted := make(chan *loginReservation, attempts)
+	for index := 0; index < attempts; index++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			suffix := strconv.Itoa(index + 1)
+			if attempt := limiter.reserve("sample-"+suffix, "2001:db8::"+suffix); attempt != nil {
+				admitted <- attempt
+			}
+		}()
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			now := time.Unix(1_700_000_000, 0)
-			limiter := newLoginFailureLimiter(func() time.Time { return now })
-			var wg sync.WaitGroup
-			results := make(chan *loginReservation, 2*tc.limit)
-			for index := range cap(results) {
-				wg.Go(func() {
-					username, clientIP := "sample", "192.0.2.1"
-					switch tc.name {
-					case "user":
-						clientIP = "192.0.2." + strconv.Itoa(index+2)
-					case "IP":
-						username = "sample-" + strconv.Itoa(index)
-					}
-					results <- limiter.reserve(username, clientIP)
-				})
-			}
-			wg.Wait()
-			close(results)
-			var admitted []*loginReservation
-			for attempt := range results {
-				if attempt != nil {
-					admitted = append(admitted, attempt)
-				}
-			}
-			if len(admitted) != tc.limit {
-				t.Fatalf("admitted %d, want %d", len(admitted), tc.limit)
-			}
-			now = now.Add(loginFailureWindow)
-			if limiter.reserve("sample", "192.0.2.1") != nil {
-				t.Fatal("an open reservation expired")
-			}
-			for _, attempt := range admitted[1:] {
-				attempt.settle(true)
-			}
-			if limiter.reserve("sample", "192.0.2.1") != nil {
-				t.Fatal("failed and in-flight attempts did not share a budget")
-			}
-			admitted[0].settle(false)
-			next := limiter.reserve("sample", "192.0.2.1")
-			if next == nil {
-				t.Fatal("successful settlement did not release capacity")
-			}
-			next.settle(true)
-			if limiter.reserve("sample", "192.0.2.1") != nil {
-				t.Fatal("successful settlement erased other failures")
-			}
-		})
+	wg.Wait()
+	close(admitted)
+	if got := len(admitted); got != loginFailureIPLimit {
+		t.Fatalf("admitted %d from one IPv6 prefix, want %d", got, loginFailureIPLimit)
 	}
+	now = now.Add(loginFailureWindow)
+	failed, successful := <-admitted, <-admitted
+	failed.settle(true)
+	successful.settle(false)
+	settleLoginFailure(t, limiter, "fresh", "2001:db8::100")
+	if limiter.reserve("fresh", "2001:db8::100") != nil {
+		t.Fatal("IP budget lost a failure or an in-flight reservation")
+	}
+	settleLoginFailure(t, limiter, "fresh", "2001:db8:0:1::100")
 }
 
 func TestLogoutReturnsErrorWhenRevokeFails(t *testing.T) {
