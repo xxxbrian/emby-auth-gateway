@@ -28,7 +28,7 @@ type RouteRuleDTO struct {
 	Priority  int       `json:"priority"`
 	Enabled   bool      `json:"enabled"`
 	Reason    string    `json:"reason,omitempty"`
-	Updated   time.Time `json:"updated,omitempty"`
+	Updated   time.Time `json:"updated,omitzero"`
 }
 
 // ListRouteRules returns all route rules ordered by priority.

@@ -40,7 +40,7 @@ func (s *Server) handleCreateEndpoint(e *core.RequestEvent) error {
 		Key: body.Key, BaseURL: body.BaseURL, Enabled: body.Enabled, IsDefault: body.IsDefault,
 	})
 	if err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_upstream_endpoint_create", fmt.Sprintf("actor=%s created endpoint key=%s url=%s enabled=%t default=%t", actorSummary(e), dto.Key, dto.BaseURL, dto.Enabled, dto.IsDefault))
 	return e.JSON(http.StatusOK, dto)
@@ -56,7 +56,7 @@ func (s *Server) handleUpdateEndpoint(e *core.RequestEvent) error {
 		ID: id, Key: body.Key, BaseURL: body.BaseURL, Enabled: body.Enabled, IsDefault: body.IsDefault,
 	})
 	if err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_upstream_endpoint_update", fmt.Sprintf("actor=%s updated endpoint key=%s url=%s enabled=%t default=%t", actorSummary(e), dto.Key, dto.BaseURL, dto.Enabled, dto.IsDefault))
 	return e.JSON(http.StatusOK, dto)
@@ -65,7 +65,7 @@ func (s *Server) handleUpdateEndpoint(e *core.RequestEvent) error {
 func (s *Server) handleDeleteEndpoint(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.DeleteEndpoint(e.Request.Context(), e.App, id); err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_upstream_endpoint_delete", fmt.Sprintf("actor=%s deleted endpoint id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -75,7 +75,7 @@ func (s *Server) handleProbeEndpointWebSocket(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	endpoint, err := controlplane.EndpointByID(e.Request.Context(), e.App, id)
 	if err != nil {
-		return e.BadRequestError("endpoint not found", err)
+		return err
 	}
 	// Probe as a real Emby client would: present the shared backend token.
 	// Anonymous probes can falsely report "not capable" on ingress/CDN layers
@@ -166,7 +166,7 @@ func (s *Server) handleCreateRouteRule(e *core.RequestEvent) error {
 		Priority: body.Priority, Enabled: enabled, Reason: body.Reason,
 	})
 	if err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_route_rule_create", fmt.Sprintf("actor=%s created route rule id=%s method=%s path=%s target=%s transport=%s", actorSummary(e), rule.ID, rule.Method, rule.Path, rule.Target, rule.Transport))
 	return e.JSON(http.StatusOK, rule)
@@ -198,10 +198,7 @@ func (s *Server) handleUpdateRouteRule(e *core.RequestEvent) error {
 		Priority: body.Priority, Enabled: enabled, Reason: body.Reason, Updated: updated,
 	})
 	if err != nil {
-		if err == controlplane.ErrRuleConflict {
-			return e.JSON(http.StatusConflict, map[string]any{"error": "rule_conflict", "message": "route rule was modified; reload and retry"})
-		}
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_route_rule_update", fmt.Sprintf("actor=%s updated route rule id=%s path=%s target=%s", actorSummary(e), rule.ID, rule.Path, rule.Target))
 	return e.JSON(http.StatusOK, rule)
@@ -210,7 +207,7 @@ func (s *Server) handleUpdateRouteRule(e *core.RequestEvent) error {
 func (s *Server) handleDeleteRouteRule(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.DeleteRouteRule(e.Request.Context(), e.App, id); err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_route_rule_delete", fmt.Sprintf("actor=%s deleted route rule id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})

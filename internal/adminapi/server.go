@@ -103,6 +103,7 @@ func (s *Server) Mount(r *router.Router[*core.RequestEvent]) {
 		return
 	}
 	g := r.Group(apiPrefix)
+	g.BindFunc(errorEnvelope)
 	g.BindFunc(s.securityHeaders)
 	// Unbind global CORS so we never emit Access-Control-Allow-Origin: *.
 	g.Unbind(apis.DefaultCorsMiddlewareId)
@@ -123,9 +124,11 @@ func (s *Server) Mount(r *router.Router[*core.RequestEvent]) {
 	g.GET("/users", s.withAuth(s.handleListUsers))
 	g.GET("/users/{id}", s.withAuth(s.handleGetUser))
 	g.GET("/users/{id}/media", s.withAuth(s.handleUserMedia))
-	g.GET("/media/items", s.withMediaAuth(s.handleMediaItems, false))
-	g.GET("/media/items/{id}", s.withMediaAuth(s.handleMediaItem, false))
-	g.GET("/media/items/{id}/images/{type}", s.withMediaAuth(s.handleMediaImage, true))
+	// Metadata and image bursts have their own budgets but the same session
+	// validation, revocation and expiry as every other route.
+	g.GET("/media/items", s.withAuthLimited(s.cfg.MediaLimit, s.handleMediaItems))
+	g.GET("/media/items/{id}", s.withAuthLimited(s.cfg.MediaLimit, s.handleMediaItem))
+	g.GET("/media/items/{id}/images/{type}", s.withAuthLimited(s.cfg.ImageLimit, s.handleMediaImage))
 	g.GET("/sessions", s.withAuth(s.handleListSessions))
 	g.GET("/media-buffer/streams", s.withAuth(s.handleMediaBufferStreams))
 	g.GET("/media-buffer/streams/{stream_id}", s.withAuth(s.handleMediaBufferStreamDetail))
@@ -179,12 +182,18 @@ func (s *Server) securityHeaders(e *core.RequestEvent) error {
 }
 
 func (s *Server) withAuth(next func(*core.RequestEvent) error) func(*core.RequestEvent) error {
+	return s.withAuthLimited(s.cfg.APILimit, next)
+}
+
+// withAuthLimited validates the admin session, spends one request of the
+// session's budget in limiter, keeps the session alive and runs next.
+func (s *Server) withAuthLimited(limiter *adminauth.RateLimiter, next func(*core.RequestEvent) error) func(*core.RequestEvent) error {
 	return func(e *core.RequestEvent) error {
 		sess, err := s.loadSession(e)
 		if err != nil {
 			return err
 		}
-		if !s.cfg.APILimit.Allow("sess:" + sess.ID) {
+		if !limiter.Allow("sess:" + sess.ID) {
 			return e.TooManyRequestsError("rate limit exceeded", nil)
 		}
 		if _, err := s.cfg.Sessions.Touch(sess.ID); err != nil {
@@ -201,9 +210,6 @@ func (s *Server) withAuthWrite(next func(*core.RequestEvent) error) func(*core.R
 			return err
 		}
 		sess := sessionFromEvent(e)
-		if sess == nil {
-			return e.UnauthorizedError("not authenticated", nil)
-		}
 		csrf := e.Request.Header.Get(adminauth.CSRFHeader)
 		if err := s.cfg.Sessions.ValidateCSRF(sess.ID, csrf); err != nil {
 			return e.ForbiddenError("csrf validation failed", nil)
@@ -353,7 +359,11 @@ func (s *Server) handleSessionGet(e *core.RequestEvent) error {
 }
 
 func (s *Server) handleSessionLogout(e *core.RequestEvent) error {
-	// Logout is best-effort: clear cookie even without valid session.
+	// Same-origin only, so a cross-site POST cannot clear the cookie. Past
+	// that, logout is best-effort: clear the cookie even without a session.
+	if err := s.requireOrigin(e); err != nil {
+		return err
+	}
 	id := adminauth.ReadSessionID(e.Request)
 	if id != "" {
 		s.cfg.Sessions.Delete(id)
@@ -442,7 +452,7 @@ func (s *Server) handleGetUser(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	user, err := s.cfg.Query.GetUser(e.Request.Context(), id)
 	if err != nil {
-		return e.NotFoundError("user not found", err)
+		return err
 	}
 	return e.JSON(http.StatusOK, user)
 }
@@ -517,7 +527,7 @@ func (s *Server) handleAudit(e *core.RequestEvent) error {
 		Event: q.Get("event"), ErrorKind: q.Get("error_kind"), Direction: q.Get("direction"), UserID: q.Get("user_id"),
 	})
 	if err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return err
 	}
 	return e.JSON(http.StatusOK, page)
 }
@@ -642,13 +652,7 @@ func (s *Server) handleCreateUser(e *core.RequestEvent) error {
 		Password:        body.Password,
 		SyntheticUserID: body.SyntheticUserID,
 	}); err != nil {
-		if errors.Is(err, controlplane.ErrUserExists) {
-			return e.JSON(http.StatusConflict, map[string]any{
-				"error":   "user_exists",
-				"message": "user already exists",
-			})
-		}
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	// Always return UserDTO for the created user (never bare {ok:true}).
 	rec, err := e.App.FindFirstRecordByData("users", "username", strings.TrimSpace(body.Username))
@@ -666,7 +670,7 @@ func (s *Server) handleCreateUser(e *core.RequestEvent) error {
 func (s *Server) handleEnableUser(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.SetUserEnabled(e.Request.Context(), e.App, id, true); err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_user_enable", fmt.Sprintf("actor=%s enabled user id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -675,7 +679,7 @@ func (s *Server) handleEnableUser(e *core.RequestEvent) error {
 func (s *Server) handleDisableUser(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.SetUserEnabled(e.Request.Context(), e.App, id, false); err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_user_disable", fmt.Sprintf("actor=%s disabled user id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -692,7 +696,7 @@ func (s *Server) handleResetPassword(e *core.RequestEvent) error {
 		return e.BadRequestError("invalid body", err)
 	}
 	if err := controlplane.ResetUserPassword(e.Request.Context(), e.App, id, body.Password); err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_user_password", fmt.Sprintf("actor=%s reset password for user id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -702,7 +706,7 @@ func (s *Server) handleRevokeUserSessions(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	n, err := controlplane.RevokeUserSessions(e.Request.Context(), e.App, id)
 	if err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_session_revoke", fmt.Sprintf("actor=%s revoked all sessions for user id=%s count=%d", actorSummary(e), id, n))
 	return e.JSON(http.StatusOK, map[string]any{"revoked": n})
@@ -711,7 +715,7 @@ func (s *Server) handleRevokeUserSessions(e *core.RequestEvent) error {
 func (s *Server) handleRevokeSession(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.RevokeSessionByID(e.Request.Context(), e.App, id); err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_session_revoke", fmt.Sprintf("actor=%s revoked session id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -746,7 +750,7 @@ func (s *Server) handleCreatePolicy(e *core.RequestEvent) error {
 		Enabled:  enabled,
 	})
 	if err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_policy_create", fmt.Sprintf("actor=%s created policy id=%s method=%s path=%s action=%s", actorSummary(e), p.ID, p.Method, p.Path, p.Action))
 	return e.JSON(http.StatusOK, p)
@@ -784,13 +788,7 @@ func (s *Server) handleUpdatePolicy(e *core.RequestEvent) error {
 		Updated:  expectedUpdated,
 	})
 	if err != nil {
-		if errors.Is(err, controlplane.ErrPolicyConflict) {
-			return e.JSON(http.StatusConflict, map[string]any{
-				"error":   "policy_conflict",
-				"message": "policy was modified; reload and retry",
-			})
-		}
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_policy_update", fmt.Sprintf("actor=%s updated policy id=%s method=%s path=%s action=%s", actorSummary(e), p.ID, p.Method, p.Path, p.Action))
 	return e.JSON(http.StatusOK, p)
@@ -799,7 +797,7 @@ func (s *Server) handleUpdatePolicy(e *core.RequestEvent) error {
 func (s *Server) handleDeletePolicy(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.DeletePolicy(e.Request.Context(), e.App, id); err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_policy_delete", fmt.Sprintf("actor=%s deleted policy id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -840,7 +838,7 @@ func (s *Server) handleUpstreamProbe(e *core.RequestEvent) error {
 		BackendAuthorizationVersion: body.BackendAuthorizationVersion,
 	})
 	if err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_upstream_probe", fmt.Sprintf("actor=%s probed upstream server_id=%s latency_ms=%d", actorSummary(e), serverID, latency))
 	return e.JSON(http.StatusOK, map[string]any{
@@ -863,15 +861,12 @@ type reconfigureBusy struct{ err error }
 func (b *reconfigureBusy) Error() string { return b.err.Error() }
 func (b *reconfigureBusy) Unwrap() error { return b.err }
 
-func activeMediaConflict(e *core.RequestEvent, force bool) error {
+func activeMediaConflict(force bool) error {
 	message := "active playbacks or transfers present; pass force=true to proceed"
 	if force {
 		message = "media transfers did not finish in time; retry later"
 	}
-	return e.JSON(http.StatusConflict, map[string]any{
-		"error":   "active_media_load",
-		"message": message,
-	})
+	return newAPIError(http.StatusConflict, "active_media_load", message)
 }
 
 // handleUpstreamReconfigure runs bind -> validate -> probe -> gate -> consume
@@ -886,7 +881,7 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 		return e.BadRequestError("invalid body", err)
 	}
 	if _, err := controlplane.NormalizeUpstreamURL(body.EmbyBaseURL); err != nil {
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	ticket := e.Request.Header.Get(adminauth.ReauthHeader)
 	if err := s.cfg.Sessions.CheckReauth(sess.ID, ticket); err != nil {
@@ -897,7 +892,7 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 	if !body.Force {
 		release, err := s.cfg.AcquireReconfigure(e.Request.Context(), false)
 		if err != nil {
-			return activeMediaConflict(e, false)
+			return activeMediaConflict(false)
 		}
 		release()
 	}
@@ -935,9 +930,9 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 			// The admin went away while the forced change waited; nothing changed.
 			return ctxErr
 		}
-		return activeMediaConflict(e, body.Force)
+		return activeMediaConflict(body.Force)
 	case err != nil:
-		return e.BadRequestError(err.Error(), err)
+		return rejected(err)
 	}
 	if !gated {
 		// An exact no-op changes nothing and never reaches the gate; still

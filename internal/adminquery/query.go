@@ -3,6 +3,8 @@ package adminquery
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -66,8 +68,8 @@ type UserDTO struct {
 	Email           string    `json:"email,omitempty"`
 	SyntheticUserID string    `json:"synthetic_user_id"`
 	Enabled         bool      `json:"enabled"`
-	Created         time.Time `json:"created,omitempty"`
-	Updated         time.Time `json:"updated,omitempty"`
+	Created         time.Time `json:"created,omitzero"`
+	Updated         time.Time `json:"updated,omitzero"`
 }
 
 // SessionDTO is a gateway session row.
@@ -82,8 +84,8 @@ type SessionDTO struct {
 	Version         string     `json:"version,omitempty"`
 	RemoteIP        string     `json:"remote_ip,omitempty"`
 	ExpiresAt       time.Time  `json:"expires_at"`
-	RevokedAt       *time.Time `json:"revoked_at,omitempty"`
-	Created         time.Time  `json:"created,omitempty"`
+	RevokedAt       *time.Time `json:"revoked_at,omitzero"`
+	Created         time.Time  `json:"created,omitzero"`
 	Active          bool       `json:"active"`
 }
 
@@ -116,13 +118,13 @@ type UpstreamDTO struct {
 	ServerID                    string     `json:"server_id,omitempty"`
 	ServerName                  string     `json:"server_name,omitempty"`
 	ServerVersion               string     `json:"server_version,omitempty"`
-	VersionCheckedAt            *time.Time `json:"version_checked_at,omitempty"`
+	VersionCheckedAt            *time.Time `json:"version_checked_at,omitzero"`
 	BackendUsername             string     `json:"backend_username,omitempty"`
 	PasswordSet                 bool       `json:"password_set"`
 	TokenSet                    bool       `json:"token_set"`
 	BackendUserID               string     `json:"backend_user_id,omitempty"`
-	TokenUpdatedAt              *time.Time `json:"token_updated_at,omitempty"`
-	LastLoginAt                 *time.Time `json:"last_login_at,omitempty"`
+	TokenUpdatedAt              *time.Time `json:"token_updated_at,omitzero"`
+	LastLoginAt                 *time.Time `json:"last_login_at,omitzero"`
 	LastLoginError              string     `json:"last_login_error,omitempty"`
 	BackendUserAgent            string     `json:"backend_user_agent,omitempty"`
 	BackendAuthorizationClient  string     `json:"backend_authorization_client,omitempty"`
@@ -163,9 +165,12 @@ func (q *Querier) GetUser(ctx context.Context, id string) (UserDTO, error) {
 
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return UserDTO{}, fmt.Errorf("user id is required")
+		return UserDTO{}, invalidQuery("user id is required")
 	}
 	r, err := q.app.FindRecordById("users", id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserDTO{}, ErrRecordNotFound
+	}
 	if err != nil {
 		return UserDTO{}, err
 	}

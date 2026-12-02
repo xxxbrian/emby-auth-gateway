@@ -40,7 +40,21 @@ ops surface. Schema is 0.7 canonical/exact-validate with no application migratio
 - Writes require CSRF token + same-origin checks: `Origin` must equal the
   current request origin (`scheme://Host`, with `X-Forwarded-Proto` when set),
   or when `Origin` is absent `Sec-Fetch-Site: same-origin` is required.
+  Logout takes the same-origin check too (since 0.13.0), so a cross-site POST
+  cannot clear the cookie.
 - Strict CSP; HTML/JSON/SSE are `Cache-Control: private, no-store`.
+
+### Errors (since 0.13.0)
+
+The API is private to the bundled SPA. Every error response has one shape,
+`{"error": code, "message": text, "data": {...}}`, written by one middleware
+from one classifier: `error` is a stable machine code, `message` is safe to
+show an admin, and `data` (field validation errors) appears only when present.
+Statuses: 400 for input the caller can fix, 401/403 for session, CSRF and
+origin failures, 404 when the record does not exist, 409 for conflicts and
+stale optimistic-concurrency tokens, 429 for rate limits, 503 for query
+timeouts and unavailable subsystems, and 500 for everything else, whose
+details stay in the server log.
 
 ### Enablement
 

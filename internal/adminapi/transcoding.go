@@ -39,7 +39,7 @@ func (s *Server) handleTranscodingJobs(e *core.RequestEvent) error {
 			return e.BadRequestError("invalid cursor", nil)
 		}
 		if cursor.BootID != snapshot.BootID {
-			return e.JSON(http.StatusConflict, map[string]string{"error": "stale_cursor", "message": "gateway restarted; refresh the task list"})
+			return newAPIError(http.StatusConflict, "stale_cursor", "Gateway restarted; refresh the task list")
 		}
 	}
 	page := transcodingPage{BootID: snapshot.BootID, At: snapshot.At, Aggregate: snapshot.Aggregate, Items: []transcode.JobView{}}
@@ -60,7 +60,7 @@ func (s *Server) handleTranscodingJobs(e *core.RequestEvent) error {
 func (s *Server) handleTranscodingJob(e *core.RequestEvent) error {
 	snapshot := s.cfg.Telemetry.TranscodingSnapshot()
 	if boot := e.Request.URL.Query().Get("boot_id"); boot != "" && boot != snapshot.BootID {
-		return e.JSON(http.StatusConflict, map[string]string{"error": "stale_boot", "message": "gateway restarted"})
+		return newAPIError(http.StatusConflict, "stale_boot", "Gateway restarted")
 	}
 	id := e.Request.PathValue("job_id")
 	for _, job := range snapshot.Jobs {
@@ -73,7 +73,7 @@ func (s *Server) handleTranscodingJob(e *core.RequestEvent) error {
 			return writeBoundedJSON(e, http.StatusOK, map[string]any{"boot_id": snapshot.BootID, "at": snapshot.At, "job": job})
 		}
 	}
-	return e.NotFoundError("conversion playback is no longer available", nil)
+	return newAPIError(http.StatusNotFound, "job_not_found", "Conversion playback is no longer available")
 }
 func (s *Server) handleTranscodingRecent(e *core.RequestEvent) error {
 	limit, err := parseMediaBufferLimit(e.Request.URL.Query().Get("limit"))

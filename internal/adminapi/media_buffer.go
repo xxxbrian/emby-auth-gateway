@@ -60,7 +60,7 @@ func writeBoundedJSON(e *core.RequestEvent, status int, value any) error {
 		return e.InternalServerError("failed to encode response", nil)
 	}
 	if len(b) > mediaBufferMaxJSON {
-		return e.JSON(http.StatusInternalServerError, map[string]string{"error": "response_too_large", "message": "response exceeds bounded size"})
+		return newAPIError(http.StatusInternalServerError, "response_too_large", "Response exceeds bounded size")
 	}
 	e.Response.Header().Set("Content-Type", "application/json")
 	e.Response.WriteHeader(status)
@@ -68,8 +68,8 @@ func writeBoundedJSON(e *core.RequestEvent, status int, value any) error {
 	return err
 }
 
-func mediaBufferError(e *core.RequestEvent, status int, code, message string) error {
-	return writeBoundedJSON(e, status, map[string]string{"error": code, "message": message})
+func mediaBufferError(status int, code, message string) error {
+	return newAPIError(status, code, message)
 }
 
 func parseMediaBufferLimit(raw string) (int, error) {
@@ -120,11 +120,11 @@ func (s *Server) mediaBufferReady(e *core.RequestEvent) (string, int, error) {
 		return boot, -1, nil
 	}
 	if s.cfg.Telemetry == nil {
-		return boot, 0, mediaBufferError(e, http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
+		return boot, 0, mediaBufferError(http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
 	}
 	a := s.cfg.Telemetry.MediaBufferAggregateSnapshot()
 	if a.ObservationCompleteness == telemetry.ObservationUnavailable {
-		return boot, 0, mediaBufferError(e, http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
+		return boot, 0, mediaBufferError(http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
 	}
 	if !a.Enabled {
 		return boot, -1, nil
@@ -135,14 +135,14 @@ func (s *Server) mediaBufferReady(e *core.RequestEvent) (string, int, error) {
 func (s *Server) handleMediaBufferStreams(e *core.RequestEvent) error {
 	limit, err := parseMediaBufferLimit(e.Request.URL.Query().Get("limit"))
 	if err != nil {
-		return mediaBufferError(e, http.StatusBadRequest, "invalid_limit", "limit must be between 1 and 200")
+		return mediaBufferError(http.StatusBadRequest, "invalid_limit", "limit must be between 1 and 200")
 	}
 	rawCursor := e.Request.URL.Query().Get("cursor")
 	var parsedCursor mediaBufferCursor
 	if rawCursor != "" {
 		c, ok := decodeMediaBufferCursor(rawCursor)
 		if !ok {
-			return mediaBufferError(e, http.StatusBadRequest, "invalid_cursor", "invalid cursor")
+			return mediaBufferError(http.StatusBadRequest, "invalid_cursor", "invalid cursor")
 		}
 		parsedCursor = c
 	}
@@ -151,7 +151,7 @@ func (s *Server) handleMediaBufferStreams(e *core.RequestEvent) error {
 		return err
 	}
 	if rawCursor != "" && parsedCursor.BootID != boot {
-		return mediaBufferError(e, http.StatusConflict, "stale_cursor", "cursor belongs to another boot")
+		return mediaBufferError(http.StatusConflict, "stale_cursor", "cursor belongs to another boot")
 	}
 	if state <= 0 || s.cfg.Telemetry == nil {
 		return writeBoundedJSON(e, http.StatusOK, telemetry.MediaBufferLivePageDTO{BootID: boot, Items: []telemetry.MediaBufferStream{}, ObservationCompleteness: telemetry.ObservationUnavailable})
@@ -171,24 +171,24 @@ func (s *Server) handleMediaBufferStreamDetail(e *core.RequestEvent) error {
 	raw := e.Request.PathValue("stream_id")
 	id, parseErr := strconv.ParseUint(raw, 10, 64)
 	if parseErr != nil || id == 0 {
-		return mediaBufferError(e, http.StatusBadRequest, "invalid_stream_id", "stream_id must be an unsigned decimal")
+		return mediaBufferError(http.StatusBadRequest, "invalid_stream_id", "stream_id must be an unsigned decimal")
 	}
 	boot, state, err := s.mediaBufferReady(e)
 	if err != nil {
 		return err
 	}
 	if requested := e.Request.URL.Query().Get("boot_id"); requested != "" && requested != boot {
-		return mediaBufferError(e, http.StatusConflict, "stale_boot", "boot_id is stale")
+		return mediaBufferError(http.StatusConflict, "stale_boot", "boot_id is stale")
 	}
 	if state < 0 || s.cfg.Telemetry == nil {
 		return writeBoundedJSON(e, http.StatusOK, map[string]any{"boot_id": boot, "item": nil})
 	}
 	if state == 0 {
-		return mediaBufferError(e, http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
+		return mediaBufferError(http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
 	}
 	item, ok := s.cfg.Telemetry.MediaBufferStreamDetail(id)
 	if !ok {
-		return mediaBufferError(e, http.StatusNotFound, "stream_not_found", "stream not found")
+		return mediaBufferError(http.StatusNotFound, "stream_not_found", "stream not found")
 	}
 	return writeBoundedJSON(e, http.StatusOK, map[string]any{"boot_id": boot, "item": item})
 }

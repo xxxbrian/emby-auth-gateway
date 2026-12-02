@@ -149,24 +149,7 @@ func parseWindow(e *core.RequestEvent, defaultSpan time.Duration) (time.Time, ti
 	return from, to, nil
 }
 
-func (s *Server) historyUnavailable(e *core.RequestEvent) error {
-	return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "history_unavailable", "message": "Admin history is unavailable"})
-}
-
-func historyError(e *core.RequestEvent, err error) error {
-	switch {
-	case errors.Is(err, history.ErrInvalidRange):
-		return e.JSON(http.StatusBadRequest, map[string]string{"error": "invalid_range", "message": "invalid time range"})
-	case errors.Is(err, history.ErrInvalidCursor):
-		return e.JSON(http.StatusBadRequest, map[string]string{"error": "invalid_cursor", "message": "invalid cursor"})
-	case errors.Is(err, history.ErrNotFound):
-		return e.JSON(http.StatusNotFound, map[string]string{"error": "not_found", "message": "record not found"})
-	case errors.Is(err, context.DeadlineExceeded):
-		return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "query_timeout", "message": "history query timed out"})
-	default:
-		return e.InternalServerError("history query failed", err)
-	}
-}
+var errHistoryUnavailable = newAPIError(http.StatusServiceUnavailable, "history_unavailable", "Admin history is unavailable")
 
 func filterParam(e *core.RequestEvent, name string) (string, error) {
 	v := strings.TrimSpace(e.Request.URL.Query().Get(name))
@@ -190,7 +173,7 @@ func limitParam(e *core.RequestEvent) (int, error) {
 
 func (s *Server) handleHistoryMetrics(e *core.RequestEvent) error {
 	if s.cfg.History == nil {
-		return s.historyUnavailable(e)
+		return errHistoryUnavailable
 	}
 	from, to, err := parseWindow(e, 24*time.Hour)
 	if err != nil {
@@ -206,14 +189,14 @@ func (s *Server) handleHistoryMetrics(e *core.RequestEvent) error {
 	}
 	res, err := s.cfg.History.Metrics(e.Request.Context(), from, to, step)
 	if err != nil {
-		return historyError(e, err)
+		return err
 	}
 	return e.JSON(http.StatusOK, res)
 }
 
 func (s *Server) handleHistorySummary(e *core.RequestEvent) error {
 	if s.cfg.History == nil {
-		return s.historyUnavailable(e)
+		return errHistoryUnavailable
 	}
 	from, to, err := parseWindow(e, 7*24*time.Hour)
 	if err != nil {
@@ -221,14 +204,14 @@ func (s *Server) handleHistorySummary(e *core.RequestEvent) error {
 	}
 	res, err := s.cfg.History.PlaybackSummary(e.Request.Context(), from, to)
 	if err != nil {
-		return historyError(e, err)
+		return err
 	}
 	return e.JSON(http.StatusOK, res)
 }
 
 func (s *Server) handleHistoryPlaybacks(e *core.RequestEvent) error {
 	if s.cfg.History == nil {
-		return s.historyUnavailable(e)
+		return errHistoryUnavailable
 	}
 	q := e.Request.URL.Query()
 	from, err := parseTimeParam(q.Get("from"))
@@ -250,14 +233,14 @@ func (s *Server) handleHistoryPlaybacks(e *core.RequestEvent) error {
 	}
 	page, err := s.cfg.History.Playbacks(e.Request.Context(), f)
 	if err != nil {
-		return historyError(e, err)
+		return err
 	}
 	return e.JSON(http.StatusOK, page)
 }
 
 func (s *Server) handleHistoryPlayback(e *core.RequestEvent) error {
 	if s.cfg.History == nil {
-		return s.historyUnavailable(e)
+		return errHistoryUnavailable
 	}
 	id := e.Request.PathValue("id")
 	if id == "" || len(id) > 32 {
@@ -265,7 +248,7 @@ func (s *Server) handleHistoryPlayback(e *core.RequestEvent) error {
 	}
 	res, err := s.cfg.History.Playback(e.Request.Context(), id)
 	if err != nil {
-		return historyError(e, err)
+		return err
 	}
 	return e.JSON(http.StatusOK, res)
 }
@@ -280,7 +263,7 @@ func init() {
 
 func (s *Server) handleHistoryStreams(e *core.RequestEvent) error {
 	if s.cfg.History == nil {
-		return s.historyUnavailable(e)
+		return errHistoryUnavailable
 	}
 	q := e.Request.URL.Query()
 	from, err := parseTimeParam(q.Get("from"))
@@ -293,7 +276,7 @@ func (s *Server) handleHistoryStreams(e *core.RequestEvent) error {
 	}
 	f := history.StreamQuery{From: from, To: to, Cursor: q.Get("cursor"), Outcome: q.Get("outcome")}
 	if !streamOutcomes[f.Outcome] {
-		return e.JSON(http.StatusBadRequest, map[string]string{"error": "invalid_outcome", "message": "invalid outcome"})
+		return badRequest("invalid_outcome", "Invalid outcome")
 	}
 	for name, dst := range map[string]*string{"user_id": &f.UserID, "item_id": &f.ItemID} {
 		if *dst, err = filterParam(e, name); err != nil {
@@ -305,14 +288,14 @@ func (s *Server) handleHistoryStreams(e *core.RequestEvent) error {
 	}
 	page, err := s.cfg.History.Streams(e.Request.Context(), f)
 	if err != nil {
-		return historyError(e, err)
+		return err
 	}
 	return e.JSON(http.StatusOK, page)
 }
 
 func (s *Server) handleHistoryStatus(e *core.RequestEvent) error {
 	if s.cfg.HistoryStatus == nil {
-		return s.historyUnavailable(e)
+		return errHistoryUnavailable
 	}
 	return e.JSON(http.StatusOK, s.cfg.HistoryStatus())
 }

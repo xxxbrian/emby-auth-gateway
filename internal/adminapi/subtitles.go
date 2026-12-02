@@ -51,7 +51,7 @@ func (s *Server) handleSubtitles(e *core.RequestEvent) error {
 			return e.BadRequestError("invalid cursor", nil)
 		}
 		if cursor.BootID != snapshot.BootID {
-			return writeBoundedJSON(e, http.StatusConflict, map[string]string{"error": "stale_cursor", "message": "gateway restarted; refresh the subtitle list"})
+			return newAPIError(http.StatusConflict, "stale_cursor", "Gateway restarted; refresh the subtitle list")
 		}
 	}
 	// The service has these bounds too. Copy metadata before clipping it, so

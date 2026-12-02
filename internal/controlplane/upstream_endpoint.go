@@ -36,9 +36,9 @@ type EndpointDTO struct {
 	Enabled             bool       `json:"enabled"`
 	IsDefault           bool       `json:"is_default"`
 	WebSocketCapable    bool       `json:"websocket_capable"`
-	WebSocketProbedAt   *time.Time `json:"websocket_probed_at,omitempty"`
+	WebSocketProbedAt   *time.Time `json:"websocket_probed_at,omitzero"`
 	WebSocketProbeError string     `json:"websocket_probe_error,omitempty"`
-	Updated             time.Time  `json:"updated,omitempty"`
+	Updated             time.Time  `json:"updated,omitzero"`
 }
 
 // ListEndpoints returns all endpoint rows for the default source.

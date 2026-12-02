@@ -2,23 +2,18 @@ package adminapi
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
-	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 )
 
 func (s *Server) handleAuditDetail(e *core.RequestEvent) error {
 	item, err := s.cfg.Query.GetAudit(e.Request.Context(), e.Request.PathValue("id"))
-	if errors.Is(err, adminquery.ErrRecordNotFound) {
-		return e.NotFoundError("audit record not found", nil)
-	}
 	if err != nil {
-		return e.BadRequestError("could not read audit record", nil)
+		return err
 	}
 	return e.JSON(http.StatusOK, item)
 }
@@ -43,11 +38,8 @@ func (s *Server) handleUserMedia(e *core.RequestEvent) error {
 		sourceRef, _ = s.cfg.Media.SourceRef(ctx)
 	}
 	page, err := s.cfg.Query.ListUserMedia(ctx, e.Request.PathValue("id"), q.Get("view"), q.Get("cursor"), limit)
-	if errors.Is(err, adminquery.ErrRecordNotFound) {
-		return e.NotFoundError("user not found", nil)
-	}
 	if err != nil {
-		return e.BadRequestError(err.Error(), nil)
+		return err
 	}
 	if sourceRef != "" && s.cfg.Media != nil {
 		// Resolve bounded batches without repairing or saving personal state.

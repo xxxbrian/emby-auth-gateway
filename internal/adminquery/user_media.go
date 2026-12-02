@@ -2,7 +2,6 @@ package adminquery
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/pocketbase/dbx"
@@ -43,10 +42,10 @@ func (q *Querier) ListUserMedia(ctx context.Context, userID, view, cursor string
 		p.View = view
 	}
 	if view != "recent" && view != "resume" && view != "favorites" {
-		return p, errors.New("invalid media view")
+		return p, invalidQuery("invalid media view")
 	}
 	if userID == "" || len(userID) > 80 {
-		return p, errors.New("invalid user id")
+		return p, invalidQuery("invalid user id")
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 100

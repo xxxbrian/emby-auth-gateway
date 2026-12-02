@@ -1,0 +1,158 @@
+package adminapi
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/router"
+	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
+	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
+	"github.com/xxxbrian/emby-auth-gateway/internal/history"
+)
+
+// apiError is an admin API failure. Every error response of /admin/api/v1 is
+// written from one, as {"error": code, "message": text, "data": {...}}, where
+// code is a stable machine code, message is safe to show an admin, and data
+// (field errors) is present only when there is some.
+type apiError struct {
+	Status  int
+	Code    string
+	Message string
+	Data    map[string]any
+	cause   error
+}
+
+func (e *apiError) Error() string {
+	if e.cause != nil {
+		return e.Message + ": " + e.cause.Error()
+	}
+	return e.Message
+}
+
+func (e *apiError) Unwrap() error { return e.cause }
+
+func newAPIError(status int, code, message string) *apiError {
+	return &apiError{Status: status, Code: code, Message: message}
+}
+
+type errorBody struct {
+	Error   string         `json:"error"`
+	Message string         `json:"message"`
+	Data    map[string]any `json:"data,omitempty"`
+}
+
+// errorEnvelope is the outermost admin API middleware. Handlers and the auth
+// wrappers only return errors; this writes each one as the envelope. The
+// error is still returned so request logging keeps its details; PocketBase
+// writes nothing more once a response exists.
+func errorEnvelope(e *core.RequestEvent) error {
+	err := e.Next()
+	if err == nil || e.Written() {
+		return err
+	}
+	ae := classify(err)
+	e.Response.Header().Set("Content-Type", "application/json")
+	e.Response.WriteHeader(ae.Status)
+	if e.Request.Method != http.MethodHead {
+		_ = json.NewEncoder(e.Response).Encode(errorBody{Error: ae.Code, Message: ae.Message, Data: ae.Data})
+	}
+	return err
+}
+
+// classify maps any handler error to its status and code: an apiError as is,
+// then known sentinels, then PocketBase's own API errors by status. Anything
+// else is an unexpected failure (500) whose details stay in the server log.
+func classify(err error) *apiError {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae
+	}
+	if ae := sentinelError(err); ae != nil {
+		return ae
+	}
+	var pe *router.ApiError
+	if errors.As(err, &pe) {
+		out := &apiError{Status: pe.Status, Code: codeForStatus(pe.Status), Message: pe.Message, cause: err}
+		if len(pe.Data) > 0 {
+			out.Data = pe.Data
+		}
+		return out
+	}
+	return &apiError{Status: http.StatusInternalServerError, Code: "internal_error", Message: "Internal error", cause: err}
+}
+
+// sentinelError classifies the domain errors shared by the admin routes; nil
+// means err carries none of them.
+func sentinelError(err error) *apiError {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return &apiError{Status: http.StatusServiceUnavailable, Code: "query_timeout", Message: "Query timed out", cause: err}
+	case errors.Is(err, context.Canceled):
+		return &apiError{Status: http.StatusServiceUnavailable, Code: "request_canceled", Message: "Request canceled", cause: err}
+	case errors.Is(err, adminquery.ErrRecordNotFound), errors.Is(err, history.ErrNotFound), errors.Is(err, sql.ErrNoRows):
+		return &apiError{Status: http.StatusNotFound, Code: "not_found", Message: "Record not found", cause: err}
+	case errors.Is(err, adminquery.ErrInvalidQuery):
+		return &apiError{Status: http.StatusBadRequest, Code: "invalid_query", Message: err.Error(), cause: err}
+	case errors.Is(err, history.ErrInvalidRange):
+		return &apiError{Status: http.StatusBadRequest, Code: "invalid_range", Message: "Invalid time range", cause: err}
+	case errors.Is(err, history.ErrInvalidCursor):
+		return &apiError{Status: http.StatusBadRequest, Code: "invalid_cursor", Message: "Invalid cursor", cause: err}
+	case errors.Is(err, controlplane.ErrUserExists):
+		return &apiError{Status: http.StatusConflict, Code: "user_exists", Message: "User already exists", cause: err}
+	case errors.Is(err, controlplane.ErrPolicyConflict):
+		return &apiError{Status: http.StatusConflict, Code: "policy_conflict", Message: "Policy was modified; reload and retry", cause: err}
+	case errors.Is(err, controlplane.ErrRuleConflict):
+		return &apiError{Status: http.StatusConflict, Code: "rule_conflict", Message: "Route rule was modified; reload and retry", cause: err}
+	case errors.Is(err, controlplane.ErrEndpointInvalid):
+		return &apiError{Status: http.StatusBadRequest, Code: "invalid_endpoint", Message: err.Error(), cause: err}
+	}
+	return nil
+}
+
+// rejected classifies an error from a control-plane mutation: known sentinels
+// keep their status; anything else is input the control plane refused, and its
+// message (never a secret) is shown to the admin.
+func rejected(err error) error {
+	if ae := sentinelError(err); ae != nil {
+		return ae
+	}
+	out := &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: err.Error(), cause: err}
+	// Keep PocketBase field validation errors (e.g. a short password) as data.
+	if data := router.NewBadRequestError("", err).Data; len(data) > 0 {
+		out.Data = data
+	}
+	return out
+}
+
+func badRequest(code, message string) error {
+	return newAPIError(http.StatusBadRequest, code, message)
+}
+
+func codeForStatus(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "invalid_request"
+	case http.StatusUnauthorized:
+		return "unauthorized"
+	case http.StatusForbidden:
+		return "forbidden"
+	case http.StatusNotFound:
+		return "not_found"
+	case http.StatusConflict:
+		return "conflict"
+	case http.StatusRequestEntityTooLarge:
+		return "too_large"
+	case http.StatusTooManyRequests:
+		return "rate_limited"
+	case http.StatusServiceUnavailable:
+		return "unavailable"
+	}
+	if status >= 500 {
+		return "internal_error"
+	}
+	return "invalid_request"
+}

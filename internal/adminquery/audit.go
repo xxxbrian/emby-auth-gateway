@@ -43,12 +43,12 @@ func encodeRecordCursor(scope string, record *core.Record, field string) string 
 
 func decodeRecordCursor(raw, scope string) (recordCursor, error) {
 	if len(raw) > 1024 {
-		return recordCursor{}, errors.New("invalid cursor")
+		return recordCursor{}, invalidQuery("invalid cursor")
 	}
 	b, err := base64.RawURLEncoding.DecodeString(raw)
 	var c recordCursor
 	if err != nil || json.Unmarshal(b, &c) != nil || c.Scope != scope || c.Time == "" || len(c.Time) > 40 || c.ID == "" || len(c.ID) > 80 {
-		return recordCursor{}, errors.New("invalid cursor")
+		return recordCursor{}, invalidQuery("invalid cursor")
 	}
 	return c, nil
 }
@@ -89,16 +89,16 @@ var auditFailureEvents = []string{
 func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, error) {
 	p := AuditPage{Items: []AuditDTO{}, From: f.From.UTC(), To: f.To.UTC()}
 	if f.From.IsZero() || f.To.IsZero() || !f.To.After(f.From) || f.To.Sub(f.From) > MaxAuditWindow {
-		return p, errors.New("audit window must be positive and <= 24h")
+		return p, invalidQuery("audit window must be positive and <= 24h")
 	}
 	if f.Limit <= 0 || f.Limit > MaxAuditLimit {
 		f.Limit = MaxAuditLimit
 	}
 	if f.View != "" && f.View != "audit" && f.View != "errors" {
-		return p, errors.New("invalid audit view")
+		return p, invalidQuery("invalid audit view")
 	}
 	if f.Direction != "" && f.Direction != "upstream" && f.Direction != "downstream" {
-		return p, errors.New("invalid direction")
+		return p, invalidQuery("invalid direction")
 	}
 	filter := "created >= {:from} && created <= {:to}"
 	params := dbx.Params{"from": p.From, "to": p.To}
@@ -113,7 +113,7 @@ func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, 
 	}
 	for _, v := range []struct{ field, value string }{{"event", f.Event}, {"error_kind", f.ErrorKind}, {"direction", f.Direction}, {"gateway_user", f.UserID}} {
 		if len(v.value) > 255 {
-			return p, errors.New("filter is too long")
+			return p, invalidQuery("filter is too long")
 		}
 		if v.value != "" {
 			filter += " && " + v.field + " = {:" + v.field + "}"
@@ -153,7 +153,7 @@ func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, 
 
 func (q *Querier) GetAudit(ctx context.Context, id string) (AuditDTO, error) {
 	if len(id) > 80 || id == "" {
-		return AuditDTO{}, errors.New("invalid audit id")
+		return AuditDTO{}, invalidQuery("invalid audit id")
 	}
 	records, err := q.queryRecords(ctx, "audit_logs", "id = {:id}", "", 1, dbx.Params{"id": id})
 	if err != nil {
@@ -166,6 +166,15 @@ func (q *Querier) GetAudit(ctx context.Context, id string) (AuditDTO, error) {
 }
 
 var ErrRecordNotFound = errors.New("record not found")
+
+// ErrInvalidQuery marks a query the caller can fix: a bad window, view,
+// filter, cursor or id. Errors carrying it read as their own message.
+var ErrInvalidQuery = errors.New("invalid query")
+
+type invalidQuery string
+
+func (e invalidQuery) Error() string        { return string(e) }
+func (e invalidQuery) Is(target error) bool { return target == ErrInvalidQuery }
 
 var auditURL = regexp.MustCompile(`(?i)https?://[^\s<>"']+`)
 var auditBearer = regexp.MustCompile(`(?i)\bBearer\s+[^\s,;]+`)
