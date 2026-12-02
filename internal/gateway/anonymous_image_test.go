@@ -17,6 +17,8 @@ import (
 	"testing"
 
 	"golang.org/x/image/webp"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
 func TestAnonymousItemImageForwardsOnlyValidatedTokenlessRequest(t *testing.T) {
@@ -261,7 +263,7 @@ func TestAnonymousPartialImageAbortsOnTruncationOrReadError(t *testing.T) {
 					t.Fatalf("recover = %#v, want ErrAbortHandler", recovered)
 				}
 			}()
-			server.writeAnonymousPartialImage(recorder, req, resp)
+			server.writeAnonymousPartialImage(recorder, req, "/Items/item/Images/Primary", resp)
 		}()
 	}
 }
@@ -341,7 +343,7 @@ func TestAnonymousImageNonBufferedStatusesBypassValidationSlots(t *testing.T) {
 	for _, tc := range cases {
 		recorder := httptest.NewRecorder()
 		req := httptest.NewRequest(tc.method, "http://gateway/emby/Items/item/Images/Primary", nil)
-		server.writeAnonymousImageResponse(recorder, req, tc.resp)
+		server.writeAnonymousImageResponse(recorder, req, "/Items/item/Images/Primary", tc.resp)
 		if recorder.Code != tc.want || recorder.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("%s status/cache = %d/%q", tc.method, recorder.Code, recorder.Header().Get("Cache-Control"))
 		}
@@ -478,7 +480,7 @@ func TestAnonymousPartialImageAbortsOnExcessLength(t *testing.T) {
 			t.Fatalf("recover = %#v", recovered)
 		}
 	}()
-	server.writeAnonymousPartialImage(recorder, req, resp)
+	server.writeAnonymousPartialImage(recorder, req, "/Items/item/Images/Primary", resp)
 }
 
 func TestAnonymousFullImageValidationAcceptsStdlibGIFAndMinimalWebP(t *testing.T) {
@@ -516,3 +518,46 @@ func anonymousImageGateway(t *testing.T, baseURL, namespace string) *Server {
 }
 
 func anonymousGIF() []byte { return []byte("GIF89a\x00\x00\x00\x00\x00\x00\x00;") }
+
+func TestAnonymousPartialImageBypassesMediaGateAndTransfers(t *testing.T) {
+	meter := telemetry.NewByteMeter()
+	server := NewServer(Config{Meter: meter}, NewMemoryStore())
+	pr, pw := io.Pipe()
+	resp := &http.Response{StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Type": []string{"image/jpeg"}, "Content-Range": []string{"bytes 0-3/10"}}, Body: pr, ContentLength: 4}
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://gateway/emby/Items/item/Images/Primary", nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.writeAnonymousPartialImage(recorder, req, "/Items/item/Images/Primary", resp)
+	}()
+	// The first byte is the pre-header probe; the second is read by the body
+	// copy, so once both writes return the range is mid-stream.
+	for i := 0; i < 2; i++ {
+		if _, err := pw.Write([]byte{0xff}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := server.ActiveMediaCopies(); n != 0 {
+		t.Fatalf("active media copies = %d, want 0", n)
+	}
+	release, err := server.TryAcquireReconfigure(false)
+	if err != nil {
+		t.Fatalf("non-force reconfigure blocked by an image range: %v", err)
+	}
+	release()
+	if transfers := meter.ActiveTransfers(); len(transfers) != 0 {
+		t.Fatalf("image range opened a media transfer: %#v", transfers)
+	}
+	if _, err := pw.Write([]byte{0xd8, 0xff}); err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+	<-done
+	if recorder.Code != http.StatusPartialContent || recorder.Body.Len() != 4 {
+		t.Fatalf("status/body = %d/%d", recorder.Code, recorder.Body.Len())
+	}
+	if ingress, egress := meter.Totals(); ingress != 4 || egress != 4 {
+		t.Fatalf("bandwidth ingress/egress = %d/%d, want 4/4", ingress, egress)
+	}
+}

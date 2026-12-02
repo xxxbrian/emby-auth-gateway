@@ -95,7 +95,7 @@ func (s *Server) handleAnonymousItemImage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer resp.Body.Close()
-	s.writeAnonymousImageResponse(w, r, resp)
+	s.writeAnonymousImageResponse(w, r, rel, resp)
 }
 
 func anonymousImageQuery(raw string) (string, error) {
@@ -143,7 +143,7 @@ func copyAnonymousImageRequestHeaders(dst, src http.Header) {
 	}
 }
 
-func (s *Server) writeAnonymousImageResponse(w http.ResponseWriter, r *http.Request, resp *http.Response) {
+func (s *Server) writeAnonymousImageResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response) {
 	w.Header().Set("Cache-Control", "no-store")
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest && resp.StatusCode != http.StatusNotModified {
 		writeAnonymousImageError(w, http.StatusBadGateway)
@@ -158,7 +158,7 @@ func (s *Server) writeAnonymousImageResponse(w http.ResponseWriter, r *http.Requ
 		s.writeAnonymousFullImage(w, r, resp)
 		return
 	case http.StatusPartialContent:
-		s.writeAnonymousPartialImage(w, r, resp)
+		s.writeAnonymousPartialImage(w, r, rel, resp)
 		return
 	default:
 		w.WriteHeader(resp.StatusCode)
@@ -201,7 +201,7 @@ func (s *Server) writeAnonymousFullImage(w http.ResponseWriter, r *http.Request,
 	_, _ = countEgressWrite(w, s.meter, nil, data)
 }
 
-func (s *Server) writeAnonymousPartialImage(w http.ResponseWriter, r *http.Request, resp *http.Response) {
+func (s *Server) writeAnonymousPartialImage(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response) {
 	expectedLength, ok := anonymousContentRangeLength(resp.Header.Get("Content-Range"), resp.ContentLength)
 	if !isImageContentType(resp.Header.Get("Content-Type")) || !ok {
 		writeAnonymousImageError(w, http.StatusBadGateway)
@@ -218,10 +218,26 @@ func (s *Server) writeAnonymousPartialImage(w http.ResponseWriter, r *http.Reque
 		writeAnonymousImageError(w, http.StatusBadGateway)
 		return
 	}
-	// First byte is re-fed into copyMediaReaderOrAbort (counted there as ingress/egress).
 	copyAnonymousImageResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(http.StatusPartialContent)
-	s.copyMediaReaderOrAbort(w, r, r.URL.Path, io.MultiReader(bytes.NewReader(first[:]), resp.Body), expectedLength, http.StatusPartialContent, nil)
+	// The first byte is re-fed so it is counted as ingress/egress with the rest.
+	s.copyAnonymousImageRangeOrAbort(w, r, rel, io.MultiReader(bytes.NewReader(first[:]), resp.Body), expectedLength)
+}
+
+// copyAnonymousImageRangeOrAbort streams an anonymous image range. Images
+// are not media: the copy takes no media-gate hold (so it never blocks a
+// non-force reconfigure) and opens no media transfer, but it keeps the
+// expected-length check, aggregate bandwidth counting, the failure audit and
+// the http.ErrAbortHandler semantics of media copies.
+func (s *Server) copyAnonymousImageRangeOrAbort(w http.ResponseWriter, r *http.Request, rel string, src io.Reader, expectedLength int64) {
+	result := copyMediaBody(newCountedWriter(w, s.meter, nil), newCountedReader(src, s.meter, nil), expectedLength)
+	if result.Err == nil {
+		return
+	}
+	if r.Context().Err() == nil {
+		s.auditMediaCopyFailure(r, rel, http.StatusPartialContent, nil, result)
+	}
+	panic(http.ErrAbortHandler)
 }
 
 func validAnonymousContentRange(value string, contentLength int64) bool {
