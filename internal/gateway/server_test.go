@@ -1244,38 +1244,30 @@ func TestAuthenticateByNamePersistsQueryClientIdentity(t *testing.T) {
 	}
 }
 
-func TestSuccessfulLoginClearsFailureCount(t *testing.T) {
+func TestSuccessfulLoginReleasesReservation(t *testing.T) {
+	t.Parallel()
 	backend := testAuthBackend(t)
 	defer backend.Close()
 
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, testStore(backend.URL+"/emby")))
-	defer gw.Close()
+	now := time.Unix(1_700_000_000, 0)
+	server := NewServer(Config{GatewayBasePath: "/emby"}, testStore(backend.URL+"/emby"))
+	limiter := newLoginFailureLimiter(func() time.Time { return now })
+	limiter.maxEntries = 3
+	server.logins = limiter
+	settleLoginFailure(t, limiter, "expired", "192.0.2.1")
+	now = now.Add(loginFailureWindow - time.Nanosecond)
+	limiter.sweepLocked(now)
+	now = now.Add(time.Nanosecond)
 
-	loginURL := gw.URL + "/emby/Users/AuthenticateByName"
-	for i := 0; i < loginFailureLimit-1; i++ {
-		resp := do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"bad"}`))
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("bad login %d status = %d, want 401", i, resp.StatusCode)
-		}
+	req := mustJSONLoginRequest(t, "/emby/Users/AuthenticateByName", `{"Username":"alice","Pw":"alice-pass"}`)
+	req.RemoteAddr = "192.0.2.2:5000"
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("login with expired limiter entries status = %d, want 200", recorder.Code)
 	}
-
-	resp := do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"alice-pass"}`))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("successful login status = %d, want 200", resp.StatusCode)
-	}
-
-	resp = do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"bad"}`))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("post-success bad login status = %d, want 401", resp.StatusCode)
-	}
-
-	resp = do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"alice-pass"}`))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("post-clear successful login status = %d, want 200", resp.StatusCode)
+	if got := len(limiter.entries); got != 0 {
+		t.Fatalf("entries after successful login = %d, want 0", got)
 	}
 }
 
@@ -3500,42 +3492,38 @@ func TestLoginFailureRateLimitIsRemoteIPScoped(t *testing.T) {
 	}
 }
 
-func TestConcurrentFailedLoginsDoNotCrash(t *testing.T) {
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, testStore("http://127.0.0.1/emby")))
-	defer gw.Close()
+func TestLoginFailureLimiterConcurrentReservations(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0)
+	limiter := newLoginFailureLimiter(func() time.Time { return now })
 
 	const attempts = 64
 	var wg sync.WaitGroup
-	errs := make(chan error, attempts)
-	for i := 0; i < attempts; i++ {
+	admitted := make(chan *loginReservation, attempts)
+	for index := 0; index < attempts; index++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			req, err := http.NewRequest(http.MethodPost, gw.URL+"/emby/Users/AuthenticateByName", strings.NewReader(`{"Username":"alice","Pw":"bad"}`))
-			if err != nil {
-				errs <- err
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := testHTTPClient.Do(req)
-			if err != nil {
-				errs <- err
-				return
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusUnauthorized {
-				errs <- errors.New("concurrent bad login returned non-401 status")
+			suffix := strconv.Itoa(index + 1)
+			if attempt := limiter.reserve("sample-"+suffix, "2001:db8::"+suffix); attempt != nil {
+				admitted <- attempt
 			}
 		}()
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
+	close(admitted)
+	if got := len(admitted); got != loginFailureIPLimit {
+		t.Fatalf("admitted %d from one IPv6 prefix, want %d", got, loginFailureIPLimit)
 	}
+	now = now.Add(loginFailureWindow)
+	failed, successful := <-admitted, <-admitted
+	failed.settle(true)
+	successful.settle(false)
+	settleLoginFailure(t, limiter, "fresh", "2001:db8::100")
+	if limiter.reserve("fresh", "2001:db8::100") != nil {
+		t.Fatal("IP budget lost a failure or an in-flight reservation")
+	}
+	settleLoginFailure(t, limiter, "fresh", "2001:db8:0:1::100")
 }
 
 func TestLogoutReturnsErrorWhenRevokeFails(t *testing.T) {
