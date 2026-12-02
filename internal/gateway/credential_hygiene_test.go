@@ -185,6 +185,46 @@ func TestProxyTextContentTypeAtPlaylistPath(t *testing.T) {
 	}
 }
 
+func TestProxyTextRejectsMalformedXMLContentTypes(t *testing.T) {
+	t.Parallel()
+	const gatewayBase = "https://gateway.test/emby"
+	const body = "<notice>Fixture</notice>"
+	tests := []struct {
+		name, contentType string
+	}{
+		{"quote", `application/xml"fixture`},
+		{"comma", "text/xml,fixture"},
+		{"space", "application/atom+xml fixture"},
+		{"tab", "application/xml\tfixture"},
+	}
+
+	srv := NewServer(Config{}, NewMemoryStore())
+	for _, rel := range []string{"/Items", "/Videos/fixture/main.m3u8"} {
+		t.Run(rel, func(t *testing.T) {
+			for _, test := range tests {
+				t.Run(test.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodGet, gatewayBase+rel, nil)
+					resp := &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{"Content-Type": {test.contentType}},
+						Body:          io.NopCloser(strings.NewReader(body)),
+						ContentLength: int64(len(body)),
+						Request:       httptest.NewRequest(http.MethodGet, "https://upstream.test"+rel, nil),
+					}
+					recorder := httptest.NewRecorder()
+					srv.writeProxyResponseWithSnapshot(recorder, req, rel, resp, testSession(), upstreamRequestSnapshot{}, "", gatewayBase)
+					if recorder.Code != http.StatusBadGateway || recorder.Body.String() != "response read failed\n" {
+						t.Errorf("response = %d %q, want 502 with generic read failure", recorder.Code, recorder.Body.String())
+					}
+					if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
+						t.Errorf("Cache-Control = %q, want no-store", got)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestProxyRefetchUsesRefreshedUpstreamSnapshot(t *testing.T) {
 	t.Parallel()
 	const upstreamBase = "https://upstream.test"

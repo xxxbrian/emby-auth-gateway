@@ -22,9 +22,21 @@ func proxyScrubsText(resp *http.Response) bool {
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		leading, _, _ := strings.Cut(contentType, ";")
-		leading = strings.ToLower(strings.TrimSpace(leading))
-		separator := strings.IndexAny(leading, " \t,(")
-		return isProxyTextMediaType(leading) || (separator >= 0 && isProxyTextMediaType(leading[:separator]))
+		leading = strings.TrimSpace(leading)
+		if isProxyTextMediaType(strings.ToLower(leading)) {
+			return true
+		}
+		nonToken := func(char rune) bool {
+			return !strings.ContainsRune("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", char)
+		}
+		kind, subtype, hasSlash := strings.Cut(leading, "/")
+		if !hasSlash || kind == "" || strings.IndexFunc(kind, nonToken) >= 0 {
+			return false
+		}
+		if end := strings.IndexFunc(subtype, nonToken); end >= 0 {
+			subtype = subtype[:end]
+		}
+		return subtype != "" && isProxyTextMediaType(strings.ToLower(kind+"/"+subtype))
 	}
 	if mediaType == "text/plain" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && responseIsM3U8(resp) {
 		return false
