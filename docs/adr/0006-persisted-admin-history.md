@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (0.12.6)
+Accepted (0.12.6). The schema transition closed in 0.13.0.
 
 ## Context
 
@@ -51,15 +51,21 @@ series; they read `/history/metrics`. The API rate limit is 600/min/session.
 
 ### Schema transition (0.12.6 → 0.13.0)
 
-0.12.6 is a transitional release. `Ensure` accepts exactly four states:
-pristine (initialize all collections), complete current schema (validate),
-**exact v0.6.0-final schema without any history collection** (take a
-PocketBase backup named `pre-0-12-6-schema-*.zip`, then add the three
+0.12.6 was the transitional release. Its `Ensure` accepted exactly four
+states: pristine (initialize all collections), complete current schema
+(validate), **exact v0.6.0-final schema without any history collection** (take
+a PocketBase backup named `pre-0-12-6-schema-*.zip`, then add the three
 collections and validate in one transaction), and everything else (fail
-closed). A failed backup refuses the upgrade.
+closed). A failed backup refused the upgrade.
 
-0.13.0 removes the legacy state and its fixture: an old database must first run
-0.12.6. The process is the rule for any future schema change: one transitional
+0.13.0 removed the legacy state, the upgrade step and the v0.6.0-final
+fixture. A database that has every pre-0.12.6 collection and no history
+collection is now refused with an `ErrUnsupportedSchema` that says to start
+v0.12.6 once, then 0.13.x; it is never written. The 0.12.6 database fixture
+(`cmd/gateway/testdata/v0126`) stays pinned byte for byte as the previous
+pinned fixture for the next transition.
+
+This process is the rule for any future schema change: one transitional
 release with a single upgrade step from the previous pinned fixture, then a
 release that removes it. There is never a migration chain.
 

@@ -261,9 +261,13 @@ For a fresh installation, create the singleton upstream, then create gateway use
 
 Use `--backend-user-agent`, `--backend-authorization-client`, `--backend-authorization-device`, and `--backend-authorization-version` on `setup upstream create` only when the backend requires a different client identity. The setup command generates and persists the upstream device ID.
 
-### 0.7 Database Contract
+### Database contract and upgrades
 
-For 0.7 releases, a fresh database initializes the canonical schema. An existing database must already match the exact supported final schema; startup validates it read-only and performs no migration or repair. Back up the complete PocketBase data directory before changing binaries.
+A fresh database initializes the canonical schema. An existing database must already match the exact schema of this release; startup validates it read-only and performs no migration or repair. Partial or modified schemas fail closed. Back up the complete PocketBase data directory before changing binaries.
+
+- From 0.12.5 or older: start v0.12.6 once. It validates the old schema, writes a full PocketBase backup named `pre-0-12-6-schema-*.zip` to `pb_data/backups`, and adds the admin history collections in one transaction. Then start 0.13.x.
+- 0.13.x refuses a database from 0.12.5 or older with an error that says to start v0.12.6 first; nothing is written.
+- From 0.12.6: start 0.13.x directly; the schema is unchanged.
 
 ## Start Commands
 
