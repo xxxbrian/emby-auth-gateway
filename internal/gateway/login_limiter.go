@@ -57,12 +57,15 @@ func (l *loginFailureLimiter) reserve(username, clientIP string) *loginReservati
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	l.sweepLocked(now)
-	missing := 0
+	swept := !now.Before(l.nextSweep)
+	if swept {
+		l.sweepLocked(now)
+	}
+	entryCount := len(l.entries)
 	for _, budget := range budgets {
 		entry := l.entries[budget]
 		if entry == nil {
-			missing++
+			entryCount++
 			continue
 		}
 		entry.expire(now)
@@ -70,7 +73,16 @@ func (l *loginFailureLimiter) reserve(username, clientIP string) *loginReservati
 			return nil
 		}
 	}
-	if len(l.entries)+missing > l.maxEntries {
+	if entryCount > l.maxEntries && !swept {
+		l.sweepLocked(now)
+		entryCount = len(l.entries)
+		for _, budget := range budgets {
+			if l.entries[budget] == nil {
+				entryCount++
+			}
+		}
+	}
+	if entryCount > l.maxEntries {
 		return nil
 	}
 	for _, budget := range budgets {
@@ -96,6 +108,9 @@ func (r *loginReservation) settle(failed bool) {
 	now := l.now()
 	for _, budget := range r.budgets {
 		entry := l.entries[budget]
+		if entry == nil {
+			continue
+		}
 		entry.expire(now)
 		entry.inFlight--
 		if failed {
@@ -118,9 +133,6 @@ func (r *loginReservation) settle(failed bool) {
 
 // sweepLocked drops expired entries with no outstanding reservations.
 func (l *loginFailureLimiter) sweepLocked(now time.Time) {
-	if now.Before(l.nextSweep) {
-		return
-	}
 	l.nextSweep = now.Add(loginFailureSweepInterval)
 	for key, entry := range l.entries {
 		if entry.inFlight == 0 && !now.Before(entry.expiresAt) {

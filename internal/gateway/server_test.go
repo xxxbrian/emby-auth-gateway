@@ -1242,31 +1242,29 @@ func TestAuthenticateByNamePersistsQueryClientIdentity(t *testing.T) {
 }
 
 func TestSuccessfulLoginReleasesReservation(t *testing.T) {
+	t.Parallel()
 	backend := testAuthBackend(t)
 	defer backend.Close()
 
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, testStore(backend.URL+"/emby")))
-	defer gw.Close()
+	now := time.Unix(1_700_000_000, 0)
+	server := NewServer(Config{GatewayBasePath: "/emby"}, testStore(backend.URL+"/emby"))
+	limiter := newLoginFailureLimiter(func() time.Time { return now })
+	limiter.maxEntries = 3
+	server.logins = limiter
+	settleLoginFailure(t, limiter, "expired", "192.0.2.1")
+	now = now.Add(loginFailureWindow - time.Nanosecond)
+	limiter.sweepLocked(now)
+	now = now.Add(time.Nanosecond)
 
-	loginURL := gw.URL + "/emby/Users/AuthenticateByName"
-	for i := 0; i < loginFailureLimit-1; i++ {
-		resp := do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"bad"}`))
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("bad login %d status = %d, want 401", i, resp.StatusCode)
-		}
+	req := mustJSONLoginRequest(t, "/emby/Users/AuthenticateByName", `{"Username":"alice","Pw":"alice-pass"}`)
+	req.RemoteAddr = "192.0.2.2:5000"
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("login with expired limiter entries status = %d, want 200", recorder.Code)
 	}
-
-	resp := do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"alice-pass"}`))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("successful login status = %d, want 200", resp.StatusCode)
-	}
-
-	resp = do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"alice-pass"}`))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("second successful login status = %d, want 200", resp.StatusCode)
+	if got := len(limiter.entries); got != 0 {
+		t.Fatalf("entries after successful login = %d, want 0", got)
 	}
 }
 
