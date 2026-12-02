@@ -3,8 +3,9 @@ package gateway
 import "fmt"
 
 // upstreamRequestSnapshot is an immutable projection of one authoritative
-// singleton upstream runtime, consumed by one request attempt. EndpointKey
-// records which endpoint the request was routed to ("" means the default).
+// singleton upstream runtime, consumed by one request attempt. endpointKey
+// records the key of the endpoint the request was routed to; it is set for
+// the default endpoint too.
 type upstreamRequestSnapshot struct {
 	baseURL     string
 	endpointKey string

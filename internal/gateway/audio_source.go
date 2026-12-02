@@ -146,34 +146,30 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		if err != nil {
 			return nil, transcode.ErrSource
 		}
-		request, err := http.NewRequestWithContext(withRedirectCredentialTokens(ctx, a.token, upstream.token), http.MethodGet, target.String(), nil)
+		extra := http.Header{}
+		for name, value := range headers {
+			if validDownloadRequiredHeader(name, value) {
+				extra.Set(name, value)
+			}
+		}
+		extra.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+		request, err := a.server.newUpstreamRequest(withRedirectCredentialTokens(ctx, a.token, upstream.token), http.MethodGet, target, nil, nil, extra, upstream)
 		if err != nil {
 			return nil, transcode.ErrSource
 		}
-		for name, value := range headers {
-			if validDownloadRequiredHeader(name, value) {
-				request.Header.Set(name, value)
-			}
-		}
-		request.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
-		a.server.rewriteRequestHeaders(request.Header, upstream)
-		request.Host = target.Host
-		response, err := a.server.proxyClient.Do(request)
+		response, err := a.server.doUpstream(nil, request)
 		if err != nil {
-			if response != nil && response.Body != nil {
-				_ = response.Body.Close()
-			}
 			return nil, transcode.ErrSource
 		}
 		if attempt == 0 && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
 			status := response.StatusCode
 			_ = response.Body.Close()
 			if status == http.StatusUnauthorized {
-				if refreshed, confirmed, e := a.server.refreshAfterUnauthorized(ctx, upstream); e == nil && confirmed {
-					upstream = refreshed
-				} else {
+				refreshed, ok, _ := a.server.refreshAndAudit(ctx, upstream, nil)
+				if !ok {
 					return nil, transcode.ErrSource
 				}
+				upstream = refreshed
 			}
 			if err = a.refresh(ctx, upstream, revision); err != nil {
 				return nil, err

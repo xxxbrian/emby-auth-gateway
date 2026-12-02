@@ -25,13 +25,11 @@ func (t *upgradeRetryTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	// Refresh must not inherit ReverseProxy's internal trace context. The retry
 	// itself keeps req.Context so its cancellation/tracing remains intact.
-	refreshed, confirmed, refreshErr := t.server.refreshAfterUnauthorized(t.original.Context(), t.upstream)
-	if refreshErr != nil || !confirmed {
-		t.server.auditBackendTokenRefreshFailure(t.original.Context(), t.original, t.rel, t.session, confirmed, refreshErr, "backend token refresh failed after upgrade unauthorized response")
+	refreshed, ok, _ := t.server.refreshAndAudit(t.original.Context(), t.upstream, &refreshAudit{r: t.original, rel: t.rel, session: t.session, when: "after upgrade unauthorized response"})
+	if !ok {
 		return resp, nil
 	}
 	t.upstream = refreshed
-	t.server.auditBackendTokenRefresh(t.original, t.rel, t.session, "backend_token_refresh", "backend token refreshed after upgrade unauthorized response", http.StatusOK)
 	_ = resp.Body.Close()
 	retryURL, err := t.server.proxyURL(t.upstream, t.session, t.rel, t.original.URL.RawQuery, t.gatewayToken)
 	if err != nil {

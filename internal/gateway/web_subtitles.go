@@ -368,16 +368,12 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, original *http.Request, s
 	if err != nil {
 		return nil, "", err
 	}
-	req, err := http.NewRequestWithContext(withRedirectCredentialTokens(ctx, token, upstream.token), http.MethodGet, target.String(), nil)
+	req, err := s.newUpstreamRequest(withRedirectCredentialTokens(ctx, token, upstream.token), http.MethodGet, target, nil, nil, nil, upstream)
 	if err != nil {
 		return nil, "", err
 	}
-	s.rewriteRequestHeaders(req.Header, upstream)
-	resp, err := s.proxyClient.Do(req)
+	resp, err := s.doUpstream(nil, req)
 	if err != nil {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
 		return nil, "", subtitles.ErrUnavailable
 	}
 	defer resp.Body.Close()

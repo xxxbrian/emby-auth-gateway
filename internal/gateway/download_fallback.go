@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -80,28 +79,20 @@ func (s *Server) tryDownloadDirectStreamFallback(r *http.Request, rel string, se
 	if err != nil {
 		return nil, errDownloadFallbackUnavailable
 	}
-	request, err := http.NewRequestWithContext(withRedirectCredentialTokens(r.Context(), gatewayToken, upstream.token), r.Method, mediaURL.String(), nil)
-	if err != nil {
-		return nil, errDownloadFallbackUnavailable
-	}
-	copyRequestHeaders(request.Header, r.Header)
+	required := http.Header{}
 	for name, value := range source.RequiredHTTPHeaders {
 		if validDownloadRequiredHeader(name, value) {
-			request.Header.Set(name, value)
+			required.Set(name, value)
 		}
 	}
-	s.rewriteRequestHeaders(request.Header, upstream)
-	request.Host = mediaURL.Host
-
-	attemptStarted := time.Now()
-	response, err := s.proxyClient.Do(request)
-	wrapResponseBodyOnce(response)
+	request, err := s.newUpstreamRequest(withRedirectCredentialTokens(r.Context(), gatewayToken, upstream.token), r.Method, mediaURL, nil, r.Header, required, upstream)
 	if err != nil {
-		s.emitUpstreamAttempt(attemptStarted, 0, err)
-		closeResponseOnError(response)
 		return nil, errDownloadFallbackUnavailable
 	}
-	s.emitUpstreamAttempt(attemptStarted, response.StatusCode, nil)
+	response, err := s.doUpstream(nil, request)
+	if err != nil {
+		return nil, errDownloadFallbackUnavailable
+	}
 	if !downloadFallbackResponseAllowed(response.StatusCode) {
 		_ = response.Body.Close()
 		return nil, errDownloadFallbackUnavailable
@@ -125,27 +116,22 @@ func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, itemID, mediaSou
 	if err != nil {
 		return embyPlaybackInfoResponseDTO{}, err
 	}
-	target, err := backendURL(upstream.baseURL, "/Items/"+url.PathEscape(itemID)+"/PlaybackInfo")
+	rawTarget, err := backendURL(upstream.baseURL, "/Items/"+url.PathEscape(itemID)+"/PlaybackInfo")
 	if err != nil {
 		return embyPlaybackInfoResponseDTO{}, err
 	}
-	request, err := http.NewRequestWithContext(withRedirectCredentialTokens(ctx, upstream.token), http.MethodPost, target, bytes.NewReader(payload))
+	target, err := url.Parse(rawTarget)
 	if err != nil {
 		return embyPlaybackInfoResponseDTO{}, err
 	}
-	request.Header.Set("Content-Type", "application/json")
-	s.rewriteRequestHeaders(request.Header, upstream)
-	request.Host = request.URL.Host
-
-	attemptStarted := time.Now()
-	response, err := s.proxyClient.Do(request)
-	wrapResponseBodyOnce(response)
+	request, err := s.newUpstreamRequest(withRedirectCredentialTokens(ctx, upstream.token), http.MethodPost, target, bytes.NewReader(payload), nil, http.Header{"Content-Type": {"application/json"}}, upstream)
 	if err != nil {
-		s.emitUpstreamAttempt(attemptStarted, 0, err)
-		closeResponseOnError(response)
 		return embyPlaybackInfoResponseDTO{}, err
 	}
-	s.emitUpstreamAttempt(attemptStarted, response.StatusCode, nil)
+	response, err := s.doUpstream(nil, request)
+	if err != nil {
+		return embyPlaybackInfoResponseDTO{}, err
+	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return embyPlaybackInfoResponseDTO{}, errDownloadFallbackUnavailable

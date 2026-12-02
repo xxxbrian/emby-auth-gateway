@@ -279,78 +279,49 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		http.Error(w, "bad request body", http.StatusBadRequest)
 		return
 	}
-	req, err := http.NewRequestWithContext(withRedirectCredentialTokens(r.Context(), gatewayToken, upstream.token), r.Method, proxyURL.String(), body)
+	// Only replayable bodies are retried after a token refresh; a denial for
+	// concurrent playback is answered locally instead of refreshing.
+	var denied bool
+	result, err := s.doUpstreamWithRefresh(r.Context(), upstream, upstreamCall{
+		build: func(up upstreamRequestSnapshot, retry bool) (*http.Request, error) {
+			target, reqBody := proxyURL, body
+			if retry {
+				r = withObservedMediaSource(r, up)
+				u, err := s.proxyURL(up, session, rel, r.URL.RawQuery, gatewayToken)
+				if err != nil {
+					return nil, fmt.Errorf("%w: %w", errUpstreamURL, err)
+				}
+				target, reqBody = u, nil
+				if rawBody != nil {
+					reqBody = s.rewriteRequestBodyData(rawBody, session, up, gatewayToken)
+				}
+			}
+			return s.newUpstreamRequest(withRedirectCredentialTokens(r.Context(), gatewayToken, up.token), r.Method, target, reqBody, r.Header, nil, up)
+		},
+		noRetry: func(resp *http.Response) bool {
+			denied = isPlaybackInfo && isConcurrentPlaybackDenial(resp)
+			return denied || !replayable
+		},
+		audit: &refreshAudit{r: r, rel: rel, session: session, when: "after unauthorized response"},
+	})
 	if err != nil {
-		http.Error(w, "bad proxy request", http.StatusInternalServerError)
+		var attemptErr *upstreamAttemptError
+		switch {
+		case errors.As(err, &attemptErr):
+			s.handlePreHeaderProxyFailure(w, r, rel, session, attemptErr.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: attemptErr.elapsed, UpstreamStatus: attemptErr.status})
+		case errors.Is(err, errUpstreamURL):
+			s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+			http.Error(w, "bad backend url", http.StatusBadGateway)
+		default:
+			http.Error(w, "bad proxy request", http.StatusInternalServerError)
+		}
 		return
 	}
-	if body != nil {
-		req.ContentLength = contentLength(body)
-	}
-	copyRequestHeaders(req.Header, r.Header)
-	s.rewriteRequestHeaders(req.Header, upstream)
-	req.Host = proxyURL.Host
-
-	attemptStarted := time.Now()
-	resp, err := s.proxyClient.Do(req)
-	wrapResponseBodyOnce(resp)
-	if err != nil {
-		s.emitUpstreamAttempt(attemptStarted, 0, err)
-		upstreamStatus := closeResponseOnError(resp)
-		s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Since(attemptStarted), UpstreamStatus: upstreamStatus})
-		return
-	}
-	s.emitUpstreamAttempt(attemptStarted, resp.StatusCode, nil)
+	resp, upstream := result.resp, result.upstream
 	defer resp.Body.Close()
-	if isPlaybackInfo && resp.StatusCode == http.StatusUnauthorized && isConcurrentPlaybackDenial(resp) {
+	if denied {
 		s.writeConcurrentPlaybackDenied(w, r, rel, session, guardKey)
 		return
-	}
-	if resp.StatusCode == http.StatusUnauthorized && replayable {
-		if refreshed, confirmed, refreshErr := s.refreshAfterUnauthorized(r.Context(), upstream); confirmed && refreshErr == nil {
-			upstream = refreshed
-			r = withObservedMediaSource(r, upstream)
-			s.auditBackendTokenRefresh(r, rel, session, "backend_token_refresh", "backend token refreshed after unauthorized response", http.StatusOK)
-			_ = resp.Body.Close()
-			retryURL, retryErr := s.proxyURL(upstream, session, rel, r.URL.RawQuery, gatewayToken)
-			if retryErr != nil {
-				s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
-				http.Error(w, "bad backend url", http.StatusBadGateway)
-				return
-			}
-			var retryBody io.Reader
-			if rawBody != nil {
-				retryBody = s.rewriteRequestBodyData(rawBody, session, upstream, gatewayToken)
-			}
-			retryReq, retryErr := http.NewRequestWithContext(withRedirectCredentialTokens(r.Context(), gatewayToken, upstream.token), r.Method, retryURL.String(), retryBody)
-			if retryErr != nil {
-				http.Error(w, "bad proxy request", http.StatusInternalServerError)
-				return
-			}
-			if retryBody != nil {
-				retryReq.ContentLength = contentLength(retryBody)
-			}
-			copyRequestHeaders(retryReq.Header, r.Header)
-			s.rewriteRequestHeaders(retryReq.Header, upstream)
-			retryReq.Host = retryURL.Host
-			attemptStarted = time.Now()
-			resp, err = s.proxyClient.Do(retryReq)
-			wrapResponseBodyOnce(resp)
-			if err != nil {
-				s.emitUpstreamAttempt(attemptStarted, 0, err)
-				upstreamStatus := closeResponseOnError(resp)
-				s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Since(attemptStarted), UpstreamStatus: upstreamStatus})
-				return
-			}
-			s.emitUpstreamAttempt(attemptStarted, resp.StatusCode, nil)
-			defer resp.Body.Close()
-			if isPlaybackInfo && resp.StatusCode == http.StatusUnauthorized && isConcurrentPlaybackDenial(resp) {
-				s.writeConcurrentPlaybackDenied(w, r, rel, session, guardKey)
-				return
-			}
-		} else {
-			s.auditBackendTokenRefreshFailure(r.Context(), r, rel, session, confirmed, refreshErr, "backend token refresh failed after unauthorized response")
-		}
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		if fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken); fallbackErr == nil {
@@ -370,6 +341,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	}
 	s.writeProxyResponseWithSnapshot(w, r, rel, resp, session, upstream, rewriteToken, s.gatewayBaseForRequest(r))
 }
+
+// errUpstreamURL marks a retry whose upstream URL could not be built.
+var errUpstreamURL = errors.New("backend url unavailable")
 
 func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, proxyURL *url.URL, session *Session, upstream upstreamRequestSnapshot, gatewayToken, rel string) {
 	started := time.Now()
@@ -396,12 +370,7 @@ func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, prox
 // prepareBackendUpgrade is best-effort: a failed validity probe must not block
 // a usable websocket handshake.
 func (s *Server) prepareBackendUpgrade(ctx context.Context, r *http.Request, rel string, session *Session, upstream upstreamRequestSnapshot) upstreamRequestSnapshot {
-	if refreshed, confirmed, err := s.refreshAfterUnauthorized(ctx, upstream); confirmed && err == nil {
-		s.auditBackendTokenRefresh(r, rel, session, "backend_token_refresh", "backend token refreshed before upgrade", http.StatusOK)
-		return refreshed
-	} else {
-		s.auditBackendTokenRefreshFailure(ctx, r, rel, session, confirmed, err, "backend token refresh failed before upgrade")
-	}
+	upstream, _, _ = s.refreshAndAudit(ctx, upstream, &refreshAudit{r: r, rel: rel, session: session, when: "before upgrade"})
 	return upstream
 }
 
@@ -416,8 +385,9 @@ func (s *Server) prepareBackendUpgrade(ctx context.Context, r *http.Request, rel
 // 401 REST paths such as /System/Info), the default endpoint is probed first:
 // only its 401 justifies rotating the shared token for everyone.
 func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstreamRequestSnapshot) (upstreamRequestSnapshot, bool, error) {
-	// Fast path: routed endpoint IS the default endpoint (endpointKey is empty
-	// or equals the default key) — the probe of that endpoint is authoritative.
+	// Snapshots always carry their endpoint key, so the default endpoint is
+	// reloaded from the store on every confirmation. The routed endpoint's own
+	// probe is authoritative only when it shares the default's base URL.
 	confirm := upstream
 	if upstream.endpointKey != "" {
 		runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)

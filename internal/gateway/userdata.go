@@ -865,53 +865,21 @@ func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, rel, raw
 	if err != nil {
 		return nil, 0, upstreamRequestSnapshot{}, err
 	}
-	u, err := s.proxyURL(upstream, session, rel, rawQuery, gatewayToken)
+	result, err := s.doUpstreamWithRefresh(ctx, upstream, upstreamCall{
+		build: func(up upstreamRequestSnapshot, _ bool) (*http.Request, error) {
+			u, err := s.proxyURL(up, session, rel, rawQuery, gatewayToken)
+			if err != nil {
+				return nil, err
+			}
+			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, r.Header, nil, up)
+		},
+		audit: &refreshAudit{r: r, rel: rel, session: session, when: "after unauthorized response"},
+	})
 	if err != nil {
 		return nil, 0, upstreamRequestSnapshot{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, 0, upstreamRequestSnapshot{}, err
-	}
-	copyRequestHeaders(req.Header, r.Header)
-	s.rewriteRequestHeaders(req.Header, upstream)
-	req.Host = u.Host
-	attemptStarted := time.Now()
-	resp, err := s.proxyClient.Do(req)
-	if err != nil {
-		s.emitUpstreamAttempt(attemptStarted, 0, err)
-		return nil, 0, upstreamRequestSnapshot{}, err
-	}
-	s.emitUpstreamAttempt(attemptStarted, resp.StatusCode, nil)
+	resp, upstream := result.resp, result.upstream
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		if refreshed, confirmed, refreshErr := s.refreshAfterUnauthorized(ctx, upstream); confirmed && refreshErr == nil {
-			upstream = refreshed
-			s.auditBackendTokenRefresh(r, rel, session, "backend_token_refresh", "backend token refreshed after unauthorized response", http.StatusOK)
-			_ = resp.Body.Close()
-			u, err = s.proxyURL(upstream, session, rel, rawQuery, gatewayToken)
-			if err != nil {
-				return nil, 0, upstreamRequestSnapshot{}, err
-			}
-			req, err = http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-			if err != nil {
-				return nil, 0, upstreamRequestSnapshot{}, err
-			}
-			copyRequestHeaders(req.Header, r.Header)
-			s.rewriteRequestHeaders(req.Header, upstream)
-			req.Host = u.Host
-			attemptStarted = time.Now()
-			resp, err = s.proxyClient.Do(req)
-			if err != nil {
-				s.emitUpstreamAttempt(attemptStarted, 0, err)
-				return nil, 0, upstreamRequestSnapshot{}, err
-			}
-			s.emitUpstreamAttempt(attemptStarted, resp.StatusCode, nil)
-			defer resp.Body.Close()
-		} else {
-			s.auditBackendTokenRefreshFailure(ctx, r, rel, session, confirmed, refreshErr, "backend token refresh failed after unauthorized response")
-		}
-	}
 	data, err := readLimited(resp.Body, proxyJSONLimit)
 	if err != nil {
 		return nil, resp.StatusCode, upstream, err

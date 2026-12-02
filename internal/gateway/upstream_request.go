@@ -1,0 +1,152 @@
+package gateway
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+// upstreamAttemptError is a transport failure of one upstream attempt. It
+// unwraps to the client error so cancellation and timeout checks still see it.
+type upstreamAttemptError struct {
+	err     error
+	elapsed time.Duration
+	// status is the status of a partial response returned with the error
+	// (a failed redirect check), or 0. Its body is already closed.
+	status int
+}
+
+func (e *upstreamAttemptError) Error() string { return e.err.Error() }
+func (e *upstreamAttemptError) Unwrap() error { return e.err }
+
+// newUpstreamRequest builds one upstream attempt against target. Forwarded
+// client headers (inbound, may be nil) are copied first, then extra headers,
+// then the upstream's auth headers, which always win.
+func (s *Server) newUpstreamRequest(ctx context.Context, method string, target *url.URL, body io.Reader, inbound, extra http.Header, upstream upstreamRequestSnapshot) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, target.String(), body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.ContentLength = contentLength(body)
+	}
+	if inbound != nil {
+		copyRequestHeaders(req.Header, inbound)
+	}
+	for name, values := range extra {
+		req.Header[name] = values
+	}
+	s.rewriteRequestHeaders(req.Header, upstream)
+	req.Host = target.Host
+	return req, nil
+}
+
+// doUpstream sends one upstream attempt with client (nil means the proxy
+// client). Every attempt gets a close-once body and one upstream attempt
+// observation; on a transport error any partial response is closed and the
+// error is an *upstreamAttemptError. Callers own the response body and keep
+// their own cancellation handling (http.ErrAbortHandler and the like).
+func (s *Server) doUpstream(client *http.Client, req *http.Request) (*http.Response, error) {
+	if client == nil {
+		client = s.proxyClient
+	}
+	started := time.Now()
+	resp, err := client.Do(req)
+	wrapResponseBodyOnce(resp)
+	if err != nil {
+		s.emitUpstreamAttempt(started, 0, err)
+		return nil, &upstreamAttemptError{err: err, elapsed: time.Since(started), status: closeResponseOnError(resp)}
+	}
+	s.emitUpstreamAttempt(started, resp.StatusCode, nil)
+	return resp, nil
+}
+
+// refreshAudit names the client request a backend token refresh serves, so
+// the refresh outcome is audited against it. when completes the audit
+// message, e.g. "after unauthorized response".
+type refreshAudit struct {
+	r       *http.Request
+	rel     string
+	session *Session
+	when    string
+}
+
+// refreshAndAudit rotates the shared backend token once
+// refreshAfterUnauthorized confirms global expiry, and audits the outcome
+// when audit is non-nil. ok reports a confirmed, successful refresh; only
+// then is the returned snapshot different from upstream.
+func (s *Server) refreshAndAudit(ctx context.Context, upstream upstreamRequestSnapshot, audit *refreshAudit) (upstreamRequestSnapshot, bool, error) {
+	refreshed, confirmed, err := s.refreshAfterUnauthorized(ctx, upstream)
+	if confirmed && err == nil {
+		if audit != nil {
+			s.auditBackendTokenRefresh(audit.r, audit.rel, audit.session, "backend_token_refresh", "backend token refreshed "+audit.when, http.StatusOK)
+		}
+		return refreshed, true, nil
+	}
+	if audit != nil {
+		s.auditBackendTokenRefreshFailure(ctx, audit.r, audit.rel, audit.session, confirmed, err, "backend token refresh failed "+audit.when)
+	}
+	return upstream, false, err
+}
+
+// upstreamCall is an upstream request that is retried once with a refreshed
+// backend token after a 401.
+type upstreamCall struct {
+	client *http.Client // nil means the proxy client
+	// build makes the request for one attempt; retry is true for the attempt
+	// after a token refresh, which must use the refreshed snapshot.
+	build func(upstream upstreamRequestSnapshot, retry bool) (*http.Request, error)
+	// noRetry, when set, runs on every 401 response; returning true hands the
+	// response back as is. It may read the body if it restores it.
+	noRetry func(resp *http.Response) bool
+	audit   *refreshAudit // nil: refresh outcomes are not audited
+}
+
+// upstreamResult is the final attempt of an upstreamCall.
+type upstreamResult struct {
+	resp     *http.Response
+	upstream upstreamRequestSnapshot // snapshot the final attempt used
+	// refreshErr is the error of a refresh that did not lead to a retry.
+	refreshErr error
+}
+
+// doUpstreamWithRefresh sends call and, on a 401 that refreshAfterUnauthorized
+// confirms as global token expiry, closes that response and retries once with
+// the refreshed snapshot. When the refresh is not confirmed or fails, the 401
+// response is returned. Errors are build errors or *upstreamAttemptError.
+func (s *Server) doUpstreamWithRefresh(ctx context.Context, upstream upstreamRequestSnapshot, call upstreamCall) (upstreamResult, error) {
+	req, err := call.build(upstream, false)
+	if err != nil {
+		return upstreamResult{upstream: upstream}, err
+	}
+	resp, err := s.doUpstream(call.client, req)
+	if err != nil {
+		return upstreamResult{upstream: upstream}, err
+	}
+	result := upstreamResult{resp: resp, upstream: upstream}
+	if resp.StatusCode != http.StatusUnauthorized || (call.noRetry != nil && call.noRetry(resp)) {
+		return result, nil
+	}
+	refreshed, ok, refreshErr := s.refreshAndAudit(ctx, upstream, call.audit)
+	if !ok {
+		result.refreshErr = refreshErr
+		return result, nil
+	}
+	_ = resp.Body.Close()
+	result = upstreamResult{upstream: refreshed}
+	req, err = call.build(refreshed, true)
+	if err != nil {
+		return result, err
+	}
+	resp, err = s.doUpstream(call.client, req)
+	if err != nil {
+		return result, err
+	}
+	result.resp = resp
+	if resp.StatusCode == http.StatusUnauthorized && call.noRetry != nil {
+		call.noRetry(resp)
+	}
+	return result, nil
+}

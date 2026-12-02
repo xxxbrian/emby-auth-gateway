@@ -125,52 +125,58 @@ func (s *Server) adminMediaRead(ctx context.Context, sourceRef string, endpoint 
 		}
 		return nil
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		if MediaSourceRef(up.serverID, up.userID) != sourceRef {
-			return nil, "", 409, nil
-		}
-		path, query := endpoint(up)
-		rawURL, err := backendURL(up.baseURL, path)
-		if err != nil {
-			return nil, "", 503, errors.New("media source unavailable")
-		}
-		u, err := url.Parse(rawURL)
-		if err != nil {
-			return nil, "", 503, errors.New("media source unavailable")
-		}
-		u.RawQuery = query.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-		if err != nil {
-			return nil, "", 503, errors.New("media request unavailable")
-		}
-		req.Header.Set("User-Agent", up.identity.UserAgent)
-		req.Header.Set("X-Emby-Token", up.token)
-		req.Header.Set("X-Emby-Authorization", backendAuthHeader(up.identity, up.userID, up.token).String())
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, "", 503, errors.New("media request failed")
-		}
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
-			resp.Body.Close()
-			up, _, err = s.refreshAfterUnauthorized(ctx, up)
-			if err != nil {
-				return nil, "", 503, errors.New("media authentication unavailable")
+	result, err := s.doUpstreamWithRefresh(ctx, up, upstreamCall{
+		client: &client,
+		build: func(up upstreamRequestSnapshot, _ bool) (*http.Request, error) {
+			if MediaSourceRef(up.serverID, up.userID) != sourceRef {
+				return nil, errAdminMediaSourceChanged
 			}
-			continue
-		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-		resp.Body.Close()
-		if readErr != nil || int64(len(data)) > limit {
-			return nil, "", 503, errors.New("media response unreadable or too large")
-		}
-		current, err = s.AdminMediaSourceRef(ctx)
-		if err != nil {
-			return nil, "", 503, errors.New("media source unavailable")
-		}
-		if current != sourceRef {
-			return nil, "", 409, nil
-		}
-		return data, resp.Header.Get("Content-Type"), resp.StatusCode, nil
+			path, query := endpoint(up)
+			rawURL, err := backendURL(up.baseURL, path)
+			if err != nil {
+				return nil, errAdminMediaSourceUnavailable
+			}
+			u, err := url.Parse(rawURL)
+			if err != nil {
+				return nil, errAdminMediaSourceUnavailable
+			}
+			u.RawQuery = query.Encode()
+			req, err := s.newUpstreamRequest(ctx, http.MethodGet, u, nil, nil, nil, up)
+			if err != nil {
+				return nil, errors.New("media request unavailable")
+			}
+			return req, nil
+		},
+	})
+	var attemptErr *upstreamAttemptError
+	switch {
+	case errors.Is(err, errAdminMediaSourceChanged):
+		return nil, "", 409, nil
+	case errors.As(err, &attemptErr):
+		return nil, "", 503, errors.New("media request failed")
+	case err != nil:
+		return nil, "", 503, err
+	case result.refreshErr != nil:
+		result.resp.Body.Close()
+		return nil, "", 503, errors.New("media authentication unavailable")
 	}
-	return nil, "", 503, errors.New("media authentication unavailable")
+	resp := result.resp
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	resp.Body.Close()
+	if readErr != nil || int64(len(data)) > limit {
+		return nil, "", 503, errors.New("media response unreadable or too large")
+	}
+	current, err = s.AdminMediaSourceRef(ctx)
+	if err != nil {
+		return nil, "", 503, errAdminMediaSourceUnavailable
+	}
+	if current != sourceRef {
+		return nil, "", 409, nil
+	}
+	return data, resp.Header.Get("Content-Type"), resp.StatusCode, nil
 }
+
+var (
+	errAdminMediaSourceChanged     = errors.New("media source changed")
+	errAdminMediaSourceUnavailable = errors.New("media source unavailable")
+)
