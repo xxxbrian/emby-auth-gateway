@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1482,6 +1483,73 @@ func TestPathPolicyDenyAndDefaultAllow(t *testing.T) {
 	_ = usersResp.Body.Close()
 	if usersResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("special handler denied status = %d, want 403", usersResp.StatusCode)
+	}
+}
+
+func TestPathPolicyCanonicalBoundary(t *testing.T) {
+	t.Parallel()
+	const blockedPath = "/Fixture/Blocked"
+	const openPath = "/Fixture/Open"
+	var upstreamHits atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != openPath {
+			t.Errorf("upstream request = %s %s, want GET %s", r.Method, r.URL.Path, openPath)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(backend.Close)
+	store := NewMemoryStore()
+	configureTestUpstream(store, backend.URL)
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	store.PathPolicies = append(pathpolicy.Defaults(),
+		PathPolicy{ID: "fixture-deny", Method: http.MethodGet, Path: blockedPath, Action: "deny", Reason: "fixture rule", Enabled: true},
+		PathPolicy{Method: http.MethodGet, Path: "/Emby" + openPath, Action: "deny", Enabled: true},
+	)
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+
+	for _, tc := range []struct {
+		method      string
+		path        string
+		status      int
+		auditDetail string
+	}{
+		{http.MethodGet, blockedPath, http.StatusForbidden, "policy=fixture-deny reason=fixture rule"},
+		{http.MethodGet, "/Emby" + blockedPath, http.StatusForbidden, "policy=fixture-deny reason=fixture rule"},
+		{http.MethodGet, "/MediaBrowser" + blockedPath, http.StatusForbidden, "policy=fixture-deny reason=fixture rule"},
+		{http.MethodPost, "/Users/fixture/EasyPassword", http.StatusForbidden, "reason=account recovery"},
+		{http.MethodPost, "/Users/fixture/Images/Primary", http.StatusForbidden, "reason=user administration"},
+		{http.MethodDelete, "/Users/fixture/Images/Primary/0", http.StatusForbidden, "reason=user administration"},
+		{http.MethodGet, openPath, http.StatusNoContent, ""},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/emby"+tc.path, nil)
+			req.Header.Set("X-Emby-Token", "gateway-token")
+			resp := httptest.NewRecorder()
+			auditCount := len(store.AuditLogs)
+			server.ServeHTTP(resp, req)
+			if resp.Code != tc.status {
+				t.Fatalf("status = %d, want %d", resp.Code, tc.status)
+			}
+			if decision := pathpolicy.Decide(store.PathPolicies, req.Method, req.URL.Path); decision.Allowed != (resp.Code == http.StatusNoContent) {
+				t.Errorf("preview = %#v, dispatch status = %d", decision, resp.Code)
+			}
+			if tc.status == http.StatusNoContent {
+				if hits := upstreamHits.Load(); hits != 1 {
+					t.Fatalf("upstream hits = %d, want 1", hits)
+				}
+				return
+			}
+			if hits, cache := upstreamHits.Load(), resp.Header().Get("Cache-Control"); hits != 0 || cache != "no-store" {
+				t.Fatalf("upstream hits/cache = %d/%q, want 0/no-store", hits, cache)
+			}
+			if len(store.AuditLogs) != auditCount+1 {
+				t.Fatalf("new audit entries = %d, want 1", len(store.AuditLogs)-auditCount)
+			}
+			if audit := store.AuditLogs[auditCount]; audit.Event != "path_denied" || audit.Status != resp.Code || audit.Path != tc.path || !strings.Contains(audit.Message, tc.auditDetail) {
+				t.Fatalf("denial audit = %#v", audit)
+			}
+		})
 	}
 }
 

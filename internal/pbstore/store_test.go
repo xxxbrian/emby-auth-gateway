@@ -1009,12 +1009,11 @@ func TestPathPolicyDefaultAllowAndDeny(t *testing.T) {
 		t.Fatalf("save path policy: %v", err)
 	}
 
-	decision, err = store.CheckPathPolicy(context.Background(), "GET", "/Videos/1")
-	if err != nil {
-		t.Fatalf("check denied path policy: %v", err)
-	}
-	if decision.Allowed || decision.Action != "deny" || decision.PolicyID == "" {
-		t.Fatalf("denied decision = %#v, want deny", decision)
+	for _, path := range []string{"/Videos/1", "/MediaBrowser/Videos/1"} {
+		decision, err := store.CheckPathPolicy(context.Background(), "GET", path)
+		if err != nil || decision.Allowed || decision.PolicyID != record.Id {
+			t.Errorf("policy for %q = %#v, %v, want deny by %s", path, decision, err, record.Id)
+		}
 	}
 
 	record = core.NewRecord(policies)

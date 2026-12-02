@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
 
 type MemoryStore struct {
@@ -238,7 +240,7 @@ func (m *MemoryStore) RecordAudit(ctx context.Context, entry AuditLog) error {
 func (m *MemoryStore) CheckPathPolicy(ctx context.Context, method, relativePath string) (PathPolicyDecision, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return DecidePathPolicy(m.PathPolicies, method, relativePath), nil
+	return pathpolicy.Decide(m.PathPolicies, method, relativePath), nil
 }
 
 // ListRouteRules returns enabled routing rules.

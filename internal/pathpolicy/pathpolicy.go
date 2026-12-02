@@ -40,9 +40,10 @@ func Decide(policies []Policy, method, path string) Decision {
 }
 
 func FirstMatch(policies []Policy, method, path string) (Policy, bool) {
+	canonical := canonicalEmbyPath(path)
 	matched := make([]Policy, 0, len(policies))
 	for _, p := range policies {
-		if p.Enabled && methodMatches(p.Method, method) && MatchPath(p.Path, path) {
+		if p.Enabled && methodMatches(p.Method, method) && MatchPath(p.Path, canonical) {
 			matched = append(matched, p)
 		}
 	}
@@ -72,6 +73,20 @@ func methodMatches(policy, request string) bool {
 	return policy == "" || policy == "*" || strings.EqualFold(policy, request)
 }
 
+func canonicalEmbyPath(path string) string {
+	for strings.HasPrefix(path, "/") {
+		prefix, _, hasSuffix := strings.Cut(path[1:], "/")
+		if !strings.EqualFold(prefix, "emby") && !strings.EqualFold(prefix, "mediabrowser") {
+			break
+		}
+		if !hasSuffix {
+			return "/"
+		}
+		path = path[len(prefix)+1:]
+	}
+	return path
+}
+
 // MatchPath retains legacy exact and terminal-star behavior, while parameters
 // match exactly one decoded path segment.
 func MatchPath(pattern, path string) bool {
@@ -82,19 +97,19 @@ func MatchPath(pattern, path string) bool {
 	if strings.HasSuffix(pattern, "*") {
 		return strings.HasPrefix(strings.ToLower(path), strings.ToLower(strings.TrimSuffix(pattern, "*")))
 	}
-	pattern, path = normalizePath(pattern), normalizePath(path)
-	ps, rs := strings.Split(pattern, "/"), strings.Split(path, "/")
-	if len(ps) != len(rs) {
+	patternParts := strings.Split(normalizePath(pattern), "/")
+	pathParts := strings.Split(normalizePath(path), "/")
+	if len(patternParts) != len(pathParts) {
 		return false
 	}
-	for i := range ps {
-		if parameter(ps[i]) {
-			if rs[i] == "" {
+	for index, segment := range patternParts {
+		if parameter(segment) {
+			if pathParts[index] == "" {
 				return false
 			}
 			continue
 		}
-		if !strings.EqualFold(ps[i], rs[i]) {
+		if !strings.EqualFold(segment, pathParts[index]) {
 			return false
 		}
 	}
@@ -138,9 +153,13 @@ func Defaults() []Policy {
 			out = append(out, Policy{Method: method, Path: path, Action: "deny", Enabled: true, Priority: priority, Reason: reason})
 		}
 	}
-	add(1000, "account recovery", "POST", "/Users/ForgotPassword", "/Users/ForgotPassword/Pin", "/Users/{id}/Password")
+	add(1000, "account recovery", "POST", "/Users/ForgotPassword", "/Users/ForgotPassword/Pin", "/Users/{id}/Password", "/Users/{id}/EasyPassword")
 	add(950, "user administration", "POST", "/Users/New", "/Users/{id}/Delete", "/Users/{id}/Policy", "/Users/{id}/Configuration", "/Users/{id}/Configuration/Partial", "/Users/{userId}/TypedSettings/{key}")
 	add(950, "user administration", "DELETE", "/Users/{id}")
+	add(950, "user administration", "POST",
+		"/Users/{id}/Images/{type}", "/Users/{id}/Images/{type}/{index}",
+		"/Users/{id}/Images/{type}/Delete", "/Users/{id}/Images/{type}/{index}/Delete")
+	add(950, "user administration", "DELETE", "/Users/{id}/Images/{type}", "/Users/{id}/Images/{type}/{index}")
 	add(900, "system mutation", "POST", "/System/Restart", "/System/Shutdown", "/System/Configuration", "/System/Configuration/Partial", "/System/Configuration/{key}")
 	add(900, "sensitive system read", "GET", "/System/Configuration", "/System/Configuration/{key}", "/System/Logs/Query", "/System/Logs/{name}", "/System/Logs/{name}/Lines")
 	add(850, "scheduled task mutation", "POST", "/ScheduledTasks/{id}/Triggers", "/ScheduledTasks/Running/{id}", "/ScheduledTasks/Running/{id}/Delete")

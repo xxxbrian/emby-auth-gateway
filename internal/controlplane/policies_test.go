@@ -9,6 +9,24 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
 
+func TestUpsertPolicyPersistsLegacyWildcardMethod(t *testing.T) {
+	t.Parallel()
+	app := newTestApp(t)
+	created, err := UpsertPolicy(t.Context(), app, pathpolicy.Policy{
+		Path: "/Items/Sample", Action: "deny", Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("create policy with blank method: %v", err)
+	}
+	record, err := app.FindRecordById("path_policies", created.ID)
+	if err != nil {
+		t.Fatalf("reload policy: %v", err)
+	}
+	if got := record.GetString("method"); got != "*" {
+		t.Fatalf("stored method = %q, want *", got)
+	}
+}
+
 func TestUpsertPolicyOptimisticConcurrency(t *testing.T) {
 	app := newTestApp(t)
 

@@ -124,6 +124,9 @@ func UpsertPolicy(ctx context.Context, app core.App, p pathpolicy.Policy) (pathp
 		return pathpolicy.Policy{}, fmt.Errorf("action must be allow or deny")
 	}
 	method, path := pathpolicy.NormalizedIdentity(p.Method, p.Path)
+	if method == "" {
+		method = "*"
+	}
 	if path == "" {
 		return pathpolicy.Policy{}, fmt.Errorf("path is required")
 	}
