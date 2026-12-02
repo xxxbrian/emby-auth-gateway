@@ -17,8 +17,18 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 		}
 		copyResponseHeadersWithSnapshot(w.Header(), resp.Header, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
 		applyResourceCachePolicy(w.Header(), cookieRoute, resp.StatusCode)
-		setContentLength(w.Header(), resp.ContentLength)
-		w.WriteHeader(resp.StatusCode)
+		status := resp.StatusCode
+		if ct := resp.Header.Get("Content-Type"); isJSONContentType(ct) || isM3U8ContentType(ct) {
+			// The GET body would be rewritten and served whole: upstream
+			// lengths and ranges do not apply.
+			dropEntityRangeHeaders(w.Header())
+			if status == http.StatusPartialContent {
+				status = http.StatusOK
+			}
+		} else {
+			setContentLength(w.Header(), resp.ContentLength)
+		}
+		w.WriteHeader(status)
 		return
 	}
 	s.clearMediaWriteDeadline(w, r, rel, resp, session)
@@ -44,6 +54,7 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 		}
 		rewritten := rewriteM3U8WithSnapshot(data, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
 		w.Header().Del("Content-Length")
+		dropEntityRangeHeaders(w.Header())
 		w.WriteHeader(resp.StatusCode)
 		_, _ = countEgressWrite(w, s.meter, nil, rewritten)
 		return
@@ -66,6 +77,7 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 
 	jsonContentType := isJSONContentType(ct)
 	if jsonContentType || strings.TrimSpace(ct) == "" {
+		dropEntityRangeHeaders(w.Header())
 		readStarted := time.Now()
 		data, err := readLimited(resp.Body, proxyJSONLimit)
 		if err != nil {

@@ -33,6 +33,9 @@ func (s *Server) newUpstreamRequest(ctx context.Context, method string, target *
 		req.ContentLength = contentLength(body)
 	}
 	if inbound != nil {
+		if method != http.MethodGet && method != http.MethodHead {
+			inbound = withoutRangeHeaders(inbound)
+		}
 		copyRequestHeaders(req.Header, inbound)
 	}
 	for name, values := range extra {

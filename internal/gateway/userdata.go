@@ -748,7 +748,8 @@ func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, rel, raw
 			if err != nil {
 				return nil, err
 			}
-			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, r.Header, nil, up)
+			// The whole body is parsed, so a client Range must not reach it.
+			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, withoutRangeHeaders(r.Header), nil, up)
 		},
 		audit: &refreshAudit{r: r, rel: rel, session: session, when: "after unauthorized response"},
 	})

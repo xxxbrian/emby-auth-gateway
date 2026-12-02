@@ -282,7 +282,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	// Only replayable bodies are retried after a token refresh; a denial for
 	// concurrent playback is answered locally instead of refreshing.
 	var denied bool
-	result, err := s.doUpstreamWithRefresh(r.Context(), upstream, upstreamCall{
+	inbound := r.Header
+	call := upstreamCall{
 		build: func(up upstreamRequestSnapshot, retry bool) (*http.Request, error) {
 			target, reqBody := proxyURL, body
 			if retry {
@@ -296,29 +297,35 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 					reqBody = s.rewriteRequestBodyData(rawBody, session, up, gatewayToken)
 				}
 			}
-			return s.newUpstreamRequest(withRedirectCredentialTokens(r.Context(), gatewayToken, up.token), r.Method, target, reqBody, r.Header, nil, up)
+			return s.newUpstreamRequest(withRedirectCredentialTokens(r.Context(), gatewayToken, up.token), r.Method, target, reqBody, inbound, nil, up)
 		},
 		noRetry: func(resp *http.Response) bool {
 			denied = isPlaybackInfo && isConcurrentPlaybackDenial(resp)
 			return denied || !replayable
 		},
 		audit: &refreshAudit{r: r, rel: rel, session: session, when: "after unauthorized response"},
-	})
+	}
+	result, err := s.doUpstreamWithRefresh(r.Context(), upstream, call)
 	if err != nil {
-		var attemptErr *upstreamAttemptError
-		switch {
-		case errors.As(err, &attemptErr):
-			s.handlePreHeaderProxyFailure(w, r, rel, session, attemptErr.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: attemptErr.elapsed, UpstreamStatus: attemptErr.status})
-		case errors.Is(err, errUpstreamURL):
-			s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
-			http.Error(w, "bad backend url", http.StatusBadGateway)
-		default:
-			http.Error(w, "bad proxy request", http.StatusInternalServerError)
-		}
+		s.writeUpstreamCallError(w, r, rel, session, err)
 		return
 	}
 	resp, upstream := result.resp, result.upstream
 	defer resp.Body.Close()
+	// A slice of a body the gateway rewrites is useless (see rewrite_range.go):
+	// a slice spanning the whole entity is the full body, and a true partial is
+	// fetched again whole. GET carries no body, so the refetch is safe.
+	if resp.StatusCode == http.StatusPartialContent && r.Method == http.MethodGet && proxyRewritesBody(r, rel, resp) && !promoteCompleteRange(resp) {
+		_ = resp.Body.Close()
+		inbound = withoutRangeHeaders(r.Header)
+		result, err = s.doUpstreamWithRefresh(r.Context(), upstream, call)
+		if err != nil {
+			s.writeUpstreamCallError(w, r, rel, session, err)
+			return
+		}
+		resp, upstream = result.resp, result.upstream
+		defer resp.Body.Close()
+	}
 	if denied {
 		s.writeConcurrentPlaybackDenied(w, r, rel, session, guardKey)
 		return
@@ -340,6 +347,21 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		rewriteToken = ""
 	}
 	s.writeProxyResponseWithSnapshot(w, r, rel, resp, session, upstream, rewriteToken, s.gatewayBaseForRequest(r))
+}
+
+// writeUpstreamCallError answers a proxied request whose upstream call failed
+// before any response.
+func (s *Server) writeUpstreamCallError(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error) {
+	var attemptErr *upstreamAttemptError
+	switch {
+	case errors.As(err, &attemptErr):
+		s.handlePreHeaderProxyFailure(w, r, rel, session, attemptErr.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: attemptErr.elapsed, UpstreamStatus: attemptErr.status})
+	case errors.Is(err, errUpstreamURL):
+		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+		http.Error(w, "bad backend url", http.StatusBadGateway)
+	default:
+		http.Error(w, "bad proxy request", http.StatusInternalServerError)
+	}
 }
 
 // errUpstreamURL marks a retry whose upstream URL could not be built.

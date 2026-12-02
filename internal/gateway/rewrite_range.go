@@ -1,0 +1,99 @@
+package gateway
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// Range requests and rewritten bodies.
+//
+// The gateway rewrites JSON and M3U8 bodies (server ids, URLs, tokens), so a
+// byte range of the upstream body is not a byte range of what the client
+// gets: rewriting a slice yields a broken fragment, and the upstream
+// Content-Range describes the pre-rewrite entity. CDNs that fetch from origin
+// in Range slices then announce the upstream total as Content-Length and the
+// client truncates or rejects the longer rewritten body.
+//
+// Range is defined only for GET (RFC 9110 §14.2), so methods other than GET
+// and HEAD (kept for native players probing media) never forward it. A GET
+// that may be media keeps forwarding it, because only the upstream response
+// says whether the body is rewritten; when it is, the gateway answers 200
+// with the whole rewritten body, which a server may always do for a Range
+// request.
+
+// withoutRangeHeaders returns h without Range and If-Range, cloning only
+// when there is something to drop.
+func withoutRangeHeaders(h http.Header) http.Header {
+	if h == nil || (h.Get("Range") == "" && h.Get("If-Range") == "") {
+		return h
+	}
+	h = h.Clone()
+	h.Del("Range")
+	h.Del("If-Range")
+	return h
+}
+
+// proxyRewritesBody reports whether writeProxyResponseWithSnapshot rewrites
+// the body of a non-200 response; it mirrors that function's branch order.
+// (A 200 without Content-Type is sniffed later, but a 200 is never partial.)
+func proxyRewritesBody(r *http.Request, rel string, resp *http.Response) bool {
+	if !responseAllowsBody(r.Method, resp.StatusCode) {
+		return false
+	}
+	ct := resp.Header.Get("Content-Type")
+	if isM3U8ContentType(ct) || responseIsM3U8(resp) {
+		return true
+	}
+	if isMediaStreamResponse(r, rel, resp) || isImageContentType(ct) {
+		return false
+	}
+	return isJSONContentType(ct) || strings.TrimSpace(ct) == ""
+}
+
+// promoteCompleteRange turns a 206 whose Content-Range spans the whole
+// entity (bytes 0-(N-1)/N, the usual result of a CDN slice larger than an API
+// response) into the equivalent 200. It reports false for a true partial.
+func promoteCompleteRange(resp *http.Response) bool {
+	size, ok := completeContentRange(resp.Header.Get("Content-Range"))
+	if !ok || (resp.ContentLength >= 0 && resp.ContentLength != size) {
+		return false
+	}
+	resp.StatusCode = http.StatusOK
+	resp.Status = "200 OK"
+	resp.ContentLength = size
+	resp.Header.Del("Content-Range")
+	return true
+}
+
+func completeContentRange(value string) (int64, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(value), "bytes ")
+	if !ok {
+		return 0, false
+	}
+	span, total, ok := strings.Cut(rest, "/")
+	if !ok {
+		return 0, false
+	}
+	first, last, ok := strings.Cut(span, "-")
+	if !ok {
+		return 0, false
+	}
+	size, err := strconv.ParseInt(total, 10, 64)
+	if err != nil || size <= 0 {
+		return 0, false
+	}
+	start, err1 := strconv.ParseInt(first, 10, 64)
+	end, err2 := strconv.ParseInt(last, 10, 64)
+	if err1 != nil || err2 != nil || start != 0 || end != size-1 {
+		return 0, false
+	}
+	return size, true
+}
+
+// dropEntityRangeHeaders removes upstream headers that describe byte ranges
+// of the pre-rewrite body.
+func dropEntityRangeHeaders(h http.Header) {
+	h.Del("Content-Range")
+	h.Del("Accept-Ranges")
+}
