@@ -88,6 +88,7 @@ func TestProxyTextScrubsCredentialsBeforeWriting(t *testing.T) {
 		{name: "malformed text declaration", contentType: "Text/Plain invalid; charset=utf-8", body: "Fixture notice", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "missing text subtype", contentType: "text", body: "Fixture notice", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "malformed XML declaration", contentType: "application/fixture document+xml; charset=utf-8", body: "<notice>Fixture</notice>", status: http.StatusOK, wantStatus: http.StatusBadGateway},
+		{name: "malformed XML with trailing text", contentType: "application/xml invalid; charset=utf-8", body: "<notice>Fixture</notice>", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -152,6 +153,11 @@ func TestProxyTextContentTypeAtPlaylistPath(t *testing.T) {
 		},
 		{
 			name: "malformed text", contentType: "text/plain; charset", body: "Fixture notice",
+			wantBody: "response read failed\n", wantCache: "no-store",
+			status: http.StatusOK, wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "malformed XML", contentType: "application/example+xml invalid", body: "<notice>Fixture</notice>",
 			wantBody: "response read failed\n", wantCache: "no-store",
 			status: http.StatusOK, wantStatus: http.StatusBadGateway,
 		},

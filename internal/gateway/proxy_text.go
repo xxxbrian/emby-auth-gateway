@@ -22,11 +22,17 @@ func proxyScrubsText(resp *http.Response) bool {
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		leading, _, _ := strings.Cut(contentType, ";")
-		mediaType = strings.ToLower(strings.TrimSpace(leading))
+		leading = strings.ToLower(strings.TrimSpace(leading))
+		separator := strings.IndexAny(leading, " \t,(")
+		return isProxyTextMediaType(leading) || (separator >= 0 && isProxyTextMediaType(leading[:separator]))
 	}
-	if err == nil && mediaType == "text/plain" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && responseIsM3U8(resp) {
+	if mediaType == "text/plain" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && responseIsM3U8(resp) {
 		return false
 	}
+	return isProxyTextMediaType(mediaType)
+}
+
+func isProxyTextMediaType(mediaType string) bool {
 	return mediaType == "text" || strings.HasPrefix(mediaType, "text/") || strings.HasSuffix(mediaType, "/xml") || strings.HasSuffix(mediaType, "+xml")
 }
 
