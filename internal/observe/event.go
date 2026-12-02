@@ -7,16 +7,27 @@ import "time"
 type Kind string
 
 const (
+	// KindRequest is emitted exactly once per client request when the gateway
+	// handler finishes, carrying the final status class. It is the only kind
+	// that counts toward requests and errors.
+	KindRequest Kind = "request"
+	// KindSession refreshes session liveness for an authenticated request as
+	// soon as the session is resolved; it is not a request count.
+	KindSession             Kind = "session"
 	KindAuthLogin           Kind = "auth_login"
-	KindAuthLogout          Kind = "auth_logout"
 	KindUpstreamRequest     Kind = "upstream_request"
 	KindUpstreamAuthRefresh Kind = "upstream_auth_refresh"
 	KindCapacityReject      Kind = "capacity_reject"
 	KindPlayback            Kind = "playback"
-	KindMediaTransfer       Kind = "media_transfer"
-	KindUserdataError       Kind = "userdata_error"
-	KindRequest             Kind = "request"
-	KindReliability         Kind = "reliability"
+	// KindReliability reports a degraded gateway-local UserData operation;
+	// ErrorKind is one of the Reliability* values.
+	KindReliability Kind = "reliability"
+)
+
+// Reliability ErrorKind values.
+const (
+	ReliabilityUserdataWrite = "userdata_write" // a personal-state save failed
+	ReliabilityOverlay       = "overlay"        // local UserData could not be merged into a response
 )
 
 // Route class values (low cardinality).
@@ -35,6 +46,8 @@ const (
 	OutcomeError   = "error"
 	OutcomeDenied  = "denied"
 	OutcomeTimeout = "timeout"
+	// OutcomeCanceled marks a request the client abandoned; it is not an error.
+	OutcomeCanceled = "canceled"
 )
 
 // Status class values (low cardinality).
@@ -67,12 +80,6 @@ const (
 	PlaybackStopped  = "stopped"
 )
 
-// Transfer phase values (low cardinality).
-const (
-	PhaseStart = "start"
-	PhaseEnd   = "end"
-)
-
 // Event is a fixed-schema observation. Series labels must stay low-cardinality;
 // identity fields (UserID, ItemName, etc.) are for current-state maps only.
 type Event struct {
@@ -87,7 +94,6 @@ type Event struct {
 	MediaMode   string // direct|hls|range|unknown
 	Direction   string // upstream|downstream|""
 	Method      string
-	Phase       string // start|end|"" (media transfer lifecycle)
 
 	// Identity for current-state maps only (not time-series labels).
 	UserID    string

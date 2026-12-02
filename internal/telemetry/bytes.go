@@ -38,6 +38,23 @@ type TransferHandle struct {
 	ended atomic.Bool
 }
 
+// TransferEnd is the final record of a finished transfer that served an
+// item, handed to the history recorder so bytes written after its last sample
+// and transfers shorter than one sample are attributed to their playback.
+type TransferEnd struct {
+	ID        uint64
+	SessionID string
+	UserID    string
+	ItemID    string
+	StartedAt time.Time
+	EndedAt   time.Time
+	BytesOut  int64
+}
+
+// endedTransferCapacity bounds the TransferEnd handoff queue (a few hundred
+// HLS segments per second for one recorder tick).
+const endedTransferCapacity = 4096
+
 // ByteMeter holds monotonic ingress/egress totals and active transfer handles.
 type ByteMeter struct {
 	ingress          atomic.Uint64
@@ -50,11 +67,30 @@ type ByteMeter struct {
 
 	mu        sync.Mutex
 	transfers map[uint64]*liveTransfer
+	ended     *Handoff[TransferEnd]
 }
 
 // NewByteMeter creates an empty live byte meter.
 func NewByteMeter() *ByteMeter {
-	return &ByteMeter{transfers: make(map[uint64]*liveTransfer)}
+	return &ByteMeter{transfers: make(map[uint64]*liveTransfer), ended: NewHandoff[TransferEnd](endedTransferCapacity)}
+}
+
+// DrainEnded returns up to limit finished item transfers, oldest first. A
+// transfer is in exactly one of ActiveTransfers or this queue (unless the
+// queue dropped it), because End hands it off under the meter lock.
+func (m *ByteMeter) DrainEnded(limit int) []TransferEnd {
+	if m == nil {
+		return nil
+	}
+	return m.ended.Drain(limit)
+}
+
+// EndedDrops counts TransferEnd records dropped on a full queue.
+func (m *ByteMeter) EndedDrops() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.ended.Drops()
 }
 
 // AddEgress records n bytes successfully written to a client (n > 0 only).
@@ -179,6 +215,11 @@ func (h *TransferHandle) End(err error) {
 	h.meter.mu.Lock()
 	tr := h.meter.transfers[id]
 	delete(h.meter.transfers, id)
+	if tr != nil && tr.meta.ItemID != "" {
+		// Hand off under the lock so a reader of ActiveTransfers followed by
+		// DrainEnded sees every transfer exactly once.
+		h.meter.ended.Push(TransferEnd{ID: id, SessionID: tr.meta.SessionID, UserID: tr.meta.UserID, ItemID: tr.meta.ItemID, StartedAt: tr.startedAt, EndedAt: time.Now().UTC(), BytesOut: tr.egress.Load()})
+	}
 	h.meter.mu.Unlock()
 	if tr == nil {
 		return
@@ -215,6 +256,7 @@ func (m *ByteMeter) ActiveTransfers() []Transfer {
 			last = time.Unix(0, ns).UTC()
 		}
 		out = append(out, Transfer{
+			ID:          tr.id,
 			SessionID:   tr.meta.SessionID,
 			UserID:      tr.meta.UserID,
 			Username:    tr.meta.Username,

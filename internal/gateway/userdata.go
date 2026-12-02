@@ -67,6 +67,7 @@ func (s *Server) handleLocalSessionStateRequest(w http.ResponseWriter, r *http.R
 				http.Error(w, "bad request body", http.StatusBadRequest)
 				return true
 			}
+			s.noteUserDataWriteFailure(r, rel, session, err)
 			http.Error(w, "playback state unavailable", http.StatusInternalServerError)
 			return true
 		}
@@ -93,6 +94,7 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 	writeState := func(itemID string, update func(*PlaybackState)) {
 		state, err := s.stateForItem(r.Context(), session, itemID)
 		if err != nil {
+			s.noteUserDataWriteFailure(r, rel, session, err)
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
@@ -100,6 +102,7 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 		s.enrichPlaybackStateMetadata(r.Context(), r, session, gatewayToken, state)
 		state.UpdatedAt = now
 		if err := s.store.SavePlaybackState(r.Context(), *state); err != nil {
+			s.noteUserDataWriteFailure(r, rel, session, err)
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
@@ -214,6 +217,7 @@ func (s *Server) handleDisplayPreferences(w http.ResponseWriter, r *http.Request
 		return true
 	}
 	if err := s.store.SaveDisplayPreference(r.Context(), DisplayPreference{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, PreferenceID: parts[1], Client: client, PayloadJSON: string(data), UpdatedAt: time.Now().UTC()}); err != nil {
+		s.noteUserDataWriteFailure(r, rel, session, err)
 		http.Error(w, "display preferences unavailable", http.StatusInternalServerError)
 		return true
 	}

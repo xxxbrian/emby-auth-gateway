@@ -16,11 +16,14 @@ func TestMinuteSampleProjectsClosedMinute(t *testing.T) {
 
 	r.handle(observe.Event{Kind: observe.KindUpstreamRequest, At: base.Add(5 * time.Second), StatusClass: observe.Status2xx, DurationMS: 120, Outcome: observe.OutcomeOK})
 	r.handle(observe.Event{Kind: observe.KindUpstreamRequest, At: base.Add(6 * time.Second), StatusClass: observe.Status5xx, DurationMS: 900, Outcome: observe.OutcomeError})
-	prevIn, prevOut, prevErr := uint64(0), uint64(0), uint64(0)
+	r.handle(observe.Event{Kind: observe.KindRequest, At: base.Add(5 * time.Second), StatusClass: observe.Status2xx, Outcome: observe.OutcomeOK})
+	r.handle(observe.Event{Kind: observe.KindRequest, At: base.Add(6 * time.Second), StatusClass: observe.Status5xx, Outcome: observe.OutcomeError})
+	r.handle(observe.Event{Kind: observe.KindRequest, At: base.Add(6 * time.Second), StatusClass: observe.Status0, Outcome: observe.OutcomeCanceled})
+	prevIn, prevOut := uint64(0), uint64(0)
 	r.meter.AddEgress(2_000_000)
-	r.SampleLiveBytesOnce(base.Add(7*time.Second), &prevIn, &prevOut, &prevErr)
+	r.SampleLiveBytesOnce(base.Add(7*time.Second), &prevIn, &prevOut)
 	r.meter.AddEgress(500_000)
-	r.SampleLiveBytesOnce(base.Add(8*time.Second), &prevIn, &prevOut, &prevErr)
+	r.SampleLiveBytesOnce(base.Add(8*time.Second), &prevIn, &prevOut)
 
 	if _, ok := r.MinuteSample(base); ok {
 		t.Fatal("open minute must not be sampled")
@@ -39,7 +42,8 @@ func TestMinuteSampleProjectsClosedMinute(t *testing.T) {
 	if s.BytesOut != 2_500_000 || s.PeakMbpsOut != 16 {
 		t.Fatalf("bytes = %d peak = %v", s.BytesOut, s.PeakMbpsOut)
 	}
-	if s.Requests != 2 || s.Errors != 1 {
+	// Upstream attempts are not client requests; only KindRequest counts.
+	if s.Requests != 3 || s.Errors != 1 {
 		t.Fatalf("traffic = %+v", s)
 	}
 }

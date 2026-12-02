@@ -32,6 +32,8 @@ const (
 	rejectWindowMin    = 5
 	errorWindowMin     = 15
 	reliabilityWindowM = 5
+
+	stoppedPlaybackCapacity = 1024
 )
 
 // Registry consumes observe events and maintains in-memory metrics.
@@ -49,8 +51,12 @@ type Registry struct {
 
 	sessions  map[string]*sessionState
 	playbacks map[string]*playbackState
-	transfers map[string]*transferState // legacy event-based; prefer meter handles
 	upstream  upstreamState
+
+	// stopped hands explicitly stopped playbacks (with their final report)
+	// to the history recorder, so playbacks shorter than one recorder tick
+	// and the final position are never lost.
+	stopped *Handoff[Playback]
 
 	sec *timeRing
 	min *timeRing
@@ -84,7 +90,7 @@ func New(emitter *observe.Emitter) *Registry {
 		now:             func() time.Time { return time.Now().UTC() },
 		sessions:        make(map[string]*sessionState),
 		playbacks:       make(map[string]*playbackState),
-		transfers:       make(map[string]*transferState),
+		stopped:         NewHandoff[Playback](stoppedPlaybackCapacity),
 		sec:             newTimeRing(time.Second, secBuckets),
 		min:             newTimeRing(time.Minute, minBuckets),
 		mediaSec:        newMediaBufferGaugeRing(time.Second, secBuckets),
@@ -169,15 +175,15 @@ func (r *Registry) sampleLiveBytes(ctx context.Context) {
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	var prevIn, prevOut, prevErr uint64
+	var prevIn, prevOut uint64
 	// First sample immediately so early traffic is not discarded until the first tick.
-	r.SampleLiveBytesOnce(r.sampleTime(time.Now()), &prevIn, &prevOut, &prevErr)
+	r.SampleLiveBytesOnce(r.sampleTime(time.Now()), &prevIn, &prevOut)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			r.SampleLiveBytesOnce(r.sampleTime(now), &prevIn, &prevOut, &prevErr)
+			r.SampleLiveBytesOnce(r.sampleTime(now), &prevIn, &prevOut)
 		}
 	}
 }
@@ -192,26 +198,23 @@ func (r *Registry) sampleTime(fallback time.Time) time.Time {
 // SampleLiveBytesOnce applies one meter→ring sample. Used by the sampler and tests.
 // prev* are updated in place. Delayed ticks attribute the full multi-second delta
 // to the sample timestamp (documented trade-off vs splitting buckets).
-func (r *Registry) SampleLiveBytesOnce(at time.Time, prevIn, prevOut, prevErr *uint64) {
-	if r == nil || r.meter == nil || prevIn == nil || prevOut == nil || prevErr == nil {
+// Body failures are not sampled here: the request that carried the body is
+// counted once, with its final outcome, by its KindRequest event.
+func (r *Registry) SampleLiveBytesOnce(at time.Time, prevIn, prevOut *uint64) {
+	if r == nil || r.meter == nil || prevIn == nil || prevOut == nil {
 		return
 	}
 	in, out := r.meter.Totals()
-	errs := r.meter.ErrorTotal()
 	dIn := int64(in - *prevIn)
 	dOut := int64(out - *prevOut)
-	dErr := int64(errs - *prevErr)
-	*prevIn, *prevOut, *prevErr = in, out, errs
+	*prevIn, *prevOut = in, out
 	if dIn < 0 {
 		dIn = 0
 	}
 	if dOut < 0 {
 		dOut = 0
 	}
-	if dErr < 0 {
-		dErr = 0
-	}
-	if dIn == 0 && dOut == 0 && dErr == 0 {
+	if dIn == 0 && dOut == 0 {
 		return
 	}
 	at = at.UTC()
@@ -219,7 +222,6 @@ func (r *Registry) SampleLiveBytesOnce(at time.Time, prevIn, prevOut, prevErr *u
 	fn := func(c *counters) {
 		c.BytesIn += dIn
 		c.BytesOut += dOut
-		c.Errors += dErr
 	}
 	r.sec.add(at, fn)
 	r.min.add(at, fn)
@@ -275,28 +277,42 @@ func (r *Registry) ActivePlaybacks() []Playback {
 	return out
 }
 
-// ActiveTransfers returns open media transfers from the live byte meter
-// (authoritative). Falls back to legacy event-based map if meter is nil.
+// ActiveTransfers returns open media transfers from the live byte meter.
 func (r *Registry) ActiveTransfers() []Transfer {
 	if r == nil {
 		return nil
 	}
-	if r.meter != nil {
-		return r.meter.ActiveTransfers()
+	return r.meter.ActiveTransfers()
+}
+
+// DrainEndedTransfers returns up to limit finished transfers, oldest first,
+// with their final byte counts (see ByteMeter.DrainEnded).
+func (r *Registry) DrainEndedTransfers(limit int) []TransferEnd {
+	if r == nil {
+		return nil
 	}
-	now := r.now()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.expireLocked(now)
-	out := make([]Transfer, 0, len(r.transfers))
-	for _, t := range r.transfers {
-		out = append(out, t.Transfer)
+	return r.meter.DrainEnded(limit)
+}
+
+// DrainStoppedPlaybacks returns up to limit explicitly stopped playbacks,
+// oldest first, each carrying its final report.
+func (r *Registry) DrainStoppedPlaybacks(limit int) []Playback {
+	if r == nil {
+		return nil
 	}
-	return out
+	return r.stopped.Drain(limit)
+}
+
+// HandoffDrops counts ended transfers and stopped playbacks dropped because
+// their handoff queue was full.
+func (r *Registry) HandoffDrops() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.stopped.Drops() + r.meter.EndedDrops()
 }
 
 // HasActiveMediaLoad reports whether any playbacks or live transfers are active.
-// Transfer activity is meter-only (legacy event map is not consulted).
 func (r *Registry) HasActiveMediaLoad() bool {
 	if r == nil {
 		return false
@@ -494,55 +510,25 @@ func (r *Registry) handle(ev observe.Event) {
 	defer r.mu.Unlock()
 	r.expireLocked(at)
 
+	// Only KindRequest counts requests and errors: one event per client
+	// request with its final status. Upstream attempts, auth refreshes,
+	// logins and rejects are tracked by their own counters.
 	switch ev.Kind {
-	case observe.KindRequest, observe.KindUpstreamRequest:
-		r.recordTrafficLocked(at, ev)
-		if ev.Kind == observe.KindUpstreamRequest {
-			r.recordUpstreamLocked(at, ev)
-		}
-		// Refresh session liveness on requests that carry a session id.
-		if ev.SessionID != "" {
-			s := r.sessions[ev.SessionID]
-			if s == nil {
-				s = &sessionState{SessionID: ev.SessionID}
-				r.sessions[ev.SessionID] = s
-			}
-			s.UserID = firstNonEmpty(ev.UserID, s.UserID)
-			s.Username = firstNonEmpty(ev.Username, s.Username)
-			s.Device = firstNonEmpty(ev.Device, s.Device)
-			s.LastSeen = at
-		}
+	case observe.KindRequest:
+		r.recordRequestLocked(at, ev)
+		r.touchSessionLocked(at, ev)
+	case observe.KindSession, observe.KindAuthLogin:
+		r.touchSessionLocked(at, ev)
+	case observe.KindUpstreamRequest:
+		r.recordUpstreamLocked(at, ev)
 	case observe.KindUpstreamAuthRefresh:
 		r.recordUpstreamAuthLocked(at, ev)
-		r.recordTrafficLocked(at, ev)
 	case observe.KindCapacityReject:
-		r.recordRejectLocked(at, ev)
+		r.recordRejectLocked(at)
 	case observe.KindPlayback:
 		r.recordPlaybackLocked(at, ev)
-	case observe.KindMediaTransfer:
-		r.recordTransferLocked(at, ev)
-	case observe.KindUserdataError:
-		r.recordUserdataFailLocked(at, ev)
 	case observe.KindReliability:
 		r.recordReliabilityLocked(at, ev)
-	case observe.KindAuthLogin, observe.KindAuthLogout:
-		if ev.SessionID != "" {
-			if ev.Kind == observe.KindAuthLogout {
-				delete(r.sessions, ev.SessionID)
-			} else {
-				s := r.sessions[ev.SessionID]
-				if s == nil {
-					s = &sessionState{SessionID: ev.SessionID}
-					r.sessions[ev.SessionID] = s
-				}
-				s.UserID = firstNonEmpty(ev.UserID, s.UserID)
-				s.Username = firstNonEmpty(ev.Username, s.Username)
-				s.Device = firstNonEmpty(ev.Device, s.Device)
-				s.LastSeen = at
-			}
-		}
-		// count auth as request traffic
-		r.recordTrafficLocked(at, ev)
 	}
 
 	// Sample active playback gauge into the current second bucket.
@@ -559,13 +545,14 @@ func (r *Registry) handle(ev observe.Event) {
 	})
 }
 
-func (r *Registry) recordTrafficLocked(at time.Time, ev observe.Event) {
-	isErr := isErrorOutcome(ev)
+// recordRequestLocked counts one finished client request. It is an error
+// when the gateway answered 5xx or failed the response after committing it;
+// a request the client abandoned is not an error.
+func (r *Registry) recordRequestLocked(at time.Time, ev observe.Event) {
+	failed := requestFailed(ev)
 	fn := func(c *counters) {
 		c.Requests++
-		c.BytesIn += ev.BytesIn
-		c.BytesOut += ev.BytesOut
-		if isErr {
+		if failed {
 			c.Errors++
 		}
 	}
@@ -573,41 +560,38 @@ func (r *Registry) recordTrafficLocked(at time.Time, ev observe.Event) {
 	r.min.add(at, fn)
 }
 
-func (r *Registry) recordRejectLocked(at time.Time, ev observe.Event) {
-	fn := func(c *counters) {
-		c.Rejects++
-		c.Requests++ // capacity reject is still a request attempt
-		if isErrorOutcome(ev) || ev.Outcome == observe.OutcomeDenied || ev.Outcome == "" {
-			c.Errors++
-		}
+func (r *Registry) touchSessionLocked(at time.Time, ev observe.Event) {
+	if ev.SessionID == "" {
+		return
 	}
-	r.sec.add(at, fn)
-	r.min.add(at, fn)
+	s := r.sessions[ev.SessionID]
+	if s == nil {
+		s = &sessionState{SessionID: ev.SessionID}
+		r.sessions[ev.SessionID] = s
+	}
+	s.UserID = firstNonEmpty(ev.UserID, s.UserID)
+	s.Username = firstNonEmpty(ev.Username, s.Username)
+	s.Device = firstNonEmpty(ev.Device, s.Device)
+	s.LastSeen = at
 }
 
-func (r *Registry) recordUserdataFailLocked(at time.Time, ev observe.Event) {
-	fn := func(c *counters) {
-		c.UserdataFails++
-		c.Errors++
-		c.Requests++
-	}
+// recordRejectLocked counts a capacity rejection. The rejected request
+// itself is counted by its KindRequest event.
+func (r *Registry) recordRejectLocked(at time.Time) {
+	fn := func(c *counters) { c.Rejects++ }
 	r.sec.add(at, fn)
 	r.min.add(at, fn)
-	_ = ev
 }
 
 func (r *Registry) recordReliabilityLocked(at time.Time, ev observe.Event) {
-	fn := func(c *counters) {
-		c.Requests++
-		if isErrorOutcome(ev) || ev.Outcome == "" {
-			c.Errors++
-		}
-		if isOverlayFail(ev) {
-			c.OverlayFails++
-		}
-		if isUserdataFail(ev) {
-			c.UserdataFails++
-		}
+	var fn func(c *counters)
+	switch ev.ErrorKind {
+	case observe.ReliabilityUserdataWrite:
+		fn = func(c *counters) { c.UserdataFails++ }
+	case observe.ReliabilityOverlay:
+		fn = func(c *counters) { c.OverlayFails++ }
+	default:
+		return
 	}
 	r.sec.add(at, fn)
 	r.min.add(at, fn)
@@ -696,8 +680,20 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 		return
 	}
 	event := strings.ToLower(strings.TrimSpace(ev.PlaybackEvent))
-	if event == observe.PlaybackStopped || ev.Outcome == observe.OutcomeDenied {
+	if ev.Outcome == observe.OutcomeDenied {
 		delete(r.playbacks, key)
+		return
+	}
+	if event == observe.PlaybackStopped {
+		if p := r.playbacks[key]; p != nil {
+			final := p.Playback
+			if ev.PositionTicks > 0 {
+				final.PositionTicks = ev.PositionTicks
+			}
+			final.LastSeen = at
+			r.stopped.Push(final)
+			delete(r.playbacks, key)
+		}
 		return
 	}
 	p := r.playbacks[key]
@@ -711,6 +707,8 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 			ItemID:    ev.ItemID,
 			ItemName:  ev.ItemName,
 			StartedAt: at,
+
+			StartPositionTicks: max(0, ev.PositionTicks),
 		}}
 		r.playbacks[key] = p
 	}
@@ -749,63 +747,10 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 	}
 }
 
-// activeTransferCountLocked returns live meter transfer count (preferred) or
-// legacy event-map size. Caller may hold r.mu; meter uses its own lock.
+// activeTransferCountLocked returns the live meter transfer count. Caller
+// may hold r.mu; the meter uses its own lock.
 func (r *Registry) activeTransferCountLocked() int {
-	if r.meter != nil {
-		return r.meter.ActiveTransferCount()
-	}
-	return len(r.transfers)
-}
-
-func (r *Registry) recordTransferLocked(at time.Time, ev observe.Event) {
-	key := transferKey(ev)
-	if key == "" {
-		return
-	}
-	// Completion closes legacy event-based transfer tracking only.
-	// Bytes for Mbps come exclusively from ByteMeter live sampling — never
-	// add PhaseEnd BytesIn/BytesOut to traffic rings (would double-count).
-	if isTransferComplete(ev) {
-		if isErrorOutcome(ev) {
-			fn := func(c *counters) { c.Errors++ }
-			r.sec.add(at, fn)
-			r.min.add(at, fn)
-		}
-		delete(r.transfers, key)
-		return
-	}
-
-	// PhaseStart / open: track transfer only; do NOT increment Requests.
-	tr := r.transfers[key]
-	if tr == nil {
-		tr = &transferState{Transfer: Transfer{
-			SourceRef: ev.SourceRef,
-			SessionID: ev.SessionID,
-			UserID:    ev.UserID,
-			Username:  ev.Username,
-			Device:    ev.Device,
-			ItemID:    ev.ItemID,
-			MediaMode: firstNonEmpty(ev.MediaMode, observe.MediaUnknown),
-			StartedAt: at,
-		}}
-		r.transfers[key] = tr
-	}
-	tr.SessionID = firstNonEmpty(ev.SessionID, tr.SessionID)
-	tr.UserID = firstNonEmpty(ev.UserID, tr.UserID)
-	tr.Username = firstNonEmpty(ev.Username, tr.Username)
-	tr.Device = firstNonEmpty(ev.Device, tr.Device)
-	tr.ItemID = firstNonEmpty(ev.ItemID, tr.ItemID)
-	if ev.MediaMode != "" {
-		tr.MediaMode = ev.MediaMode
-	}
-	if ev.BytesIn > tr.BytesIn {
-		tr.BytesIn = ev.BytesIn
-	}
-	if ev.BytesOut > tr.BytesOut {
-		tr.BytesOut = ev.BytesOut
-	}
-	tr.LastSeen = at
+	return r.meter.ActiveTransferCount()
 }
 
 func (r *Registry) expireLocked(now time.Time) {
@@ -819,14 +764,6 @@ func (r *Registry) expireLocked(now time.Time) {
 	for id, p := range r.playbacks {
 		if p.LastSeen.Before(playbackCutoff) {
 			delete(r.playbacks, id)
-		}
-	}
-	// Transfers have no TTL; they close on completion events only.
-	// Defensive: drop transfers idle for a very long time (1h) to avoid leaks.
-	transferCutoff := now.Add(-time.Hour)
-	for id, tr := range r.transfers {
-		if tr.LastSeen.Before(transferCutoff) {
-			delete(r.transfers, id)
 		}
 	}
 }
@@ -843,45 +780,6 @@ func playbackKey(ev observe.Event) string {
 		return "i:" + ev.ItemID
 	default:
 		return ""
-	}
-}
-
-func transferKey(ev observe.Event) string {
-	mode := ev.MediaMode
-	if mode == "" {
-		mode = observe.MediaUnknown
-	}
-	switch {
-	case ev.SessionID != "" && ev.ItemID != "":
-		return ev.SessionID + "\x00" + ev.ItemID + "\x00" + mode
-	case ev.SessionID != "":
-		// Stable without ItemID: session + mode + method path class.
-		method := ev.Method
-		if method == "" {
-			method = "_"
-		}
-		return "s:" + ev.SessionID + "\x00" + mode + "\x00" + method
-	case ev.ItemID != "":
-		return "i:" + ev.ItemID + "\x00" + mode
-	default:
-		return ""
-	}
-}
-
-func isTransferComplete(ev observe.Event) bool {
-	// Prefer explicit phase over outcome heuristics.
-	switch ev.Phase {
-	case observe.PhaseStart:
-		return false
-	case observe.PhaseEnd:
-		return true
-	}
-	// Legacy: empty phase with a terminal outcome means complete.
-	switch ev.Outcome {
-	case observe.OutcomeOK, observe.OutcomeError, observe.OutcomeTimeout, observe.OutcomeDenied:
-		return true
-	default:
-		return false
 	}
 }
 
@@ -905,14 +803,17 @@ func isErrorStatus(class string) bool {
 	}
 }
 
-func isOverlayFail(ev observe.Event) bool {
-	k := strings.ToLower(ev.ErrorKind)
-	return strings.Contains(k, "overlay")
-}
-
-func isUserdataFail(ev observe.Event) bool {
-	k := strings.ToLower(ev.ErrorKind)
-	return strings.Contains(k, "userdata") || strings.Contains(k, "user_data")
+// requestFailed reports whether a KindRequest event is an error: an explicit
+// error or timeout outcome, or (without an outcome) a 5xx/aborted status.
+func requestFailed(ev observe.Event) bool {
+	switch ev.Outcome {
+	case observe.OutcomeError, observe.OutcomeTimeout:
+		return true
+	case "":
+		return isErrorStatus(ev.StatusClass)
+	default:
+		return false
+	}
 }
 
 func firstNonEmpty(vals ...string) string {

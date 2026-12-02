@@ -127,21 +127,10 @@ func TestMediaTransferPhaseStartEnd(t *testing.T) {
 		t.Fatalf("live egress=%d", out)
 	}
 
-	// PhaseEnd events must not inflate RPS or Mbps rings.
-	r.handle(observe.Event{
-		Kind:      observe.KindMediaTransfer,
-		At:        base,
-		Phase:     observe.PhaseEnd,
-		SessionID: "s1",
-		ItemID:    "i1",
-		MediaMode: observe.MediaDirect,
-		Method:    "GET",
-		Outcome:   observe.OutcomeOK,
-		BytesOut:  9000,
-	})
+	// Transfers never count as requests; bandwidth comes from the sampler.
 	snap := r.Snapshot()
 	if snap.Traffic.RPS != 0 || snap.Traffic.MbpsOut != 0 {
-		t.Fatalf("PhaseEnd must not affect RPS/Mbps: rps=%v mbps=%v", snap.Traffic.RPS, snap.Traffic.MbpsOut)
+		t.Fatalf("transfer must not affect RPS/Mbps before sampling: rps=%v mbps=%v", snap.Traffic.RPS, snap.Traffic.MbpsOut)
 	}
 	h.End(nil)
 	if r.HasActiveMediaLoad() {
@@ -149,38 +138,71 @@ func TestMediaTransferPhaseStartEnd(t *testing.T) {
 	}
 }
 
-func TestMediaTransferStartEndDoesNotCountRequests(t *testing.T) {
+func TestTransferEndHandsOffFinalBytes(t *testing.T) {
+	r := New(nil)
+	live := r.Meter().BeginTransfer(TransferMeta{SessionID: "s1", UserID: "u1", ItemID: "i1"})
+	short := r.Meter().BeginTransfer(TransferMeta{SessionID: "s1", UserID: "u1", ItemID: "i1"})
+	noItem := r.Meter().BeginTransfer(TransferMeta{SessionID: "s1"})
+	live.AddEgress(100)
+	short.AddEgress(40)
+	short.End(nil)
+	noItem.AddEgress(7)
+	noItem.End(nil)
+
+	active := r.ActiveTransfers()
+	if len(active) != 1 || active[0].ID != live.ID() || active[0].BytesOut != 100 {
+		t.Fatalf("active = %+v", active)
+	}
+	ended := r.DrainEndedTransfers(0)
+	if len(ended) != 1 || ended[0].ID != short.ID() || ended[0].BytesOut != 40 || ended[0].ItemID != "i1" || ended[0].UserID != "u1" {
+		t.Fatalf("ended = %+v (transfers without an item are not handed off)", ended)
+	}
+	live.AddEgress(25)
+	live.End(nil)
+	live.End(nil) // idempotent: one record
+	ended = r.DrainEndedTransfers(0)
+	if len(ended) != 1 || ended[0].BytesOut != 125 {
+		t.Fatalf("final bytes = %+v", ended)
+	}
+	if more := r.DrainEndedTransfers(0); len(more) != 0 {
+		t.Fatalf("drained twice: %+v", more)
+	}
+}
+
+func TestTransferEndHandoffIsBounded(t *testing.T) {
+	m := NewByteMeter()
+	for i := 0; i < endedTransferCapacity+3; i++ {
+		m.BeginTransfer(TransferMeta{ItemID: "i"}).End(nil)
+	}
+	if got := len(m.DrainEnded(0)); got != endedTransferCapacity {
+		t.Fatalf("kept %d want %d", got, endedTransferCapacity)
+	}
+	if m.EndedDrops() != 3 {
+		t.Fatalf("drops = %d", m.EndedDrops())
+	}
+}
+
+func TestStoppedPlaybackHandsOffFinalReport(t *testing.T) {
 	r := New(nil)
 	base := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return base }
-
-	r.handle(observe.Event{
-		Kind:      observe.KindMediaTransfer,
-		At:        base,
-		Phase:     observe.PhaseStart,
-		SessionID: "sess-count",
-		ItemID:    "item-count",
-		MediaMode: observe.MediaHLS,
-		Method:    "GET",
-	})
-	r.handle(observe.Event{
-		Kind:      observe.KindMediaTransfer,
-		At:        base,
-		Phase:     observe.PhaseEnd,
-		SessionID: "sess-count",
-		ItemID:    "item-count",
-		MediaMode: observe.MediaHLS,
-		Method:    "GET",
-		Outcome:   observe.OutcomeOK,
-		BytesOut:  100,
-	})
-	// Transfer events alone must not inflate RPS or Mbps (live meter owns bandwidth).
-	snap := r.Snapshot()
-	if snap.Traffic.RPS != 0 {
-		t.Fatalf("rps=%v want 0 (media transfer must not increment Requests)", snap.Traffic.RPS)
+	r.handle(observe.Event{Kind: observe.KindPlayback, At: base, SessionID: "s1", UserID: "u1", ItemID: "i1", PlaybackEvent: observe.PlaybackPlaying, PositionTicks: 10})
+	r.handle(observe.Event{Kind: observe.KindPlayback, At: base.Add(3 * time.Second), SessionID: "s1", UserID: "u1", ItemID: "i1", PlaybackEvent: observe.PlaybackStopped, PositionTicks: 30_000_000})
+	if n := len(r.ActivePlaybacks()); n != 0 {
+		t.Fatalf("active = %d", n)
 	}
-	if snap.Traffic.MbpsOut != 0 {
-		t.Fatalf("PhaseEnd must not count bytes into Mbps: mbpsOut=%v", snap.Traffic.MbpsOut)
+	stopped := r.DrainStoppedPlaybacks(0)
+	if len(stopped) != 1 {
+		t.Fatalf("stopped = %+v", stopped)
+	}
+	p := stopped[0]
+	if p.ItemID != "i1" || p.PositionTicks != 30_000_000 || !p.StartedAt.Equal(base) || !p.LastSeen.Equal(base.Add(3*time.Second)) {
+		t.Fatalf("final = %+v", p)
+	}
+	// A stop for a playback that was never reported has nothing to hand off.
+	r.handle(observe.Event{Kind: observe.KindPlayback, At: base, SessionID: "s2", ItemID: "i2", PlaybackEvent: observe.PlaybackStopped})
+	if more := r.DrainStoppedPlaybacks(0); len(more) != 0 {
+		t.Fatalf("unexpected = %+v", more)
 	}
 }
 
@@ -272,6 +294,15 @@ func TestDropCounterInSnapshot(t *testing.T) {
 	}
 }
 
+// addSampledBytes stands in for the live byte sampler.
+func addSampledBytes(r *Registry, at time.Time, in, out int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fn := func(c *counters) { c.BytesIn += in; c.BytesOut += out }
+	r.sec.add(at, fn)
+	r.min.add(at, fn)
+}
+
 func TestRateCalculations(t *testing.T) {
 	r := New(nil)
 	base := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
@@ -290,9 +321,8 @@ func TestRateCalculations(t *testing.T) {
 			At:          at,
 			Outcome:     outcome,
 			StatusClass: status,
-			BytesIn:     1_000_000, // 1 MB
-			BytesOut:    2_000_000, // 2 MB
 		})
+		addSampledBytes(r, at, 1_000_000, 2_000_000)
 	}
 	// Snapshot at last second of the window
 	last := base.Add(19 * time.Second)
@@ -319,6 +349,10 @@ func TestRateCalculations(t *testing.T) {
 	if snap.Capacity.Rejects5m != 2 {
 		t.Fatalf("rejects_5m: %d", snap.Capacity.Rejects5m)
 	}
+	// The rejected requests are counted by their own KindRequest events.
+	if got := r.min.sum(last, errorWindowMin); got.Requests != 20 || got.Errors != 4 {
+		t.Fatalf("rejects changed request counts: %+v", got)
+	}
 }
 
 func TestUpstreamAndReliability(t *testing.T) {
@@ -340,16 +374,18 @@ func TestUpstreamAndReliability(t *testing.T) {
 		StatusClass: observe.Status2xx,
 	})
 	r.handle(observe.Event{
-		Kind:      observe.KindUserdataError,
+		Kind:      observe.KindReliability,
 		At:        base,
-		ErrorKind: "userdata_write",
+		Outcome:   observe.OutcomeError,
+		ErrorKind: observe.ReliabilityUserdataWrite,
 	})
 	r.handle(observe.Event{
 		Kind:      observe.KindReliability,
 		At:        base,
 		Outcome:   observe.OutcomeError,
-		ErrorKind: "overlay_fail",
+		ErrorKind: observe.ReliabilityOverlay,
 	})
+	r.handle(observe.Event{Kind: observe.KindReliability, At: base, ErrorKind: "unknown"})
 
 	snap := r.Snapshot()
 	if snap.Upstream.LastLatencyMS != 42 {
@@ -367,11 +403,16 @@ func TestUpstreamAndReliability(t *testing.T) {
 	if snap.Upstream.LastOKAt == nil {
 		t.Fatal("expected last_ok_at")
 	}
-	if snap.Reliability.UserdataWriteFail5m < 1 {
+	if snap.Reliability.UserdataWriteFail5m != 1 {
 		t.Fatalf("userdata fails: %d", snap.Reliability.UserdataWriteFail5m)
 	}
-	if snap.Reliability.OverlayFail5m < 1 {
+	if snap.Reliability.OverlayFail5m != 1 {
 		t.Fatalf("overlay fails: %d", snap.Reliability.OverlayFail5m)
+	}
+	// Upstream attempts, auth refreshes and reliability events are not
+	// client requests.
+	if got := r.min.sum(base, errorWindowMin); got.Requests != 0 || got.Errors != 0 || got.UpstreamRequests != 1 {
+		t.Fatalf("counters = %+v", got)
 	}
 }
 
@@ -552,7 +593,6 @@ func TestSnapshotRaceSafe(t *testing.T) {
 					Kind:        observe.KindRequest,
 					Outcome:     observe.OutcomeOK,
 					StatusClass: observe.Status2xx,
-					BytesOut:    100,
 				})
 				r.NoteSessionActivity("s", "u", "user", "dev", "10.0.0.1")
 				_ = r.Snapshot()
@@ -678,9 +718,8 @@ func TestSnapshotWindowSeries(t *testing.T) {
 		At:          base,
 		Outcome:     observe.OutcomeOK,
 		StatusClass: observe.Status2xx,
-		BytesIn:     1_000_000,
-		BytesOut:    2_000_000,
 	})
+	addSampledBytes(r, base, 1_000_000, 2_000_000)
 	r.handle(observe.Event{
 		Kind:          observe.KindPlayback,
 		At:            base,
@@ -699,8 +738,8 @@ func TestSnapshotWindowSeries(t *testing.T) {
 		At:          later,
 		Outcome:     observe.OutcomeOK,
 		StatusClass: observe.Status2xx,
-		BytesOut:    60_000_000,
 	})
+	addSampledBytes(r, later, 0, 60_000_000)
 
 	type want struct {
 		window   SeriesWindow
@@ -776,29 +815,31 @@ func TestSnapshotWindowSeries(t *testing.T) {
 	}
 }
 
-func TestAuthLogoutRemovesSession(t *testing.T) {
+func TestRequestCountsFinalStatus(t *testing.T) {
 	r := New(nil)
 	base := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return base }
-
-	r.handle(observe.Event{
-		Kind:      observe.KindAuthLogin,
-		At:        base,
-		SessionID: "s1",
-		UserID:    "u1",
-		Username:  "alice",
-		Outcome:   observe.OutcomeOK,
-	})
-	if r.ActiveSessionCount() != 1 {
-		t.Fatal("expected session after login")
+	for _, ev := range []observe.Event{
+		{StatusClass: observe.Status2xx, Outcome: observe.OutcomeOK},
+		{StatusClass: observe.Status4xx, Outcome: observe.OutcomeOK}, // unauthenticated
+		{StatusClass: observe.Status5xx, Outcome: observe.OutcomeError},
+		{StatusClass: observe.Status0, Outcome: observe.OutcomeError},    // failed after commit
+		{StatusClass: observe.Status0, Outcome: observe.OutcomeCanceled}, // client went away
+		{StatusClass: observe.Status5xx},                                 // no outcome: status decides
+	} {
+		ev.Kind, ev.At = observe.KindRequest, base
+		r.handle(ev)
 	}
-	r.handle(observe.Event{
-		Kind:      observe.KindAuthLogout,
-		At:        base,
-		SessionID: "s1",
-		Outcome:   observe.OutcomeOK,
-	})
-	if r.ActiveSessionCount() != 0 {
-		t.Fatal("expected session removed on logout")
+	// Liveness and login events never count as requests.
+	r.handle(observe.Event{Kind: observe.KindSession, At: base, SessionID: "s1"})
+	r.handle(observe.Event{Kind: observe.KindAuthLogin, At: base, SessionID: "s2", Outcome: observe.OutcomeOK})
+	r.handle(observe.Event{Kind: observe.KindAuthLogin, At: base, Outcome: observe.OutcomeDenied})
+	r.handle(observe.Event{Kind: observe.KindUpstreamAuthRefresh, At: base, Outcome: observe.OutcomeError, StatusClass: observe.Status5xx})
+	got := r.min.sum(base, 1)
+	if got.Requests != 6 || got.Errors != 3 {
+		t.Fatalf("requests=%d errors=%d want 6/3", got.Requests, got.Errors)
+	}
+	if r.ActiveSessionCount() != 2 {
+		t.Fatalf("sessions = %d", r.ActiveSessionCount())
 	}
 }

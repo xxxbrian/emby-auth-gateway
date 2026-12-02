@@ -138,11 +138,14 @@ type Playback struct {
 	ItemID        string                `json:"item_id"`
 	ItemName      string                `json:"item_name,omitempty"`
 	PositionTicks int64                 `json:"position_ticks"`
-	RunTimeTicks  int64                 `json:"runtime_ticks,omitempty"`
-	PlayMethod    string                `json:"play_method,omitempty"`
-	IsPaused      bool                  `json:"is_paused"`
-	LastSeen      time.Time             `json:"last_seen"`
-	StartedAt     time.Time             `json:"started_at"`
+	// StartPositionTicks is the position of the first report; history
+	// records it as where the playback started.
+	StartPositionTicks int64     `json:"-"`
+	RunTimeTicks       int64     `json:"runtime_ticks,omitempty"`
+	PlayMethod         string    `json:"play_method,omitempty"`
+	IsPaused           bool      `json:"is_paused"`
+	LastSeen           time.Time `json:"last_seen"`
+	StartedAt          time.Time `json:"started_at"`
 }
 
 type TranscodingReference struct {
@@ -152,6 +155,9 @@ type TranscodingReference struct {
 
 // Transfer is an open media transfer (current-state map entry).
 type Transfer struct {
+	// ID is the process-local meter handle id; it pairs a live transfer with
+	// its TransferEnd record and is never serialized.
+	ID          uint64                `json:"-"`
 	SourceRef   string                `json:"source_ref,omitempty"`
 	SessionID   string                `json:"session_id"`
 	UserID      string                `json:"user_id"`
@@ -183,10 +189,6 @@ type sessionState struct {
 
 type playbackState struct {
 	Playback
-}
-
-type transferState struct {
-	Transfer
 }
 
 type upstreamState struct {

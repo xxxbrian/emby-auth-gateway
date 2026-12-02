@@ -62,6 +62,8 @@ type Server struct {
 	anonymousImages     anonymousImageNamespaceState
 	anonymousImageNow   func() time.Time
 	anonymousImageSlots chan struct{}
+	// overlayAuditAt throttles overlay_failure audit rows (unix nanos).
+	overlayAuditAt atomic.Int64
 }
 
 type mediaBufferServerHooks struct {
@@ -214,19 +216,18 @@ func (s *Server) emit(ev observe.Event) {
 	_ = s.emitter.TryEmit(ev)
 }
 
-// noteSession records lightweight session activity for telemetry.
+// noteSession refreshes session liveness for telemetry as soon as a request's
+// session is resolved. The request itself is counted when it finishes.
 func (s *Server) noteSession(session *Session) {
 	if session == nil {
 		return
 	}
 	s.emit(observe.Event{
-		Kind:       observe.KindRequest,
-		Outcome:    observe.OutcomeOK,
-		RouteClass: observe.RouteOther,
-		UserID:     session.GatewayUserID,
-		Username:   session.GatewayUsername,
-		SessionID:  session.GatewayTokenHash,
-		Device:     session.Device,
+		Kind:      observe.KindSession,
+		UserID:    session.GatewayUserID,
+		Username:  session.GatewayUsername,
+		SessionID: session.GatewayTokenHash,
+		Device:    session.Device,
 	})
 }
 
@@ -274,6 +275,10 @@ func mediaItemIDForRequest(rel string) string {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.observeRequest(w, r, s.serveHTTP)
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(gatewayVersionHeader, version.Version)
 	if !validRequestPath(r) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -2167,11 +2172,13 @@ func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context
 	itemIDs := itemIDsFromBaseItems(items)
 	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDs)
 	if err != nil {
+		s.noteOverlayFailure(ctx, r, session, err)
 		states = map[string]*PlaybackState{}
 	}
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	aggregates, err := s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
 	if err != nil {
+		s.noteOverlayFailure(ctx, r, session, err)
 		aggregates = PlaybackAggregates{Series: map[string]PlaybackAggregate{}, Seasons: map[string]PlaybackAggregate{}}
 	}
 	s.applyChildCountsToAggregates(ctx, r, session, gatewayToken, items, &aggregates)

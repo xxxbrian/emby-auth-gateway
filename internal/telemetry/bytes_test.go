@@ -80,21 +80,12 @@ func TestLiveBytesDriveSnapshotMbpsWithoutPhaseEnd(t *testing.T) {
 		t.Fatalf("MbpsOut=%v want ~2", snap.Traffic.MbpsOut)
 	}
 
-	// PhaseEnd must not add more bytes to rings.
-	r.handle(observe.Event{
-		Kind:      observe.KindMediaTransfer,
-		At:        base,
-		Phase:     observe.PhaseEnd,
-		SessionID: "s",
-		ItemID:    "i",
-		MediaMode: observe.MediaDirect,
-		Method:    "GET",
-		Outcome:   observe.OutcomeOK,
-		BytesOut:  2_500_000,
-	})
+	// A finished request must not add bytes to rings (bytes come only
+	// from the live meter sample).
+	r.handle(observe.Event{Kind: observe.KindRequest, At: base, StatusClass: observe.Status2xx, Outcome: observe.OutcomeOK})
 	snap2 := r.Snapshot()
 	if snap2.Traffic.MbpsOut != snap.Traffic.MbpsOut {
-		t.Fatalf("PhaseEnd double-counted: before=%v after=%v", snap.Traffic.MbpsOut, snap2.Traffic.MbpsOut)
+		t.Fatalf("request event changed bandwidth: before=%v after=%v", snap.Traffic.MbpsOut, snap2.Traffic.MbpsOut)
 	}
 }
 
@@ -107,8 +98,8 @@ func TestSampleLiveBytesOnceWhileTransferOpen(t *testing.T) {
 	h.AddEgress(2_500_000)
 	h.AddIngress(1_000_000)
 
-	var prevIn, prevOut, prevErr uint64
-	r.SampleLiveBytesOnce(base, &prevIn, &prevOut, &prevErr)
+	var prevIn, prevOut uint64
+	r.SampleLiveBytesOnce(base, &prevIn, &prevOut)
 
 	// Stream still open after sample.
 	if r.Meter().ActiveTransferCount() != 1 {
@@ -123,25 +114,20 @@ func TestSampleLiveBytesOnceWhileTransferOpen(t *testing.T) {
 	}
 
 	// Second sample with no new bytes is a no-op.
-	r.SampleLiveBytesOnce(base.Add(time.Second), &prevIn, &prevOut, &prevErr)
+	r.SampleLiveBytesOnce(base.Add(time.Second), &prevIn, &prevOut)
 	snap2 := r.Snapshot()
 	if snap2.Traffic.MbpsOut != snap.Traffic.MbpsOut {
 		t.Fatalf("idle sample changed MbpsOut: %v -> %v", snap.Traffic.MbpsOut, snap2.Traffic.MbpsOut)
 	}
 
-	// Errors from meter are sampled into rings (series count, not rate alone).
+	// Body errors are not request errors: the request that carried the
+	// body is counted once by its KindRequest event.
 	r.Meter().NoteError()
-	r.SampleLiveBytesOnce(base.Add(2*time.Second), &prevIn, &prevOut, &prevErr)
-	snap3 := r.Snapshot()
-	foundErr := false
-	for _, p := range snap3.Series.Errors {
-		if p.V >= 1 {
-			foundErr = true
-			break
+	r.SampleLiveBytesOnce(base.Add(2*time.Second), &prevIn, &prevOut)
+	for _, p := range r.Snapshot().Series.Errors {
+		if p.V != 0 {
+			t.Fatalf("meter error sampled as request error: %+v", p)
 		}
-	}
-	if !foundErr {
-		t.Fatal("expected errors series point from meter sample")
 	}
 
 	h.End(nil)

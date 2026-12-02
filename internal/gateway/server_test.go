@@ -472,7 +472,11 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 	source.ServerID, source.BackendUserID, source.BackendToken = "backend-server-id", backendUserID, backendToken
 	store.UpstreamSources["source"] = source
 
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+	// The emitter exercises the request-observing writer, which must keep
+	// hijacking working and count the upgrade once it ends.
+	em := observe.NewEmitter(64)
+	defer em.Close()
+	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", Emitter: em}, store))
 	defer gw.Close()
 
 	loginReq := mustRequest(t, http.MethodPost, gw.URL+"/emby/Users/AuthenticateByName", strings.NewReader(`{"Username":"alice","Pw":"alice-pass"}`))
@@ -513,6 +517,22 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 	}
 	if !sawBackendToken {
 		t.Fatal("backend did not receive mapped token on websocket upgrade")
+	}
+	_ = conn.Close()
+	// Two client requests: the login and the upgrade (101 counts as 2xx).
+	deadline := time.Now().Add(2 * time.Second)
+	var counted []observe.Event
+	for len(counted) < 2 {
+		counted = append(counted, eventsOf(drainEvents(em), observe.KindRequest)...)
+		if time.Now().After(deadline) {
+			t.Fatalf("request events = %+v, want login and upgrade", counted)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, ev := range counted {
+		if ev.StatusClass != observe.Status2xx || ev.Outcome != observe.OutcomeOK {
+			t.Fatalf("request events = %+v", counted)
+		}
 	}
 }
 
