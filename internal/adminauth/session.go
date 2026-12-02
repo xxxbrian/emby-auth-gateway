@@ -25,7 +25,7 @@ const (
 
 	DefaultMaxSessions = 100
 
-	CSRFHeader = "X-CSRF-Token"
+	CSRFHeader   = "X-CSRF-Token"
 	ReauthHeader = "X-Admin-Reauth"
 )
 
@@ -179,6 +179,31 @@ func (s *Store) Delete(id string) {
 	}
 }
 
+// Refresh swaps the superuser JWT held by a live session in place. The session
+// id, cookie and CSRF token stay the same, so open streams and in-flight
+// requests keep working.
+func (s *Store) Refresh(id, jwt string) (*Session, error) {
+	jwt = strings.TrimSpace(jwt)
+	if jwt == "" {
+		return nil, errors.New("token is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[id]
+	if !ok {
+		s.expireLocked()
+		return nil, ErrSessionMissing
+	}
+	if s.isExpiredLocked(sess) {
+		delete(s.sessions, id)
+		s.expireLocked()
+		return nil, ErrSessionExpired
+	}
+	sess.Token = jwt
+	sess.LastSeen = s.now()
+	return cloneSession(sess), nil
+}
+
 // ValidateCSRF checks the CSRF token for a session.
 func (s *Store) ValidateCSRF(id, csrf string) error {
 	sess, err := s.Get(id)
@@ -205,6 +230,22 @@ func (s *Store) IssueReauth(sessionID string) (ticket string, expires time.Time,
 	defer s.mu.Unlock()
 	s.reauth[ticket] = &reauthTicket{SessionID: sessionID, Expires: exp}
 	return ticket, exp, nil
+}
+
+// CheckReauth reports whether a reauth ticket is valid for the session without
+// consuming it, so a request can be validated before anything is spent.
+func (s *Store) CheckReauth(sessionID, ticket string) error {
+	ticket = strings.TrimSpace(ticket)
+	if ticket == "" {
+		return ErrReauthInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireLocked()
+	if t, ok := s.reauth[ticket]; !ok || t.SessionID != sessionID || !t.Expires.After(s.now()) {
+		return ErrReauthInvalid
+	}
+	return nil
 }
 
 // ConsumeReauth validates and consumes a reauth ticket for the given session.

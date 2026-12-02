@@ -541,7 +541,7 @@ func TestAnonymousPartialImageBypassesMediaGateAndTransfers(t *testing.T) {
 	if n := server.ActiveMediaCopies(); n != 0 {
 		t.Fatalf("active media copies = %d, want 0", n)
 	}
-	release, err := server.TryAcquireReconfigure(false)
+	release, err := server.TryAcquireReconfigure(context.Background(), false)
 	if err != nil {
 		t.Fatalf("non-force reconfigure blocked by an image range: %v", err)
 	}

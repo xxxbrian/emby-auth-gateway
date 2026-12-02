@@ -198,7 +198,8 @@ Upstream reconfiguration uses the existing authoritative exclusion boundary.
 Non-forced reconfiguration checks active conversion work directly. Each source
 transfer acquires the media gate before validating its binding and releases it
 when its body closes. A run does not recursively hold the same read lock.
-Forced reconfiguration drains current I/O; subsequent reads reject a changed
+Forced reconfiguration waits, bounded and cancellable, for current I/O to drain
+(409 when it does not); subsequent reads reject a changed
 origin/backend identity or media version. Credential/device rotation alone does
 not change media identity. No observation is used as the only guard.
 

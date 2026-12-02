@@ -39,7 +39,7 @@ func TestAudioSourceValidatesBindingUnderReconfigureGate(t *testing.T) {
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	s := NewServer(Config{}, store)
 	source := s.audioSource(httptest.NewRequest("GET", "http://gateway/emby", nil), testSession(), testUpstreamSnapshot(backend.URL+"/emby"), "gateway-token", "item", transcode.MediaSource{ID: "source", Size: 8, DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"})
-	release, err := s.TryAcquireReconfigure(true)
+	release, err := s.TryAcquireReconfigure(context.Background(), true)
 	if err != nil {
 		t.Fatal(err)
 	}

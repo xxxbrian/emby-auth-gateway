@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -84,7 +85,7 @@ func mountAdmin(
 	registry *telemetry.Registry,
 	mediaBufferSnapshot func() telemetry.MediaBufferStatus,
 	activeMediaLoad func() bool,
-	acquireReconfigure func(force bool) (release func(), err error),
+	acquireReconfigure func(ctx context.Context, force bool) (release func(), err error),
 	webReady bool,
 	startedAt time.Time,
 	bootID string,

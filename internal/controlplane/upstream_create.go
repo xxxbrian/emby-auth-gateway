@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
@@ -46,7 +47,16 @@ type UpstreamReconfigureInput struct {
 	BackendAuthorizationVersion string
 	AllowCreate                 bool // CLI true; admin false
 	Force                       bool // admin force despite active media (admin layer checks media; pass through for logging)
+	// Gate, when set, is called once the new upstream has been validated and
+	// probed, right before the stored configuration is swapped. It receives
+	// the caller's context (not the probe timeout) and returns a release that
+	// runs as soon as the swap commits. A Gate error aborts the change, logs
+	// out the probe's new upstream token and is returned unchanged.
+	Gate func(ctx context.Context) (release func(), err error)
 }
+
+// upstreamSwapTimeout bounds the stored-configuration swap after the gate.
+const upstreamSwapTimeout = 30 * time.Second
 
 // UpstreamReconfigureResult holds non-secret outcomes of reconfiguration.
 type UpstreamReconfigureResult struct {
@@ -323,6 +333,27 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 		}
 		return result, err
 	}
+	release := func() {}
+	if opts.Gate != nil {
+		// The gate may wait on its own bound, so the swap gets a fresh timeout
+		// instead of what the probe left of the first one.
+		gateRelease, gateErr := opts.Gate(parent)
+		if gateErr != nil {
+			if cleanupErr := cleanupInvocationToken(ctx, app, baseURL, identity, deviceID, probe.userID, probe.token); cleanupErr != nil {
+				return result, cleanupErr
+			}
+			return result, gateErr
+		}
+		if gateRelease == nil {
+			gateRelease = func() {}
+		}
+		var once sync.Once
+		release = func() { once.Do(gateRelease) }
+		defer release()
+		swapCtx, swapCancel := context.WithTimeout(parent, upstreamSwapTimeout)
+		defer swapCancel()
+		ctx = swapCtx
+	}
 	err = app.RunInTransaction(func(txApp core.App) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -407,6 +438,7 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 		endpoint.Set("is_default", true)
 		return txApp.Save(endpoint)
 	})
+	release()
 	if err != nil {
 		if IsTokenOwnershipError(err) {
 			return result, err

@@ -219,7 +219,7 @@ func TestMediaBufferServerGateHeldThroughJoinAuditAndAbort(t *testing.T) {
 		t.Fatalf("inflight=%d audits=%#v", server.ActiveMediaCopies(), store.AuditLogs)
 	}
 	assertMediaBufferServerIdle(t, controller)
-	release, err := server.TryAcquireReconfigure(false)
+	release, err := server.TryAcquireReconfigure(context.Background(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func assertMediaBufferServerPhase(t *testing.T, server *Server, controller *medi
 	if got := len(server.store.(*MemoryStore).AuditLogs); got != audits {
 		t.Fatalf("audits=%d want %d", got, audits)
 	}
-	if _, err := server.TryAcquireReconfigure(false); !errors.Is(err, ErrActiveMedia) {
+	if _, err := server.TryAcquireReconfigure(context.Background(), false); !errors.Is(err, ErrActiveMedia) {
 		t.Fatalf("reconfigure error=%v want %v", err, ErrActiveMedia)
 	}
 }

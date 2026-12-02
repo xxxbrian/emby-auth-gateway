@@ -81,9 +81,17 @@ No schema changes for last_seen or metric series. Series live in memory only.
   optimistic concurrency via `updated` (RFC3339) on update → 409 on mismatch.
 - Upstream: reconfigure existing singleton only (no first-time create in admin).
   Requires fresh reauth ticket bound to admin session (password + MFA when
-  enabled). Empty backend password reuses the stored secret for probe and
-  reconfigure when a source exists. Block while active playbacks/transfers
-  unless audited force. Reuse setup probe/ownership/CAS/cleanup.
+  enabled). Reauth accepts only a superuser token issued within the last two
+  minutes and swaps it into the current session in place (same session id,
+  cookie and CSRF token). Empty backend password reuses the stored secret for
+  probe and reconfigure when a source exists. Order: bind body → validate →
+  probe the new upstream → take the media gate → consume the ticket → swap; a
+  refused or failed request leaves the ticket usable for the retry. The media
+  gate is held only around the stored-configuration swap, never across the
+  upstream login/probe. Block (409) while active playbacks/transfers unless
+  audited force; force waits for in-flight copies with a bounded (30 s),
+  request-cancellable wait that never blocks new copies, then 409. Reuse setup
+  probe/ownership/CAS/cleanup.
 - Audit: mutation success is not rolled back solely because `audit_logs` write
   fails; failures are logged. Force reconfigure returns `audit_warning` in JSON
   when audit write fails after a successful mutation.

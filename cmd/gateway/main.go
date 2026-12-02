@@ -343,8 +343,9 @@ func newGatewayApp() *pocketbase.PocketBase {
 		adminCfg.MediaBufferEnabled = func() bool { return mediaBuffer != nil }
 		// Exclusive reconfigure gate: media copies (RWMutex) + active playbacks.
 		// force=false fails immediately if copies or playbacks are active;
-		// force=true waits for copies to drain (playbacks are not waited on).
-		acquireReconfigure := func(force bool) (func(), error) {
+		// force=true waits (bounded, cancelled with ctx) for copies to drain;
+		// playbacks are not waited on.
+		acquireReconfigure := func(ctx context.Context, force bool) (func(), error) {
 			if !force && captions != nil && captions.HasActiveWork() {
 				return nil, gateway.ErrActiveMedia
 			}
@@ -354,7 +355,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 			if !force && registry != nil && len(registry.ActivePlaybacks()) > 0 {
 				return nil, gateway.ErrActiveMedia
 			}
-			return gw.TryAcquireReconfigure(force)
+			return gw.TryAcquireReconfigure(ctx, force)
 		}
 		if err := mountAdminForServe(e.Router, e.App, adminCfg, registry, gw.MediaBufferSnapshot, nil, acquireReconfigure, webReady, startedAt, registry.Snapshot().BootID); err != nil {
 			return err

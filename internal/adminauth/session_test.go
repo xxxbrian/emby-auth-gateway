@@ -153,6 +153,78 @@ func TestReauthTicket(t *testing.T) {
 	}
 }
 
+func TestCheckReauthDoesNotConsume(t *testing.T) {
+	s := NewStore(5)
+	sess, err := s.Create("jwt", Claims{SuperuserID: "su"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.Create("jwt2", Claims{SuperuserID: "su"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, _, err := s.IssueReauth(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckReauth(other.ID, ticket); err != ErrReauthInvalid {
+		t.Fatalf("other session err=%v", err)
+	}
+	if err := s.CheckReauth(sess.ID, ""); err != ErrReauthInvalid {
+		t.Fatalf("empty ticket err=%v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := s.CheckReauth(sess.ID, ticket); err != nil {
+			t.Fatalf("check %d: %v", i, err)
+		}
+	}
+	if err := s.ConsumeReauth(sess.ID, ticket); err != nil {
+		t.Fatalf("consume after check: %v", err)
+	}
+	if err := s.CheckReauth(sess.ID, ticket); err != ErrReauthInvalid {
+		t.Fatalf("check after consume err=%v", err)
+	}
+}
+
+func TestRefreshSwapsTokenInPlace(t *testing.T) {
+	s := NewStore(5)
+	now := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	sess, err := s.Create("old-jwt", Claims{SuperuserID: "su", Email: "e"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, _, err := s.IssueReauth(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	got, err := s.Refresh(sess.ID, " new-jwt ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != sess.ID || got.CSRF != sess.CSRF || !got.Created.Equal(sess.Created) || got.Token != "new-jwt" || !got.LastSeen.Equal(now) {
+		t.Fatalf("refreshed=%+v original=%+v", got, sess)
+	}
+	stored, err := s.Get(sess.ID)
+	if err != nil || stored.Token != "new-jwt" {
+		t.Fatalf("stored=%+v err=%v", stored, err)
+	}
+	if err := s.CheckReauth(sess.ID, ticket); err != nil {
+		t.Fatalf("existing ticket must survive refresh: %v", err)
+	}
+	if _, err := s.Refresh(sess.ID, " "); err == nil {
+		t.Fatal("empty token must fail")
+	}
+	if _, err := s.Refresh("missing", "jwt"); err != ErrSessionMissing {
+		t.Fatalf("missing err=%v", err)
+	}
+	now = now.Add(IdleTTL + time.Second)
+	if _, err := s.Refresh(sess.ID, "late"); err != ErrSessionExpired {
+		t.Fatalf("expired err=%v", err)
+	}
+}
+
 func TestCookieNameSecureVsDev(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://localhost/admin", nil)
 	if CookieName(req) != CookieDev {

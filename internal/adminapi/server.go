@@ -2,6 +2,7 @@
 package adminapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/router"
+	"github.com/pocketbase/pocketbase/tools/security"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
@@ -47,10 +49,12 @@ type Config struct {
 	// expected. False is the intentional disabled mode; true requires a
 	// usable telemetry provider for the media-buffer routes.
 	MediaBufferEnabled func() bool
-	// AcquireReconfigure, when set, is the preferred reconfigure exclusion gate
-	// (holds exclusive lock over media copies for the duration of reconfigure).
-	// force=false fails immediately if media is active; force=true waits.
-	AcquireReconfigure func(force bool) (release func(), err error)
+	// AcquireReconfigure, when set, is the preferred reconfigure exclusion gate.
+	// It is taken only after the new upstream has been validated and probed,
+	// and held only around the stored-configuration swap. force=false fails
+	// immediately if media is active; force=true waits for in-flight copies,
+	// bounded and cancelled with ctx, and fails when the wait runs out.
+	AcquireReconfigure func(ctx context.Context, force bool) (release func(), err error)
 	// ActiveMediaLoad is the fallback reconfigure guard when AcquireReconfigure is nil
 	// (sync copies + playbacks). When both are nil, falls back to Telemetry.HasActiveMediaLoad().
 	ActiveMediaLoad func() bool
@@ -373,6 +377,35 @@ func (s *Server) handleSessionLogout(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
 }
 
+// reauthTokenMaxAge is how old a superuser token may be and still count as
+// proof of a recent password (or OTP) entry.
+const reauthTokenMaxAge = 2 * time.Minute
+
+// reauthTokenFresh reports whether a superuser auth token was issued within
+// reauthTokenMaxAge. PocketBase auth tokens carry no iat claim, so the issue
+// time is exp minus the collection's auth-token duration. Static
+// (non-refreshable) tokens are rejected: their lifetime is arbitrary, so their
+// issue time cannot be derived.
+func reauthTokenFresh(token string, record *core.Record, now time.Time) bool {
+	claims, err := security.ParseUnverifiedJWT(token)
+	if err != nil {
+		return false
+	}
+	if refreshable, _ := claims[core.TokenClaimRefreshable].(bool); !refreshable {
+		return false
+	}
+	exp, err := claims.GetExpirationTime()
+	if err != nil || exp == nil {
+		return false
+	}
+	issued := exp.Time.Add(-record.Collection().AuthToken.DurationTime())
+	return !issued.Before(now.Add(-reauthTokenMaxAge)) && !issued.After(now.Add(time.Minute))
+}
+
+// handleSessionReauth exchanges a freshly issued superuser token for a
+// single-use reauth ticket. The token is swapped into the current session in
+// place: the session id, cookie and CSRF token stay the same, so /live and
+// requests already in flight keep working.
 func (s *Server) handleSessionReauth(e *core.RequestEvent) error {
 	sess := sessionFromEvent(e)
 	var body sessionCreateBody
@@ -390,34 +423,23 @@ func (s *Server) handleSessionReauth(e *core.RequestEvent) error {
 	if record.Id != sess.SuperuserID {
 		return e.ForbiddenError("token does not match session superuser", nil)
 	}
-	// Refresh stored JWT.
-	if stored, err := s.cfg.Sessions.Get(sess.ID); err == nil {
-		// recreate with new token keeping same session is not supported; update via delete+create would change cookie.
-		// Store new token by re-creating is heavy; mutate via Delete+Create and new cookie.
-		_ = stored
+	if !reauthTokenFresh(token, record, time.Now()) {
+		return e.ForbiddenError("token is not freshly issued; sign in again", nil)
 	}
-	// Issue reauth ticket bound to current session; also refresh JWT in store by recreating session.
-	// Simpler path: issue ticket only; JWT refresh is optional for reconfigure (uses existing session JWT).
-	// But reauth body provides a fresh token — update by delete+create.
-	s.cfg.Sessions.Delete(sess.ID)
-	newSess, err := s.cfg.Sessions.Create(token, adminauth.Claims{
-		SuperuserID: record.Id,
-		Email:       record.Email(),
-	})
+	refreshed, err := s.cfg.Sessions.Refresh(sess.ID, token)
 	if err != nil {
-		return e.InternalServerError("failed to refresh session", err)
+		return e.UnauthorizedError("session expired", err)
 	}
-	adminauth.SetSessionCookie(e.Response, e.Request, newSess.ID, int(adminauth.AbsoluteTTL.Seconds()))
-	ticket, exp, err := s.cfg.Sessions.IssueReauth(newSess.ID)
+	ticket, exp, err := s.cfg.Sessions.IssueReauth(refreshed.ID)
 	if err != nil {
 		return e.InternalServerError("failed to issue reauth ticket", err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{
 		"reauth_ticket": ticket,
 		"expires_at":    exp,
-		"csrf":          newSess.CSRF,
-		"superuser_id":  newSess.SuperuserID,
-		"email":         newSess.Email,
+		"csrf":          refreshed.CSRF,
+		"superuser_id":  refreshed.SuperuserID,
+		"email":         refreshed.Email,
 	})
 }
 
@@ -925,30 +947,77 @@ func (s *Server) hasActiveMediaLoad() bool {
 	return s.cfg.Telemetry != nil && s.cfg.Telemetry.HasActiveMediaLoad()
 }
 
+// errReconfigureReauth marks a reauth ticket that was valid when the request
+// arrived but could no longer be consumed at the swap.
+var errReconfigureReauth = errors.New("valid reauth ticket required")
+
+// reconfigureBusy is a media-gate refusal (active media, or a forced wait that
+// ran out or was cancelled).
+type reconfigureBusy struct{ err error }
+
+func (b *reconfigureBusy) Error() string { return b.err.Error() }
+func (b *reconfigureBusy) Unwrap() error { return b.err }
+
+func activeMediaConflict(e *core.RequestEvent, force bool) error {
+	message := "active playbacks or transfers present; pass force=true to proceed"
+	if force {
+		message = "media transfers did not finish in time; retry later"
+	}
+	return e.JSON(http.StatusConflict, map[string]any{
+		"error":   "active_media_load",
+		"message": message,
+	})
+}
+
+// handleUpstreamReconfigure runs bind -> validate -> probe -> gate -> consume
+// reauth ticket -> swap. The ticket is only checked up front and consumed once
+// the gate is held, so a malformed body, a failed probe or an active-media 409
+// leaves it usable for the retry. The media gate is never held across the
+// upstream login/probe, only around the stored-configuration swap.
 func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 	sess := sessionFromEvent(e)
-	ticket := e.Request.Header.Get(adminauth.ReauthHeader)
-	if err := s.cfg.Sessions.ConsumeReauth(sess.ID, ticket); err != nil {
-		return e.ForbiddenError("valid reauth ticket required", err)
-	}
 	var body upstreamBody
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid body", err)
 	}
-	if s.cfg.AcquireReconfigure != nil {
-		release, err := s.cfg.AcquireReconfigure(body.Force)
-		if err != nil {
-			return e.JSON(http.StatusConflict, map[string]any{
-				"error":   "active_media_load",
-				"message": "active playbacks or transfers present; pass force=true to proceed",
-			})
+	if _, err := controlplane.NormalizeUpstreamURL(body.EmbyBaseURL); err != nil {
+		return e.BadRequestError(err.Error(), err)
+	}
+	ticket := e.Request.Header.Get(adminauth.ReauthHeader)
+	if err := s.cfg.Sessions.CheckReauth(sess.ID, ticket); err != nil {
+		return e.ForbiddenError("valid reauth ticket required", err)
+	}
+	// Refuse early when a non-forced change would be refused anyway, so the
+	// upstream login below is not spent on it. The gate re-checks at the swap.
+	if !body.Force {
+		if s.cfg.AcquireReconfigure != nil {
+			release, err := s.cfg.AcquireReconfigure(e.Request.Context(), false)
+			if err != nil {
+				return activeMediaConflict(e, false)
+			}
+			release()
+		} else if s.hasActiveMediaLoad() {
+			return activeMediaConflict(e, false)
 		}
-		defer release()
-	} else if !body.Force && s.hasActiveMediaLoad() {
-		return e.JSON(http.StatusConflict, map[string]any{
-			"error":   "active_media_load",
-			"message": "active playbacks or transfers present; pass force=true to proceed",
-		})
+	}
+	gated := false
+	gate := func(ctx context.Context) (func(), error) {
+		gated = true
+		release := func() {}
+		if s.cfg.AcquireReconfigure != nil {
+			r, err := s.cfg.AcquireReconfigure(ctx, body.Force)
+			if err != nil {
+				return nil, &reconfigureBusy{err: err}
+			}
+			release = r
+		} else if !body.Force && s.hasActiveMediaLoad() {
+			return nil, &reconfigureBusy{err: errors.New("active media load")}
+		}
+		if err := s.cfg.Sessions.ConsumeReauth(sess.ID, ticket); err != nil {
+			release()
+			return nil, errReconfigureReauth
+		}
+		return release, nil
 	}
 	result, err := controlplane.ReconfigureUpstream(e.Request.Context(), e.App, controlplane.UpstreamReconfigureInput{
 		EmbyBaseURL:                 body.EmbyBaseURL,
@@ -960,9 +1029,25 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 		BackendAuthorizationVersion: body.BackendAuthorizationVersion,
 		AllowCreate:                 false,
 		Force:                       body.Force,
+		Gate:                        gate,
 	})
-	if err != nil {
+	var busy *reconfigureBusy
+	switch {
+	case errors.Is(err, errReconfigureReauth):
+		return e.ForbiddenError("valid reauth ticket required", err)
+	case errors.As(err, &busy):
+		if ctxErr := e.Request.Context().Err(); ctxErr != nil {
+			// The admin went away while the forced change waited; nothing changed.
+			return ctxErr
+		}
+		return activeMediaConflict(e, body.Force)
+	case err != nil:
 		return e.BadRequestError(err.Error(), err)
+	}
+	if !gated {
+		// An exact no-op changes nothing and never reaches the gate; still
+		// spend the ticket so it stays single-use per confirmed action.
+		_ = s.cfg.Sessions.ConsumeReauth(sess.ID, ticket)
 	}
 	resp := map[string]any{
 		"cleanup_warning": result.CleanupWarning,
