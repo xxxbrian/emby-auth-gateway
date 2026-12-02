@@ -182,7 +182,7 @@ func TestResourceCookieAuthenticatesImageWithoutForwardingCookie(t *testing.T) {
 			t.Fatalf("backend Cookie = %q", r.Header.Get("Cookie"))
 		}
 		w.Header().Set("Content-Type", "image/gif")
-		_, _ = w.Write([]byte("image"))
+		_, _ = w.Write(anonymousGIF())
 	}))
 	defer backend.Close()
 
@@ -319,7 +319,7 @@ func TestResourceCachePolicyAppliesToEveryCredentialSource(t *testing.T) {
 		if strings.Contains(r.URL.Path, "/Images/") {
 			w.Header().Set("Content-Type", "image/gif")
 			w.Header().Set("Cache-Control", "public, max-age=3600")
-			_, _ = w.Write([]byte("image"))
+			_, _ = w.Write(anonymousGIF())
 			return
 		}
 		w.Header().Set("Content-Type", "video/mp4")
@@ -439,7 +439,7 @@ func TestLoginIssuesAndLogoutClearsResourceCookie(t *testing.T) {
 			}
 			backendCookie = r.Header.Get("Cookie")
 			w.Header().Set("Content-Type", "image/gif")
-			_, _ = w.Write([]byte("image"))
+			_, _ = w.Write(anonymousGIF())
 		default:
 			t.Fatalf("unexpected backend request %s", r.URL.Path)
 		}

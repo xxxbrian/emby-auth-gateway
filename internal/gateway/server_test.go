@@ -130,6 +130,7 @@ func TestWriteProxyResponseValidatesCompleteImage(t *testing.T) {
 		wantAbort    bool
 	}{
 		{name: "valid jpeg", status: http.StatusOK, body: validJPEG},
+		{name: "valid jpeg with trailing padding", status: http.StatusOK, body: append(bytes.Clone(validJPEG), 0, 0)},
 		{name: "clean eof truncated jpeg", status: http.StatusOK, body: []byte{0xff, 0xd8, 1, 2, 3}, wantAbort: true},
 		{name: "partial content", status: http.StatusPartialContent, requestHead: http.Header{"Range": []string{"bytes=0-3"}}, responseHead: http.Header{"Content-Range": []string{"bytes 0-3/100"}}, body: []byte{0xff, 0xd8, 1, 2}},
 	}

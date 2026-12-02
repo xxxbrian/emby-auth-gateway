@@ -14,7 +14,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/image/webp"
 
@@ -215,7 +219,7 @@ func TestAnonymousItemImageOneBytePartialJPEG(t *testing.T) {
 	}
 }
 
-func TestAnonymousFullImageFormatValidation(t *testing.T) {
+func TestImageStreamValidatorChecksFraming(t *testing.T) {
 	png := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}...)
 	webp := []byte{'R', 'I', 'F', 'F', 4, 0, 0, 0, 'W', 'E', 'B', 'P'}
 	for _, tc := range []struct {
@@ -227,7 +231,7 @@ func TestAnonymousFullImageFormatValidation(t *testing.T) {
 		{"image/webp", webp},
 		{"image/gif", anonymousGIF()},
 	} {
-		if !validAnonymousFullImage(tc.body, tc.contentType) || validAnonymousFullImage(tc.body[:len(tc.body)-1], tc.contentType) || validAnonymousFullImage([]byte("not an image"), tc.contentType) {
+		if !imageStreamAccepts(tc.body, tc.contentType) || imageStreamAccepts(tc.body[:len(tc.body)-1], tc.contentType) || imageStreamAccepts([]byte("not an image"), tc.contentType) {
 			t.Fatalf("format validation failed for %s", tc.contentType)
 		}
 	}
@@ -240,7 +244,7 @@ func TestAnonymousFullImageFormatValidation(t *testing.T) {
 	}
 }
 
-func TestAnonymousFullImageValidationAcceptsStdlibEncodedFixtures(t *testing.T) {
+func TestImageStreamValidatorAcceptsJPEGAndPNGWithTrailingPadding(t *testing.T) {
 	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
 	img.Set(0, 0, color.RGBA{R: 0xff, A: 0xff})
 	var jpegBody, pngBody bytes.Buffer
@@ -250,9 +254,16 @@ func TestAnonymousFullImageValidationAcceptsStdlibEncodedFixtures(t *testing.T) 
 	if err := png.Encode(&pngBody, img); err != nil {
 		t.Fatal(err)
 	}
-	if !validAnonymousFullImage(jpegBody.Bytes(), "image/jpeg") || !validAnonymousFullImage(pngBody.Bytes(), "image/png") {
+	if !imageStreamAccepts(append(jpegBody.Bytes(), 0, 0), "image/jpeg") || !imageStreamAccepts(append(pngBody.Bytes(), 0, 0), "image/png") {
 		t.Fatal("stdlib image fixture rejected")
 	}
+}
+
+func imageStreamAccepts(body []byte, contentType string) bool {
+	var written bytes.Buffer
+	validator := newImageStreamValidator(&written, contentType, int64(len(body)))
+	_, err := io.Copy(validator, iotest.OneByteReader(bytes.NewReader(body)))
+	return err == nil && validator.Finish() == nil && bytes.Equal(written.Bytes(), body)
 }
 
 func TestAnonymousPartialImageAbortsOnTruncationOrReadError(t *testing.T) {
@@ -285,21 +296,17 @@ func (r errorAfterReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestAnonymousItemImage304AndValidationSemaphore(t *testing.T) {
+func TestAnonymousItemImage304AndAdmissionTimeout(t *testing.T) {
 	const namespace = "namespace-1"
-	mode := "notmodified"
+	var imageCalls atomic.Int32
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/emby/System/Info/Public" {
 			writeTestJSON(w, map[string]any{"Id": namespace})
 			return
 		}
-		if mode == "notmodified" {
-			w.Header().Set("ETag", `"etag"`)
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		w.Header().Set("Content-Type", "image/gif")
-		_, _ = w.Write(anonymousGIF())
+		imageCalls.Add(1)
+		w.Header().Set("ETag", `"etag"`)
+		w.WriteHeader(http.StatusNotModified)
 	}))
 	defer backend.Close()
 	server := anonymousImageGateway(t, backend.URL+"/emby", namespace)
@@ -311,47 +318,217 @@ func TestAnonymousItemImage304AndValidationSemaphore(t *testing.T) {
 	if resp.StatusCode != http.StatusNotModified || len(body) != 0 || resp.Header.Get("ETag") != `"etag"` || resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("304 response = %d/%q/%#v", resp.StatusCode, body, resp.Header)
 	}
-	mode = "full"
-	for i := 0; i < cap(server.anonymousImageSlots); i++ {
+	for range cap(server.anonymousImageSlots) {
 		server.anonymousImageSlots <- struct{}{}
 	}
 	resp = do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Items/item/Images/Primary", nil))
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Cache-Control") != "no-store" {
-		t.Fatalf("semaphore response = %d/%q", resp.StatusCode, resp.Header.Get("Cache-Control"))
-	}
-	for i := 0; i < cap(server.anonymousImageSlots); i++ {
-		<-server.anonymousImageSlots
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Cache-Control") != "no-store" || imageCalls.Load() != 1 {
+		t.Fatalf("admission timeout status/cache/upstream calls = %d/%q/%d", resp.StatusCode, resp.Header.Get("Cache-Control"), imageCalls.Load())
 	}
 }
 
-func TestAnonymousImageNonBufferedStatusesBypassValidationSlots(t *testing.T) {
+func TestAnonymousImageBodylessResponsesDoNotReadUpstream(t *testing.T) {
 	server := NewServer(Config{}, NewMemoryStore())
-	for i := 0; i < cap(server.anonymousImageSlots); i++ {
-		server.anonymousImageSlots <- struct{}{}
-	}
-	defer func() {
-		for i := 0; i < cap(server.anonymousImageSlots); i++ {
-			<-server.anonymousImageSlots
-		}
-	}()
 	cases := []struct {
 		method string
 		resp   *http.Response
 		want   int
 	}{
-		{http.MethodHead, &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/gif"}, "Content-Length": []string{"14"}}, Body: io.NopCloser(strings.NewReader(""))}, http.StatusOK},
-		{http.MethodGet, &http.Response{StatusCode: http.StatusNotModified, Header: http.Header{"ETag": []string{`"etag"`}}, Body: io.NopCloser(strings.NewReader(""))}, http.StatusNotModified},
-		{http.MethodGet, &http.Response{StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Type": []string{"image/jpeg"}, "Content-Range": []string{"bytes 0-0/4"}}, Body: io.NopCloser(bytes.NewReader([]byte{0xff})), ContentLength: 1}, http.StatusPartialContent},
+		{http.MethodHead, &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/gif"}, "Content-Length": []string{"14"}}, Body: panicReadCloser{}}, http.StatusOK},
+		{http.MethodGet, &http.Response{StatusCode: http.StatusNotModified, Header: http.Header{"ETag": []string{`"etag"`}}, Body: panicReadCloser{}}, http.StatusNotModified},
+		{http.MethodHead, &http.Response{StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Type": []string{"image/jpeg"}, "Content-Range": []string{"bytes 0-0/4"}}, Body: panicReadCloser{}, ContentLength: 1}, http.StatusPartialContent},
 	}
 	for _, tc := range cases {
 		recorder := httptest.NewRecorder()
 		req := httptest.NewRequest(tc.method, "http://gateway/emby/Items/item/Images/Primary", nil)
 		server.writeAnonymousImageResponse(recorder, req, "/Items/item/Images/Primary", tc.resp)
-		if recorder.Code != tc.want || recorder.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("%s status/cache = %d/%q", tc.method, recorder.Code, recorder.Header().Get("Cache-Control"))
+		if recorder.Code != tc.want || recorder.Header().Get("Cache-Control") != "no-store" || recorder.Body.Len() != 0 {
+			t.Fatalf("%s status/cache/body = %d/%q/%q", tc.method, recorder.Code, recorder.Header().Get("Cache-Control"), recorder.Body.Bytes())
 		}
 	}
+}
+
+func TestAnonymousItemImageQueuesBeforeUpstreamAndHonorsCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var imageCalls atomic.Int32
+		server := anonymousImageTransportGateway(t, 0, func(r *http.Request) (*http.Response, error) {
+			imageCalls.Add(1)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Content-Type": []string{"image/gif"}},
+				ContentLength: int64(len(anonymousGIF())),
+				Body:          io.NopCloser(bytes.NewReader(anonymousGIF())),
+			}, nil
+		})
+		for range cap(server.anonymousImageSlots) {
+			server.anonymousImageSlots <- struct{}{}
+		}
+		const target = "/emby/Items/item/Images/Primary"
+		queued := httptest.NewRecorder()
+		queuedDone := make(chan struct{})
+		go func() {
+			defer close(queuedDone)
+			server.ServeHTTP(queued, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil))
+		}()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		canceledDone := make(chan struct{})
+		go func() {
+			defer close(canceledDone)
+			server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodHead, target, nil))
+		}()
+		synctest.Wait()
+		if got := imageCalls.Load(); got != 0 {
+			t.Fatalf("queued requests made %d upstream calls", got)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case <-canceledDone:
+		default:
+			t.Fatal("canceled request is still waiting")
+		}
+		<-server.anonymousImageSlots
+		<-queuedDone
+		if queued.Code != http.StatusOK || !bytes.Equal(queued.Body.Bytes(), anonymousGIF()) || imageCalls.Load() != 1 {
+			t.Fatalf("resumed request status/body/calls = %d/%x/%d", queued.Code, queued.Body.Bytes(), imageCalls.Load())
+		}
+	})
+}
+
+func TestAnonymousItemImageStreamsBeforeEOFWithoutClientTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var data bytes.Buffer
+		if err := jpeg.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
+			t.Fatal(err)
+		}
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		defer reader.Close()
+		var upstreamHasDeadline bool
+		server := anonymousImageTransportGateway(t, time.Second, func(r *http.Request) (*http.Response, error) {
+			_, upstreamHasDeadline = r.Context().Deadline()
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
+				ContentLength: -1,
+				Body:          reader,
+			}, nil
+		})
+		recorder := httptest.NewRecorder()
+		done := make(chan struct{})
+		var aborted any
+		go func() {
+			defer close(done)
+			defer func() { aborted = recover() }()
+			server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/emby/Items/item/Images/Primary", nil))
+		}()
+		imageBody := data.Bytes()
+		if _, err := writer.Write(imageBody[:len(imageBody)-1]); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if recorder.Body.Len() == 0 || upstreamHasDeadline {
+			t.Errorf("before EOF body bytes/whole-request deadline = %d/%v", recorder.Body.Len(), upstreamHasDeadline)
+		}
+		if _, err := writer.Write(imageBody[len(imageBody)-1:]); err != nil {
+			t.Fatal(err)
+		}
+		_ = writer.Close()
+		<-done
+		if aborted != nil || recorder.Code != http.StatusOK || !bytes.Equal(recorder.Body.Bytes(), imageBody) || recorder.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("stream aborted/status/body bytes/cache = %v/%d/%d/%q", aborted, recorder.Code, recorder.Body.Len(), recorder.Header().Get("Cache-Control"))
+		}
+	})
+}
+
+func TestAnonymousItemImageAbortsIncompleteStreamAndReleasesAdmission(t *testing.T) {
+	var fixture bytes.Buffer
+	if err := jpeg.Encode(&fixture, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	body := fixture.Bytes()[:fixture.Len()-2]
+	server := anonymousImageTransportGateway(t, 0, func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
+			ContentLength: -1,
+			Body:          io.NopCloser(bytes.NewReader(body)),
+		}, nil
+	})
+	recorder := httptest.NewRecorder()
+	requireAbortHandler(t, func() {
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/emby/Items/item/Images/Primary", nil))
+	})
+	if recorder.Code != http.StatusOK || recorder.Body.Len() >= len(body) || recorder.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("aborted stream status/body bytes/cache = %d/%d/%q", recorder.Code, recorder.Body.Len(), recorder.Header().Get("Cache-Control"))
+	}
+	if slots := len(server.anonymousImageSlots); slots != 0 {
+		t.Fatalf("active anonymous image slots after abort = %d, want 0", slots)
+	}
+}
+
+func TestAnonymousFullImagePrivateCacheRequiresValidation(t *testing.T) {
+	var fixture bytes.Buffer
+	if err := gif.Encode(&fixture, image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.Black}), nil); err != nil {
+		t.Fatal(err)
+	}
+	body := fixture.Bytes()
+	for _, tc := range []struct {
+		name, upstreamCache, wantCache string
+		declaredLength                 int64
+		wantStatus                     int
+	}{
+		{"valid image", "public, max-age=3600", "private, max-age=60, must-revalidate", int64(len(body)), http.StatusOK},
+		{"origin no-store", "no-store", "no-store", int64(len(body)), http.StatusOK},
+		{"origin no-cache", "no-cache", "no-store", int64(len(body)), http.StatusOK},
+		{"incomplete body", "", "no-store", int64(len(body) + 1), http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := anonymousImageTransportGateway(t, 0, func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": []string{"image/gif"}, "Cache-Control": []string{tc.upstreamCache}},
+					ContentLength: tc.declaredLength,
+					Body:          io.NopCloser(bytes.NewReader(body)),
+				}, nil
+			})
+			recorder := httptest.NewRecorder()
+			server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/emby/Items/item/Images/Primary", nil))
+			resp := recorder.Result()
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus || resp.Header.Get("Cache-Control") != tc.wantCache {
+				t.Fatalf("status/cache = %d/%q, want %d/%q", resp.StatusCode, resp.Header.Get("Cache-Control"), tc.wantStatus, tc.wantCache)
+			}
+			if resp.StatusCode == http.StatusOK && (!bytes.Equal(recorder.Body.Bytes(), body) || resp.ContentLength != int64(len(body))) {
+				t.Fatalf("image body/length = %x/%d", recorder.Body.Bytes(), resp.ContentLength)
+			}
+			if strings.HasPrefix(tc.wantCache, "private") {
+				for _, name := range []string{"Accept", "Cookie", "Authorization", "X-Emby-Authorization", "X-Emby-Token", "X-MediaBrowser-Token"} {
+					if !headerHasToken(resp.Header, "Vary", name) {
+						t.Errorf("Vary = %q, missing %s", resp.Header.Get("Vary"), name)
+					}
+				}
+			}
+		})
+	}
+}
+
+func anonymousImageTransportGateway(t *testing.T, timeout time.Duration, imageTransport roundTripFunc) *Server {
+	t.Helper()
+	const namespace = "namespace-1"
+	client := &http.Client{Timeout: timeout, Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/emby/System/Info/Public" {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"Id":"namespace-1"}`))}, nil
+		}
+		return imageTransport(r)
+	})}
+	server := NewServer(Config{HTTPClient: client}, anonymousImageTestStore("http://origin.test/emby", namespace))
+	if err := server.ValidateAnonymousImageNamespace(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return server
 }
 
 func TestAnonymousItemImageRedirectIsContained(t *testing.T) {
@@ -487,14 +664,14 @@ func TestAnonymousPartialImageAbortsOnExcessLength(t *testing.T) {
 	server.writeAnonymousPartialImage(recorder, req, "/Items/item/Images/Primary", resp)
 }
 
-func TestAnonymousFullImageValidationAcceptsStdlibGIFAndMinimalWebP(t *testing.T) {
+func TestImageStreamValidatorAcceptsStdlibGIFAndMinimalWebP(t *testing.T) {
 	img := image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.Black, color.White})
 	img.SetColorIndex(0, 0, 1)
 	var gifBody bytes.Buffer
 	if err := gif.Encode(&gifBody, img, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !validAnonymousFullImage(gifBody.Bytes(), "image/gif") {
+	if !imageStreamAccepts(gifBody.Bytes(), "image/gif") {
 		t.Fatal("stdlib GIF rejected")
 	}
 	// Go's standard library does not encode/decode WebP. This compact known 1x1
@@ -506,7 +683,7 @@ func TestAnonymousFullImageValidationAcceptsStdlibGIFAndMinimalWebP(t *testing.T
 	if _, err := webp.Decode(bytes.NewReader(webpBody)); err != nil {
 		t.Fatalf("known WebP fixture did not decode: %v", err)
 	}
-	if !validAnonymousFullImage(webpBody, "image/webp") {
+	if !imageStreamAccepts(webpBody, "image/webp") {
 		t.Fatal("minimal WebP framing rejected")
 	}
 }

@@ -443,9 +443,9 @@ func TestImagePartialReadEOFRemainsValid(t *testing.T) {
 	server := NewServer(Config{}, store)
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items/item/Images/Primary", nil)
 	writer := httptest.NewRecorder()
-	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/gif"}}, Body: io.NopCloser(partialEOFReader{}), ContentLength: 1, Request: req}
+	resp := &http.Response{StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Type": []string{"image/gif"}, "Content-Range": []string{"bytes 6-6/14"}}, Body: io.NopCloser(partialEOFReader{}), ContentLength: 1, Request: req}
 	server.writeProxyResponseWithSnapshot(writer, req, "/Items/item/Images/Primary", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
-	if writer.Code != http.StatusOK || writer.Body.String() != "x" || len(store.AuditLogs) != 0 {
+	if writer.Code != http.StatusPartialContent || writer.Body.String() != "x" || len(store.AuditLogs) != 0 {
 		t.Fatal("partial image read ending in EOF was not preserved")
 	}
 }

@@ -30,6 +30,7 @@ type Server struct {
 	store                Store
 	client               *http.Client
 	proxyClient          *http.Client
+	anonymousImageClient *http.Client
 	emitter              *observe.Emitter
 	meter                TrafficMeter
 	logins               *loginFailureLimiter
@@ -53,6 +54,7 @@ type Server struct {
 	anonymousImages     anonymousImageNamespaceState
 	anonymousImageNow   func() time.Time
 	anonymousImageSlots chan struct{}
+	anonymousImageQueue chan struct{}
 	// overlayAuditAt throttles overlay_failure audit rows (unix nanos).
 	overlayAuditAt atomic.Int64
 }
@@ -87,7 +89,7 @@ func NewServer(cfg Config, store Store) *Server {
 		client = &http.Client{Timeout: backendAuthTimeout}
 	}
 	proxyClient := newProxyClient(cfg.HTTPClient)
-	return &Server{cfg: cfg, store: store, client: client, proxyClient: proxyClient, emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), reconfigureWait: defaultReconfigureWait, reconfigurePoll: defaultReconfigurePoll, playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageValidationConcurrency)}
+	return &Server{cfg: cfg, store: store, client: client, proxyClient: proxyClient, anonymousImageClient: newAnonymousImageClient(proxyClient), emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), reconfigureWait: defaultReconfigureWait, reconfigurePoll: defaultReconfigurePoll, playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageConcurrency), anonymousImageQueue: make(chan struct{}, 2*anonymousImageConcurrency)}
 }
 
 // Emitter returns the optional non-blocking observe emitter (nil if unset).
