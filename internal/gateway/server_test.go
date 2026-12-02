@@ -1241,7 +1241,7 @@ func TestAuthenticateByNamePersistsQueryClientIdentity(t *testing.T) {
 	}
 }
 
-func TestSuccessfulLoginClearsFailureCount(t *testing.T) {
+func TestSuccessfulLoginReleasesReservation(t *testing.T) {
 	backend := testAuthBackend(t)
 	defer backend.Close()
 
@@ -1263,16 +1263,10 @@ func TestSuccessfulLoginClearsFailureCount(t *testing.T) {
 		t.Fatalf("successful login status = %d, want 200", resp.StatusCode)
 	}
 
-	resp = do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"bad"}`))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("post-success bad login status = %d, want 401", resp.StatusCode)
-	}
-
 	resp = do(t, mustJSONLoginRequest(t, loginURL, `{"Username":"alice","Pw":"alice-pass"}`))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("post-clear successful login status = %d, want 200", resp.StatusCode)
+		t.Fatalf("second successful login status = %d, want 200", resp.StatusCode)
 	}
 }
 
@@ -3497,41 +3491,65 @@ func TestLoginFailureRateLimitIsRemoteIPScoped(t *testing.T) {
 	}
 }
 
-func TestConcurrentFailedLoginsDoNotCrash(t *testing.T) {
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, testStore("http://127.0.0.1/emby")))
-	defer gw.Close()
-
-	const attempts = 64
-	var wg sync.WaitGroup
-	errs := make(chan error, attempts)
-	for i := 0; i < attempts; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			req, err := http.NewRequest(http.MethodPost, gw.URL+"/emby/Users/AuthenticateByName", strings.NewReader(`{"Username":"alice","Pw":"bad"}`))
-			if err != nil {
-				errs <- err
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := testHTTPClient.Do(req)
-			if err != nil {
-				errs <- err
-				return
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusUnauthorized {
-				errs <- errors.New("concurrent bad login returned non-401 status")
-			}
-		}()
+func TestLoginFailureLimiterConcurrentReservations(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		limit int
+	}{
+		{name: "pair", limit: loginFailureLimit},
+		{name: "user", limit: loginFailureUserLimit},
+		{name: "IP", limit: loginFailureIPLimit},
 	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1_700_000_000, 0)
+			limiter := newLoginFailureLimiter(func() time.Time { return now })
+			var wg sync.WaitGroup
+			results := make(chan *loginReservation, 2*tc.limit)
+			for index := range cap(results) {
+				wg.Go(func() {
+					username, clientIP := "sample", "192.0.2.1"
+					switch tc.name {
+					case "user":
+						clientIP = "192.0.2." + strconv.Itoa(index+2)
+					case "IP":
+						username = "sample-" + strconv.Itoa(index)
+					}
+					results <- limiter.reserve(username, clientIP)
+				})
+			}
+			wg.Wait()
+			close(results)
+			var admitted []*loginReservation
+			for attempt := range results {
+				if attempt != nil {
+					admitted = append(admitted, attempt)
+				}
+			}
+			if len(admitted) != tc.limit {
+				t.Fatalf("admitted %d, want %d", len(admitted), tc.limit)
+			}
+			now = now.Add(loginFailureWindow)
+			if limiter.reserve("sample", "192.0.2.1") != nil {
+				t.Fatal("an open reservation expired")
+			}
+			for _, attempt := range admitted[1:] {
+				attempt.settle(true)
+			}
+			if limiter.reserve("sample", "192.0.2.1") != nil {
+				t.Fatal("failed and in-flight attempts did not share a budget")
+			}
+			admitted[0].settle(false)
+			next := limiter.reserve("sample", "192.0.2.1")
+			if next == nil {
+				t.Fatal("successful settlement did not release capacity")
+			}
+			next.settle(true)
+			if limiter.reserve("sample", "192.0.2.1") != nil {
+				t.Fatal("successful settlement erased other failures")
+			}
+		})
 	}
 }
 

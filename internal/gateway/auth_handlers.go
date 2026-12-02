@@ -19,8 +19,8 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	key := loginFailureKey(form.Username, s.clientIP(r))
-	if s.logins.blocked(key, time.Now()) {
+	attempt := s.logins.reserve(form.Username, s.clientIP(r))
+	if attempt == nil {
 		s.auditLoginFailure(r.Context(), r, form.Username, "login blocked", http.StatusUnauthorized)
 		s.emit(observe.Event{
 			Kind:       observe.KindAuthLogin,
@@ -31,12 +31,14 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to authenticate", http.StatusUnauthorized)
 		return
 	}
+	defer attempt.settle(false)
 
 	password := form.Pw
 	if password == "" {
 		password = form.Password
 	}
 	if form.Username == "" || password == "" {
+		attempt.settle(false)
 		s.auditLoginFailure(r.Context(), r, form.Username, "missing credentials", http.StatusBadRequest)
 		s.emit(observe.Event{
 			Kind:       observe.KindAuthLogin,
@@ -50,8 +52,9 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	user, err := s.store.AuthenticateGatewayUser(ctx, form.Username, password)
-	if err != nil || user == nil || !user.Enabled {
-		s.logins.recordFailure(key, time.Now())
+	failed := err != nil || user == nil || !user.Enabled
+	attempt.settle(failed)
+	if failed {
 		s.auditLoginFailure(ctx, r, form.Username, "invalid credentials", http.StatusUnauthorized)
 		s.emit(observe.Event{
 			Kind:       observe.KindAuthLogin,
@@ -64,8 +67,6 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	identity := ExtractClientIdentity(r)
-
-	s.logins.clear(key)
 
 	token, tokenHash, err := NewOpaqueToken()
 	if err != nil {

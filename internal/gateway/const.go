@@ -11,7 +11,10 @@ const (
 	proxyResponseHeaderTimeout      = 30 * time.Second
 	proxyIdleConnTimeout            = 90 * time.Second
 	loginFailureLimit               = 5
+	loginFailureUserLimit           = 10
+	loginFailureIPLimit             = 20
 	loginFailureBlockDuration       = time.Minute
+	loginFailureMaxBlockDuration    = 15 * time.Minute
 	loginFailureWindow              = 15 * time.Minute
 	loginFailureMaxEntries          = 10_000
 	loginFailureSweepInterval       = time.Minute

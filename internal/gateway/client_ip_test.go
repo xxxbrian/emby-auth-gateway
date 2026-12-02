@@ -124,70 +124,86 @@ func TestLoginLimiterUsesTrustedCFConnectingIP(t *testing.T) {
 	}
 }
 
-func TestLoginFailureLimiterResetsCountsAfterWindow(t *testing.T) {
-	l := newLoginFailureLimiter()
-	now := time.Unix(1_700_000_000, 0)
-	for i := 0; i < loginFailureLimit-1; i++ {
-		l.recordFailure("k", now)
+func TestLoginFailureKeyGroupsIPv6Prefix(t *testing.T) {
+	t.Parallel()
+	key := loginFailureKey("sample", "2001:db8:1:2::1")
+	if got := loginFailureKey(" SAMPLE ", "2001:db8:1:2::2"); got != key {
+		t.Fatal("addresses in the same IPv6 /64 have different keys")
 	}
-	now = now.Add(loginFailureWindow)
-	l.recordFailure("k", now)
-	if l.blocked("k", now) {
-		t.Fatal("failures from an expired window still counted")
-	}
-	if got := l.entries["k"].count; got != 1 {
-		t.Fatalf("count after window = %d, want 1", got)
-	}
-	for i := 0; i < loginFailureLimit-1; i++ {
-		l.recordFailure("k", now)
-	}
-	if !l.blocked("k", now) {
-		t.Fatal("limit within one window did not block")
-	}
-	if l.blocked("k", now.Add(loginFailureBlockDuration)) {
-		t.Fatal("block outlived its duration")
-	}
-	if _, ok := l.entries["k"]; ok {
-		t.Fatal("expired block not removed")
+	if got := loginFailureKey("sample", "2001:db8:1:3::1"); got == key {
+		t.Fatal("addresses in different IPv6 /64s share a key")
 	}
 }
 
-func TestLoginFailureLimiterSweepsExpiredEntries(t *testing.T) {
-	l := newLoginFailureLimiter()
+func TestLoginFailureLimiterBlockDurationAndWindow(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
-	for i := 0; i < 100; i++ {
-		l.recordFailure(strings.Repeat("x", i+1), now)
+	l := newLoginFailureLimiter(func() time.Time { return now })
+	const username, clientIP = "sample", "192.0.2.1"
+	fail := func() {
+		t.Helper()
+		attempt := l.reserve(username, clientIP)
+		if attempt == nil {
+			t.Fatal("reservation denied before the failure limit")
+		}
+		attempt.settle(true)
 	}
-	later := now.Add(loginFailureWindow + loginFailureSweepInterval)
-	l.recordFailure("fresh", later)
-	if len(l.entries) != 1 {
-		t.Fatalf("entries after sweep = %d, want 1", len(l.entries))
+	for round := range 6 {
+		for range loginFailureLimit {
+			fail()
+		}
+		delay := min(loginFailureBlockDuration<<round, loginFailureMaxBlockDuration)
+		now = now.Add(delay - time.Nanosecond)
+		if l.reserve(username, clientIP) != nil {
+			t.Fatalf("block %d ended before %s", round+1, delay)
+		}
+		now = now.Add(time.Nanosecond)
+	}
+	for range loginFailureLimit - 1 {
+		fail()
+	}
+	now = now.Add(loginFailureWindow)
+	key := loginFailureKey(username, clientIP)
+	fail()
+	if got := l.entries[key].count; got != 1 {
+		t.Fatalf("count after window = %d, want 1", got)
+	}
+	for range loginFailureLimit - 1 {
+		fail()
+	}
+	if got, want := l.entries[key].blockedTill, now.Add(loginFailureBlockDuration); !got.Equal(want) {
+		t.Fatalf("block after an expired window ends at %s, want %s", got, want)
 	}
 }
 
 func TestLoginFailureLimiterIsBounded(t *testing.T) {
-	l := newLoginFailureLimiter()
-	l.maxEntries = 3
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0)
-	for i := 0; i < loginFailureLimit; i++ {
-		l.recordFailure("blocked", now)
+	l := newLoginFailureLimiter(func() time.Time { return now })
+	l.maxEntries = 3
+	const clientIP = "192.0.2.1"
+	attempt := l.reserve("held", clientIP)
+	if attempt == nil {
+		t.Fatal("initial reservation denied")
 	}
-	l.recordFailure("old", now)
-	l.recordFailure("newer", now.Add(time.Second))
-	l.recordFailure("newest", now.Add(2*time.Second))
-	if len(l.entries) != 3 {
-		t.Fatalf("entries = %d, want cap 3", len(l.entries))
+	now = now.Add(loginFailureWindow)
+	if l.reserve("fresh", clientIP) != nil {
+		t.Fatal("admission displaced an in-flight reservation")
 	}
-	if _, ok := l.entries["old"]; ok {
-		t.Fatal("entry closest to expiry was not evicted")
+	attempt.settle(true)
+	if l.reserve("fresh", clientIP) != nil {
+		t.Fatal("admission displaced unexpired failure history")
 	}
-	if !l.blocked("blocked", now.Add(2*time.Second)) {
-		t.Fatal("eviction dropped a key that expires later")
+	if len(l.entries) != l.maxEntries {
+		t.Fatalf("entries = %d, want cap %d", len(l.entries), l.maxEntries)
 	}
-	for i := 0; i < 50; i++ {
-		l.recordFailure(strings.Repeat("y", i+1), now.Add(3*time.Second))
+	now = now.Add(loginFailureWindow)
+	fresh := l.reserve("fresh", clientIP)
+	if fresh == nil {
+		t.Fatal("expired history was not swept")
 	}
-	if len(l.entries) > 3 {
-		t.Fatalf("entries = %d exceeded cap", len(l.entries))
+	fresh.settle(false)
+	if len(l.entries) != 0 {
+		t.Fatalf("entries after release = %d, want 0", len(l.entries))
 	}
 }

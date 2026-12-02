@@ -1,116 +1,142 @@
 package gateway
 
 import (
+	"crypto/sha256"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 )
 
-// loginFailureLimiter counts failed logins per (username, client IP) key.
-// Failures count within loginFailureWindow from the first one; reaching
-// loginFailureLimit blocks the key for loginFailureBlockDuration. The map is
-// bounded: expired entries are swept periodically, and at maxEntries one
-// entry is evicted (see evictLocked) before a new key is tracked.
+// loginFailureLimiter reserves all three budgets together. Admission at capacity
+// retains existing budgets until they expire or their reservations are released.
 type loginFailureLimiter struct {
 	mu         sync.Mutex
-	entries    map[string]loginFailureEntry
+	entries    map[loginBudget]*loginFailureEntry
 	maxEntries int
 	nextSweep  time.Time
+	now        func() time.Time
+}
+
+type loginBudget struct {
+	username [sha256.Size]byte
+	clientIP netip.Addr
+	limit    int
+}
+
+type loginReservation struct {
+	limiter *loginFailureLimiter
+	budgets [3]loginBudget
 }
 
 type loginFailureEntry struct {
-	count       int
-	windowStart time.Time
-	blockedTill time.Time
+	count         int
+	inFlight      int
+	expiresAt     time.Time
+	blockedTill   time.Time
+	blockDuration time.Duration
 }
 
-// expiresAt is when the entry stops affecting decisions and may be dropped.
-func (e loginFailureEntry) expiresAt() time.Time {
-	if !e.blockedTill.IsZero() {
-		return e.blockedTill
+func (e *loginFailureEntry) expire(now time.Time) {
+	if !now.Before(e.expiresAt) {
+		*e = loginFailureEntry{inFlight: e.inFlight}
 	}
-	return e.windowStart.Add(loginFailureWindow)
 }
 
-func newLoginFailureLimiter() *loginFailureLimiter {
-	return &loginFailureLimiter{entries: map[string]loginFailureEntry{}, maxEntries: loginFailureMaxEntries}
+func newLoginFailureLimiter(now func() time.Time) *loginFailureLimiter {
+	return &loginFailureLimiter{entries: map[loginBudget]*loginFailureEntry{}, maxEntries: loginFailureMaxEntries, now: now}
 }
 
-func (l *loginFailureLimiter) blocked(key string, now time.Time) bool {
+func (l *loginFailureLimiter) reserve(username, clientIP string) *loginReservation {
+	pair := loginFailureKey(username, clientIP)
+	budgets := [3]loginBudget{
+		pair,
+		{username: pair.username, limit: loginFailureUserLimit},
+		{clientIP: pair.clientIP, limit: loginFailureIPLimit},
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	entry, ok := l.entries[key]
-	if !ok || entry.blockedTill.IsZero() {
-		return false
-	}
-	if now.Before(entry.blockedTill) {
-		return true
-	}
-	delete(l.entries, key)
-	return false
-}
-
-func (l *loginFailureLimiter) recordFailure(key string, now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	now := l.now()
 	l.sweepLocked(now)
-	entry, ok := l.entries[key]
-	if ok && !now.Before(entry.expiresAt()) {
-		ok = false
-	}
-	if !ok {
-		if _, present := l.entries[key]; !present && len(l.entries) >= l.maxEntries {
-			l.evictLocked()
+	missing := 0
+	for _, budget := range budgets {
+		entry := l.entries[budget]
+		if entry == nil {
+			missing++
+			continue
 		}
-		entry = loginFailureEntry{windowStart: now}
+		entry.expire(now)
+		if now.Before(entry.blockedTill) || entry.count+entry.inFlight >= budget.limit {
+			return nil
+		}
 	}
-	entry.count++
-	if entry.count >= loginFailureLimit {
-		entry.blockedTill = now.Add(loginFailureBlockDuration)
+	if len(l.entries)+missing > l.maxEntries {
+		return nil
 	}
-	l.entries[key] = entry
+	for _, budget := range budgets {
+		entry := l.entries[budget]
+		if entry == nil {
+			entry = &loginFailureEntry{}
+			l.entries[budget] = entry
+		}
+		entry.inFlight++
+	}
+	return &loginReservation{limiter: l, budgets: budgets}
 }
 
-// sweepLocked drops expired entries once per sweep interval, or immediately
-// when the map is full.
+// settle releases a handler-owned reservation once, including on early exits.
+func (r *loginReservation) settle(failed bool) {
+	l := r.limiter
+	if l == nil {
+		return
+	}
+	r.limiter = nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	for _, budget := range r.budgets {
+		entry := l.entries[budget]
+		entry.expire(now)
+		entry.inFlight--
+		if failed {
+			if entry.count == 0 {
+				entry.expiresAt = now.Add(loginFailureWindow)
+			}
+			entry.count++
+			if entry.count == budget.limit {
+				entry.count = 0
+				entry.blockDuration = min(max(2*entry.blockDuration, loginFailureBlockDuration), loginFailureMaxBlockDuration)
+				entry.blockedTill = now.Add(entry.blockDuration)
+				entry.expiresAt = entry.blockedTill.Add(loginFailureWindow)
+			}
+		}
+		if entry.inFlight == 0 && entry.expiresAt.IsZero() {
+			delete(l.entries, budget)
+		}
+	}
+}
+
+// sweepLocked drops expired entries with no outstanding reservations.
 func (l *loginFailureLimiter) sweepLocked(now time.Time) {
-	if now.Before(l.nextSweep) && len(l.entries) < l.maxEntries {
+	if now.Before(l.nextSweep) {
 		return
 	}
 	l.nextSweep = now.Add(loginFailureSweepInterval)
 	for key, entry := range l.entries {
-		if !now.Before(entry.expiresAt()) {
+		if entry.inFlight == 0 && !now.Before(entry.expiresAt) {
 			delete(l.entries, key)
 		}
 	}
 }
 
-// evictLocked makes room for a new key. It drops the oldest counting entry
-// and keeps active blocks, so flooding new keys cannot lift a block; only
-// when every entry is blocked does the block ending soonest go.
-func (l *loginFailureLimiter) evictLocked() {
-	var victim string
-	var victimBlocked bool
-	var victimAt time.Time
-	for key, entry := range l.entries {
-		isBlocked := !entry.blockedTill.IsZero()
-		at := entry.windowStart
-		if isBlocked {
-			at = entry.blockedTill
-		}
-		if victim == "" || (victimBlocked && !isBlocked) || (victimBlocked == isBlocked && at.Before(victimAt)) {
-			victim, victimBlocked, victimAt = key, isBlocked, at
-		}
+func loginFailureKey(username, clientIP string) loginBudget {
+	addr, err := netip.ParseAddr(clientIP)
+	if err != nil {
+		addr = netip.IPv4Unspecified()
 	}
-	delete(l.entries, victim)
-}
-
-func (l *loginFailureLimiter) clear(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.entries, key)
-}
-
-func loginFailureKey(username, clientIP string) string {
-	return strings.ToLower(strings.TrimSpace(username)) + "\x00" + clientIP
+	addr = addr.Unmap()
+	if addr.Is6() {
+		addr = netip.PrefixFrom(addr, 64).Masked().Addr()
+	}
+	return loginBudget{username: sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(username)))), clientIP: addr, limit: loginFailureLimit}
 }
