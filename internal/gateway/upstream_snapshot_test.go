@@ -64,6 +64,27 @@ func TestSnapshotSuccessfulRefreshUsesCompleteReplacement(t *testing.T) {
 	}
 }
 
+func TestProxyURLRewritesOnlyUserIDSegment(t *testing.T) {
+	t.Parallel()
+	server := &Server{}
+	for _, tc := range []struct{ basePath, id, rel, want string }{
+		{"", "viewer", "/Users/viewer/Items/viewer-cut", "/Users/upstream-user/Items/viewer-cut"},
+		{"/viewer/%62ase", "viewer", "/Users/viewer/Items/viewer-cut", "/viewer/%62ase/Users/upstream-user/Items/viewer-cut"},
+		{"/viewer/%62ase", "viewer", "/Users/viewer-two/Items", "/viewer/%62ase/Users/viewer-two/Items"},
+		{"/viewer/%62ase", "viewer", "/Items/viewer/Images/Primary", "/viewer/%62ase/Items/viewer/Images/Primary"},
+		{"/viewer/%62ase", "Reading Club", "/u%73ers/Reading%20Club/Items/%31-%25", "/viewer/%62ase/u%73ers/upstream-user/Items/%31-%25"},
+	} {
+		upstream := upstreamRequestSnapshot{baseURL: "https://upstream.example" + tc.basePath, userID: "upstream-user"}
+		target, err := server.proxyURL(upstream, &Session{SyntheticUserID: tc.id}, tc.rel, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := target.EscapedPath(); got != tc.want {
+			t.Errorf("escaped path for %q = %q, want %q", tc.rel, got, tc.want)
+		}
+	}
+}
+
 func TestSnapshotUserdataRewriteUsesPayloadSnapshotAfterRefresh(t *testing.T) {
 	store := NewMemoryStore()
 	server := NewServer(Config{GatewayServerID: "gateway-server"}, store)

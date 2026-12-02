@@ -41,15 +41,14 @@ func newUserCommand(app core.App) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&opts.GatewayUsername, "gateway-username", "", "Gateway username exposed to Emby clients")
 	cmd.Flags().StringVar(&opts.GatewayPassword, "gateway-password", "", "Gateway user password")
-	cmd.Flags().StringVar(&opts.SyntheticUserID, "synthetic-user-id", "", "Synthetic Emby user id returned to clients")
+	cmd.Flags().StringVar(&opts.SyntheticUserID, "synthetic-user-id", "", "Optional Emby user ID (32 lowercase hex characters on create)")
 	_ = cmd.MarkFlagRequired("gateway-username")
 	_ = cmd.MarkFlagRequired("gateway-password")
-	_ = cmd.MarkFlagRequired("synthetic-user-id")
 	return cmd
 }
 
 func (o userOptions) validate() error {
-	for name, value := range map[string]string{"--gateway-username": o.GatewayUsername, "--gateway-password": o.GatewayPassword, "--synthetic-user-id": o.SyntheticUserID} {
+	for name, value := range map[string]string{"--gateway-username": o.GatewayUsername, "--gateway-password": o.GatewayPassword} {
 		if strings.TrimSpace(value) == "" {
 			return fmt.Errorf("%s is required", name)
 		}

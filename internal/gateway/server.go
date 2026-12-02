@@ -260,7 +260,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		upstream = s.prepareBackendUpgrade(r.Context(), r, rel, session, upstream)
 	}
 	r = withObservedMediaSource(r, upstream)
-	proxyURL, err := s.proxyURL(upstream, session, rel, r.URL.RawQuery, gatewayToken)
+	escapedRel := s.escapedRelativePath(r.URL)
+	proxyURL, err := s.proxyURL(upstream, session, escapedRel, r.URL.RawQuery, gatewayToken)
 	if err != nil {
 		if errors.Is(err, errMalformedQuery) || errors.Is(err, errCredentialConflict) || errors.Is(err, errCredentialStore) {
 			writeCredentialQueryError(w, err)
@@ -288,7 +289,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			target, reqBody := proxyURL, body
 			if retry {
 				r = withObservedMediaSource(r, up)
-				u, err := s.proxyURL(up, session, rel, r.URL.RawQuery, gatewayToken)
+				u, err := s.proxyURL(up, session, escapedRel, r.URL.RawQuery, gatewayToken)
 				if err != nil {
 					return nil, fmt.Errorf("%w: %w", errUpstreamURL, err)
 				}
@@ -554,24 +555,41 @@ func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRu
 	return upstreamRequestSnapshotFromRuntimeEndpoint(runtime, endpointKey)
 }
 
-// proxyURL builds the upstream URL for the snapshot's endpoint.
-func (s *Server) proxyURL(upstream upstreamRequestSnapshot, session *Session, rel, rawQuery, gatewayToken string) (*url.URL, error) {
-	backend, err := backendURL(upstream.baseURL, rel)
+// proxyURL builds the upstream URL from an escaped path relative to the gateway.
+func (s *Server) proxyURL(upstream upstreamRequestSnapshot, session *Session, escapedRel, rawQuery, gatewayToken string) (*url.URL, error) {
+	if strings.TrimSpace(upstream.baseURL) == "" {
+		return nil, errors.New("empty backend base url")
+	}
+	baseURL, err := url.Parse(upstream.baseURL)
 	if err != nil {
 		return nil, err
 	}
-	u, err := url.Parse(backend)
-	if err != nil {
-		return nil, err
+	if baseURL.Path == "" {
+		baseURL.Path = "/"
 	}
 	q, err := parseRawQuery(rawQuery)
 	if err != nil {
 		return nil, errMalformedQuery
 	}
 	rewriteProxyQueryValues(q, gatewayToken, session, upstream)
+	escapedRel = rewriteProxyUserPath(escapedRel, session.SyntheticUserID, upstream.userID)
+	u := baseURL.JoinPath(strings.TrimRight(escapedRel, "/"))
 	u.RawQuery = q.Encode()
-	u.Path = strings.ReplaceAll(u.Path, session.SyntheticUserID, upstream.userID)
 	return u, nil
+}
+
+func rewriteProxyUserPath(escapedRel, syntheticID, upstreamID string) string {
+	route, rest, hasID := strings.Cut(strings.TrimPrefix(escapedRel, "/"), "/")
+	name, err := url.PathUnescape(route)
+	if err != nil || !hasID || !strings.EqualFold(name, "Users") || syntheticID == "" {
+		return escapedRel
+	}
+	escapedID, _, _ := strings.Cut(rest, "/")
+	id, err := url.PathUnescape(escapedID)
+	if err != nil || id != syntheticID {
+		return escapedRel
+	}
+	return "/" + route + "/" + url.PathEscape(upstreamID) + rest[len(escapedID):]
 }
 
 func (s *Server) rewriteRequestHeaders(h http.Header, upstream upstreamRequestSnapshot) {
@@ -650,6 +668,19 @@ func (s *Server) relativePath(requestPath string) (string, bool) {
 		return "", false
 	}
 	return "/" + strings.TrimPrefix(requestPath, base+"/"), true
+}
+
+// escapedRelativePath keeps the spelling of a matched, validated request path.
+func (s *Server) escapedRelativePath(u *url.URL) string {
+	escaped := u.EscapedPath()
+	for range strings.Count(strings.TrimRight(s.cfg.GatewayBasePath, "/"), "/") {
+		end := strings.IndexByte(escaped[1:], '/')
+		if end < 0 {
+			return "/"
+		}
+		escaped = escaped[end+1:]
+	}
+	return escaped
 }
 
 func (s *Server) publicGatewayBase() string {

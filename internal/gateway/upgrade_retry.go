@@ -31,7 +31,7 @@ func (t *upgradeRetryTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	t.upstream = refreshed
 	_ = resp.Body.Close()
-	retryURL, err := t.server.proxyURL(t.upstream, t.session, t.rel, t.original.URL.RawQuery, t.gatewayToken)
+	retryURL, err := t.server.proxyURL(t.upstream, t.session, t.server.escapedRelativePath(t.original.URL), t.original.URL.RawQuery, t.gatewayToken)
 	if err != nil {
 		return nil, err
 	}

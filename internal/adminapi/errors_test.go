@@ -84,13 +84,17 @@ func TestClassifyMapsSentinelsAndHidesInternals(t *testing.T) {
 
 func TestRejectedKeepsFieldErrorsAndConflicts(t *testing.T) {
 	f := newReauthFixture(t, noMediaGate)
-	short := map[string]string{"username": "shorty", "password": "x", "synthetic_user_id": "syn-shorty"}
+	short := map[string]string{"username": "shorty", "password": "x"}
 	body := decodeEnvelope(t, f.do(t, http.MethodPost, "/admin/api/v1/users", short, nil), http.StatusBadRequest, "invalid_request")
 	var data map[string]any
 	if err := json.Unmarshal(body["data"], &data); err != nil || data["password"] == nil {
 		t.Fatalf("field errors lost: %s", body["data"])
 	}
-	ok := map[string]string{"username": "taken", "password": "LongEnough1!", "synthetic_user_id": "syn-taken"}
+	for _, id := range []string{"legacy-viewer", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdeg"} {
+		invalid := map[string]string{"username": "taken", "password": "LongEnough1!", "synthetic_user_id": id}
+		decodeEnvelope(t, f.do(t, http.MethodPost, "/admin/api/v1/users", invalid, nil), http.StatusBadRequest, "invalid_synthetic_user_id")
+	}
+	ok := map[string]string{"username": "taken", "password": "LongEnough1!", "synthetic_user_id": "0123456789abcdef0123456789abcdef"}
 	if rr := f.do(t, http.MethodPost, "/admin/api/v1/users", ok, nil); rr.Code != http.StatusOK {
 		t.Fatalf("create code=%d body=%s", rr.Code, rr.Body.String())
 	}

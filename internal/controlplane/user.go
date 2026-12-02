@@ -2,9 +2,12 @@ package controlplane
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,6 +17,11 @@ import (
 
 // ErrUserExists is returned when CreateUser is called for an existing username.
 var ErrUserExists = errors.New("user already exists")
+
+// ErrInvalidSyntheticUserID is returned when a new user is supplied an invalid ID.
+var ErrInvalidSyntheticUserID = errors.New("synthetic_user_id must be 32 lowercase hexadecimal characters")
+
+var syntheticUserIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // UpsertUserInput creates or updates a gateway user by username.
 type UpsertUserInput struct {
@@ -39,16 +47,18 @@ func UpsertUser(ctx context.Context, app core.App, in UpsertUserInput) error {
 		if err != nil {
 			return createUserRecord(txApp, username, password, syntheticID)
 		}
-		if existing := record.GetString("synthetic_user_id"); existing != "" && existing != syntheticID {
-			return fmt.Errorf("synthetic_user_id mismatch for user %q: stored %q, requested %q", username, existing, syntheticID)
+		existing := record.GetString("synthetic_user_id")
+		requested := strings.TrimSpace(syntheticID)
+		if existing != "" && syntheticID != "" && existing != requested {
+			return fmt.Errorf("synthetic_user_id mismatch for user %q: stored %q, requested %q", username, existing, requested)
 		}
 		record.SetEmail(internalEmail(username))
 		if !record.ValidatePassword(password) {
 			record.SetPassword(password)
 		}
 		record.SetVerified(true)
-		if record.GetString("synthetic_user_id") == "" {
-			record.Set("synthetic_user_id", syntheticID)
+		if existing == "" && requested != "" {
+			record.Set("synthetic_user_id", requested)
 		}
 		return txApp.Save(record)
 	})
@@ -80,14 +90,21 @@ func CreateUser(ctx context.Context, app core.App, in UpsertUserInput) error {
 func normalizeUserInput(in UpsertUserInput) (username, password, syntheticID string, err error) {
 	username = strings.TrimSpace(in.Username)
 	password = in.Password
-	syntheticID = strings.TrimSpace(in.SyntheticUserID)
-	if username == "" || password == "" || syntheticID == "" {
-		return "", "", "", fmt.Errorf("username, password, and synthetic_user_id are required")
+	syntheticID = in.SyntheticUserID
+	if username == "" || password == "" {
+		return "", "", "", fmt.Errorf("username and password are required")
 	}
 	return username, password, syntheticID, nil
 }
 
 func createUserRecord(txApp core.App, username, password, syntheticID string) error {
+	if syntheticID == "" {
+		var value [16]byte
+		rand.Read(value[:])
+		syntheticID = hex.EncodeToString(value[:])
+	} else if !syntheticUserIDPattern.MatchString(syntheticID) {
+		return ErrInvalidSyntheticUserID
+	}
 	collection, findErr := txApp.FindCollectionByNameOrId("users")
 	if findErr != nil {
 		return findErr

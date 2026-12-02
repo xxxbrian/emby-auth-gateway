@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -342,9 +343,8 @@ func TestCreateUserReturnsUserDTO(t *testing.T) {
 	}
 
 	userBody, _ := json.Marshal(map[string]string{
-		"username":          "dto_user",
-		"password":          "DtoPass123!",
-		"synthetic_user_id": "syn-dto-1",
+		"username": "dto_user",
+		"password": "DtoPass123!",
 	})
 	rr = httptest.NewRecorder()
 	req = withSameOrigin(httptest.NewRequest(http.MethodPost, "/admin/api/v1/users", bytes.NewReader(userBody)))
@@ -368,7 +368,7 @@ func TestCreateUserReturnsUserDTO(t *testing.T) {
 	if created["username"] != "dto_user" {
 		t.Fatalf("username=%v", created["username"])
 	}
-	if created["synthetic_user_id"] != "syn-dto-1" {
+	if id, _ := created["synthetic_user_id"].(string); !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(id) {
 		t.Fatalf("synthetic_user_id=%v", created["synthetic_user_id"])
 	}
 	if created["enabled"] != true {

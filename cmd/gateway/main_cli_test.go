@@ -466,7 +466,7 @@ func TestSetupUserUsesRequestedDataDir(t *testing.T) {
 			requestedDir := filepath.Join(t.TempDir(), "requested")
 			alternateDir := filepath.Join(t.TempDir(), "alternate")
 			username := "user-" + tc.name
-			args := []string{"setup", "user", "--gateway-username", username, "--gateway-password", "test-password", "--synthetic-user-id", "synthetic-" + tc.name}
+			args := []string{"setup", "user", "--gateway-username", username, "--gateway-password", "test-password"}
 			if tc.before {
 				args = append([]string{"--dir", requestedDir}, args...)
 			} else {

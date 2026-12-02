@@ -60,7 +60,7 @@ export AUDIO_E2E_BASE="http://127.0.0.1:${AUDIO_PORT}"
 export AUDIO_E2E_ARTIFACTS="${AUDIO_TEMP}/artifacts"
 "${AUDIO_TEMP}/gateway" --dev=false --dir "${AUDIO_TEMP}/pb" setup upstream create --emby-url "${AUDIO_UPSTREAM}" --backend-username fixture --backend-password fixture-password
 for audio_user in audio-one audio-two audio-three; do
-  "${AUDIO_TEMP}/gateway" --dev=false --dir "${AUDIO_TEMP}/pb" setup user --gateway-username "${audio_user}" --gateway-password viewer-password --synthetic-user-id "gateway-${audio_user}"
+  "${AUDIO_TEMP}/gateway" --dev=false --dir "${AUDIO_TEMP}/pb" setup user --gateway-username "${audio_user}" --gateway-password viewer-password
 done
 "${AUDIO_TEMP}/gateway" --dev=false --dir "${AUDIO_TEMP}/pb" superuser create "${ADMIN_E2E_EMAIL}" "${ADMIN_E2E_PASSWORD}"
 env GATEWAY_PUBLIC_URL="${AUDIO_E2E_BASE}/emby" GATEWAY_WEB_ASSETS_DIR="${AUDIO_WEB}" \

@@ -168,6 +168,12 @@ test('now playing shows catalogue metadata fetched in one batch', async ({ page 
   expect(errors).toEqual([]);
 });
 
+test('user details identify legacy synthetic IDs', async ({ page }) => {
+  await mockAPI(page);
+  await open(page, '#/users/user-a');
+  await expect(page.getByText(/Legacy synthetic user ID/)).toBeVisible();
+});
+
 test('media sheet keeps the route, closes with Escape and survives reload', async ({ page }) => {
   await mockAPI(page);
   await open(page, '#/playback?tab=now');

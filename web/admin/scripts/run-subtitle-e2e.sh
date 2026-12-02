@@ -61,7 +61,7 @@ export SUBTITLE_E2E_BASE="http://127.0.0.1:${SUBTITLE_PORT}"
 export SUBTITLE_E2E_ARTIFACTS="${SUBTITLE_TEMP}/artifacts"
 "${SUBTITLE_TEMP}/gateway" --dev=false --dir "${SUBTITLE_TEMP}/pb" setup upstream create --emby-url "${SUBTITLE_UPSTREAM}" --backend-username fixture --backend-password fixture-password
 for subtitle_user in subtitle-one subtitle-two; do
-  "${SUBTITLE_TEMP}/gateway" --dev=false --dir "${SUBTITLE_TEMP}/pb" setup user --gateway-username "${subtitle_user}" --gateway-password viewer-password --synthetic-user-id "gateway-${subtitle_user}"
+  "${SUBTITLE_TEMP}/gateway" --dev=false --dir "${SUBTITLE_TEMP}/pb" setup user --gateway-username "${subtitle_user}" --gateway-password viewer-password
 done
 "${SUBTITLE_TEMP}/gateway" --dev=false --dir "${SUBTITLE_TEMP}/pb" superuser create "${ADMIN_E2E_EMAIL}" "${ADMIN_E2E_PASSWORD}"
 env GATEWAY_PUBLIC_URL="${SUBTITLE_E2E_BASE}/emby" GATEWAY_WEB_ASSETS_DIR="${SUBTITLE_WEB}" \

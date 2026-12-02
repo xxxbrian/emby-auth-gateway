@@ -180,7 +180,7 @@ func (s *Server) downloadMediaURL(raw, itemID, mediaSourceID string, session *Se
 	if signedSourceID := parsed.Query().Get("MediaSourceId"); signedSourceID != "" && signedSourceID != mediaSourceID {
 		return nil, errDownloadFallbackUnavailable
 	}
-	return s.proxyURL(upstream, session, parsed.Path, parsed.RawQuery, gatewayToken)
+	return s.proxyURL(upstream, session, parsed.EscapedPath(), parsed.RawQuery, gatewayToken)
 }
 
 func downloadFallbackResponseAllowed(status int) bool {

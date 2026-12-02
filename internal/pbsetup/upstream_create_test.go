@@ -35,7 +35,7 @@ func TestSingletonSetupCommandSuccessOutput(t *testing.T) {
 	user := NewCommand(app)
 	var userOutput bytes.Buffer
 	user.SetOut(&userOutput)
-	user.SetArgs([]string{"user", "--gateway-username", "alice", "--gateway-password", "password", "--synthetic-user-id", "gateway-alice"})
+	user.SetArgs([]string{"user", "--gateway-username", "alice", "--gateway-password", "password", "--synthetic-user-id", "0123456789abcdef0123456789abcdef"})
 	if err := user.Execute(); err != nil {
 		t.Fatalf("setup user: %v", err)
 	}
