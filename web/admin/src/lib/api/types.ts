@@ -553,21 +553,20 @@ export interface RouteRule {
   updated: string;
 }
 
-/** Path policies are returned with PascalCase keys (no JSON tags server-side). */
 export interface PathPolicy {
-  ID: string;
-  Method: string;
-  Path: string;
-  Action: 'allow' | 'deny';
-  Reason: string;
-  Priority: number;
-  Enabled: boolean;
-  Updated: string;
+  id: string;
+  method: string;
+  path: string;
+  action: 'allow' | 'deny';
+  reason: string;
+  priority: number;
+  enabled: boolean;
+  updated: string;
 }
 
 export interface PolicyDecision {
-  Allowed: boolean;
-  Action: string;
-  PolicyID: string;
-  Reason: string;
+  allowed: boolean;
+  action: string;
+  policy_id: string;
+  reason: string;
 }

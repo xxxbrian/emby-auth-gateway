@@ -19,6 +19,10 @@ import (
 // rules (missing default, duplicate default, disabled default, unknown key).
 var ErrEndpointInvalid = errors.New("invalid upstream endpoint configuration")
 
+// ErrEndpointConflict is returned when an optimistic concurrency token does
+// not match the stored endpoint.
+var ErrEndpointConflict = errors.New("endpoint was modified; reload and retry")
+
 // EndpointUpsertInput describes an endpoint create/update.
 type EndpointUpsertInput struct {
 	ID        string // empty on create
@@ -26,6 +30,9 @@ type EndpointUpsertInput struct {
 	BaseURL   string
 	Enabled   bool
 	IsDefault bool
+	// Updated, when set on an update, must match the stored row's updated
+	// timestamp (optimistic concurrency); otherwise ErrEndpointConflict.
+	Updated time.Time
 }
 
 // EndpointDTO is the non-secret view of an endpoint row.
@@ -110,6 +117,10 @@ func UpsertEndpoint(ctx context.Context, app core.App, in EndpointUpsertInput) (
 			}
 			if record.GetString("source") != current.Source.Id {
 				return fmt.Errorf("%w: endpoint belongs to another source", ErrEndpointInvalid)
+			}
+			// Millisecond precision matches PocketBase DateTime storage.
+			if !in.Updated.IsZero() && record.GetDateTime("updated").Time().UnixMilli() != in.Updated.UnixMilli() {
+				return ErrEndpointConflict
 			}
 		} else {
 			collection, err := txApp.FindCollectionByNameOrId(UpstreamEndpoints)

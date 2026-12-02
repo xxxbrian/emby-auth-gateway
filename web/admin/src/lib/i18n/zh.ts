@@ -36,6 +36,7 @@ export const zh: Record<MessageKey, string> = {
   'common.user': '用户',
   'common.device': '设备',
   'common.status': '状态',
+  'common.conflict': '已被其他人修改，请刷新后重试',
   'common.action_failed': '操作失败',
 
   'unit.d': '天',

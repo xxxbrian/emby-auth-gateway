@@ -1,5 +1,8 @@
 // App-wide UI state: theme, toasts and the promise-based confirm dialog.
 
+import { ApiError } from './api/client.svelte';
+import { t } from './i18n/index.svelte';
+
 export type ThemeChoice = 'system' | 'light' | 'dark';
 const THEME_KEY = 'gateway-admin.theme';
 const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -69,7 +72,10 @@ export function confirmAction(opts: Omit<ConfirmRequest, 'resolve'>): Promise<bo
   });
 }
 
+const CONFLICT_CODES = new Set(['policy_conflict', 'rule_conflict', 'endpoint_conflict']);
+
 export function errorText(err: unknown): string {
+  if (err instanceof ApiError && err.code && CONFLICT_CODES.has(err.code)) return t('common.conflict');
   if (err instanceof Error) return err.message;
   return String(err);
 }

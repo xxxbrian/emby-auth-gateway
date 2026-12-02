@@ -23,7 +23,7 @@
   let busy = $state(false);
   function edit(p: PathPolicy | null) {
     editing = p;
-    f = p ? { method: p.Method || '*', path: p.Path, action: p.Action, reason: p.Reason, priority: p.Priority, enabled: p.Enabled } : { method: '*', path: '', action: 'deny', reason: '', priority: 100, enabled: true };
+    f = p ? { method: p.method || '*', path: p.path, action: p.action, reason: p.reason, priority: p.priority, enabled: p.enabled } : { method: '*', path: '', action: 'deny', reason: '', priority: 100, enabled: true };
     error = '';
     open = true;
   }
@@ -32,8 +32,8 @@
     busy = true;
     error = '';
     try {
-      const body = { method: f.method === '*' ? '' : f.method, path: f.path.trim(), action: f.action, reason: f.reason.trim(), priority: Number(f.priority), enabled: f.enabled, ...(editing ? { updated: editing.Updated } : {}) };
-      if (editing) await api(`/path-policies/${encodeURIComponent(editing.ID)}`, { method: 'PUT', body });
+      const body = { method: f.method === '*' ? '' : f.method, path: f.path.trim(), action: f.action, reason: f.reason.trim(), priority: Number(f.priority), enabled: f.enabled, ...(editing ? { updated: editing.updated } : {}) };
+      if (editing) await api(`/path-policies/${encodeURIComponent(editing.id)}`, { method: 'PUT', body });
       else await api('/path-policies', { method: 'POST', body });
       toast('success', t('policies.saved'));
       open = false;
@@ -45,9 +45,9 @@
     }
   }
   async function remove(p: PathPolicy) {
-    if (!(await confirmAction({ title: t('policies.delete_title'), body: `${p.Method || '*'} ${p.Path}`, confirmLabel: t('common.delete'), danger: true }))) return;
+    if (!(await confirmAction({ title: t('policies.delete_title'), body: `${p.method || '*'} ${p.path}`, confirmLabel: t('common.delete'), danger: true }))) return;
     try {
-      await api(`/path-policies/${encodeURIComponent(p.ID)}`, { method: 'DELETE' });
+      await api(`/path-policies/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
       toast('success', t('policies.deleted'));
     } catch (err) {
       toast('error', t('common.action_failed'), errorText(err));
@@ -89,7 +89,7 @@
     {#if decision}
       <p class="w-full text-sm" role="status">
         {#if 'error' in decision}<span class="text-critical-ink">{decision.error}</span>
-        {:else}<Badge tone={decision.Allowed ? 'good' : 'critical'}>{decision.Allowed ? t('policies.allowed') : t('policies.denied')}</Badge> <span class="text-ink-2">{decision.Reason || (decision.PolicyID ? '' : t('policies.no_match'))}</span>{/if}
+        {:else}<Badge tone={decision.allowed ? 'good' : 'critical'}>{decision.allowed ? t('policies.allowed') : t('policies.denied')}</Badge> <span class="text-ink-2">{decision.reason || (decision.policy_id ? '' : t('policies.no_match'))}</span>{/if}
       </p>
     {/if}
   </form>
@@ -104,13 +104,13 @@
           <tr><th class="px-4 py-2 font-medium sm:px-5">{t('policies.priority')}</th><th class="px-3 py-2 font-medium">{t('policies.method')}</th><th class="px-3 py-2 font-medium">{t('policies.path')}</th><th class="px-3 py-2 font-medium">{t('policies.action')}</th><th class="px-3 py-2 font-medium">{t('policies.reason')}</th><th class="px-3 py-2"></th></tr>
         </thead>
         <tbody class="divide-y divide-line">
-          {#each policies.data.items as p (p.ID)}
-            <tr class={p.Enabled ? '' : 'opacity-50'}>
-              <td class="num px-4 py-2 sm:px-5">{p.Priority}</td>
-              <td class="px-3 py-2 font-mono text-xs">{p.Method || '*'}</td>
-              <td class="px-3 py-2 font-mono text-xs">{p.Path}</td>
-              <td class="px-3 py-2"><Badge tone={p.Action === 'deny' ? 'critical' : 'good'}>{p.Action === 'deny' ? t('policies.deny') : t('policies.allow')}</Badge></td>
-              <td class="max-w-64 truncate px-3 py-2 text-xs text-ink-2" title={p.Reason}>{p.Reason}</td>
+          {#each policies.data.items as p (p.id)}
+            <tr class={p.enabled ? '' : 'opacity-50'}>
+              <td class="num px-4 py-2 sm:px-5">{p.priority}</td>
+              <td class="px-3 py-2 font-mono text-xs">{p.method || '*'}</td>
+              <td class="px-3 py-2 font-mono text-xs">{p.path}</td>
+              <td class="px-3 py-2"><Badge tone={p.action === 'deny' ? 'critical' : 'good'}>{p.action === 'deny' ? t('policies.deny') : t('policies.allow')}</Badge></td>
+              <td class="max-w-64 truncate px-3 py-2 text-xs text-ink-2" title={p.reason}>{p.reason}</td>
               <td class="px-3 py-2 text-right whitespace-nowrap">
                 <Button size="icon-sm" variant="ghost" aria-label={t('common.edit')} onclick={() => edit(p)}>{#snippet icon()}<Pencil class="size-3.5" />{/snippet}</Button>
                 <Button size="icon-sm" variant="danger-ghost" aria-label={t('common.delete')} onclick={() => remove(p)}>{#snippet icon()}<Trash2 class="size-3.5" />{/snippet}</Button>

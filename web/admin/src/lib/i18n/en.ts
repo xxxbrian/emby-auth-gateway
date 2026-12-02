@@ -35,6 +35,7 @@ export const en = {
   'common.user': 'User',
   'common.device': 'Device',
   'common.status': 'Status',
+  'common.conflict': 'Changed elsewhere. Reload and try again',
   'common.action_failed': 'Action failed',
 
   'unit.d': 'd',

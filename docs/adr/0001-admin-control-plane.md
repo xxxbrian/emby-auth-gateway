@@ -97,6 +97,12 @@ media streams, and charts read them from `/history/metrics`. Session liveness
 - Sessions: revoke one or all for a user.
 - Policies: CRUD + install-defaults + preview; pathpolicy validation; optional
   optimistic concurrency via `updated` (RFC3339) on update → 409 on mismatch.
+  Since 0.13.0 policies and previews are served as snake_case controlplane
+  DTOs, like route rules and endpoints.
+- Path policies, route rules and upstream endpoints: POST defaults `enabled` to
+  true; PUT replaces the whole row and rejects a body without `enabled` (400
+  `enabled_required`); all three accept the optional `updated` token (409
+  `policy_conflict` / `rule_conflict` / `endpoint_conflict`).
 - Upstream: reconfigure existing singleton only (no first-time create in admin).
   Requires fresh reauth ticket bound to admin session (password + MFA when
   enabled). Reauth accepts only a superuser token issued within the last two

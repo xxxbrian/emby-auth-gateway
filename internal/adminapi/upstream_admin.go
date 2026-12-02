@@ -3,8 +3,6 @@ package adminapi
 import (
 	"fmt"
 	"net/http"
-	"strings"
-	"time"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
@@ -25,10 +23,13 @@ func (s *Server) handleListEndpoints(e *core.RequestEvent) error {
 }
 
 type endpointBody struct {
-	Key       string `json:"key"`
-	BaseURL   string `json:"base_url"`
-	Enabled   bool   `json:"enabled"`
-	IsDefault bool   `json:"is_default"`
+	Key     string `json:"key"`
+	BaseURL string `json:"base_url"`
+	// Enabled defaults to true on create and is required on PUT.
+	Enabled   *bool `json:"enabled"`
+	IsDefault bool  `json:"is_default"`
+	// Updated is an optional optimistic concurrency token (RFC3339 from list).
+	Updated string `json:"updated"`
 }
 
 func (s *Server) handleCreateEndpoint(e *core.RequestEvent) error {
@@ -37,7 +38,7 @@ func (s *Server) handleCreateEndpoint(e *core.RequestEvent) error {
 		return e.BadRequestError("invalid body", err)
 	}
 	dto, err := controlplane.UpsertEndpoint(e.Request.Context(), e.App, controlplane.EndpointUpsertInput{
-		Key: body.Key, BaseURL: body.BaseURL, Enabled: body.Enabled, IsDefault: body.IsDefault,
+		Key: body.Key, BaseURL: body.BaseURL, Enabled: enabledOnCreate(body.Enabled), IsDefault: body.IsDefault,
 	})
 	if err != nil {
 		return rejected(err)
@@ -52,8 +53,16 @@ func (s *Server) handleUpdateEndpoint(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid body", err)
 	}
+	enabled, err := enabledOnReplace(body.Enabled)
+	if err != nil {
+		return err
+	}
+	updated, err := parseUpdatedToken(body.Updated)
+	if err != nil {
+		return err
+	}
 	dto, err := controlplane.UpsertEndpoint(e.Request.Context(), e.App, controlplane.EndpointUpsertInput{
-		ID: id, Key: body.Key, BaseURL: body.BaseURL, Enabled: body.Enabled, IsDefault: body.IsDefault,
+		ID: id, Key: body.Key, BaseURL: body.BaseURL, Enabled: enabled, IsDefault: body.IsDefault, Updated: updated,
 	})
 	if err != nil {
 		return rejected(err)
@@ -147,9 +156,11 @@ type routeRuleBody struct {
 	Transport string `json:"transport"`
 	Target    string `json:"target"`
 	Priority  int    `json:"priority"`
-	Enabled   *bool  `json:"enabled"`
-	Reason    string `json:"reason"`
-	Updated   string `json:"updated"`
+	// Enabled defaults to true on create and is required on PUT.
+	Enabled *bool  `json:"enabled"`
+	Reason  string `json:"reason"`
+	// Updated is an optional optimistic concurrency token (RFC3339 from list).
+	Updated string `json:"updated"`
 }
 
 func (s *Server) handleCreateRouteRule(e *core.RequestEvent) error {
@@ -157,13 +168,9 @@ func (s *Server) handleCreateRouteRule(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid body", err)
 	}
-	enabled := true
-	if body.Enabled != nil {
-		enabled = *body.Enabled
-	}
 	rule, err := controlplane.UpsertRouteRule(e.Request.Context(), e.App, routepolicy.Rule{
 		Method: body.Method, Path: body.Path, Transport: body.Transport, Target: body.Target,
-		Priority: body.Priority, Enabled: enabled, Reason: body.Reason,
+		Priority: body.Priority, Enabled: enabledOnCreate(body.Enabled), Reason: body.Reason,
 	})
 	if err != nil {
 		return rejected(err)
@@ -178,20 +185,13 @@ func (s *Server) handleUpdateRouteRule(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid body", err)
 	}
-	enabled := true
-	if body.Enabled != nil {
-		enabled = *body.Enabled
+	enabled, err := enabledOnReplace(body.Enabled)
+	if err != nil {
+		return err
 	}
-	var updated time.Time
-	if raw := strings.TrimSpace(body.Updated); raw != "" {
-		t, err := time.Parse(time.RFC3339Nano, raw)
-		if err != nil {
-			t, err = time.Parse(time.RFC3339, raw)
-		}
-		if err != nil {
-			return e.BadRequestError("updated must be RFC3339", err)
-		}
-		updated = t.UTC()
+	updated, err := parseUpdatedToken(body.Updated)
+	if err != nil {
+		return err
 	}
 	rule, err := controlplane.UpsertRouteRule(e.Request.Context(), e.App, routepolicy.Rule{
 		ID: id, Method: body.Method, Path: body.Path, Transport: body.Transport, Target: body.Target,

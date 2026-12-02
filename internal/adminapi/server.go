@@ -568,7 +568,7 @@ func (s *Server) handlePreviewPolicy(e *core.RequestEvent) error {
 	if err != nil {
 		return e.InternalServerError("preview failed", err)
 	}
-	return e.JSON(http.StatusOK, dec)
+	return e.JSON(http.StatusOK, controlplane.NewPolicyDecisionDTO(dec))
 }
 
 func (s *Server) handleGetUpstream(e *core.RequestEvent) error {
@@ -727,7 +727,8 @@ type policyBody struct {
 	Action   string `json:"action"`
 	Reason   string `json:"reason"`
 	Priority int    `json:"priority"`
-	Enabled  *bool  `json:"enabled"`
+	// Enabled defaults to true on create and is required on PUT.
+	Enabled *bool `json:"enabled"`
 	// Updated is an optional optimistic concurrency token (RFC3339 from list).
 	Updated string `json:"updated"`
 }
@@ -737,23 +738,19 @@ func (s *Server) handleCreatePolicy(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid body", err)
 	}
-	enabled := true
-	if body.Enabled != nil {
-		enabled = *body.Enabled
-	}
 	p, err := controlplane.UpsertPolicy(e.Request.Context(), e.App, pathpolicy.Policy{
 		Method:   body.Method,
 		Path:     body.Path,
 		Action:   body.Action,
 		Reason:   body.Reason,
 		Priority: body.Priority,
-		Enabled:  enabled,
+		Enabled:  enabledOnCreate(body.Enabled),
 	})
 	if err != nil {
 		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_policy_create", fmt.Sprintf("actor=%s created policy id=%s method=%s path=%s action=%s", actorSummary(e), p.ID, p.Method, p.Path, p.Action))
-	return e.JSON(http.StatusOK, p)
+	return e.JSON(http.StatusOK, controlplane.NewPolicyDTO(p))
 }
 
 func (s *Server) handleUpdatePolicy(e *core.RequestEvent) error {
@@ -762,20 +759,13 @@ func (s *Server) handleUpdatePolicy(e *core.RequestEvent) error {
 	if err := e.BindBody(&body); err != nil {
 		return e.BadRequestError("invalid body", err)
 	}
-	enabled := true
-	if body.Enabled != nil {
-		enabled = *body.Enabled
+	enabled, err := enabledOnReplace(body.Enabled)
+	if err != nil {
+		return err
 	}
-	var expectedUpdated time.Time
-	if raw := strings.TrimSpace(body.Updated); raw != "" {
-		t, err := time.Parse(time.RFC3339Nano, raw)
-		if err != nil {
-			t, err = time.Parse(time.RFC3339, raw)
-		}
-		if err != nil {
-			return e.BadRequestError("updated must be RFC3339", err)
-		}
-		expectedUpdated = t.UTC()
+	expectedUpdated, err := parseUpdatedToken(body.Updated)
+	if err != nil {
+		return err
 	}
 	p, err := controlplane.UpsertPolicy(e.Request.Context(), e.App, pathpolicy.Policy{
 		ID:       id,
@@ -791,7 +781,7 @@ func (s *Server) handleUpdatePolicy(e *core.RequestEvent) error {
 		return rejected(err)
 	}
 	_ = s.auditAdmin(e, "admin_policy_update", fmt.Sprintf("actor=%s updated policy id=%s method=%s path=%s action=%s", actorSummary(e), p.ID, p.Method, p.Path, p.Action))
-	return e.JSON(http.StatusOK, p)
+	return e.JSON(http.StatusOK, controlplane.NewPolicyDTO(p))
 }
 
 func (s *Server) handleDeletePolicy(e *core.RequestEvent) error {

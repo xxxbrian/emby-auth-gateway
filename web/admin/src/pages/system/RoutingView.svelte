@@ -42,7 +42,7 @@
     epBusy = true;
     epError = '';
     try {
-      const body = { key: ep.key.trim(), base_url: ep.base_url.trim(), enabled: ep.enabled, is_default: ep.is_default };
+      const body = { key: ep.key.trim(), base_url: ep.base_url.trim(), enabled: ep.enabled, is_default: ep.is_default, ...(epEditing ? { updated: epEditing.updated } : {}) };
       if (epEditing) await api(`/upstream/endpoints/${encodeURIComponent(epEditing.id)}`, { method: 'PUT', body });
       else await api('/upstream/endpoints', { method: 'POST', body });
       toast('success', t('routing.endpoint_saved'));
@@ -56,7 +56,7 @@
   }
   async function makeDefault(e: Endpoint) {
     try {
-      await api(`/upstream/endpoints/${encodeURIComponent(e.id)}`, { method: 'PUT', body: { key: e.key, base_url: e.base_url, enabled: true, is_default: true } });
+      await api(`/upstream/endpoints/${encodeURIComponent(e.id)}`, { method: 'PUT', body: { key: e.key, base_url: e.base_url, enabled: true, is_default: true, updated: e.updated } });
       toast('success', t('routing.default_set', { key: e.key }));
     } catch (err) {
       toast('error', t('common.action_failed'), errorText(err));

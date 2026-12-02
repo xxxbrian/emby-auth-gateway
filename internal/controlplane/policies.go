@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
@@ -13,6 +14,46 @@ import (
 // ErrPolicyConflict is returned when an optional optimistic concurrency token
 // (updated timestamp) does not match the stored record.
 var ErrPolicyConflict = errors.New("policy was modified; reload and retry")
+
+// PolicyDTO is the API view of a path policy. pathpolicy stays free of JSON
+// concerns; the admin API speaks snake_case like every other resource.
+type PolicyDTO struct {
+	ID       string    `json:"id"`
+	Method   string    `json:"method"`
+	Path     string    `json:"path"`
+	Action   string    `json:"action"`
+	Reason   string    `json:"reason"`
+	Priority int       `json:"priority"`
+	Enabled  bool      `json:"enabled"`
+	Updated  time.Time `json:"updated,omitzero"`
+}
+
+// NewPolicyDTO converts a stored policy to its API view.
+func NewPolicyDTO(p pathpolicy.Policy) PolicyDTO {
+	return PolicyDTO{ID: p.ID, Method: p.Method, Path: p.Path, Action: p.Action, Reason: p.Reason, Priority: p.Priority, Enabled: p.Enabled, Updated: p.Updated}
+}
+
+// NewPolicyDTOs converts stored policies to their API view, never nil.
+func NewPolicyDTOs(policies []pathpolicy.Policy) []PolicyDTO {
+	out := make([]PolicyDTO, 0, len(policies))
+	for _, p := range policies {
+		out = append(out, NewPolicyDTO(p))
+	}
+	return out
+}
+
+// PolicyDecisionDTO is the API view of a path-policy preview.
+type PolicyDecisionDTO struct {
+	Allowed  bool   `json:"allowed"`
+	Action   string `json:"action"`
+	PolicyID string `json:"policy_id"`
+	Reason   string `json:"reason"`
+}
+
+// NewPolicyDecisionDTO converts a decision to its API view.
+func NewPolicyDecisionDTO(d pathpolicy.Decision) PolicyDecisionDTO {
+	return PolicyDecisionDTO{Allowed: d.Allowed, Action: d.Action, PolicyID: d.PolicyID, Reason: d.Reason}
+}
 
 // InstallDefaultPolicies inserts missing default path policies without overwriting existing matches.
 func InstallDefaultPolicies(app core.App) (created, preserved int, err error) {

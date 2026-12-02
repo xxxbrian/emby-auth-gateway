@@ -12,7 +12,6 @@ import (
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
-	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
 
 const (
@@ -213,12 +212,16 @@ func (q *Querier) ListSessions(ctx context.Context, userID string) ([]SessionDTO
 }
 
 // ListPolicies returns path policies.
-func (q *Querier) ListPolicies(ctx context.Context) ([]pathpolicy.Policy, error) {
+func (q *Querier) ListPolicies(ctx context.Context) ([]controlplane.PolicyDTO, error) {
 	if err := q.acquire(ctx); err != nil {
 		return nil, err
 	}
 	defer q.release()
-	return controlplane.ListPolicies(ctx, q.app)
+	policies, err := controlplane.ListPolicies(ctx, q.app)
+	if err != nil {
+		return nil, err
+	}
+	return controlplane.NewPolicyDTOs(policies), nil
 }
 
 // GetUpstream returns a redacted upstream DTO (never secrets).

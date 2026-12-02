@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/router"
@@ -107,6 +109,8 @@ func sentinelError(err error) *apiError {
 		return &apiError{Status: http.StatusConflict, Code: "policy_conflict", Message: "Policy was modified; reload and retry", cause: err}
 	case errors.Is(err, controlplane.ErrRuleConflict):
 		return &apiError{Status: http.StatusConflict, Code: "rule_conflict", Message: "Route rule was modified; reload and retry", cause: err}
+	case errors.Is(err, controlplane.ErrEndpointConflict):
+		return &apiError{Status: http.StatusConflict, Code: "endpoint_conflict", Message: "Endpoint was modified; reload and retry", cause: err}
 	case errors.Is(err, controlplane.ErrEndpointInvalid):
 		return &apiError{Status: http.StatusBadRequest, Code: "invalid_endpoint", Message: err.Error(), cause: err}
 	}
@@ -130,6 +134,38 @@ func rejected(err error) error {
 
 func badRequest(code, message string) error {
 	return newAPIError(http.StatusBadRequest, code, message)
+}
+
+var errEnabledRequired = badRequest("enabled_required", "enabled is required")
+
+// enabledOnCreate reads an optional enabled flag of a create body: omitted
+// means enabled.
+func enabledOnCreate(v *bool) bool {
+	return v == nil || *v
+}
+
+// enabledOnReplace reads the enabled flag of a PUT body. PUT replaces the
+// whole resource, so a missing flag is an error instead of silently
+// re-enabling or disabling the row.
+func enabledOnReplace(v *bool) (bool, error) {
+	if v == nil {
+		return false, errEnabledRequired
+	}
+	return *v, nil
+}
+
+// parseUpdatedToken reads the optional optimistic-concurrency token of a PUT
+// body: the resource's updated timestamp as last listed (RFC 3339).
+func parseUpdatedToken(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, badRequest("invalid_updated", "updated must be RFC 3339")
+	}
+	return t.UTC(), nil
 }
 
 func codeForStatus(status int) string {
