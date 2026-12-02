@@ -228,16 +228,6 @@ func defaultEndpointRecord(endpoints []*core.Record) (*core.Record, error) {
 	return found, nil
 }
 
-// endpointRecordByKey returns an enabled endpoint record by key, or nil.
-func endpointRecordByKey(endpoints []*core.Record, key string) *core.Record {
-	for _, endpoint := range endpoints {
-		if endpoint.GetString("key") == key && endpoint.GetBool("enabled") {
-			return endpoint
-		}
-	}
-	return nil
-}
-
 // ReconfigureUpstream creates or updates the singleton upstream configuration.
 // When BackendPassword is empty and an existing source is present, the stored
 // password is reused. An empty password with no existing source is an error.

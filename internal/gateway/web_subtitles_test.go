@@ -55,7 +55,7 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 		case strings.Contains(r.URL.Path, "/Subtitles/"):
 			h.probes.Add(1)
 			if r.Header.Get("X-Emby-Token") != "backend-token" || r.URL.Query().Get("api_key") != "backend-token" {
-				http.Error(w, "invalid backend credentials", 401)
+				http.Error(w, "invalid backend credentials", http.StatusUnauthorized)
 				return
 			}
 			w.Header().Set("Content-Type", "text/vtt")

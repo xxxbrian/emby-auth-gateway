@@ -379,7 +379,6 @@ func TestServeRejectsFIFO(t *testing.T) {
 
 	type result struct {
 		code int
-		err  string
 	}
 	done := make(chan result, 1)
 	go func() {

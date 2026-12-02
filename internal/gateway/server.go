@@ -374,6 +374,10 @@ func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, prox
 	trackedWriter := &upgradeResponseWriter{ResponseWriter: w}
 	proxy := &httputil.ReverseProxy{
 		Transport: &upgradeRetryTransport{base: s.proxyClient.Transport, server: s, original: inbound, session: session, upstream: upstream, gatewayToken: gatewayToken, rel: rel},
+		// Director is deprecated in favour of Rewrite, which also strips client
+		// forwarding headers; the upgrade path keeps Director until the
+		// websocket request rewrite lands.
+		//lint:ignore SA1019 Director semantics are replaced together with the upgrade rewrite.
 		Director: func(req *http.Request) {
 			req.URL = proxyURL
 			req.Host = proxyURL.Host

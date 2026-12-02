@@ -292,14 +292,6 @@ func RecordWebSocketProbeResult(ctx context.Context, app core.App, endpointID st
 	return app.Save(record)
 }
 
-// endpointRecordByID is used internally by tests/adminapi for targeted access.
-func endpointRecordByID(ctx context.Context, app core.App, id string) (*core.Record, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return app.FindRecordById(UpstreamEndpoints, strings.TrimSpace(id))
-}
-
 func endpointDTOFromRecord(record *core.Record) EndpointDTO {
 	dto := EndpointDTO{
 		ID:                  record.Id,
