@@ -20,7 +20,7 @@ func (s *Server) clearMediaWriteDeadlineNow(w http.ResponseWriter, r *http.Reque
 			SyntheticUserID: sessionSyntheticUserID(session),
 			Event:           "media_write_deadline_clear_failed",
 			Message:         "unable to clear media stream write deadline",
-			RemoteIP:        remoteIP(r),
+			RemoteIP:        s.clientIP(r),
 			Method:          r.Method,
 			Path:            rel,
 			Status:          resp.StatusCode,

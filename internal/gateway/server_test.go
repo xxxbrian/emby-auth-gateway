@@ -3455,7 +3455,10 @@ func TestLoginFailureRateLimitIsRemoteIPScoped(t *testing.T) {
 	backend := testAuthBackend(t)
 	defer backend.Close()
 
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, testStore(backend.URL+"/emby")))
+	// Every request reaches the gateway from 127.0.0.1, so the per-client
+	// scope depends on X-Forwarded-For being configured as trusted.
+	trusted := func() TrustedProxy { return TrustedProxy{Headers: []string{"X-Forwarded-For"}} }
+	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", TrustedProxy: trusted}, testStore(backend.URL+"/emby")))
 	defer gw.Close()
 
 	loginURL := gw.URL + "/emby/Users/AuthenticateByName"

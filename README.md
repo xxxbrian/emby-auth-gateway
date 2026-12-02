@@ -503,6 +503,7 @@ Hermetic HTTP canary/CORS smoke is the automated stand-in in CI.
 - Backend Emby passwords and backend Emby session tokens are stored as plaintext fields in PocketBase so administrators can configure and inspect backend records in the Admin UI. PocketBase superuser access or direct database file access is secret access.
 - Do not expose the real Emby backend directly to untrusted clients when testing gateway isolation.
 - On the public reverse proxy, expose `/emby` (and `/emby/web` when enabled). Keep PocketBase `/_/` and `/api` on a private management origin/network — path blocks on the public Emby Web origin alone are insufficient against same-origin JS.
+- Client IPs (gateway login lockout keys, `audit_logs.remote_ip`, admin rate limits) come from PocketBase's `trustedProxy` settings (Dashboard > Settings > Application, or `trustedProxy` in the settings API). With no trusted headers, the gateway uses the TCP peer address and ignores `X-Forwarded-For`. Behind a proxy, list the header your proxy sets, for example `CF-Connecting-IP` behind Cloudflare. Changes apply to the next request.
 - Do not commit `.env` files or real secrets. `.env.example` contains placeholders only.
 
 ## Troubleshooting

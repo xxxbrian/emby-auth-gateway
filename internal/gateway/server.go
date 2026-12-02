@@ -285,7 +285,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	key := loginFailureKey(form.Username, r)
+	key := loginFailureKey(form.Username, s.clientIP(r))
 	if s.logins.blocked(key, time.Now()) {
 		s.auditLoginFailure(r.Context(), r, form.Username, "login blocked", http.StatusUnauthorized)
 		s.emit(observe.Event{
@@ -348,12 +348,12 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		Device:           identity.Device,
 		DeviceID:         identity.DeviceID,
 		Version:          identity.Version,
-		RemoteIP:         remoteIP(r),
+		RemoteIP:         s.clientIP(r),
 		CreatedAt:        now,
 		ExpiresAt:        now.Add(defaultSessionTTL),
 	}
 	if err := s.store.SaveSession(ctx, session); err != nil {
-		s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "session_save_failure", Message: "session save failed", RemoteIP: remoteIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusInternalServerError})
+		s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "session_save_failure", Message: "session save failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusInternalServerError})
 		s.emit(observe.Event{
 			Kind:       observe.KindAuthLogin,
 			Outcome:    observe.OutcomeError,
@@ -365,7 +365,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "session save failed", http.StatusInternalServerError)
 		return
 	}
-	s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "login_success", Message: "login succeeded", RemoteIP: remoteIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusOK})
+	s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "login_success", Message: "login succeeded", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusOK})
 	s.emit(observe.Event{
 		Kind:       observe.KindAuthLogin,
 		Outcome:    observe.OutcomeOK,
@@ -411,18 +411,18 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, rel string
 	token := ExtractToken(r)
 	session, ok := s.activeSession(w, r, token)
 	if !ok {
-		s.audit(r.Context(), AuditLog{Event: "logout_failure", Message: "session unavailable", RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusUnauthorized})
+		s.audit(r.Context(), AuditLog{Event: "logout_failure", Message: "session unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusUnauthorized})
 		return
 	}
 	if err := s.store.RevokeSession(r.Context(), HashToken(token)); err != nil {
-		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "logout_failure", Message: "session revoke failed", RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusInternalServerError})
+		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "logout_failure", Message: "session revoke failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusInternalServerError})
 		http.Error(w, "session revoke failed", http.StatusInternalServerError)
 		return
 	}
 	if resourceCookieMatches(r, token) {
 		s.clearResourceCookie(w)
 	}
-	s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "logout_success", Message: "logout succeeded", RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusOK})
+	s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "logout_success", Message: "logout succeeded", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusOK})
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -567,7 +567,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			panic(http.ErrAbortHandler)
 		}
 		s.emitAuthUnavailable(session)
-		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "backend_auth_failure", Message: "backend authentication failed", RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "backend_auth_failure", Message: "backend authentication failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
 		http.Error(w, "backend authentication failed", http.StatusBadGateway)
 		return
 	}
@@ -586,7 +586,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			writeCredentialQueryError(w, err)
 			return
 		}
-		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
 		http.Error(w, "bad backend url", http.StatusBadGateway)
 		return
 	}
@@ -634,7 +634,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			_ = resp.Body.Close()
 			retryURL, retryErr := s.proxyURL(upstream, session, rel, r.URL.RawQuery, gatewayToken)
 			if retryErr != nil {
-				s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+				s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
 				http.Error(w, "bad backend url", http.StatusBadGateway)
 				return
 			}
@@ -799,7 +799,7 @@ func hasConcurrentPlaybackReason(data []byte) bool {
 
 func (s *Server) writeConcurrentPlaybackDenied(w http.ResponseWriter, r *http.Request, rel string, session *Session, key playbackGuardKey) {
 	if s.playbackGuards.deny(key) {
-		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "playback_concurrency_denied", Message: "playback denied because the concurrent playback limit was exceeded", RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusForbidden})
+		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "playback_concurrency_denied", Message: "playback denied because the concurrent playback limit was exceeded", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusForbidden})
 	}
 	s.emit(observe.Event{
 		Kind:       observe.KindCapacityReject,
@@ -997,7 +997,7 @@ func pathHex(c byte) bool {
 }
 
 func (s *Server) auditForRequest(r *http.Request, rel, event, message string, status int) AuditLog {
-	entry := AuditLog{Event: event, Message: message, RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: status}
+	entry := AuditLog{Event: event, Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: status}
 	if token := ExtractToken(r); token != "" {
 		if session, err := s.store.FindSessionByTokenHash(r.Context(), HashToken(token)); err == nil && session != nil {
 			entry.GatewayUserID = session.GatewayUserID
@@ -1008,7 +1008,7 @@ func (s *Server) auditForRequest(r *http.Request, rel, event, message string, st
 }
 
 func (s *Server) auditLoginFailure(ctx context.Context, r *http.Request, username, message string, status int) {
-	entry := AuditLog{Event: "login_failure", Message: message, RemoteIP: remoteIP(r), Method: r.Method, Path: r.URL.Path, Status: status}
+	entry := AuditLog{Event: "login_failure", Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: status}
 	if strings.TrimSpace(username) != "" {
 		if user, err := s.store.FindGatewayUserByUsername(ctx, username); err == nil && user != nil {
 			entry.GatewayUserID = user.ID
@@ -1026,7 +1026,7 @@ func (s *Server) audit(ctx context.Context, entry AuditLog) {
 }
 
 func (s *Server) auditBackendTokenRefresh(r *http.Request, rel string, session *Session, event, message string, status int) {
-	s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: event, Message: message, RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: status})
+	s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: event, Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: status})
 	s.emitBackendAuthRefresh(session, event, status)
 }
 
@@ -1269,7 +1269,7 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	key := playbackGuardKey{GatewayTokenHash: session.GatewayTokenHash, ItemID: details.ItemID}
 	if active, auditEligible := s.playbackGuards.suppress(key); active {
 		if auditEligible {
-			s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "playback_report_suppressed", Message: "playback report suppressed after concurrent playback denial", RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusNoContent})
+			s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "playback_report_suppressed", Message: "playback report suppressed after concurrent playback denial", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusNoContent})
 		}
 		return nil
 	}
@@ -1282,7 +1282,7 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 		PositionTicks:    details.PositionTicks,
 		Played:           details.Played,
 		PlayedPercentage: details.PlayedPercentage,
-		RemoteIP:         remoteIP(r),
+		RemoteIP:         s.clientIP(r),
 		CreatedAt:        now,
 	}); err != nil {
 		s.audit(r.Context(), AuditLog{
@@ -1290,7 +1290,7 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 			SyntheticUserID: session.SyntheticUserID,
 			Event:           "playback_event_persist_failed",
 			Message:         "playback event persist failed",
-			RemoteIP:        remoteIP(r),
+			RemoteIP:        s.clientIP(r),
 			Method:          r.Method,
 			Path:            rel,
 		})
@@ -2045,7 +2045,7 @@ func (s *Server) abortProxyBody(r *http.Request, rel string, session *Session, e
 	if s.meter != nil {
 		s.meter.NoteError()
 	}
-	s.audit(r.Context(), AuditLog{GatewayUserID: sessionGatewayUserID(session), SyntheticUserID: sessionSyntheticUserID(session), Event: "proxy_read_failed", Message: err.Error(), RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+	s.audit(r.Context(), AuditLog{GatewayUserID: sessionGatewayUserID(session), SyntheticUserID: sessionSyntheticUserID(session), Event: "proxy_read_failed", Message: err.Error(), RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
 	panic(http.ErrAbortHandler)
 }
 
@@ -2058,7 +2058,7 @@ func (s *Server) rejectInvalidImageResponse(w http.ResponseWriter, r *http.Reque
 	}
 	w.Header().Del("ETag")
 	w.Header().Del("Last-Modified")
-	s.audit(r.Context(), AuditLog{GatewayUserID: sessionGatewayUserID(session), SyntheticUserID: sessionSyntheticUserID(session), Event: "proxy_invalid_image", Message: message, RemoteIP: remoteIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+	s.audit(r.Context(), AuditLog{GatewayUserID: sessionGatewayUserID(session), SyntheticUserID: sessionSyntheticUserID(session), Event: "proxy_invalid_image", Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
 	http.Error(w, "invalid image response", http.StatusBadGateway)
 }
 
@@ -2844,20 +2844,6 @@ func isSingleUserPath(rel string) bool {
 	return len(parts) == 2 && strings.EqualFold(parts[0], "Users") && !strings.EqualFold(parts[1], "Public")
 }
 
-func remoteIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if first, _, ok := strings.Cut(xff, ","); ok {
-			return strings.TrimSpace(first)
-		}
-		return xff
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
 func contentLength(r io.Reader) int64 {
 	if sr, ok := r.(*strings.Reader); ok {
 		return int64(sr.Len())
@@ -2892,18 +2878,34 @@ func defaultProxyTransport() *http.Transport {
 	}
 }
 
+// loginFailureLimiter counts failed logins per (username, client IP) key.
+// Failures count within loginFailureWindow from the first one; reaching
+// loginFailureLimit blocks the key for loginFailureBlockDuration. The map is
+// bounded: expired entries are swept periodically, and at maxEntries one
+// entry is evicted (see evictLocked) before a new key is tracked.
 type loginFailureLimiter struct {
-	mu      sync.Mutex
-	entries map[string]loginFailureEntry
+	mu         sync.Mutex
+	entries    map[string]loginFailureEntry
+	maxEntries int
+	nextSweep  time.Time
 }
 
 type loginFailureEntry struct {
 	count       int
+	windowStart time.Time
 	blockedTill time.Time
 }
 
+// expiresAt is when the entry stops affecting decisions and may be dropped.
+func (e loginFailureEntry) expiresAt() time.Time {
+	if !e.blockedTill.IsZero() {
+		return e.blockedTill
+	}
+	return e.windowStart.Add(loginFailureWindow)
+}
+
 func newLoginFailureLimiter() *loginFailureLimiter {
-	return &loginFailureLimiter{entries: map[string]loginFailureEntry{}}
+	return &loginFailureLimiter{entries: map[string]loginFailureEntry{}, maxEntries: loginFailureMaxEntries}
 }
 
 func (l *loginFailureLimiter) blocked(key string, now time.Time) bool {
@@ -2923,12 +2925,56 @@ func (l *loginFailureLimiter) blocked(key string, now time.Time) bool {
 func (l *loginFailureLimiter) recordFailure(key string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	entry := l.entries[key]
+	l.sweepLocked(now)
+	entry, ok := l.entries[key]
+	if ok && !now.Before(entry.expiresAt()) {
+		ok = false
+	}
+	if !ok {
+		if _, present := l.entries[key]; !present && len(l.entries) >= l.maxEntries {
+			l.evictLocked()
+		}
+		entry = loginFailureEntry{windowStart: now}
+	}
 	entry.count++
 	if entry.count >= loginFailureLimit {
 		entry.blockedTill = now.Add(loginFailureBlockDuration)
 	}
 	l.entries[key] = entry
+}
+
+// sweepLocked drops expired entries once per sweep interval, or immediately
+// when the map is full.
+func (l *loginFailureLimiter) sweepLocked(now time.Time) {
+	if now.Before(l.nextSweep) && len(l.entries) < l.maxEntries {
+		return
+	}
+	l.nextSweep = now.Add(loginFailureSweepInterval)
+	for key, entry := range l.entries {
+		if !now.Before(entry.expiresAt()) {
+			delete(l.entries, key)
+		}
+	}
+}
+
+// evictLocked makes room for a new key. It drops the oldest counting entry
+// and keeps active blocks, so flooding new keys cannot lift a block; only
+// when every entry is blocked does the block ending soonest go.
+func (l *loginFailureLimiter) evictLocked() {
+	var victim string
+	var victimBlocked bool
+	var victimAt time.Time
+	for key, entry := range l.entries {
+		isBlocked := !entry.blockedTill.IsZero()
+		at := entry.windowStart
+		if isBlocked {
+			at = entry.blockedTill
+		}
+		if victim == "" || (victimBlocked && !isBlocked) || (victimBlocked == isBlocked && at.Before(victimAt)) {
+			victim, victimBlocked, victimAt = key, isBlocked, at
+		}
+	}
+	delete(l.entries, victim)
 }
 
 func (l *loginFailureLimiter) clear(key string) {
@@ -2937,8 +2983,8 @@ func (l *loginFailureLimiter) clear(key string) {
 	delete(l.entries, key)
 }
 
-func loginFailureKey(username string, r *http.Request) string {
-	return strings.ToLower(strings.TrimSpace(username)) + "\x00" + remoteIP(r)
+func loginFailureKey(username, clientIP string) string {
+	return strings.ToLower(strings.TrimSpace(username)) + "\x00" + clientIP
 }
 
 type nilResponseWriter struct{}

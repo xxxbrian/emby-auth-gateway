@@ -322,6 +322,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 			Subtitles:                captions,
 			WebContext:               webMarker,
 			WebSubtitlesEnabled:      captionEnabled,
+			TrustedProxy:             trustedProxyFromSettings(e.App),
 		}, pbstore.New(e.App))
 		registry.SetMediaBufferProvider(gw.MediaBufferControllerSnapshot)
 		// Telemetry consumer is best-effort; never block gateway start.

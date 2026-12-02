@@ -34,6 +34,10 @@ type Config struct {
 	Subtitles                *subtitles.Manager                 // optional Web-only subtitle recovery
 	WebContext               *webcontext.Manager                // proof of entry through the local Web surface
 	WebSubtitlesEnabled      bool                               // preserves Web filtering if optional runtime startup fails
+	// TrustedProxy returns the current trusted-proxy settings used to derive
+	// the client IP (login limiter keys, audit remote_ip). nil trusts no
+	// forwarded headers and uses the connection's RemoteAddr.
+	TrustedProxy func() TrustedProxy
 }
 
 type Store interface {

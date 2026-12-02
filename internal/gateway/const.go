@@ -12,6 +12,9 @@ const (
 	proxyIdleConnTimeout            = 90 * time.Second
 	loginFailureLimit               = 5
 	loginFailureBlockDuration       = time.Minute
+	loginFailureWindow              = 15 * time.Minute
+	loginFailureMaxEntries          = 10_000
+	loginFailureSweepInterval       = time.Minute
 	proxyJSONLimit                  = 20 << 20
 	proxyM3U8Limit                  = 20 << 20
 	personalIDBatchLimit            = 200

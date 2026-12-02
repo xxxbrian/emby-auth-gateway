@@ -57,7 +57,7 @@ func (s *Server) handlePreHeaderProxyFailure(w http.ResponseWriter, r *http.Requ
 		SyntheticUserID:   sessionSyntheticUserID(session),
 		Event:             details.Event,
 		Message:           details.AuditMessage,
-		RemoteIP:          remoteIP(r),
+		RemoteIP:          s.clientIP(r),
 		Method:            r.Method,
 		Path:              rel,
 		Status:            status,

@@ -165,7 +165,7 @@ func (s *Server) auditMediaCopyFailure(r *http.Request, rel string, upstreamStat
 		SyntheticUserID:   sessionSyntheticUserID(session),
 		Event:             event,
 		Message:           message,
-		RemoteIP:          remoteIP(r),
+		RemoteIP:          s.clientIP(r),
 		Method:            r.Method,
 		Path:              rel,
 		Status:            upstreamStatus,
