@@ -31,7 +31,8 @@
 
   let rows = $derived(list.data?.pages.flatMap((p) => p.items) ?? []);
 
-  function watched(p: HistoryPlayback): number {
+  // Session span: first to last report, pauses included.
+  function span(p: HistoryPlayback): number {
     return Math.max(0, (Date.parse(p.ended_at ?? p.last_seen_at) - Date.parse(p.started_at)) / 1000);
   }
   function progress(p: HistoryPlayback): string {
@@ -70,7 +71,7 @@
           <th class="px-4 py-2.5 font-medium">{t('history.col.title')}</th>
           {#if showUser}<th class="px-3 py-2.5 font-medium">{t('common.user')}</th>{/if}
           <th class="px-3 py-2.5 font-medium">{t('history.col.started')}</th>
-          <th class="px-3 py-2.5 text-right font-medium">{t('history.col.watched')}</th>
+          <th class="px-3 py-2.5 text-right font-medium">{t('history.col.session_span')}</th>
           <th class="px-3 py-2.5 text-right font-medium">{t('history.col.progress')}</th>
           <th class="px-3 py-2.5 font-medium">{t('playing.method')}</th>
           <th class="px-4 py-2.5 text-right font-medium">{t('history.col.data')}</th>
@@ -85,7 +86,7 @@
             {/if}
             <td class="truncate px-3 py-2.5"><span title={dateTime(p.started_at, true)}>{dateTime(p.started_at)}</span>{#if !showUser}<span class="block text-xs text-ink-3">{p.device}</span>{/if}</td>
             <td class="num px-3 py-2.5 text-right whitespace-nowrap">
-              {#if p.active}<Badge tone="accent" dot>{t('history.status.active')}</Badge>{:else}{duration(watched(p))}{/if}
+              {#if p.active}<Badge tone="accent" dot>{t('history.status.active')}</Badge>{:else}{duration(span(p))}{/if}
             </td>
             <td class="num px-3 py-2.5 text-right">{progress(p)}</td>
             <td class="truncate px-3 py-2.5">{#if p.play_method}{tx(`method.${p.play_method}`, p.play_method)}{:else}<span class="text-ink-3">—</span>{/if}</td>
@@ -105,7 +106,7 @@
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
             {#if showUser}<a class="link" href={href(`/users/${encodeURIComponent(p.user_id)}`)}>{p.username || p.user_id}</a>{/if}
             <span>{relative(p.started_at)}</span>
-            <span>{p.active ? t('history.status.active') : duration(watched(p))}</span>
+            <span>{p.active ? t('history.status.active') : duration(span(p))}</span>
             <span>{progress(p)}</span>
             <button type="button" class="ml-auto text-ink" onclick={() => open(p)}>{t('common.details')}</button>
           </div>

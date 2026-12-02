@@ -297,7 +297,7 @@ func TestRecorderTracksPlaybackLifecycleAndBytes(t *testing.T) {
 		t.Fatalf("search page = %+v, %v", page, err)
 	}
 	sum, err := q.PlaybackSummary(context.Background(), t0.Add(-2*time.Hour), t0.Add(time.Hour))
-	if err != nil || sum.Playbacks != 2 || sum.WatchSeconds != 70+1800 || len(sum.TopUsers) != 2 {
+	if err != nil || sum.Playbacks != 2 || sum.SpanSeconds != 70+1800 || len(sum.TopUsers) != 2 {
 		t.Fatalf("summary = %+v, %v", sum, err)
 	}
 }

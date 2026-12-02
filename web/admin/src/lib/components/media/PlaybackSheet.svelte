@@ -32,7 +32,7 @@
 
   let p = $derived(detail.data?.playback);
   let runtime = $derived(p ? p.runtime_ticks || cachedMedia(p.item_id, p.source_ref)?.runtime_ticks || 0 : 0);
-  let watched = $derived(p ? (Date.parse(p.ended_at ?? p.last_seen_at) - Date.parse(p.started_at)) / 1000 : 0);
+  let span = $derived(p ? (Date.parse(p.ended_at ?? p.last_seen_at) - Date.parse(p.started_at)) / 1000 : 0);
 </script>
 
 <Sheet open={!!id} onclose={close} title={t('history.detail_title')} subtitle={p?.item_name} width="lg">
@@ -62,7 +62,7 @@
           { label: t('common.device'), value: p.device || '—' },
           { label: t('history.started'), value: dateTime(p.started_at, true) },
           { label: p.active ? t('history.last_report') : t('history.ended'), value: dateTime(p.ended_at ?? p.last_seen_at, true) },
-          { label: t('history.watch_time'), value: duration(watched) },
+          { label: t('history.session_span'), value: duration(span) },
           { label: t('playing.method'), value: p.play_method ? tx(`method.${p.play_method}`, p.play_method) : t('common.unknown') },
           { label: t('history.data_sent'), value: bytes(p.bytes_out) },
           { label: t('common.status'), snippet: status },

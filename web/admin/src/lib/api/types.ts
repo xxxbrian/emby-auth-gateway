@@ -222,14 +222,14 @@ export interface SummaryEntry {
   label: string;
   source_ref?: string;
   playbacks: number;
-  watch_seconds: number;
+  span_seconds: number;
 }
 
 export interface PlaybackSummary {
   playbacks: number;
   users: number;
   items: number;
-  watch_seconds: number;
+  span_seconds: number;
   bytes_out: number;
   top_users: SummaryEntry[];
   top_items: SummaryEntry[];

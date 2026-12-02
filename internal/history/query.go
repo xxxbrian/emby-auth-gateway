@@ -632,24 +632,26 @@ func (q *Reader) Playback(ctx context.Context, id string) (PlaybackDetail, error
 
 // PlaybackSummary aggregates playback history inside a window.
 type PlaybackSummary struct {
-	Playbacks    int64          `json:"playbacks"`
-	Users        int64          `json:"users"`
-	Items        int64          `json:"items"`
-	WatchSeconds int64          `json:"watch_seconds"`
-	BytesOut     int64          `json:"bytes_out"`
-	TopUsers     []SummaryEntry `json:"top_users"`
-	TopItems     []SummaryEntry `json:"top_items"`
+	Playbacks   int64          `json:"playbacks"`
+	Users       int64          `json:"users"`
+	Items       int64          `json:"items"`
+	SpanSeconds int64          `json:"span_seconds"`
+	BytesOut    int64          `json:"bytes_out"`
+	TopUsers    []SummaryEntry `json:"top_users"`
+	TopItems    []SummaryEntry `json:"top_items"`
 }
 
 type SummaryEntry struct {
-	ID           string `json:"id" db:"id"`
-	Label        string `json:"label" db:"label"`
-	SourceRef    string `json:"source_ref,omitempty" db:"source_ref"`
-	Playbacks    int64  `json:"playbacks" db:"playbacks"`
-	WatchSeconds int64  `json:"watch_seconds" db:"watch_seconds"`
+	ID          string `json:"id" db:"id"`
+	Label       string `json:"label" db:"label"`
+	SourceRef   string `json:"source_ref,omitempty" db:"source_ref"`
+	Playbacks   int64  `json:"playbacks" db:"playbacks"`
+	SpanSeconds int64  `json:"span_seconds" db:"span_seconds"`
 }
 
-const watchExpr = "max(0, CAST(strftime('%s', last_seen_at) AS INTEGER) - CAST(strftime('%s', started_at) AS INTEGER))"
+// spanExpr is a playback's session span: from its first to its last report,
+// pauses included. It is not time spent watching.
+const spanExpr = "max(0, CAST(strftime('%s', last_seen_at) AS INTEGER) - CAST(strftime('%s', started_at) AS INTEGER))"
 
 func (q *Reader) PlaybackSummary(ctx context.Context, from, to time.Time) (PlaybackSummary, error) {
 	if !from.Before(to) {
@@ -661,20 +663,20 @@ func (q *Reader) PlaybackSummary(ctx context.Context, from, to time.Time) (Playb
 	params := dbx.Params{"from": dateString(from), "to": dateString(to)}
 	window := " FROM " + collectionPlaybacks + " WHERE started_at >= {:from} AND started_at < {:to}"
 	var s struct {
-		Playbacks    int64 `db:"playbacks"`
-		Users        int64 `db:"users"`
-		Items        int64 `db:"items"`
-		WatchSeconds int64 `db:"watch_seconds"`
-		BytesOut     int64 `db:"bytes_out"`
+		Playbacks   int64 `db:"playbacks"`
+		Users       int64 `db:"users"`
+		Items       int64 `db:"items"`
+		SpanSeconds int64 `db:"span_seconds"`
+		BytesOut    int64 `db:"bytes_out"`
 	}
-	if err := db.NewQuery("SELECT count(*) AS playbacks, count(DISTINCT user_id) AS users, count(DISTINCT item_id) AS items, coalesce(sum(" + watchExpr + "), 0) AS watch_seconds, coalesce(sum(bytes_out), 0) AS bytes_out" + window).Bind(params).One(&s); err != nil {
+	if err := db.NewQuery("SELECT count(*) AS playbacks, count(DISTINCT user_id) AS users, count(DISTINCT item_id) AS items, coalesce(sum(" + spanExpr + "), 0) AS span_seconds, coalesce(sum(bytes_out), 0) AS bytes_out" + window).Bind(params).One(&s); err != nil {
 		return PlaybackSummary{}, err
 	}
-	out := PlaybackSummary{Playbacks: s.Playbacks, Users: s.Users, Items: s.Items, WatchSeconds: s.WatchSeconds, BytesOut: s.BytesOut, TopUsers: []SummaryEntry{}, TopItems: []SummaryEntry{}}
-	if err := db.NewQuery("SELECT user_id AS id, max(username) AS label, '' AS source_ref, count(*) AS playbacks, coalesce(sum(" + watchExpr + "), 0) AS watch_seconds" + window + " GROUP BY user_id ORDER BY watch_seconds DESC, playbacks DESC LIMIT 5").Bind(params).All(&out.TopUsers); err != nil {
+	out := PlaybackSummary{Playbacks: s.Playbacks, Users: s.Users, Items: s.Items, SpanSeconds: s.SpanSeconds, BytesOut: s.BytesOut, TopUsers: []SummaryEntry{}, TopItems: []SummaryEntry{}}
+	if err := db.NewQuery("SELECT user_id AS id, max(username) AS label, '' AS source_ref, count(*) AS playbacks, coalesce(sum(" + spanExpr + "), 0) AS span_seconds" + window + " GROUP BY user_id ORDER BY span_seconds DESC, playbacks DESC LIMIT 5").Bind(params).All(&out.TopUsers); err != nil {
 		return PlaybackSummary{}, err
 	}
-	if err := db.NewQuery("SELECT item_id AS id, max(item_name) AS label, max(source_ref) AS source_ref, count(*) AS playbacks, coalesce(sum(" + watchExpr + "), 0) AS watch_seconds" + window + " GROUP BY item_id ORDER BY playbacks DESC, watch_seconds DESC LIMIT 5").Bind(params).All(&out.TopItems); err != nil {
+	if err := db.NewQuery("SELECT item_id AS id, max(item_name) AS label, max(source_ref) AS source_ref, count(*) AS playbacks, coalesce(sum(" + spanExpr + "), 0) AS span_seconds" + window + " GROUP BY item_id ORDER BY playbacks DESC, span_seconds DESC LIMIT 5").Bind(params).All(&out.TopItems); err != nil {
 		return PlaybackSummary{}, err
 	}
 	return out, nil

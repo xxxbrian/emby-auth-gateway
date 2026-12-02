@@ -96,7 +96,7 @@ async function mockAPI(page: Page, opts: Options = {}) {
     if (p === '/live') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: `data: ${JSON.stringify({ overview, playbacks: [playback], transfers: [transfer] })}\n\n` });
     if (p === '/system') return json(route, { version: 'v0.12.6', boot_id: 'boot-qa', started_at: iso(-3600), uptime_sec: 3600, goroutines: 40, heap_bytes: 1, go_version: 'go1.26' });
     if (p === '/history/metrics') return json(route, metrics(url));
-    if (p === '/history/summary') return json(route, { playbacks: 4, users: 1, items: 1, watch_seconds: 7200, bytes_out: 4e9, top_users: [{ id: 'user-a', label: 'alice', playbacks: 4, watch_seconds: 7200 }], top_items: [{ id: 'episode-6', label: 'The Signal', source_ref: SOURCE, playbacks: 4, watch_seconds: 7200 }] });
+    if (p === '/history/summary') return json(route, { playbacks: 4, users: 1, items: 1, span_seconds: 7200, bytes_out: 4e9, top_users: [{ id: 'user-a', label: 'alice', playbacks: 4, span_seconds: 7200 }], top_items: [{ id: 'episode-6', label: 'The Signal', source_ref: SOURCE, playbacks: 4, span_seconds: 7200 }] });
     if (p === '/history/playbacks') return json(route, { items: url.searchParams.get('cursor') ? [] : [history], next_cursor: '', has_more: false });
     if (p === '/history/playbacks/pb1') return json(route, { playback: history, streams: [completed] });
     if (p === '/history/streams') return json(route, { items: [completed], next_cursor: '', has_more: false });

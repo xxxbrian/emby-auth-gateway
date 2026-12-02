@@ -235,7 +235,7 @@
     {#if summary.data}
       {@const s = summary.data}
       <dl class="mb-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {#each [{ l: t('summary.plays'), v: num(s.playbacks) }, { l: t('summary.watch_time'), v: duration(s.watch_seconds) }, { l: t('summary.viewers'), v: num(s.users) }, { l: t('summary.data_sent'), v: bytes(s.bytes_out) }] as kv (kv.l)}
+        {#each [{ l: t('summary.plays'), v: num(s.playbacks) }, { l: t('summary.session_span'), v: duration(s.span_seconds) }, { l: t('summary.viewers'), v: num(s.users) }, { l: t('summary.data_sent'), v: bytes(s.bytes_out) }] as kv (kv.l)}
           <div class="border border-line px-3 py-2.5">
             <dt class="eyebrow">{kv.l}</dt>
             <dd class="mono-num mt-1.5 text-lg">{kv.v}</dd>
@@ -248,7 +248,7 @@
         <div class="grid gap-6 md:grid-cols-2">
           <div>
             <h3 class="mb-3 eyebrow">{t('summary.top_viewers')}</h3>
-            <BarList rows={s.top_users.map((u) => ({ id: u.id, label: u.label || u.id, value: u.watch_seconds, display: duration(u.watch_seconds), sub: t('summary.plays_n', { n: u.playbacks }), href: href(`/users/${encodeURIComponent(u.id)}`) }))} />
+            <BarList rows={s.top_users.map((u) => ({ id: u.id, label: u.label || u.id, value: u.span_seconds, display: duration(u.span_seconds), sub: t('summary.plays_n', { n: u.playbacks }), href: href(`/users/${encodeURIComponent(u.id)}`) }))} />
           </div>
           <div>
             <h3 class="mb-3 eyebrow">{t('summary.top_titles')}</h3>
