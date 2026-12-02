@@ -45,17 +45,14 @@ func validateCollectionRaw(app core.App, got, want *core.Collection) error {
 	delete(canonical, "deleteRule")
 	delete(canonical, "created")
 	delete(canonical, "updated")
-	// Collection.MarshalJSON renders nil providers as [], while the persisted
-	// canonical auth options retain nil. Restore the model's exact raw value.
-	if want.IsAuth() && want.OAuth2.Providers == nil {
-		if oauth, ok := canonical["oauth2"].(map[string]any); ok {
-			oauth["providers"] = nil
-		}
-	}
 	normalizeRawFields(actualFields)
 	normalizeRawFields(wantFields)
 	normalizeAuthSecrets(actualOptions)
 	normalizeAuthSecrets(canonical)
+	nullEmptyLists(actualFields)
+	nullEmptyLists(wantFields)
+	nullEmptyLists(actualOptions)
+	nullEmptyLists(canonical)
 	if !reflect.DeepEqual(actualFields, wantFields) || !reflect.DeepEqual(actualOptions, canonical) {
 		return fmt.Errorf("raw metadata differs: %w", errPhysicalSchemaMismatch)
 	}
@@ -86,6 +83,32 @@ func normalizeAuthSecrets(options map[string]any) {
 	for _, name := range []string{"authToken", "passwordResetToken", "emailChangeToken", "verificationToken", "fileToken"} {
 		if token, ok := options[name].(map[string]any); ok {
 			delete(token, "secret")
+		}
+	}
+}
+
+// nullEmptyLists rewrites every empty JSON array inside v to null, in place.
+// PocketBase reads null and [] into the same empty slice, but which one it
+// stores depends on the JSON encoder that wrote the row: databases created
+// before PocketBase 0.40 hold null for unset lists (and for oauth2.providers),
+// while 0.40's encoding/json/v2 writes []. Both spellings are the same schema.
+func nullEmptyLists(v any) {
+	switch value := v.(type) {
+	case map[string]any:
+		for key, item := range value {
+			if list, ok := item.([]any); ok && len(list) == 0 {
+				value[key] = nil
+				continue
+			}
+			nullEmptyLists(item)
+		}
+	case []any:
+		for i, item := range value {
+			if list, ok := item.([]any); ok && len(list) == 0 {
+				value[i] = nil
+				continue
+			}
+			nullEmptyLists(item)
 		}
 	}
 }

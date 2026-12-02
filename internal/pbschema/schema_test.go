@@ -839,3 +839,23 @@ func testApp(t *testing.T) core.App {
 	t.Cleanup(app.Cleanup)
 	return app
 }
+
+// Pre-0.40 PocketBase stored unset lists as null; 0.40's encoding/json/v2
+// stores []. Both must validate as the same schema, while a non-empty list
+// still differs.
+func TestEmptyAndNullListsCompareEqual(t *testing.T) {
+	stored := &core.EmailField{Name: "email", OnlyDomains: []string{}}
+	canonical := &core.EmailField{Name: "email"}
+	if !fieldEqual(stored, canonical) {
+		t.Fatal("[] and null list options differ")
+	}
+	if fieldEqual(&core.EmailField{Name: "email", OnlyDomains: []string{"example.test"}}, canonical) {
+		t.Fatal("non-empty list compared equal to null")
+	}
+	raw := map[string]any{"a": []any{}, "b": []any{map[string]any{"c": []any{}}}, "d": []any{"x"}}
+	nullEmptyLists(raw)
+	want := map[string]any{"a": nil, "b": []any{map[string]any{"c": nil}}, "d": []any{"x"}}
+	if fmt.Sprint(raw) != fmt.Sprint(want) {
+		t.Fatalf("nullEmptyLists = %v", raw)
+	}
+}

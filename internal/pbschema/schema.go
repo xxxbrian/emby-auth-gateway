@@ -442,6 +442,7 @@ func normalField(field core.Field) map[string]any {
 	var result map[string]any
 	_ = json.Unmarshal(b, &result)
 	delete(result, "id")
+	nullEmptyLists(result)
 	return result
 }
 
@@ -470,6 +471,7 @@ func normalCollectionOptions(c *core.Collection) map[string]any {
 	delete(result, "updated")
 	delete(result, "fields")
 	delete(result, "indexes")
+	nullEmptyLists(result)
 	return result
 }
 

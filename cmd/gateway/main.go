@@ -46,75 +46,29 @@ func runGateway(args []string) int {
 
 	app := newCLIAppForRun()
 	app.RootCmd.SetArgs(args)
-	switch mode {
-	case commandServe:
-		if err := executeServe(app); err != nil {
-			var printed *serveCommandError
-			if !errors.As(err, &printed) {
-				fmt.Fprintln(os.Stderr, err)
-			}
-			return 1
-		}
-		return 0
-	case commandSuperuser:
-		if err := app.Bootstrap(); err != nil {
-			fmt.Fprintln(os.Stderr, errors.Join(err, terminateAndReset(app)))
-			return 1
-		}
-		err := app.RootCmd.Execute()
-		if cleanupErr := terminateAndReset(app); err != nil || cleanupErr != nil {
-			if cleanupErr != nil {
-				fmt.Fprintln(os.Stderr, cleanupErr)
-			}
-			return 1
-		}
-		return 0
-	default:
-		err := app.RootCmd.Execute()
-		if cleanupErr := terminateAndReset(app); err != nil || cleanupErr != nil {
-			if cleanupErr != nil {
-				fmt.Fprintln(os.Stderr, cleanupErr)
-			}
-			return 1
-		}
-		return 0
+	if err := executeCommand(app, mode); err != nil {
+		// PocketBase silences cobra's own error output and returns command
+		// errors instead, so this is the only place they are printed.
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
+	return 0
 }
 
-type serveCommandError struct{ err error }
-
-func (e *serveCommandError) Error() string { return e.err.Error() }
-func (e *serveCommandError) Unwrap() error { return e.err }
-
-func executeServe(app *pocketbase.PocketBase) error {
-	var serve *cobra.Command
-	for _, command := range app.RootCmd.Commands() {
-		if command.Name() == "serve" {
-			serve = command
-			break
-		}
+// executeCommand runs the resolved command. serve and superuser need the
+// database: they bootstrap explicitly (so PocketBase's own os.Args based
+// bootstrap skip never applies) and then go through app.Execute, which
+// returns the command error, handles SIGINT/SIGTERM and triggers OnTerminate
+// followed by ClearBootstrap. Direct commands (setup, version, help) must not
+// bootstrap up front, so they run the command tree and terminate here.
+func executeCommand(app *pocketbase.PocketBase, mode commandMode) error {
+	if mode == commandDirect {
+		return errors.Join(app.RootCmd.Execute(), terminate(app))
 	}
-	if serve == nil || serve.RunE == nil {
-		return errors.New("serve command is not registered")
+	if err := app.Bootstrap(); err != nil {
+		return errors.Join(err, terminate(app))
 	}
-	originalRunE := serve.RunE
-	commandResult := make(chan error, 1)
-	serve.RunE = func(command *cobra.Command, args []string) error {
-		err := originalRunE(command, args)
-		commandResult <- err
-		return err
-	}
-	executeErr := app.Execute()
-	select {
-	case commandErr := <-commandResult:
-		if commandErr != nil {
-			return &serveCommandError{err: errors.Join(commandErr, executeErr)}
-		}
-		return executeErr
-	default:
-		// PocketBase may return on a termination signal before Serve exits.
-		return executeErr
-	}
+	return app.Execute()
 }
 
 type commandMode uint8
@@ -215,11 +169,12 @@ func commandFlagRequested(command *cobra.Command, name string) bool {
 	return flag != nil && flag.Changed
 }
 
-func terminateAndReset(app *pocketbase.PocketBase) error {
+// terminate triggers OnTerminate and always releases the bootstrap state,
+// even when a terminate hook fails without calling Next.
+func terminate(app *pocketbase.PocketBase) error {
 	event := &core.TerminateEvent{App: app}
 	terminateErr := app.OnTerminate().Trigger(event, func(*core.TerminateEvent) error { return nil })
-	resetErr := app.ResetBootstrapState()
-	return errors.Join(terminateErr, resetErr)
+	return errors.Join(terminateErr, app.ClearBootstrap())
 }
 
 func newGatewayApp() *pocketbase.PocketBase {

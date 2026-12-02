@@ -127,7 +127,7 @@ func TestSuperuserCreateBootstrapsCanonicalSchema(t *testing.T) {
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap %s: %v", dataDir, err)
 	}
-	defer func() { _ = app.ResetBootstrapState() }()
+	defer func() { _ = app.ClearBootstrap() }()
 	for _, name := range []string{"users", "gateway_sessions", "audit_logs", "playback_events", "user_item_data", "item_child_counts", "display_preferences", "path_policies", "upstream_sources", "upstream_endpoints"} {
 		if _, err := app.FindCollectionByNameOrId(name); err != nil {
 			t.Fatalf("missing canonical collection %q: %v", name, err)
@@ -246,7 +246,7 @@ func TestInvalidMediaBufferEnvDoesNotAffectUnrelatedCommands(t *testing.T) {
 	}
 }
 
-func TestTerminateAndResetRunsHook(t *testing.T) {
+func TestTerminateRunsHookAndClearsBootstrap(t *testing.T) {
 	t.Chdir(t.TempDir())
 	app := newCLIApp()
 	terminated := 0
@@ -257,7 +257,7 @@ func TestTerminateAndResetRunsHook(t *testing.T) {
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)
 	}
-	if err := terminateAndReset(app); err != nil {
+	if err := terminate(app); err != nil {
 		t.Fatal(err)
 	}
 	if terminated != 1 || app.IsBootstrapped() {
@@ -344,7 +344,7 @@ func TestPersistentFlagsProcessBehavior(t *testing.T) {
 					if _, err := app.FindFirstRecordByData("_superusers", "email", "admin@example.test"); err != nil {
 						t.Fatalf("superuser missing: %v", err)
 					}
-					_ = app.ResetBootstrapState()
+					_ = app.ClearBootstrap()
 				})
 			}
 		})
@@ -520,7 +520,7 @@ func assertGatewayUserInDataDir(t *testing.T, dataDir, username string, want boo
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap %s: %v", dataDir, err)
 	}
-	defer func() { _ = app.ResetBootstrapState() }()
+	defer func() { _ = app.ClearBootstrap() }()
 
 	if want {
 		if _, err := app.FindCollectionByNameOrId("users"); err != nil {

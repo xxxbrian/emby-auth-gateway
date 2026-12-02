@@ -45,7 +45,7 @@ func TestProductionBootstrapAcceptsV0126SchemaWithoutWrites(t *testing.T) {
 	assertApplicationCollectionSet(t, seed, currentApplicationCollections)
 	seedFrozenState(t, seed)
 	before := fixtureFingerprint(t, seed)
-	if err := seed.ResetBootstrapState(); err != nil {
+	if err := seed.ClearBootstrap(); err != nil {
 		t.Fatalf("reset fixture database: %v", err)
 	}
 
@@ -53,7 +53,7 @@ func TestProductionBootstrapAcceptsV0126SchemaWithoutWrites(t *testing.T) {
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("production bootstrap v0126 schema: %v", err)
 	}
-	t.Cleanup(func() { _ = app.ResetBootstrapState() })
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	if after := fixtureFingerprint(t, app); after != before {
 		t.Fatal("production bootstrap changed the 0.12.6 schema or durable state")
 	}

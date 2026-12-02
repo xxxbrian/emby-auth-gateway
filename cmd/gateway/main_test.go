@@ -25,7 +25,7 @@ func TestProductionBootstrapInitializesAndValidatesSchema(t *testing.T) {
 	if _, err := app.FindCollectionByNameOrId("upstream_endpoints"); err != nil {
 		t.Fatalf("fresh bootstrap did not initialize schema: %v", err)
 	}
-	if err := app.ResetBootstrapState(); err != nil {
+	if err := app.ClearBootstrap(); err != nil {
 		t.Fatalf("reset fresh app: %v", err)
 	}
 
@@ -33,7 +33,7 @@ func TestProductionBootstrapInitializesAndValidatesSchema(t *testing.T) {
 	if err := reopened.Bootstrap(); err != nil {
 		t.Fatalf("repeated bootstrap: %v", err)
 	}
-	t.Cleanup(func() { _ = reopened.ResetBootstrapState() })
+	t.Cleanup(func() { _ = reopened.ClearBootstrap() })
 	if _, err := reopened.FindCollectionByNameOrId("upstream_endpoints"); err != nil {
 		t.Fatalf("repeated bootstrap lost schema: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestProductionBootstrapRejectsPartialSchemaWithoutRepair(t *testing.T) {
 	if err := app.Delete(collection); err != nil {
 		t.Fatalf("delete fixture collection: %v", err)
 	}
-	if err := app.ResetBootstrapState(); err != nil {
+	if err := app.ClearBootstrap(); err != nil {
 		t.Fatalf("reset fixture app: %v", err)
 	}
 
@@ -56,13 +56,13 @@ func TestProductionBootstrapRejectsPartialSchemaWithoutRepair(t *testing.T) {
 	if err := reopened.Bootstrap(); err == nil {
 		t.Fatal("partial schema bootstrap succeeded")
 	}
-	_ = reopened.ResetBootstrapState()
+	_ = reopened.ClearBootstrap()
 
 	checker := pocketbase.New()
 	if err := checker.Bootstrap(); err != nil {
 		t.Fatalf("bootstrap checker: %v", err)
 	}
-	t.Cleanup(func() { _ = checker.ResetBootstrapState() })
+	t.Cleanup(func() { _ = checker.ClearBootstrap() })
 	if _, err := checker.FindCollectionByNameOrId("upstream_endpoints"); err == nil {
 		t.Fatal("partial schema was repaired")
 	}
