@@ -18,15 +18,23 @@ var (
 )
 
 func proxyScrubsText(resp *http.Response) bool {
-	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	return (strings.HasPrefix(mediaType, "text/") || strings.HasSuffix(mediaType, "/xml") || strings.HasSuffix(mediaType, "+xml")) && !responseIsM3U8(resp)
+	contentType := resp.Header.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		leading, _, _ := strings.Cut(contentType, ";")
+		mediaType = strings.ToLower(strings.TrimSpace(leading))
+	}
+	if err == nil && mediaType == "text/plain" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && responseIsM3U8(resp) {
+		return false
+	}
+	return mediaType == "text" || strings.HasPrefix(mediaType, "text/") || strings.HasSuffix(mediaType, "/xml") || strings.HasSuffix(mediaType, "+xml")
 }
 
 func (s *Server) readScrubbedProxyText(resp *http.Response, session *Session, upstream upstreamRequestSnapshot) ([]byte, error) {
-	_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	charset := strings.ToLower(params["charset"])
 	encoding := strings.TrimSpace(strings.Join(resp.Header.Values("Content-Encoding"), ","))
-	if err != nil || charset != "" && charset != "utf-8" && charset != "us-ascii" ||
+	if err != nil || !strings.Contains(mediaType, "/") || charset != "" && charset != "utf-8" && charset != "us-ascii" ||
 		encoding != "" && !strings.EqualFold(encoding, "identity") ||
 		resp.StatusCode == http.StatusPartialContent && !promoteCompleteRange(resp) || resp.ContentLength > proxyJSONLimit {
 		return nil, errUnsafeProxyText

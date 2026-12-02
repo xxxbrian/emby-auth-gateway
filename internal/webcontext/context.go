@@ -34,8 +34,11 @@ type Manager struct {
 	trustForwarded func() bool
 }
 
-func New(trustForwarded func() bool) (*Manager, error) {
-	m := &Manager{now: time.Now, trustForwarded: trustForwarded}
+func New(trustForwarded ...func() bool) (*Manager, error) {
+	m := &Manager{now: time.Now}
+	if len(trustForwarded) > 0 {
+		m.trustForwarded = trustForwarded[0]
+	}
 	if _, err := rand.Read(m.key[:]); err != nil {
 		return nil, err
 	}

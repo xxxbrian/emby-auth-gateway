@@ -85,6 +85,9 @@ func TestProxyTextScrubsCredentialsBeforeWriting(t *testing.T) {
 		{name: "unsupported encoding", contentType: "text/plain", encoding: "br", body: "reference", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "oversize", contentType: "text/plain", body: strings.Repeat("x", proxyJSONLimit+1), status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "partial", contentType: "text/plain", body: "reference", status: http.StatusPartialContent, wantStatus: http.StatusBadGateway},
+		{name: "malformed text declaration", contentType: "Text/Plain invalid; charset=utf-8", body: "Fixture notice", status: http.StatusOK, wantStatus: http.StatusBadGateway},
+		{name: "missing text subtype", contentType: "text", body: "Fixture notice", status: http.StatusOK, wantStatus: http.StatusBadGateway},
+		{name: "malformed XML declaration", contentType: "application/fixture document+xml; charset=utf-8", body: "<notice>Fixture</notice>", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -115,6 +118,128 @@ func TestProxyTextScrubsCredentialsBeforeWriting(t *testing.T) {
 				t.Error("response retained upstream text representation headers")
 			}
 		})
+	}
+}
+
+func TestProxyTextContentTypeAtPlaylistPath(t *testing.T) {
+	t.Parallel()
+	const rel = "/Videos/fixture/main.m3u8"
+	const gatewayBase = "https://gateway.test/emby"
+	tests := []struct {
+		name, contentType, body, wantBody, wantCache string
+		status, wantStatus                           int
+	}{
+		{
+			name: "playlist", contentType: "text/plain; charset=utf-8",
+			body:     "#EXTM3U\n#EXTINF:1,\nsegment.ts\n",
+			wantBody: "#EXTM3U\n#EXTINF:1,\n" + gatewayBase + "/Videos/fixture/segment.ts\n",
+			status:   http.StatusOK, wantStatus: http.StatusOK,
+		},
+		{
+			name: "HTML", contentType: "text/html", body: "<p>Fixture notice</p>",
+			wantBody: "<p>Fixture notice</p>", wantCache: "no-store",
+			status: http.StatusOK, wantStatus: http.StatusOK,
+		},
+		{
+			name: "XML", contentType: "application/xml", body: "<notice>Fixture</notice>",
+			wantBody: "<notice>Fixture</notice>", wantCache: "no-store",
+			status: http.StatusOK, wantStatus: http.StatusOK,
+		},
+		{
+			name: "text error", contentType: "text/plain", body: "Fixture unavailable",
+			wantBody: "Fixture unavailable", wantCache: "no-store",
+			status: http.StatusNotFound, wantStatus: http.StatusNotFound,
+		},
+		{
+			name: "malformed text", contentType: "text/plain; charset", body: "Fixture notice",
+			wantBody: "response read failed\n", wantCache: "no-store",
+			status: http.StatusOK, wantStatus: http.StatusBadGateway,
+		},
+	}
+	srv := NewServer(Config{}, NewMemoryStore())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, gatewayBase+rel, nil)
+			resp := &http.Response{
+				StatusCode:    test.status,
+				Header:        http.Header{"Content-Type": {test.contentType}},
+				Body:          io.NopCloser(strings.NewReader(test.body)),
+				ContentLength: int64(len(test.body)),
+				Request:       httptest.NewRequest(http.MethodGet, "https://upstream.test"+rel, nil),
+			}
+			recorder := httptest.NewRecorder()
+			srv.writeProxyResponseWithSnapshot(recorder, req, rel, resp, testSession(), upstreamRequestSnapshot{}, "", gatewayBase)
+			if recorder.Code != test.wantStatus || recorder.Body.String() != test.wantBody {
+				t.Errorf("response = %d %q, want %d %q", recorder.Code, recorder.Body.String(), test.wantStatus, test.wantBody)
+			}
+			if got := recorder.Header().Get("Cache-Control"); got != test.wantCache {
+				t.Errorf("Cache-Control = %q, want %q", got, test.wantCache)
+			}
+		})
+	}
+}
+
+func TestProxyRefetchUsesRefreshedUpstreamSnapshot(t *testing.T) {
+	t.Parallel()
+	const upstreamBase = "https://upstream.test"
+	const freshUser, freshToken = "refreshed-fixture-user", "refreshed-fixture-token"
+	const page = "fixture page"
+	const byteRange, ifRange = "bytes=0-3", `"fixture-tag"`
+	wantAttempts := []struct{ userID, token, rangeValue, ifRangeValue string }{
+		{"backend-user", "backend-token", byteRange, ifRange},
+		{freshUser, freshToken, byteRange, ifRange},
+		{freshUser, freshToken, "", ""},
+	}
+	attempts := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, ""
+		headers := make(http.Header)
+		switch req.URL.Path {
+		case "/System/Info":
+			status = http.StatusUnauthorized
+		case "/Users/AuthenticateByName":
+			body = `{"AccessToken":"` + freshToken + `","ServerId":"backend-server","User":{"Id":"` + freshUser + `"}}`
+		case "/Sessions/Logout":
+			status = http.StatusNoContent
+		case "/Items/fixture":
+			if attempts >= len(wantAttempts) {
+				return nil, errors.New("unexpected extra fixture request")
+			}
+			want := wantAttempts[attempts]
+			attempts++
+			if req.URL.Query().Get("UserId") != want.userID || req.Header.Get("X-Emby-Token") != want.token {
+				t.Errorf("attempt %d used different credential snapshots for URL identity and authentication", attempts)
+				return nil, errors.New("incoherent upstream fixture request")
+			}
+			if req.Header.Get("Range") != want.rangeValue || req.Header.Get("If-Range") != want.ifRangeValue {
+				t.Errorf("attempt %d forwarded unexpected range headers", attempts)
+			}
+			headers.Set("Content-Type", "text/plain")
+			switch attempts {
+			case 1:
+				status = http.StatusUnauthorized
+			case 2:
+				status, body = http.StatusPartialContent, page[:4]
+				headers.Set("Content-Range", "bytes 0-3/12")
+			case 3:
+				body = page
+			}
+		default:
+			return nil, errors.New("unexpected fixture path")
+		}
+		return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req}, nil
+	})}
+	store := testStore(upstreamBase)
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	srv := NewServer(Config{HTTPClient: client}, store)
+	req := httptest.NewRequest(http.MethodGet, "https://gateway.test/emby/Items/fixture?UserId=gateway-user", nil)
+	req.Header.Set("X-Emby-Token", "gateway-token")
+	req.Header.Set("Range", byteRange)
+	req.Header.Set("If-Range", ifRange)
+	recorder := httptest.NewRecorder()
+	srv.ServeHTTP(recorder, req)
+	if attempts != len(wantAttempts) || recorder.Code != http.StatusOK || recorder.Body.String() != page {
+		t.Fatalf("after %d attempts response = %d %q, want %d %q", attempts, recorder.Code, recorder.Body.String(), http.StatusOK, page)
 	}
 }
 

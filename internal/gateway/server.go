@@ -286,16 +286,20 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	// concurrent playback is answered locally instead of refreshing.
 	var denied bool
 	inbound := r.Header
+	initialUpstream := upstream
 	call := upstreamCall{
 		build: func(up upstreamRequestSnapshot, retry bool) (*http.Request, error) {
 			target, reqBody := proxyURL, body
-			if retry {
-				r = withObservedMediaSource(r, up)
-				u, err := s.proxyURL(up, session, escapedRel, r.URL.RawQuery, gatewayToken)
+			if retry || up != initialUpstream {
+				reboundURL, err := s.proxyURL(up, session, escapedRel, r.URL.RawQuery, gatewayToken)
 				if err != nil {
 					return nil, fmt.Errorf("%w: %w", errUpstreamURL, err)
 				}
-				target, reqBody = u, nil
+				target = reboundURL
+			}
+			if retry {
+				r = withObservedMediaSource(r, up)
+				reqBody = nil
 				if rawBody != nil {
 					reqBody = s.rewriteRequestBodyData(rawBody, session, up, gatewayToken)
 				}

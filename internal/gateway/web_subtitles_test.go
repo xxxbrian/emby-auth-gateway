@@ -82,7 +82,7 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 		h.store.Sessions[HashToken(token)] = session
 	}
 	var err error
-	h.marker, err = webcontext.New(nil)
+	h.marker, err = webcontext.New()
 	if err != nil {
 		t.Fatal(err)
 	}

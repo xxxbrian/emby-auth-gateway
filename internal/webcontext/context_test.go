@@ -17,7 +17,7 @@ import (
 
 func manager(t *testing.T) *Manager {
 	t.Helper()
-	m, err := New(nil)
+	m, err := New()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,11 @@ func TestSignedFutureAndUnknownVersionAreRejected(t *testing.T) {
 }
 
 func TestSecureExceptLoopbackDevelopment(t *testing.T) {
-	m := manager(t)
+	direct := manager(t)
+	trusted, err := New(func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		target, forwarded    string
 		tls, trusted, secure bool
@@ -192,7 +196,10 @@ func TestSecureExceptLoopbackDevelopment(t *testing.T) {
 		{target: "http://localhost:18090/emby/web/", tls: true, secure: true},
 		{target: "http://gateway.example/emby/web/", secure: true},
 	} {
-		m.trustForwarded = func() bool { return tc.trusted }
+		m := direct
+		if tc.trusted {
+			m = trusted
+		}
 		r := httptest.NewRequest("GET", tc.target, nil)
 		r.Header.Set("X-Forwarded-Proto", tc.forwarded)
 		if tc.tls {
