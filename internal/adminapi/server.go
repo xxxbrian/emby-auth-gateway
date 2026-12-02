@@ -3,9 +3,11 @@ package adminapi
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/hook"
 	"github.com/pocketbase/pocketbase/tools/router"
 	"github.com/pocketbase/pocketbase/tools/security"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
@@ -102,9 +105,12 @@ func (s *Server) Mount(r *router.Router[*core.RequestEvent]) {
 	if r == nil || s == nil {
 		return
 	}
+	s.cfg.App.OnRecordAuthRequest(core.CollectionNameSuperusers).Bind(&hook.Handler[*core.RecordAuthRequestEvent]{
+		Id:   "gatewayAdminCredentialAuth",
+		Func: markCredentialAuth,
+	})
 	g := r.Group(apiPrefix)
-	g.BindFunc(errorEnvelope)
-	g.BindFunc(s.securityHeaders)
+	g.BindFunc(errorEnvelope, s.securityHeaders, requireSuperuserIP)
 	// Unbind global CORS so we never emit Access-Control-Allow-Origin: *.
 	g.Unbind(apis.DefaultCorsMiddlewareId)
 
@@ -181,6 +187,24 @@ func (s *Server) securityHeaders(e *core.RequestEvent) error {
 	return e.Next()
 }
 
+func requireSuperuserIP(e *core.RequestEvent) error {
+	allowed := e.App.Settings().SuperuserIPs
+	if len(allowed) == 0 {
+		return e.Next()
+	}
+	if addr, err := netip.ParseAddr(e.RealIP()); err == nil {
+		for _, entry := range allowed {
+			if ip, err := netip.ParseAddr(entry); err == nil && ip == addr {
+				return e.Next()
+			}
+			if subnet, err := netip.ParsePrefix(entry); err == nil && subnet.Contains(addr) {
+				return e.Next()
+			}
+		}
+	}
+	return e.ForbiddenError("superuser IP is not allowed", nil)
+}
+
 func (s *Server) withAuth(next func(*core.RequestEvent) error) func(*core.RequestEvent) error {
 	return s.withAuthLimited(s.cfg.APILimit, next)
 }
@@ -227,20 +251,45 @@ func (s *Server) loadSession(e *core.RequestEvent) (*adminauth.Session, error) {
 	if err != nil {
 		return nil, e.UnauthorizedError("invalid admin session", nil)
 	}
-	// Validate PB JWT still belongs to a superuser.
-	record, err := e.App.FindAuthRecordByToken(sess.Token, core.TokenTypeAuth)
-	if err != nil || record == nil || !record.IsSuperuser() {
-		s.cfg.Sessions.Delete(id)
-		return nil, e.UnauthorizedError("superuser token invalid", nil)
+	record, err := findSuperuserToken(e, sess.Token)
+	if err != nil {
+		if errors.Is(err, errInvalidSuperuserToken) {
+			s.cfg.Sessions.Delete(id)
+		}
+		return nil, err
 	}
-	// Inject Authorization for any downstream PB middleware that may run.
-	if e.Request.Header.Get("Authorization") == "" {
-		e.Request.Header.Set("Authorization", "Bearer "+sess.Token)
-	}
-	if e.Auth == nil {
-		e.Auth = record
-	}
+	e.Auth = record
 	return sess, nil
+}
+
+var errInvalidSuperuserToken = router.NewUnauthorizedError("invalid superuser token", nil)
+
+// findSuperuserToken separates PocketBase's record lookup from JWT validation
+// so database failures do not invalidate otherwise usable sessions.
+func findSuperuserToken(e *core.RequestEvent, token string) (*core.Record, error) {
+	if err := e.Request.Context().Err(); err != nil {
+		return nil, err
+	}
+	claims, err := security.ParseUnverifiedJWT(token)
+	id, _ := claims[core.TokenClaimId].(string)
+	collectionID, _ := claims[core.TokenClaimCollectionId].(string)
+	if err != nil || id == "" || collectionID == "" || claims[core.TokenClaimType] != core.TokenTypeAuth {
+		return nil, errInvalidSuperuserToken
+	}
+	record, err := e.App.FindRecordById(core.CollectionNameSuperusers, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errInvalidSuperuserToken
+	}
+	if err != nil {
+		return nil, router.NewApiError(http.StatusServiceUnavailable, "superuser authentication unavailable", err)
+	}
+	if record == nil || !record.IsSuperuser() || collectionID != record.Collection().Id {
+		return nil, errInvalidSuperuserToken
+	}
+	if _, err := security.ParseJWT(token, record.TokenKey()+record.Collection().AuthToken.Secret); err != nil {
+		return nil, errInvalidSuperuserToken
+	}
+	return record, nil
 }
 
 func sessionFromEvent(e *core.RequestEvent) *adminauth.Session {
@@ -314,8 +363,7 @@ func (s *Server) handleSessionCreate(e *core.RequestEvent) error {
 	if err := s.requireOrigin(e); err != nil {
 		return err
 	}
-	ip := e.RealIP()
-	if !s.cfg.LoginLimit.Allow("ip:" + ip) {
+	if !s.cfg.LoginLimit.Allow(adminauth.IPRateKey(e.RealIP())) {
 		return e.TooManyRequestsError("login rate limit exceeded", nil)
 	}
 	var body sessionCreateBody
@@ -326,9 +374,9 @@ func (s *Server) handleSessionCreate(e *core.RequestEvent) error {
 	if token == "" {
 		return e.BadRequestError("token is required", nil)
 	}
-	record, err := e.App.FindAuthRecordByToken(token, core.TokenTypeAuth)
-	if err != nil || record == nil || !record.IsSuperuser() {
-		return e.UnauthorizedError("invalid superuser token", nil)
+	record, err := findSuperuserToken(e, token)
+	if err != nil {
+		return err
 	}
 	sess, err := s.cfg.Sessions.Create(token, adminauth.Claims{
 		SuperuserID: record.Id,
@@ -372,16 +420,32 @@ func (s *Server) handleSessionLogout(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
 }
 
+const credentialAuthTimeClaim = "eag_auth_time"
+
 // reauthTokenMaxAge is how old a superuser token may be and still count as
 // proof of a recent password (or OTP) entry.
 const reauthTokenMaxAge = 2 * time.Minute
 
-// reauthTokenFresh reports whether a superuser auth token was issued within
-// reauthTokenMaxAge. PocketBase auth tokens carry no iat claim, so the issue
-// time is exp minus the collection's auth-token duration. Static
-// (non-refreshable) tokens are rejected: their lifetime is arbitrary, so their
-// issue time cannot be derived.
-func reauthTokenFresh(token string, record *core.Record, now time.Time) bool {
+// markCredentialAuth records credential provenance on tokens issued by PocketBase.
+func markCredentialAuth(e *core.RecordAuthRequestEvent) error {
+	if e.AuthMethod != core.MFAMethodPassword && e.AuthMethod != core.MFAMethodOTP {
+		return e.Next()
+	}
+	key := e.Record.TokenKey() + e.Record.Collection().AuthToken.Secret
+	claims, err := security.ParseJWT(e.Token, key)
+	if err != nil {
+		return e.InternalServerError("failed to validate superuser auth token", err)
+	}
+	claims[credentialAuthTimeClaim] = time.Now().Unix()
+	e.Token, err = security.NewJWT(claims, key, 0)
+	if err != nil {
+		return e.InternalServerError("failed to sign superuser auth token", err)
+	}
+	return e.Next()
+}
+
+// reauthTokenFresh checks the credential sign-in time on an already validated JWT.
+func reauthTokenFresh(token string, now time.Time) bool {
 	claims, err := security.ParseUnverifiedJWT(token)
 	if err != nil {
 		return false
@@ -389,12 +453,9 @@ func reauthTokenFresh(token string, record *core.Record, now time.Time) bool {
 	if refreshable, _ := claims[core.TokenClaimRefreshable].(bool); !refreshable {
 		return false
 	}
-	exp, err := claims.GetExpirationTime()
-	if err != nil || exp == nil {
-		return false
-	}
-	issued := exp.Time.Add(-record.Collection().AuthToken.DurationTime())
-	return !issued.Before(now.Add(-reauthTokenMaxAge)) && !issued.After(now.Add(time.Minute))
+	authTime, ok := claims[credentialAuthTimeClaim].(float64)
+	age := now.Sub(time.Unix(int64(authTime), 0))
+	return ok && age >= 0 && age <= reauthTokenMaxAge
 }
 
 // handleSessionReauth exchanges a freshly issued superuser token for a
@@ -411,15 +472,15 @@ func (s *Server) handleSessionReauth(e *core.RequestEvent) error {
 	if token == "" {
 		return e.BadRequestError("token is required", nil)
 	}
-	record, err := e.App.FindAuthRecordByToken(token, core.TokenTypeAuth)
-	if err != nil || record == nil || !record.IsSuperuser() {
-		return e.UnauthorizedError("invalid superuser token", nil)
+	record, err := findSuperuserToken(e, token)
+	if err != nil {
+		return err
 	}
 	if record.Id != sess.SuperuserID {
 		return e.ForbiddenError("token does not match session superuser", nil)
 	}
-	if !reauthTokenFresh(token, record, time.Now()) {
-		return e.ForbiddenError("token is not freshly issued; sign in again", nil)
+	if !reauthTokenFresh(token, time.Now()) {
+		return e.ForbiddenError("recent password or OTP sign-in required", nil)
 	}
 	refreshed, err := s.cfg.Sessions.Refresh(sess.ID, token)
 	if err != nil {

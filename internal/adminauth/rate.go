@@ -1,17 +1,22 @@
 package adminauth
 
 import (
+	"net/netip"
 	"sync"
 	"time"
 )
 
+const maxRateWindows = 10_000
+
 // RateLimiter is a simple fixed-window counter limiter.
 type RateLimiter struct {
-	mu      sync.Mutex
-	windows map[string]*rateWindow
-	limit   int
-	window  time.Duration
-	now     func() time.Time
+	mu          sync.Mutex
+	windows     map[string]*rateWindow
+	nextCleanup time.Time
+
+	limit  int
+	window time.Duration
+	now    func() time.Time
 }
 
 type rateWindow struct {
@@ -31,8 +36,21 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 		windows: make(map[string]*rateWindow),
 		limit:   limit,
 		window:  window,
-		now:     func() time.Time { return time.Now().UTC() },
+		now:     time.Now,
 	}
+}
+
+// IPRateKey groups IPv6 clients by /64 and IPv4 clients by address.
+func IPRateKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return "ip:unknown"
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return "ip:" + netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return "ip:" + addr.String()
 }
 
 // Allow reports whether key may proceed and records the attempt when allowed.
@@ -43,20 +61,23 @@ func (r *RateLimiter) Allow(key string) bool {
 	if key == "" {
 		key = "_"
 	}
-	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := r.now()
 
-	// Opportunistic cleanup of stale windows.
-	if len(r.windows) > 10_000 {
-		for k, w := range r.windows {
-			if now.Sub(w.start) > r.window*2 {
-				delete(r.windows, k)
+	if len(r.windows) >= maxRateWindows && !now.Before(r.nextCleanup) {
+		r.nextCleanup = now.Add(min(r.window, time.Second))
+		for key, window := range r.windows {
+			if now.Sub(window.start) >= r.window {
+				delete(r.windows, key)
 			}
 		}
 	}
 
 	w := r.windows[key]
+	if w == nil && len(r.windows) >= maxRateWindows {
+		return false
+	}
 	if w == nil || now.Sub(w.start) >= r.window {
 		r.windows[key] = &rateWindow{count: 1, start: now}
 		return true

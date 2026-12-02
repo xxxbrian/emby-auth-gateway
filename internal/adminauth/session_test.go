@@ -3,6 +3,7 @@ package adminauth
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -249,5 +250,24 @@ func TestRateLimiter(t *testing.T) {
 	now = now.Add(time.Minute)
 	if !r.Allow("ip1") {
 		t.Fatal("new window should allow")
+	}
+}
+
+func TestRateLimiterBoundsActiveWindows(t *testing.T) {
+	t.Parallel()
+	limiter := NewRateLimiter(1, time.Minute)
+	now := time.Now()
+	limiter.now = func() time.Time { return now }
+	for index := range maxRateWindows {
+		if !limiter.Allow(strconv.Itoa(index)) {
+			t.Fatalf("window %d was refused", index)
+		}
+	}
+	if limiter.Allow("overflow") || limiter.Allow("0") {
+		t.Fatal("a full limiter should retain active budgets and refuse new windows")
+	}
+	now = now.Add(time.Minute)
+	if !limiter.Allow("overflow") {
+		t.Fatal("expired windows should free capacity")
 	}
 }

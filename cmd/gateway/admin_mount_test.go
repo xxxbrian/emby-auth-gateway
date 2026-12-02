@@ -17,6 +17,7 @@ import (
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/router"
 )
 
 func TestAdminConfigFromEnv(t *testing.T) {
@@ -164,10 +165,10 @@ func TestMountedMediaBufferDisabledVersusMissingProvider(t *testing.T) {
 
 func TestSuperuserAuthRateLimitMiddleware(t *testing.T) {
 	app := newTestApp(t)
-	r, err := apis.NewRouter(app)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := router.NewRouter(func(w http.ResponseWriter, req *http.Request) (*core.RequestEvent, router.EventCleanupFunc) {
+		return &core.RequestEvent{App: app, Event: router.Event{Request: req, Response: w}}, nil
+	})
+	r.POST("/api/{path...}", func(e *core.RequestEvent) error { return e.NoContent(http.StatusNoContent) })
 	// Tight limit for a fast unit test; include resolved collection id.
 	ids := superuserAuthCollectionIDs(app)
 	bindSuperuserAuthRateLimit(r, adminauth.NewRateLimiter(2, time.Minute), ids...)
@@ -180,23 +181,22 @@ func TestSuperuserAuthRateLimitMiddleware(t *testing.T) {
 	passwordPath := "/api/collections/" + superuserCollectionName + "/auth-with-password"
 	refreshPath := "/api/collections/" + superuserCollectionName + "/auth-refresh"
 
+	remote := "[2001:db8::10]:12345"
 	post := func(path string) *httptest.ResponseRecorder {
 		rr := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"identity":"a","password":"b"}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.RemoteAddr = "203.0.113.10:12345"
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.RemoteAddr = remote
 		mux.ServeHTTP(rr, req)
 		return rr
 	}
 
-	// First two attempts on password auth are not rate-limited (may be 400 from PB).
 	for i := 0; i < 2; i++ {
 		rr := post(passwordPath)
-		if rr.Code == http.StatusTooManyRequests {
+		if rr.Code != http.StatusNoContent {
 			t.Fatalf("attempt %d unexpectedly rate limited: body=%q", i+1, rr.Body.String())
 		}
 	}
-	// Third attempt is blocked.
+	remote = "[2001:db8::11]:12345"
 	rr := post(passwordPath)
 	if rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429, got %d body=%q", rr.Code, rr.Body.String())
@@ -235,6 +235,10 @@ func TestSuperuserAuthRateLimitMiddleware(t *testing.T) {
 	if rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("collection-id auth path expected 429, got %d body=%q", rr.Code, rr.Body.String())
 	}
+	remote = "[2001:db8:0:1::11]:12345"
+	if rr := post(passwordPath); rr.Code != http.StatusNoContent {
+		t.Fatalf("independent subnet status = %d, want 204", rr.Code)
+	}
 }
 
 func TestIsSuperuserAuthRateLimitedPath(t *testing.T) {
@@ -267,6 +271,24 @@ func TestIsSuperuserAuthRateLimitedPath(t *testing.T) {
 	// Default when no ids provided still matches name form.
 	if !isSuperuserAuthRateLimitedPath(passwordByName, nil) {
 		t.Fatal("nil ids should default to _superusers name")
+	}
+	for _, tc := range []struct {
+		collection string
+		action     string
+		want       bool
+	}{
+		{"_SuperUsers", "auth-with-password", true},
+		{superuserCollectionName, "auth-with-otp", true},
+		{superuserCollectionName, "request-otp", true},
+		{superuserCollectionName, "request-password-reset", true},
+		{superuserCollectionName, "confirm-password-reset", true},
+		{"PBC_FAKE_SUPERUSERS_ID", "auth-refresh", false},
+		{superuserCollectionName, "auth-methods", false},
+	} {
+		path := "/api/collections/" + tc.collection + "/" + tc.action
+		if got := isSuperuserAuthRateLimitedPath(path, ids); got != tc.want {
+			t.Errorf("classification of %q = %v, want %v", path, got, tc.want)
+		}
 	}
 }
 
