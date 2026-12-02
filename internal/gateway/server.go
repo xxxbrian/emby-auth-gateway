@@ -221,7 +221,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		writeCredentialQueryError(w, err)
 		return
 	}
-	if resourceKind == resourceRouteNone && !isWebSocketUpgradeRoute(r, rel) {
+	if resourceKind == resourceRouteNone {
 		applyPersonalizedCachePolicy(w.Header(), resourceRouteNone)
 	}
 	playbackItemID, isPlaybackInfo := playbackInfoItemID(r.Method, rel)
