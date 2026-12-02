@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -432,35 +433,59 @@ func (s *Store) listPlaybackStatesByItemIDBatch(ctx context.Context, gatewayUser
 
 func (s *Store) ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (gateway.PlaybackAggregates, error) {
 	aggregates := gateway.PlaybackAggregates{Series: map[string]gateway.PlaybackAggregate{}, Seasons: map[string]gateway.PlaybackAggregate{}}
-	seriesSet := stringSet(seriesIDs)
-	seasonSet := stringSet(seasonIDs)
-	if len(seriesSet) == 0 && len(seasonSet) == 0 {
-		return aggregates, nil
-	}
-	records, err := s.app.FindRecordsByFilter(
-		"user_item_data",
-		"gateway_user = {:gatewayUserID}",
-		"",
-		0,
-		0,
-		dbx.Params{"gatewayUserID": gatewayUserID},
-	)
-	if err != nil {
+	if err := s.addPlaybackAggregatesBy(ctx, gatewayUserID, "series_id", seriesIDs, aggregates.Series); err != nil {
 		return aggregates, err
 	}
-	for _, record := range records {
-		state := playbackStateFromRecord(record)
-		if state.OrphanedAt != nil {
-			continue
-		}
-		if seriesSet[state.SeriesID] {
-			aggregates.Series[state.SeriesID] = addPlaybackAggregate(aggregates.Series[state.SeriesID], *state)
-		}
-		if seasonSet[state.SeasonID] {
-			aggregates.Seasons[state.SeasonID] = addPlaybackAggregate(aggregates.Seasons[state.SeasonID], *state)
-		}
+	if err := s.addPlaybackAggregatesBy(ctx, gatewayUserID, "season_id", seasonIDs, aggregates.Seasons); err != nil {
+		return aggregates, err
 	}
 	return aggregates, nil
+}
+
+// addPlaybackAggregatesBy aggregates the user's non-orphaned rows whose
+// field (series_id or season_id) is one of ids. It queries in batches so the
+// (gateway_user, field) index serves each lookup and the filter stays within
+// SQLite expression limits.
+func (s *Store) addPlaybackAggregatesBy(ctx context.Context, gatewayUserID, field string, ids []string, into map[string]gateway.PlaybackAggregate) error {
+	set := stringSet(ids)
+	unique := make([]string, 0, len(set))
+	for id := range set {
+		unique = append(unique, id)
+	}
+	sort.Strings(unique)
+	for start := 0; start < len(unique); start += playbackStateItemIDBatchLimit {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		batch := unique[start:min(start+playbackStateItemIDBatchLimit, len(unique))]
+		filterParts := make([]string, 0, len(batch))
+		params := dbx.Params{"gatewayUserID": gatewayUserID}
+		for i, id := range batch {
+			name := fmt.Sprintf("id%d", i)
+			filterParts = append(filterParts, field+" = {:"+name+"}")
+			params[name] = id
+		}
+		records, err := s.app.FindRecordsByFilter(
+			"user_item_data",
+			"gateway_user = {:gatewayUserID} && ("+strings.Join(filterParts, " || ")+")",
+			"",
+			0,
+			0,
+			params,
+		)
+		if err != nil {
+			return err
+		}
+		for _, record := range records {
+			state := playbackStateFromRecord(record)
+			if state.OrphanedAt != nil {
+				continue
+			}
+			key := record.GetString(field)
+			into[key] = gateway.AddPlaybackAggregate(into[key], *state)
+		}
+	}
+	return nil
 }
 
 func (s *Store) ListItemChildCounts(ctx context.Context, itemIDs []string) (map[string]gateway.ItemChildCount, error) {
@@ -938,26 +963,6 @@ func stringSet(values []string) map[string]bool {
 		}
 	}
 	return set
-}
-
-func addPlaybackAggregate(aggregate gateway.PlaybackAggregate, state gateway.PlaybackState) gateway.PlaybackAggregate {
-	aggregate.KnownItemCount++
-	if state.Played {
-		aggregate.PlayedCount++
-	}
-	if state.LastPlayedDate != nil && (aggregate.LastPlayedDate == nil || state.LastPlayedDate.After(*aggregate.LastPlayedDate)) {
-		t := *state.LastPlayedDate
-		aggregate.LastPlayedDate = &t
-	}
-	activity := state.UpdatedAt
-	if state.LastPlayedDate != nil && state.LastPlayedDate.After(activity) {
-		activity = *state.LastPlayedDate
-	}
-	if !activity.IsZero() && (aggregate.LastActivityDate == nil || activity.After(*aggregate.LastActivityDate)) {
-		t := activity
-		aggregate.LastActivityDate = &t
-	}
-	return aggregate
 }
 
 func (s *Store) SaveSession(ctx context.Context, session *gateway.Session) error {

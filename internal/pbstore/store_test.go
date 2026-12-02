@@ -770,6 +770,49 @@ func TestPlaybackAggregatesAreScopedBySeriesAndSeason(t *testing.T) {
 	}
 }
 
+func TestPlaybackAggregatesBatchLargeIDListsAndSkipOrphans(t *testing.T) {
+	app := newTestApp(t)
+	store := New(app)
+	userID := createGatewayUser(t, app, "alice", "gateway-user")
+	orphanedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	n := playbackStateItemIDBatchLimit + 1
+	seriesIDs := make([]string, 0, n+2)
+	seasonIDs := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		id := strconv.Itoa(i)
+		seriesIDs = append(seriesIDs, "series-"+id)
+		seasonIDs = append(seasonIDs, "season-"+id)
+		if err := store.SavePlaybackState(context.Background(), gateway.PlaybackState{GatewayUserID: userID, SyntheticUserID: "gateway-user", ItemID: "ep-" + id, SeriesID: "series-" + id, SeasonID: "season-" + id, Played: true}); err != nil {
+			t.Fatalf("save playback state: %v", err)
+		}
+	}
+	if err := store.SavePlaybackState(context.Background(), gateway.PlaybackState{GatewayUserID: userID, SyntheticUserID: "gateway-user", ItemID: "orphan", SeriesID: "series-0", SeasonID: "season-0", Played: true, OrphanedAt: &orphanedAt}); err != nil {
+		t.Fatalf("save orphaned playback state: %v", err)
+	}
+	if err := store.SavePlaybackState(context.Background(), gateway.PlaybackState{GatewayUserID: userID, SyntheticUserID: "gateway-user", ItemID: "movie", Played: true}); err != nil {
+		t.Fatalf("save movie playback state: %v", err)
+	}
+	// Duplicates and empty IDs must not double count or match rows with no series.
+	seriesIDs = append(seriesIDs, "series-0", "")
+
+	aggregates, err := store.ListPlaybackAggregates(context.Background(), userID, seriesIDs, seasonIDs)
+	if err != nil {
+		t.Fatalf("list playback aggregates: %v", err)
+	}
+	if len(aggregates.Series) != n || len(aggregates.Seasons) != n {
+		t.Fatalf("aggregates series=%d seasons=%d, want %d each", len(aggregates.Series), len(aggregates.Seasons), n)
+	}
+	last := strconv.Itoa(n - 1)
+	for _, got := range []gateway.PlaybackAggregate{aggregates.Series["series-0"], aggregates.Seasons["season-0"], aggregates.Series["series-"+last], aggregates.Seasons["season-"+last]} {
+		if got.KnownItemCount != 1 || got.PlayedCount != 1 {
+			t.Fatalf("unexpected aggregate: %#v", got)
+		}
+	}
+	if _, ok := aggregates.Series[""]; ok {
+		t.Fatal("empty series ID aggregated rows without a series")
+	}
+}
+
 func TestPlaybackStateBatchLookupSkipsOrphanedRecords(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)

@@ -316,10 +316,10 @@ func (m *MemoryStore) ListPlaybackAggregates(ctx context.Context, gatewayUserID 
 			continue
 		}
 		if seriesSet[state.SeriesID] {
-			aggregates.Series[state.SeriesID] = addMemoryPlaybackAggregate(aggregates.Series[state.SeriesID], *state)
+			aggregates.Series[state.SeriesID] = AddPlaybackAggregate(aggregates.Series[state.SeriesID], *state)
 		}
 		if seasonSet[state.SeasonID] {
-			aggregates.Seasons[state.SeasonID] = addMemoryPlaybackAggregate(aggregates.Seasons[state.SeasonID], *state)
+			aggregates.Seasons[state.SeasonID] = AddPlaybackAggregate(aggregates.Seasons[state.SeasonID], *state)
 		}
 	}
 	return aggregates, nil
@@ -368,26 +368,6 @@ func playbackIDSet(ids []string) map[string]bool {
 		}
 	}
 	return set
-}
-
-func addMemoryPlaybackAggregate(aggregate PlaybackAggregate, state PlaybackState) PlaybackAggregate {
-	aggregate.KnownItemCount++
-	if state.Played {
-		aggregate.PlayedCount++
-	}
-	if state.LastPlayedDate != nil && (aggregate.LastPlayedDate == nil || state.LastPlayedDate.After(*aggregate.LastPlayedDate)) {
-		t := *state.LastPlayedDate
-		aggregate.LastPlayedDate = &t
-	}
-	activity := state.UpdatedAt
-	if state.LastPlayedDate != nil && state.LastPlayedDate.After(activity) {
-		activity = *state.LastPlayedDate
-	}
-	if !activity.IsZero() && (aggregate.LastActivityDate == nil || activity.After(*aggregate.LastActivityDate)) {
-		t := activity
-		aggregate.LastActivityDate = &t
-	}
-	return aggregate
 }
 
 func (m *MemoryStore) SavePlaybackState(ctx context.Context, state PlaybackState) error {

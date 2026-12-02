@@ -432,6 +432,28 @@ type PlaybackAggregate struct {
 	LastActivityDate *time.Time
 }
 
+// AddPlaybackAggregate folds one playback state into a series or season
+// aggregate. Stores share it so aggregate arithmetic is defined once.
+func AddPlaybackAggregate(aggregate PlaybackAggregate, state PlaybackState) PlaybackAggregate {
+	aggregate.KnownItemCount++
+	if state.Played {
+		aggregate.PlayedCount++
+	}
+	if state.LastPlayedDate != nil && (aggregate.LastPlayedDate == nil || state.LastPlayedDate.After(*aggregate.LastPlayedDate)) {
+		t := *state.LastPlayedDate
+		aggregate.LastPlayedDate = &t
+	}
+	activity := state.UpdatedAt
+	if state.LastPlayedDate != nil && state.LastPlayedDate.After(activity) {
+		activity = *state.LastPlayedDate
+	}
+	if !activity.IsZero() && (aggregate.LastActivityDate == nil || activity.After(*aggregate.LastActivityDate)) {
+		t := activity
+		aggregate.LastActivityDate = &t
+	}
+	return aggregate
+}
+
 type PlaybackAggregates struct {
 	Series  map[string]PlaybackAggregate
 	Seasons map[string]PlaybackAggregate
