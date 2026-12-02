@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +17,6 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
-	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
 // testHost is used with httptest; Origin must match requestOrigin (http://Host).
@@ -56,14 +54,18 @@ func createSuperuser(t *testing.T, app core.App, email, password string) *core.R
 	return rec
 }
 
+// noMediaGate is a reconfigure gate that never finds active media.
+func noMediaGate(context.Context, bool) (func(), error) { return func() {}, nil }
+
 func buildHandler(t *testing.T, app core.App, sessions *adminauth.Store) http.Handler {
 	t.Helper()
 	srv, err := New(Config{
-		App:       app,
-		Sessions:  sessions,
-		Query:     adminquery.New(app, 2),
-		StartedAt: time.Now().UTC(),
-		BootID:    "test-boot",
+		App:                app,
+		Sessions:           sessions,
+		Query:              adminquery.New(app, 2),
+		StartedAt:          time.Now().UTC(),
+		BootID:             "test-boot",
+		AcquireReconfigure: noMediaGate,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -95,19 +97,14 @@ func TestAuthzMatrixNoCookie(t *testing.T) {
 
 	paths := []string{
 		"/admin/api/v1/session",
-		"/admin/api/v1/overview",
 		"/admin/api/v1/audit",
 		"/admin/api/v1/audit/example",
 		"/admin/api/v1/users/example/media",
 		"/admin/api/v1/media/items?ids=example",
 		"/admin/api/v1/media/items/example",
 		"/admin/api/v1/media/items/example/images/Primary",
-		"/admin/api/v1/media-buffer",
-		"/admin/api/v1/media-buffer/recent/1",
 		"/admin/api/v1/media-buffer/streams",
 		"/admin/api/v1/media-buffer/streams/1?boot_id=x",
-		"/admin/api/v1/media-buffer/series",
-		"/admin/api/v1/media-buffer/recent",
 		"/admin/api/v1/transcoding/jobs",
 		"/admin/api/v1/transcoding/jobs/example",
 		"/admin/api/v1/transcoding/recent",
@@ -130,7 +127,7 @@ func TestAuthzMatrixBadCookie(t *testing.T) {
 	h := buildHandler(t, app, adminauth.NewStore(10))
 
 	rr := httptest.NewRecorder()
-	req := withSameOrigin(httptest.NewRequest(http.MethodGet, "/admin/api/v1/overview", nil))
+	req := withSameOrigin(httptest.NewRequest(http.MethodGet, "/admin/api/v1/system", nil))
 	req.AddCookie(&http.Cookie{Name: adminauth.CookieDev, Value: "not-a-real-session", Path: "/admin"})
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusUnauthorized {
@@ -187,13 +184,13 @@ func TestSessionCreateAndGet(t *testing.T) {
 		t.Fatalf("body=%s", rr.Body.String())
 	}
 
-	// Overview with cookie.
+	// A read route with cookie.
 	rr = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/admin/api/v1/overview", nil)
+	req = httptest.NewRequest(http.MethodGet, "/admin/api/v1/system", nil)
 	req.AddCookie(sessionCookie)
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("overview code=%d body=%s", rr.Code, rr.Body.String())
+		t.Fatalf("system code=%d body=%s", rr.Code, rr.Body.String())
 	}
 
 	// Write without CSRF fails.
@@ -286,10 +283,13 @@ func TestSessionCreateMissingOriginRejected(t *testing.T) {
 	}
 }
 
-func TestNewAllowsEmptyOrigin(t *testing.T) {
+func TestNewRequiresReconfigureGate(t *testing.T) {
 	app := newTestApp(t)
-	if _, err := New(Config{App: app, Origin: ""}); err != nil {
-		t.Fatalf("empty Origin must be allowed: %v", err)
+	if _, err := New(Config{App: app}); err == nil {
+		t.Fatal("New without a reconfigure gate must fail")
+	}
+	if _, err := New(Config{App: app, AcquireReconfigure: noMediaGate}); err != nil {
+		t.Fatalf("New: %v", err)
 	}
 }
 
@@ -472,231 +472,6 @@ func TestUpstreamProbeFailsOnBadPassword(t *testing.T) {
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("probe code=%d body=%s", rr.Code, rr.Body.String())
 	}
-}
-
-func TestOverviewWindowQuery(t *testing.T) {
-	app := newTestApp(t)
-	su := createSuperuser(t, app, "window@example.test", "SuperSecret1!")
-	token, err := su.NewAuthToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sessions := adminauth.NewStore(10)
-	reg := telemetry.New(nil)
-	srv, err := New(Config{
-		App:       app,
-		Sessions:  sessions,
-		Query:     adminquery.New(app, 2),
-		Telemetry: reg,
-		StartedAt: time.Now().UTC(),
-		BootID:    "test-boot",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := apis.NewRouter(app)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Bind(apis.CORS(apis.CORSConfig{AllowOrigins: []string{"*"}}))
-	srv.Mount(r)
-	h, err := r.BuildMux()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Create session cookie.
-	body, _ := json.Marshal(map[string]string{"token": token})
-	rr := httptest.NewRecorder()
-	req := withSameOrigin(httptest.NewRequest(http.MethodPost, "/admin/api/v1/session", bytes.NewReader(body)))
-	req.Header.Set("Content-Type", "application/json")
-	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("create session code=%d body=%s", rr.Code, rr.Body.String())
-	}
-	var sessionCookie *http.Cookie
-	for _, c := range rr.Result().Cookies() {
-		if c.Name == adminauth.CookieDev || c.Name == adminauth.CookieSecure {
-			sessionCookie = c
-			break
-		}
-	}
-	if sessionCookie == nil {
-		t.Fatal("missing session cookie")
-	}
-
-	cases := []struct {
-		q        string
-		window   string
-		interval string
-		points   int
-	}{
-		{"", "15m", "1s", 900},
-		{"15m", "15m", "1s", 900},
-		{"1h", "1h", "1m", 60},
-		{"6h", "6h", "1m", 360},
-		{"24h", "24h", "1m", 1440},
-		{"nope", "15m", "1s", 900},
-	}
-	for _, tc := range cases {
-		path := "/admin/api/v1/overview"
-		if tc.q != "" {
-			path += "?window=" + tc.q
-		}
-		rr = httptest.NewRecorder()
-		req = httptest.NewRequest(http.MethodGet, path, nil)
-		req.AddCookie(sessionCookie)
-		h.ServeHTTP(rr, req)
-		if rr.Code != http.StatusOK {
-			t.Fatalf("%s: code=%d body=%s", path, rr.Code, rr.Body.String())
-		}
-		var snap telemetry.Snapshot
-		if err := json.Unmarshal(rr.Body.Bytes(), &snap); err != nil {
-			t.Fatalf("%s: decode: %v", path, err)
-		}
-		if snap.Series.Window != tc.window {
-			t.Fatalf("%s: window=%q want %q", path, snap.Series.Window, tc.window)
-		}
-		if snap.Series.Interval != tc.interval {
-			t.Fatalf("%s: interval=%q want %q", path, snap.Series.Interval, tc.interval)
-		}
-		if len(snap.Series.RPS) != tc.points {
-			t.Fatalf("%s: rps points=%d want %d", path, len(snap.Series.RPS), tc.points)
-		}
-		if len(snap.Series.MbpsIn) != tc.points {
-			t.Fatalf("%s: mbps_in points=%d want %d", path, len(snap.Series.MbpsIn), tc.points)
-		}
-	}
-}
-
-func TestOverviewMediaBufferStatus(t *testing.T) {
-	enabled := telemetry.MediaBufferStatus{
-		Enabled:          true,
-		HardBudgetBytes:  2 << 30,
-		AllocatedBytes:   96 << 10,
-		OwnedBytes:       64 << 10,
-		FreeBytes:        32 << 10,
-		ActiveRequests:   3,
-		BaseOnlyRequests: 1,
-		IndebtedRequests: 1,
-		RequestDebtBytes: 32 << 10,
-	}
-	for _, tt := range []struct {
-		name     string
-		callback func() telemetry.MediaBufferStatus
-		want     telemetry.MediaBufferStatus
-	}{
-		{name: "enabled", callback: func() telemetry.MediaBufferStatus { return enabled }, want: enabled},
-		{name: "disabled stable zeros"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			handler, cookie := buildMediaBufferAdminHandler(t, tt.callback)
-			recorder := httptest.NewRecorder()
-			request := httptest.NewRequest(http.MethodGet, "/admin/api/v1/overview", nil)
-			request.AddCookie(cookie)
-			handler.ServeHTTP(recorder, request)
-			if recorder.Code != http.StatusOK {
-				t.Fatalf("code=%d body=%s", recorder.Code, recorder.Body.String())
-			}
-			var snapshot telemetry.Snapshot
-			if err := json.Unmarshal(recorder.Body.Bytes(), &snapshot); err != nil {
-				t.Fatal(err)
-			}
-			if snapshot.MediaBuffer != tt.want {
-				t.Fatalf("media_buffer=%+v want %+v", snapshot.MediaBuffer, tt.want)
-			}
-		})
-	}
-}
-
-func TestMetricsStreamFirstFrameMatchesOverviewMediaBuffer(t *testing.T) {
-	status := telemetry.MediaBufferStatus{Enabled: true, HardBudgetBytes: 1 << 30, AllocatedBytes: 64 << 10, OwnedBytes: 32 << 10, FreeBytes: 32 << 10, ActiveRequests: 1}
-	handler, cookie := buildMediaBufferAdminHandler(t, func() telemetry.MediaBufferStatus { return status })
-
-	overviewRecorder := httptest.NewRecorder()
-	overviewRequest := httptest.NewRequest(http.MethodGet, "/admin/api/v1/overview", nil)
-	overviewRequest.AddCookie(cookie)
-	handler.ServeHTTP(overviewRecorder, overviewRequest)
-	if overviewRecorder.Code != http.StatusOK {
-		t.Fatalf("overview code=%d body=%s", overviewRecorder.Code, overviewRecorder.Body.String())
-	}
-	var overview telemetry.Snapshot
-	if err := json.Unmarshal(overviewRecorder.Body.Bytes(), &overview); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	streamRequest := httptest.NewRequest(http.MethodGet, "/admin/api/v1/metrics/stream", nil).WithContext(ctx)
-	streamRequest.AddCookie(cookie)
-	streamWriter := newFirstSSEWriter()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		handler.ServeHTTP(streamWriter, streamRequest)
-	}()
-	frame := <-streamWriter.firstFrame
-	cancel()
-	<-done
-	if !bytes.HasPrefix(frame, []byte("data: ")) {
-		t.Fatalf("frame=%q", frame)
-	}
-	payload := bytes.TrimSpace(bytes.TrimPrefix(frame, []byte("data: ")))
-	var streamed telemetry.Snapshot
-	if err := json.Unmarshal(payload, &streamed); err != nil {
-		t.Fatalf("decode frame %q: %v", frame, err)
-	}
-	if !reflect.DeepEqual(streamed, overview) {
-		t.Fatalf("streamed snapshot=%+v overview=%+v", streamed, overview)
-	}
-}
-
-func buildMediaBufferAdminHandler(t *testing.T, callback func() telemetry.MediaBufferStatus) (http.Handler, *http.Cookie) {
-	t.Helper()
-	app := newTestApp(t)
-	superuser := createSuperuser(t, app, "buffer@example.test", "SuperSecret1!")
-	token, err := superuser.NewAuthToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sessions := adminauth.NewStore(10)
-	server, err := New(Config{
-		App:                 app,
-		Sessions:            sessions,
-		Query:               adminquery.New(app, 2),
-		MediaBufferSnapshot: callback,
-		StartedAt:           time.Now().UTC(),
-		BootID:              "test-boot",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := apis.NewRouter(app)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.Mount(r)
-	handler, err := r.BuildMux()
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, err := json.Marshal(map[string]string{"token": token})
-	if err != nil {
-		t.Fatal(err)
-	}
-	recorder := httptest.NewRecorder()
-	request := withSameOrigin(httptest.NewRequest(http.MethodPost, "/admin/api/v1/session", bytes.NewReader(body)))
-	request.Header.Set("Content-Type", "application/json")
-	handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("create session code=%d body=%s", recorder.Code, recorder.Body.String())
-	}
-	for _, cookie := range recorder.Result().Cookies() {
-		if cookie.Name == adminauth.CookieDev || cookie.Name == adminauth.CookieSecure {
-			return handler, cookie
-		}
-	}
-	t.Fatal("missing session cookie")
-	return nil, nil
 }
 
 type firstSSEWriter struct {

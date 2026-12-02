@@ -40,7 +40,7 @@ func TestMediaRoutesRequireAdminAndKeepIndependentBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := New(Config{App: app, Sessions: sessions, Media: adminmedia.New(adminMediaReaderStub{}), APILimit: adminauth.NewRateLimiter(1, time.Minute), MediaLimit: adminauth.NewRateLimiter(2, time.Minute), ImageLimit: adminauth.NewRateLimiter(60, time.Minute)})
+	srv, err := New(Config{App: app, AcquireReconfigure: noMediaGate, Sessions: sessions, Media: adminmedia.New(adminMediaReaderStub{}), APILimit: adminauth.NewRateLimiter(1, time.Minute), MediaLimit: adminauth.NewRateLimiter(2, time.Minute), ImageLimit: adminauth.NewRateLimiter(60, time.Minute)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestMediaRoutesRejectBadIDsAndUnverifiedSource(t *testing.T) {
 	token, _ := su.NewAuthToken()
 	sessions := adminauth.NewStore(10)
 	session, _ := sessions.Create(token, adminauth.Claims{SuperuserID: su.Id, Email: su.Email()})
-	srv, err := New(Config{App: app, Sessions: sessions, Media: adminmedia.New(adminMediaReaderStub{})})
+	srv, err := New(Config{App: app, AcquireReconfigure: noMediaGate, Sessions: sessions, Media: adminmedia.New(adminMediaReaderStub{})})
 	if err != nil {
 		t.Fatal(err)
 	}

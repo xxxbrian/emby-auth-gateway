@@ -134,7 +134,7 @@ func (f *reauthFixture) ticket(t *testing.T) string {
 }
 
 func TestReauthRefreshesSessionInPlace(t *testing.T) {
-	f := newReauthFixture(t, nil)
+	f := newReauthFixture(t, noMediaGate)
 	before, err := f.sessions.Get(f.cookie.Value)
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +167,7 @@ func TestReauthRefreshesSessionInPlace(t *testing.T) {
 }
 
 func TestReauthRejectsStaleOrStaticTokens(t *testing.T) {
-	f := newReauthFixture(t, nil)
+	f := newReauthFixture(t, noMediaGate)
 	static, err := f.su.NewStaticAuthToken(time.Hour)
 	if err != nil {
 		t.Fatal(err)

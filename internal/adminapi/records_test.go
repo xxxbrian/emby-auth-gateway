@@ -147,7 +147,7 @@ func TestUserMediaAPIUnknownUserAndReadOnlyState(t *testing.T) {
 
 func TestUserMediaDoesNotAssociateReusedItemID(t *testing.T) {
 	app := newTestApp(t)
-	srv, err := New(Config{App: app, Media: adminmedia.New(adminMediaReaderStub{}), MatchMediaIdentity: gateway.MediaFingerprintMatches})
+	srv, err := New(Config{App: app, AcquireReconfigure: noMediaGate, Media: adminmedia.New(adminMediaReaderStub{}), MatchMediaIdentity: gateway.MediaFingerprintMatches})
 	if err != nil {
 		t.Fatal(err)
 	}

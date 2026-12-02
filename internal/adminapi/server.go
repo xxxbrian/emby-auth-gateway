@@ -3,7 +3,6 @@ package adminapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -33,35 +32,28 @@ const (
 
 // Config configures the admin API.
 type Config struct {
-	App core.App
-	// Origin is deprecated/unused for CSRF. Writes use same-origin checks against
-	// the current request (Origin header vs scheme://Host, or Sec-Fetch-Site).
-	Origin              string
-	Sessions            *adminauth.Store
-	Query               *adminquery.Querier
-	Telemetry           *telemetry.Registry // optional
-	Media               *adminmedia.Service
-	MatchMediaIdentity  func(stored, itemType, name, seriesID string) bool
-	MediaLimit          *adminauth.RateLimiter
-	ImageLimit          *adminauth.RateLimiter
-	MediaBufferSnapshot func() telemetry.MediaBufferStatus
+	App                core.App
+	Sessions           *adminauth.Store
+	Query              *adminquery.Querier
+	Telemetry          *telemetry.Registry // optional
+	Media              *adminmedia.Service
+	MatchMediaIdentity func(stored, itemType, name, seriesID string) bool
+	MediaLimit         *adminauth.RateLimiter
+	ImageLimit         *adminauth.RateLimiter
 	// MediaBufferEnabled reports whether media buffering is configured and
 	// expected. False is the intentional disabled mode; true requires a
 	// usable telemetry provider for the media-buffer routes.
 	MediaBufferEnabled func() bool
-	// AcquireReconfigure, when set, is the preferred reconfigure exclusion gate.
-	// It is taken only after the new upstream has been validated and probed,
-	// and held only around the stored-configuration swap. force=false fails
-	// immediately if media is active; force=true waits for in-flight copies,
-	// bounded and cancelled with ctx, and fails when the wait runs out.
+	// AcquireReconfigure is the reconfigure exclusion gate (required). It is
+	// taken only after the new upstream has been validated and probed, and held
+	// only around the stored-configuration swap. force=false fails immediately
+	// if media is active; force=true waits for in-flight copies, bounded and
+	// cancelled with ctx, and fails when the wait runs out.
 	AcquireReconfigure func(ctx context.Context, force bool) (release func(), err error)
-	// ActiveMediaLoad is the fallback reconfigure guard when AcquireReconfigure is nil
-	// (sync copies + playbacks). When both are nil, falls back to Telemetry.HasActiveMediaLoad().
-	ActiveMediaLoad func() bool
-	StartedAt       time.Time
-	BootID          string
-	LoginLimit      *adminauth.RateLimiter
-	APILimit        *adminauth.RateLimiter
+	StartedAt          time.Time
+	BootID             string
+	LoginLimit         *adminauth.RateLimiter
+	APILimit           *adminauth.RateLimiter
 	// History serves persisted admin history; nil disables the history routes.
 	History HistoryReader
 	// HistoryStatus reports the history recorder; optional.
@@ -77,6 +69,9 @@ type Server struct {
 func New(cfg Config) (*Server, error) {
 	if cfg.App == nil {
 		return nil, errors.New("adminapi: app is required")
+	}
+	if cfg.AcquireReconfigure == nil {
+		return nil, errors.New("adminapi: reconfigure gate is required")
 	}
 	if cfg.Sessions == nil {
 		cfg.Sessions = adminauth.NewStore(adminauth.DefaultMaxSessions)
@@ -99,8 +94,6 @@ func New(cfg Config) (*Server, error) {
 	if cfg.StartedAt.IsZero() {
 		cfg.StartedAt = time.Now().UTC()
 	}
-	// Origin is ignored for CSRF (same-origin only); keep trimmed if set for diagnostics.
-	cfg.Origin = strings.TrimRight(strings.TrimSpace(cfg.Origin), "/")
 	return &Server{cfg: cfg}, nil
 }
 
@@ -120,7 +113,6 @@ func (s *Server) Mount(r *router.Router[*core.RequestEvent]) {
 	g.GET("/session", s.withAuth(s.handleSessionGet))
 	g.POST("/session/reauth", s.withAuthWrite(s.handleSessionReauth))
 
-	g.GET("/overview", s.withAuth(s.handleOverview))
 	g.GET("/live", s.withAuth(s.handleLive))
 	g.GET("/history/metrics", s.withAuth(s.handleHistoryMetrics))
 	g.GET("/history/summary", s.withAuth(s.handleHistorySummary))
@@ -128,7 +120,6 @@ func (s *Server) Mount(r *router.Router[*core.RequestEvent]) {
 	g.GET("/history/playbacks/{id}", s.withAuth(s.handleHistoryPlayback))
 	g.GET("/history/streams", s.withAuth(s.handleHistoryStreams))
 	g.GET("/history/status", s.withAuth(s.handleHistoryStatus))
-	g.GET("/metrics/stream", s.withAuth(s.handleMetricsStream))
 	g.GET("/users", s.withAuth(s.handleListUsers))
 	g.GET("/users/{id}", s.withAuth(s.handleGetUser))
 	g.GET("/users/{id}/media", s.withAuth(s.handleUserMedia))
@@ -136,14 +127,8 @@ func (s *Server) Mount(r *router.Router[*core.RequestEvent]) {
 	g.GET("/media/items/{id}", s.withMediaAuth(s.handleMediaItem, false))
 	g.GET("/media/items/{id}/images/{type}", s.withMediaAuth(s.handleMediaImage, true))
 	g.GET("/sessions", s.withAuth(s.handleListSessions))
-	g.GET("/activity/playbacks", s.withAuth(s.handlePlaybacks))
-	g.GET("/activity/transfers", s.withAuth(s.handleTransfers))
 	g.GET("/media-buffer/streams", s.withAuth(s.handleMediaBufferStreams))
-	g.GET("/media-buffer", s.withAuth(s.handleMediaBufferAggregate))
 	g.GET("/media-buffer/streams/{stream_id}", s.withAuth(s.handleMediaBufferStreamDetail))
-	g.GET("/media-buffer/series", s.withAuth(s.handleMediaBufferSeries))
-	g.GET("/media-buffer/recent", s.withAuth(s.handleMediaBufferRecent))
-	g.GET("/media-buffer/recent/{completion_id}", s.withAuth(s.handleMediaBufferRecentDetail))
 	g.GET("/transcoding/jobs", s.withAuth(s.handleTranscodingJobs))
 	g.GET("/transcoding/jobs/{job_id}", s.withAuth(s.handleTranscodingJob))
 	g.GET("/transcoding/recent", s.withAuth(s.handleTranscodingRecent))
@@ -445,59 +430,6 @@ func (s *Server) handleSessionReauth(e *core.RequestEvent) error {
 
 // --- read handlers ---
 
-func (s *Server) handleOverview(e *core.RequestEvent) error {
-	window := telemetry.ParseSeriesWindow(e.Request.URL.Query().Get("window"))
-	return e.JSON(http.StatusOK, s.snapshot(window))
-}
-
-func (s *Server) snapshot(window telemetry.SeriesWindow) adminSnapshot {
-	var snap telemetry.Snapshot
-	if s != nil && s.cfg.Telemetry != nil {
-		snap = s.cfg.Telemetry.SnapshotWindow(window)
-	}
-	return adminSnapshot{Snapshot: snap, MediaBuffer: s.mediaBufferAggregate()}
-}
-
-func (s *Server) handleMetricsStream(e *core.RequestEvent) error {
-	w := e.Response
-	r := e.Request
-	window := telemetry.ParseSeriesWindow(r.URL.Query().Get("window"))
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		return nil
-	}
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	writeSnap := func() bool {
-		b, err := json.Marshal(s.snapshot(window))
-		if err != nil {
-			return false
-		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
-			return false
-		}
-		flusher.Flush()
-		return true
-	}
-	if !writeSnap() {
-		return nil
-	}
-	for {
-		select {
-		case <-r.Context().Done():
-			return nil
-		case <-ticker.C:
-			if !writeSnap() {
-				return nil
-			}
-		}
-	}
-}
-
 func (s *Server) handleListUsers(e *core.RequestEvent) error {
 	users, err := s.cfg.Query.ListUsers(e.Request.Context())
 	if err != nil {
@@ -522,21 +454,6 @@ func (s *Server) handleListSessions(e *core.RequestEvent) error {
 		return e.InternalServerError("list sessions failed", err)
 	}
 	return e.JSON(http.StatusOK, map[string]any{"items": items})
-}
-
-func (s *Server) handlePlaybacks(e *core.RequestEvent) error {
-	var items []telemetry.Playback
-	if s.cfg.Telemetry != nil {
-		items = s.cfg.Telemetry.ActivePlaybacks()
-	}
-	if items == nil {
-		items = []telemetry.Playback{}
-	}
-	return e.JSON(http.StatusOK, map[string]any{"items": items})
-}
-
-func (s *Server) handleTransfers(e *core.RequestEvent) error {
-	return e.JSON(http.StatusOK, map[string]any{"items": s.activeTransfers()})
 }
 
 func (s *Server) activeTransfers() []adminTransfer {
@@ -935,18 +852,6 @@ func (s *Server) handleUpstreamProbe(e *core.RequestEvent) error {
 	})
 }
 
-// hasActiveMediaLoad prefers the sync ActiveMediaLoad hook (copies + playbacks).
-// Falls back to telemetry when the hook is not wired.
-func (s *Server) hasActiveMediaLoad() bool {
-	if s == nil {
-		return false
-	}
-	if s.cfg.ActiveMediaLoad != nil {
-		return s.cfg.ActiveMediaLoad()
-	}
-	return s.cfg.Telemetry != nil && s.cfg.Telemetry.HasActiveMediaLoad()
-}
-
 // errReconfigureReauth marks a reauth ticket that was valid when the request
 // arrived but could no longer be consumed at the swap.
 var errReconfigureReauth = errors.New("valid reauth ticket required")
@@ -990,28 +895,18 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 	// Refuse early when a non-forced change would be refused anyway, so the
 	// upstream login below is not spent on it. The gate re-checks at the swap.
 	if !body.Force {
-		if s.cfg.AcquireReconfigure != nil {
-			release, err := s.cfg.AcquireReconfigure(e.Request.Context(), false)
-			if err != nil {
-				return activeMediaConflict(e, false)
-			}
-			release()
-		} else if s.hasActiveMediaLoad() {
+		release, err := s.cfg.AcquireReconfigure(e.Request.Context(), false)
+		if err != nil {
 			return activeMediaConflict(e, false)
 		}
+		release()
 	}
 	gated := false
 	gate := func(ctx context.Context) (func(), error) {
 		gated = true
-		release := func() {}
-		if s.cfg.AcquireReconfigure != nil {
-			r, err := s.cfg.AcquireReconfigure(ctx, body.Force)
-			if err != nil {
-				return nil, &reconfigureBusy{err: err}
-			}
-			release = r
-		} else if !body.Force && s.hasActiveMediaLoad() {
-			return nil, &reconfigureBusy{err: errors.New("active media load")}
+		release, err := s.cfg.AcquireReconfigure(ctx, body.Force)
+		if err != nil {
+			return nil, &reconfigureBusy{err: err}
 		}
 		if err := s.cfg.Sessions.ConsumeReauth(sess.ID, ticket); err != nil {
 			release()

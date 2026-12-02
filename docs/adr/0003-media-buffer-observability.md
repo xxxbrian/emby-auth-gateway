@@ -16,6 +16,16 @@ collection by the history recorder, which reads completions after the fact and
 never feeds buffering. The in-memory completion ring and the per-boot drop
 counters below are unchanged and remain the only live, per-boot sources.
 
+Amended in 0.13.0 (admin API cleanup): `GET /admin/api/v1/overview`,
+`/metrics/stream`, `/media-buffer`, `/media-buffer/series`,
+`/media-buffer/recent` and `/media-buffer/recent/{completion_id}` were removed;
+the admin SPA had no consumer for them. The current aggregate reaches the SPA
+only through the `/live` SSE frame (`overview.media_buffer`), and history only
+through `/history/*` (ADR 0006). `/media-buffer/streams` and
+`/media-buffer/streams/{stream_id}` are the surviving media-buffer routes. The
+sections below that specify the removed routes are kept as history of the
+original contract.
+
 This ADR uses RFC 2119 meanings for normative `MUST`, `MUST NOT`, `SHOULD`, and
 `MAY` terms.
 
@@ -782,6 +792,9 @@ retain session, CSRF, same-origin, and rate-limit behavior.
 
 ### Existing aggregate routes
 
+Removed in 0.13.0; the `/live` frame's `overview` object now carries the
+aggregate under the same rules.
+
 `/admin/api/v1/overview` and `/admin/api/v1/metrics/stream` remain aggregate-only.
 They MUST use the exact aggregate contract above and MUST NOT contain stream IDs,
 labels, completions, or per-stream history.
@@ -849,6 +862,9 @@ stream returns HTTP 404 `stream_not_found`. Invalid unsigned IDs return HTTP 400
 performs an inferred join.
 
 ### Series and recent completions
+
+Removed in 0.13.0. Problem-stream completions are browsed through the persisted
+`/history/streams` route (ADR 0006).
 
 ```text
 GET /admin/api/v1/media-buffer/series?window=15m|1h|6h|24h

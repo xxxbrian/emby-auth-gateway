@@ -57,7 +57,7 @@ func historyHandler(t *testing.T, h HistoryReader, reg *telemetry.Registry) (htt
 		t.Fatal(err)
 	}
 	sessions := adminauth.NewStore(10)
-	server, err := New(Config{App: app, Sessions: sessions, Query: adminquery.New(app, 2), History: h, Telemetry: reg,
+	server, err := New(Config{App: app, AcquireReconfigure: noMediaGate, Sessions: sessions, Query: adminquery.New(app, 2), History: h, Telemetry: reg,
 		HistoryStatus: func() history.Status { return history.Status{Running: true, BootID: "b"} }})
 	if err != nil {
 		t.Fatal(err)

@@ -75,16 +75,13 @@ func historyRetentionFromEnv(lookup func(string) (string, bool)) history.Retenti
 // mountAdmin always mounts the admin API and SPA.
 // Always reserves /admin/service/registration/{path} so the SPA cannot capture it:
 // registration handler when webReady, deliberate 404 otherwise.
-// acquireReconfigure is the preferred reconfigure exclusion gate; activeMediaLoad
-// is the fallback when acquireReconfigure is nil.
+// acquireReconfigure is the reconfigure exclusion gate and is required.
 // Does not require GATEWAY_ADMIN_ORIGIN or GATEWAY_PUBLIC_URL.
 func mountAdmin(
 	r *router.Router[*core.RequestEvent],
 	app core.App,
 	cfg adminConfig,
 	registry *telemetry.Registry,
-	mediaBufferSnapshot func() telemetry.MediaBufferStatus,
-	activeMediaLoad func() bool,
 	acquireReconfigure func(ctx context.Context, force bool) (release func(), err error),
 	webReady bool,
 	startedAt time.Time,
@@ -109,20 +106,18 @@ func mountAdmin(
 	bindSuperuserAuthRateLimit(r, adminauth.NewRateLimiter(superuserAuthRateLimit, superuserAuthRateWindow), superuserAuthCollectionIDs(app)...)
 
 	api, err := newAdminAPIForMount(adminapi.Config{
-		App:                 app,
-		Media:               cfg.Media,
-		MatchMediaIdentity:  cfg.MatchMediaIdentity,
-		Sessions:            adminauth.NewStore(adminauth.DefaultMaxSessions),
-		Query:               adminquery.New(app, adminquery.DefaultConcurrency),
-		Telemetry:           registry,
-		MediaBufferSnapshot: mediaBufferSnapshot,
-		MediaBufferEnabled:  cfg.MediaBufferEnabled,
-		AcquireReconfigure:  acquireReconfigure,
-		ActiveMediaLoad:     activeMediaLoad,
-		StartedAt:           startedAt,
-		BootID:              bootID,
-		History:             cfg.History,
-		HistoryStatus:       cfg.HistoryStatus,
+		App:                app,
+		Media:              cfg.Media,
+		MatchMediaIdentity: cfg.MatchMediaIdentity,
+		Sessions:           adminauth.NewStore(adminauth.DefaultMaxSessions),
+		Query:              adminquery.New(app, adminquery.DefaultConcurrency),
+		Telemetry:          registry,
+		MediaBufferEnabled: cfg.MediaBufferEnabled,
+		AcquireReconfigure: acquireReconfigure,
+		StartedAt:          startedAt,
+		BootID:             bootID,
+		History:            cfg.History,
+		HistoryStatus:      cfg.HistoryStatus,
 	})
 	if err != nil {
 		return err

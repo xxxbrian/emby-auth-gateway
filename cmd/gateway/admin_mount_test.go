@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,9 @@ func TestAdminConfigFromEnv(t *testing.T) {
 	}
 }
 
+// noReconfigureGate is a reconfigure gate that never finds active media.
+func noReconfigureGate(context.Context, bool) (func(), error) { return func() {}, nil }
+
 func TestMountAdminEmptyOriginOK(t *testing.T) {
 	app := newTestApp(t)
 	r, err := apis.NewRouter(app)
@@ -39,12 +43,12 @@ func TestMountAdminEmptyOriginOK(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No GATEWAY_ADMIN_ORIGIN / PUBLIC_URL required; empty config mounts.
-	if err := mountAdmin(r, app, adminConfig{}, nil, nil, nil, nil, false, time.Now(), "boot"); err != nil {
+	if err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
 		t.Fatalf("mount with empty origin must succeed: %v", err)
 	}
 }
 
-func TestMountAdminMediaBufferSnapshotWiring(t *testing.T) {
+func TestMountAdminForwardsMediaBufferEnabled(t *testing.T) {
 	original := newAdminAPIForMount
 	t.Cleanup(func() { newAdminAPIForMount = original })
 	var captured adminapi.Config
@@ -53,38 +57,32 @@ func TestMountAdminMediaBufferSnapshotWiring(t *testing.T) {
 		return adminapi.New(cfg)
 	}
 	app := newTestApp(t)
-	status := telemetry.MediaBufferStatus{Enabled: true, HardBudgetBytes: 64 << 20, ActiveRequests: 2}
-	callback := func() telemetry.MediaBufferStatus { return status }
-	mediaBufferEnabled := func() bool { return true }
 	r, err := apis.NewRouter(app)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: mediaBufferEnabled}, nil, callback, nil, nil, false, time.Now(), "boot"); err != nil {
+	if err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return true }}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
 		t.Fatal(err)
-	}
-	if captured.MediaBufferSnapshot == nil {
-		t.Fatal("media buffer callback was not forwarded")
-	}
-	if got := captured.MediaBufferSnapshot(); got != status {
-		t.Fatalf("captured callback status=%+v want %+v", got, status)
 	}
 	if captured.MediaBufferEnabled == nil || !captured.MediaBufferEnabled() {
 		t.Fatal("media buffer enabled callback was not forwarded")
+	}
+	if captured.AcquireReconfigure == nil {
+		t.Fatal("reconfigure gate was not forwarded")
 	}
 
 	r, err = apis.NewRouter(app)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mountAdmin(r, app, adminConfig{}, nil, nil, nil, nil, false, time.Now(), "boot"); err != nil {
+	if err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
 		t.Fatal(err)
-	}
-	if captured.MediaBufferSnapshot != nil {
-		t.Fatal("nil media buffer callback was not preserved")
 	}
 	if captured.MediaBufferEnabled != nil {
 		t.Fatal("nil media buffer enabled callback was not preserved")
+	}
+	if err := mountAdmin(r, app, adminConfig{}, nil, nil, false, time.Now(), "boot"); err == nil {
+		t.Fatal("mount without a reconfigure gate must fail")
 	}
 }
 
@@ -118,7 +116,7 @@ func TestMountedMediaBufferDisabledVersusMissingProvider(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return tc.enabled }}, registry, nil, nil, nil, false, time.Now(), registry.BootID()); err != nil {
+			if err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return tc.enabled }}, registry, noReconfigureGate, false, time.Now(), registry.BootID()); err != nil {
 				t.Fatal(err)
 			}
 			h, err := r.BuildMux()
@@ -145,7 +143,7 @@ func TestMountedMediaBufferDisabledVersusMissingProvider(t *testing.T) {
 			if cookie == nil {
 				t.Fatal("missing session cookie")
 			}
-			for _, path := range []string{"/admin/api/v1/media-buffer/streams", "/admin/api/v1/media-buffer/streams/1", "/admin/api/v1/media-buffer/series", "/admin/api/v1/media-buffer/recent"} {
+			for _, path := range []string{"/admin/api/v1/media-buffer/streams", "/admin/api/v1/media-buffer/streams/1"} {
 				response := httptest.NewRecorder()
 				request := httptest.NewRequest(http.MethodGet, path, nil)
 				request.AddCookie(cookie)
@@ -285,7 +283,7 @@ func TestRegistrationPathNotCapturedBySPAWhenAdminMountedWebDisabled(t *testing.
 	}), false)
 
 	reg := telemetry.New(nil)
-	err := mountAdmin(r, app, adminConfig{}, reg, nil, nil, nil, false /* web not ready */, time.Now().UTC(), "boot")
+	err := mountAdmin(r, app, adminConfig{}, reg, noReconfigureGate, false /* web not ready */, time.Now().UTC(), "boot")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +315,7 @@ func TestRegistrationPathNotCapturedBySPAWhenAdminMountedWebDisabled(t *testing.
 
 	// API path must not be SPA.
 	rr = httptest.NewRecorder()
-	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/admin/api/v1/overview", nil))
+	mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/admin/api/v1/system", nil))
 	if rr.Code == http.StatusOK && (strings.Contains(rr.Body.String(), "Admin UI build pending") || strings.Contains(rr.Body.String(), "Emby Auth Gateway")) {
 		t.Fatal("API captured by SPA")
 	}
@@ -336,7 +334,7 @@ func TestRegistrationHandlerWhenWebReadyStillWorksWithAdmin(t *testing.T) {
 	// Web ready: registration mounted by mountGatewayRoutes.
 	mountGatewayRoutes(r, http.NotFoundHandler(), http.NotFoundHandler(), true)
 
-	err := mountAdmin(r, app, adminConfig{}, nil, nil, nil, nil, true, time.Now().UTC(), "boot")
+	err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, true, time.Now().UTC(), "boot")
 	if err != nil {
 		t.Fatal(err)
 	}

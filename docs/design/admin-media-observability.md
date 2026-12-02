@@ -16,17 +16,16 @@ Implemented 2026-09-12. The Admin UI remains English. This document describes th
 
 All routes below use the existing superuser Admin session under `/admin/api/v1`. No PocketBase schema change or migration is required.
 
+0.13.0 removed `GET /media-buffer`, `/media-buffer/series` and `/media-buffer/recent(+/{completion_id})`. The current buffer aggregate arrives in the `/live` SSE frame, buffer charts read `/history/metrics`, and problem-stream completions are listed by `/history/streams`.
+
 | Route | Behavior |
 | --- | --- |
 | `GET /media/items?ids=...&source_ref=...` | Batch of 1–50 IDs; independent per-item availability states |
 | `GET /media/items/{id}?source_ref=...` | Whitelisted detail metadata; no upstream UserData, paths, credentials or playable URLs |
 | `GET /media/items/{id}/images/{type}?source_ref=...&size=...` | Authenticated same-origin raster image; Primary/Thumb/Backdrop and small/large only |
 | `GET /users/{id}/media?view=recent&limit=...&cursor=...` | Gateway-local media state; also accepts resume/favorites; default 50, maximum 100 |
-| `GET /media-buffer` | Lightweight current aggregate, boot ID and timestamps |
-| `GET /media-buffer/streams` | Bounded active pages; existing direct stream detail route retained |
-| `GET /media-buffer/series?window=24h` | Existing 15m/1h/6h/24h windows; explicit missing samples and separate minute peaks |
-| `GET /media-buffer/recent?from=...&to=...&outcome=...&cursor=...&limit=...` | Frozen-filter completion pagination; supports specific outcomes or errors; maximum 200 |
-| `GET /media-buffer/recent/{completion_id}?boot_id=...` | Retained completion detail by boot-scoped sequence |
+| `GET /media-buffer/streams` | Bounded active pages |
+| `GET /media-buffer/streams/{stream_id}?boot_id=...` | Direct active stream detail |
 | `GET /audit?view=errors&from=...&to=...&cursor=...` | Database-side filtering before paging; optional event/error_kind/direction/user_id |
 | `GET /audit/{id}` | Sanitized audit detail, including response_committed, is_error and severity |
 

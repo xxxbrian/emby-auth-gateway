@@ -41,7 +41,7 @@ func buildPhase2Handler(t *testing.T, reg *telemetry.Registry, available func() 
 		t.Fatal(err)
 	}
 	sessions := adminauth.NewStore(20)
-	server, err := New(Config{App: app, Sessions: sessions, Query: adminquery.New(app, 2), Telemetry: reg, MediaBufferEnabled: available, BootID: "disabled-boot"})
+	server, err := New(Config{App: app, AcquireReconfigure: noMediaGate, Sessions: sessions, Query: adminquery.New(app, 2), Telemetry: reg, MediaBufferEnabled: available, BootID: "disabled-boot"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestMediaBufferDisabledAndProviderUnavailable(t *testing.T) {
 		return telemetry.MediaBufferControllerSnapshot{Available: true, Enabled: false}
 	})
 	h, cookie := buildPhase2Handler(t, disabled, nil)
-	for _, path := range []string{"/admin/api/v1/media-buffer", "/admin/api/v1/media-buffer/recent/1?boot_id=" + disabled.BootID(), "/admin/api/v1/media-buffer/streams", "/admin/api/v1/media-buffer/streams/1?boot_id=" + disabled.BootID(), "/admin/api/v1/media-buffer/series?window=1h", "/admin/api/v1/media-buffer/recent"} {
+	for _, path := range []string{"/admin/api/v1/media-buffer/streams", "/admin/api/v1/media-buffer/streams/1?boot_id=" + disabled.BootID()} {
 		rr := phase2Get(t, h, cookie, path)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("disabled %s: %d %s", path, rr.Code, rr.Body.String())
@@ -106,7 +106,7 @@ func TestMediaBufferDisabledAndProviderUnavailable(t *testing.T) {
 
 	unavailable := telemetry.New(nil)
 	h, cookie = buildPhase2Handler(t, unavailable, func() bool { return true })
-	for _, path := range []string{"/admin/api/v1/media-buffer", "/admin/api/v1/media-buffer/recent/1", "/admin/api/v1/media-buffer/streams", "/admin/api/v1/media-buffer/streams/1", "/admin/api/v1/media-buffer/series", "/admin/api/v1/media-buffer/recent"} {
+	for _, path := range []string{"/admin/api/v1/media-buffer/streams", "/admin/api/v1/media-buffer/streams/1"} {
 		rr := phase2Get(t, h, cookie, path)
 		if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), `"error":"provider_unavailable"`) {
 			t.Fatalf("unavailable %s: %d %s", path, rr.Code, rr.Body.String())
@@ -165,76 +165,7 @@ func TestMediaBufferCursorRawTombstoneAndStatusCodes(t *testing.T) {
 	}
 }
 
-func TestMediaBufferSeriesNormalizationGapsAndRecentOrder(t *testing.T) {
-	r := enabledRegistry(0)
-	now := time.Now().UTC()
-	if !r.SampleMediaBufferOnce(now.Add(-2*time.Second)) || !r.SampleMediaBufferOnce(now) {
-		t.Fatal("sample")
-	}
-	for id := uint64(1); id <= 205; id++ {
-		if !r.MediaBufferLive().OfferCompletion(telemetry.MediaBufferCompletion{Terminal: telemetry.MediaBufferLiveSnapshot{StreamID: id, StartedAt: now.Add(-time.Second)}, Outcome: string(telemetry.OutcomeSuccess), CompletedAt: now}) {
-			t.Fatal("completion offer")
-		}
-	}
-	h, cookie := buildPhase2Handler(t, r, nil)
-	for _, tc := range []struct {
-		query, window, interval string
-		points                  int
-	}{{"", "15m", "1s", 900}, {"weird", "15m", "1s", 900}, {"1h", "1h", "1m", 60}, {"6h", "6h", "1m", 360}, {"24h", "24h", "1m", 1440}} {
-		rr := phase2Get(t, h, cookie, "/admin/api/v1/media-buffer/series?window="+tc.query)
-		var series telemetry.MediaBufferSeries
-		if rr.Code != http.StatusOK {
-			t.Fatalf("series %s: %d %s", tc.query, rr.Code, rr.Body.String())
-		}
-		if err := json.Unmarshal(rr.Body.Bytes(), &series); err != nil {
-			t.Fatal(err)
-		}
-		if series.Window != tc.window || series.Interval != tc.interval || len(series.Points) != tc.points {
-			t.Fatalf("series %s=%s/%s/%d", tc.query, series.Window, series.Interval, len(series.Points))
-		}
-		if tc.window == "15m" {
-			foundGap := false
-			for _, p := range series.Points {
-				if !p.Present && p.Aggregate == nil && p.Domains == nil {
-					foundGap = true
-					break
-				}
-				if p.Present && (p.Aggregate == nil || p.Domains == nil || p.Domains.Pool != "coherent" || p.Domains.Sidecar != "eventual") {
-					t.Fatalf("present point has invalid domains: %+v", p)
-				}
-			}
-			if !foundGap {
-				t.Fatal("missing explicit series gap")
-			}
-		}
-	}
-	rr := phase2Get(t, h, cookie, "/admin/api/v1/media-buffer/recent?limit=2")
-	var recent telemetry.MediaBufferRecentPage
-	if err := json.Unmarshal(rr.Body.Bytes(), &recent); err != nil {
-		t.Fatal(err)
-	}
-	if len(recent.Items) != 2 || recent.Items[0].StreamID != "205" || recent.Items[1].StreamID != "204" {
-		t.Fatalf("recent=%+v", recent.Items)
-	}
-	for _, limit := range []string{"0", "bad"} {
-		rr = phase2Get(t, h, cookie, "/admin/api/v1/media-buffer/recent?limit="+limit)
-		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), `"error":"invalid_limit"`) {
-			t.Fatalf("limit %s: %d %s", limit, rr.Code, rr.Body.String())
-		}
-	}
-	rr = phase2Get(t, h, cookie, "/admin/api/v1/media-buffer/recent?limit=201")
-	if rr.Code != http.StatusOK || rr.Body.Len() >= mediaBufferMaxJSON {
-		t.Fatalf("clamped recent limit: %d %s", rr.Code, rr.Body.String())
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &recent); err != nil {
-		t.Fatal(err)
-	}
-	if len(recent.Items) != mediaBufferMaxLimit {
-		t.Fatalf("clamped recent items=%d", len(recent.Items))
-	}
-}
-
-func TestMediaBufferPayloadPrivacyBoundsOverviewParityAndActivityLinkage(t *testing.T) {
+func TestMediaBufferPayloadPrivacyBoundsAndLiveLinkage(t *testing.T) {
 	r := enabledRegistry(1)
 	long := strings.Repeat("x", 300)
 	state := &adminLiveState{id: 7, snapshot: telemetry.MediaBufferLiveSnapshot{StartedAt: time.Now().Add(-3 * time.Second), UserID: "user\x00", Username: long, Device: "device", ItemID: "item", MediaMode: "invalid", Producer: telemetry.MediaBufferTimedValue{Value: 255}, Consumer: telemetry.MediaBufferTimedValue{Value: 255}, Lifecycle: telemetry.MediaBufferTimedValue{Value: 255}, Blocker: telemetry.MediaBufferTimedValue{Value: 255}, TargetBytes: -1}}
@@ -279,12 +210,8 @@ func TestMediaBufferPayloadPrivacyBoundsOverviewParityAndActivityLinkage(t *test
 		t.Fatalf("default list items=%d", len(page.Items))
 	}
 
-	overview := phase2Get(t, h, cookie, "/admin/api/v1/overview")
-	if overview.Code != http.StatusOK || !strings.Contains(overview.Body.String(), `"unallocated_optional_bytes"`) || strings.Contains(overview.Body.String(), `"stream_id"`) {
-		t.Fatalf("overview=%d %s", overview.Code, overview.Body.String())
-	}
 	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequest(http.MethodGet, "/admin/api/v1/metrics/stream", nil).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/v1/live", nil).WithContext(ctx)
 	req.AddCookie(cookie)
 	w := newFirstSSEWriter()
 	done := make(chan struct{})
@@ -292,23 +219,18 @@ func TestMediaBufferPayloadPrivacyBoundsOverviewParityAndActivityLinkage(t *test
 	frame := <-w.firstFrame
 	cancel()
 	<-done
-	var streamed, direct map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(bytes.TrimPrefix(frame, []byte("data: "))), &streamed); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(overview.Body.Bytes(), &direct); err != nil {
-		t.Fatal(err)
-	}
-	if !jsonEqual(streamed["media_buffer"], direct["media_buffer"]) {
-		t.Fatalf("SSE/overview media_buffer differ")
-	}
-
-	activity := phase2Get(t, h, cookie, "/admin/api/v1/activity/transfers")
+	frame = bytes.TrimSpace(bytes.TrimPrefix(frame, []byte("data: ")))
 	var payload struct {
-		Items []adminTransfer `json:"items"`
+		Overview struct {
+			MediaBuffer json.RawMessage `json:"media_buffer"`
+		} `json:"overview"`
+		Items []adminTransfer `json:"transfers"`
 	}
-	if err := json.Unmarshal(activity.Body.Bytes(), &payload); err != nil {
+	if err := json.Unmarshal(frame, &payload); err != nil {
 		t.Fatal(err)
+	}
+	if mb := string(payload.Overview.MediaBuffer); !strings.Contains(mb, `"unallocated_optional_bytes"`) || strings.Contains(mb, `"stream_id"`) {
+		t.Fatalf("live media_buffer=%s", mb)
 	}
 	linked, nulls := 0, 0
 	for _, item := range payload.Items {
@@ -322,15 +244,10 @@ func TestMediaBufferPayloadPrivacyBoundsOverviewParityAndActivityLinkage(t *test
 		}
 	}
 	if linked != 1 || nulls != 1 {
-		t.Fatalf("activity linkage linked=%d null=%d body=%s", linked, nulls, activity.Body.String())
+		t.Fatalf("live linkage linked=%d null=%d frame=%s", linked, nulls, frame)
 	}
-	if strings.Contains(activity.Body.String(), "target_bytes") || strings.Contains(activity.Body.String(), "health") {
-		t.Fatalf("activity copied buffer row: %s", activity.Body.String())
+	transfers, _ := json.Marshal(payload.Items)
+	if strings.Contains(string(transfers), "target_bytes") || strings.Contains(string(transfers), "health") {
+		t.Fatalf("live transfers copied buffer row: %s", transfers)
 	}
-}
-
-func jsonEqual(a, b any) bool {
-	aa, _ := json.Marshal(a)
-	bb, _ := json.Marshal(b)
-	return bytes.Equal(aa, bb)
 }

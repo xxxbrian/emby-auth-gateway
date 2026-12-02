@@ -269,12 +269,6 @@ func (q *Querier) GetUpstream(ctx context.Context) (UpstreamDTO, error) {
 	return dto, nil
 }
 
-// ListAudit preserves the legacy bounded list interface. New callers use ListAuditPage.
-func (q *Querier) ListAudit(ctx context.Context, from, to time.Time, limit int, cursor string) ([]AuditDTO, error) {
-	page, err := q.ListAuditPage(ctx, AuditFilter{From: from, To: to, Limit: limit, Cursor: cursor})
-	return page.Items, err
-}
-
 func userFromRecord(r *core.Record) UserDTO {
 	dto := UserDTO{
 		ID:              r.Id,

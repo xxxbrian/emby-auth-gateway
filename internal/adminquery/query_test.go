@@ -57,15 +57,15 @@ func TestListAuditWindowValidation(t *testing.T) {
 	app := newTestApp(t)
 	q := New(app, 2)
 	now := time.Now().UTC()
-	_, err := q.ListAudit(context.Background(), now.Add(-48*time.Hour), now, 10, "")
+	_, err := q.ListAuditPage(context.Background(), AuditFilter{From: now.Add(-48 * time.Hour), To: now, Limit: 10})
 	if err == nil {
 		t.Fatal("expected window error")
 	}
-	rows, err := q.ListAudit(context.Background(), now.Add(-time.Hour), now, 10, "")
+	page, err := q.ListAuditPage(context.Background(), AuditFilter{From: now.Add(-time.Hour), To: now, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rows == nil {
+	if page.Items == nil {
 		t.Fatal("want non-nil slice")
 	}
 }
@@ -110,18 +110,18 @@ func TestListAuditReleasesSemaphoreAfterQuery(t *testing.T) {
 
 	// Fill the single concurrency slot via a successful audit query, then ensure
 	// a second call can still acquire (semaphore not leaked).
-	if _, err := q.ListAudit(context.Background(), from, to, 10, ""); err != nil {
+	if _, err := q.ListAuditPage(context.Background(), AuditFilter{From: from, To: to, Limit: 10}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.ListAudit(context.Background(), from, to, 10, ""); err != nil {
-		t.Fatalf("semaphore leak after ListAudit: %v", err)
+	if _, err := q.ListAuditPage(context.Background(), AuditFilter{From: from, To: to, Limit: 10}); err != nil {
+		t.Fatalf("semaphore leak after ListAuditPage: %v", err)
 	}
 
 	// Validation failures must release immediately so later queries can proceed.
-	if _, err := q.ListAudit(context.Background(), now.Add(-48*time.Hour), now, 10, ""); err == nil {
+	if _, err := q.ListAuditPage(context.Background(), AuditFilter{From: now.Add(-48 * time.Hour), To: now, Limit: 10}); err == nil {
 		t.Fatal("expected window error")
 	}
-	if _, err := q.ListAudit(context.Background(), from, to, 10, ""); err != nil {
+	if _, err := q.ListAuditPage(context.Background(), AuditFilter{From: from, To: to, Limit: 10}); err != nil {
 		t.Fatalf("semaphore leak after validation error: %v", err)
 	}
 }
