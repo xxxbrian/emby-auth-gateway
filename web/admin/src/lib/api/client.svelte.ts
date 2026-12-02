@@ -22,10 +22,17 @@ type AuthState = { status: 'loading' } | { status: 'anonymous' } | { status: 'au
 export const auth = $state<{ value: AuthState }>({ value: { status: 'loading' } });
 let csrf: string | null = null;
 const sessionListeners = new Set<() => void>();
+const refreshListeners = new Set<() => void>();
 
 export function onSessionEnd(fn: () => void): () => void {
   sessionListeners.add(fn);
   return () => sessionListeners.delete(fn);
+}
+
+/** Runs after a reauth refreshed the session's token in place. */
+export function onSessionRefresh(fn: () => void): () => void {
+  refreshListeners.add(fn);
+  return () => refreshListeners.delete(fn);
 }
 
 function setSession(session: Session | null) {
@@ -89,13 +96,34 @@ export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T
   return data as T;
 }
 
-export async function checkSession(): Promise<void> {
+/**
+ * Result of asking the server about the session. Only a definitive 401/403
+ * ends it; a network error, 5xx or 429 says nothing about the session.
+ */
+export type SessionCheck = 'valid' | 'invalid' | 'unknown';
+
+export async function checkSession(): Promise<SessionCheck> {
+  let res: Response;
   try {
-    const res = await fetch(`${ADMIN_API}/session`, { credentials: 'include' });
-    setSession(res.ok ? ((await res.json()) as Session) : null);
+    res = await fetch(`${ADMIN_API}/session`, { credentials: 'include' });
   } catch {
-    setSession(null);
+    return undecided();
   }
+  if (res.status === 401 || res.status === 403) {
+    setSession(null);
+    return 'invalid';
+  }
+  if (!res.ok) return undecided();
+  const data = (await readJSON(res)) as Session | null;
+  if (!data) return undecided();
+  setSession(data);
+  return 'valid';
+}
+
+/** Keeps the current session; at startup there is none yet, so show sign-in. */
+function undecided(): SessionCheck {
+  if (auth.value.status === 'loading') setSession(null);
+  return 'unknown';
 }
 
 async function exchange(token: string): Promise<Session> {
@@ -156,7 +184,8 @@ export const signIn = exchange;
 
 /**
  * Exchanges a fresh superuser token for a single-use reauth ticket. The server
- * replaces the admin session, so the CSRF token is refreshed as well.
+ * swaps the token into the current session in place: the cookie and CSRF
+ * token stay the same.
  */
 export async function reauthTicket(token: string): Promise<string> {
   const res = await fetch(`${ADMIN_API}/session/reauth`, {
@@ -166,8 +195,14 @@ export async function reauthTicket(token: string): Promise<string> {
     credentials: 'include',
   });
   const data = (await readJSON(res)) as ReauthResponse | null;
-  if (!res.ok || !data) throw errorFrom(res, data);
-  setSession(data);
+  if (!res.ok || !data) {
+    if (res.status === 401) setSession(null);
+    throw errorFrom(res, data);
+  }
+  // expires_at here is the ticket's, not the session's.
+  const current = auth.value.status === 'authenticated' ? auth.value.session : null;
+  setSession({ ...(current ?? { expires_at: data.expires_at }), csrf: data.csrf, superuser_id: data.superuser_id, email: data.email });
+  refreshListeners.forEach((fn) => fn());
   return data.reauth_ticket;
 }
 

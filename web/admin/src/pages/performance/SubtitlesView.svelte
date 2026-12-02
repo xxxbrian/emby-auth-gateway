@@ -38,7 +38,7 @@
   }
 </script>
 
-<h2 class="sr-only">Web subtitles</h2>
+<h2 class="sr-only">{t('performance.tab.subtitles')}</h2>
 {#if snap.error && !s}
   <ErrorState error={snap.error} onretry={() => snap.refetch()} />
 {:else if s && !s.enabled}
@@ -68,7 +68,7 @@
               <Badge tone={j.state === 'preparing' ? 'warning' : 'neutral'}>{tx(`subtitles.state.${j.state}`, humanize(j.state))}</Badge>
               <span class="num text-xs text-ink-2">{t('subtitles.ready_n', { ready: readyCount(j), total: j.tracks.length })}</span>
               <span class="num text-xs text-ink-3">{t('subtitles.viewers_n', { n: j.viewers })}</span>
-              <Button size="sm" variant="ghost" onclick={() => setQuery({ source: j.id }, { replace: false })} aria-label={`Subtitle details for ${j.source_name || j.item_id}`}>{t('common.details')}</Button>
+              <Button size="sm" variant="ghost" onclick={() => setQuery({ source: j.id }, { replace: false })} aria-label={t('subtitles.details_for', { name: j.source_name || j.item_id })}>{t('common.details')}</Button>
             </div>
           </li>
         {/each}
@@ -78,7 +78,7 @@
 {/if}
 
 <Sheet open={!!selectedId} onclose={() => setQuery({ source: null })} title={selected?.source_name || t('subtitles.detail_title')} subtitle={selected ? `${bytes(selected.source_size)} · ${dateTime(selected.created_at)}` : undefined} width="lg">
-  <section aria-label="Subtitle track details">
+  <section aria-label={t('subtitles.tracks_region')}>
     {#if !selected}
       <p class="text-sm text-ink-3">{t('subtitles.gone')}</p>
     {:else if !selected.tracks.length}

@@ -1,4 +1,4 @@
-import { checkSession } from './api/client.svelte';
+import { checkSession, onSessionRefresh } from './api/client.svelte';
 import type { LiveFrame } from './api/types';
 
 export interface LivePoint {
@@ -81,19 +81,45 @@ function open() {
     }
   };
   es.addEventListener('session', () => {
+    // The server ended this stream for the session. If the session turns out
+    // to be valid (e.g. it was refreshed meanwhile), reopen right away.
     close();
-    void checkSession();
+    void checkSession().then((state) => {
+      if (state === 'valid') reopen();
+      else if (state === 'unknown') backoff();
+    });
   });
   es.onerror = () => {
     close();
-    if (!wanted) return;
-    attempts++;
-    live.status = 'reconnecting';
-    // A dead session closes the stream; confirm before reconnecting.
+    // A dead session closes the stream; confirm, but only a 401/403 ends it.
+    // Network errors and 5xx/429 keep the session and back off.
     void checkSession();
-    retry = setTimeout(open, Math.min(30_000, 1000 * 2 ** Math.min(attempts, 5)));
+    backoff();
   };
 }
+
+function backoff() {
+  if (!wanted || retry) return;
+  attempts++;
+  live.status = 'reconnecting';
+  retry = setTimeout(() => {
+    retry = undefined;
+    open();
+  }, Math.min(30_000, 1000 * 2 ** Math.min(attempts, 5)));
+}
+
+/** Reconnects now, dropping any pending backoff. */
+function reopen() {
+  if (!wanted) return;
+  close();
+  attempts = 0;
+  open();
+}
+
+// Reauth keeps the session but is a natural point to make sure the feed is up.
+onSessionRefresh(() => {
+  if (live.status !== 'open') reopen();
+});
 
 function close() {
   source?.close();

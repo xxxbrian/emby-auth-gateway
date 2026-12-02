@@ -105,7 +105,7 @@
 {/if}
 
 <Sheet open={!!jobId} onclose={() => setQuery({ job: null, boot: null })} title={t('conversion.detail_title')} subtitle={job?.item_name} width="lg">
-  <section aria-label="Conversion task details">
+  <section aria-label={t('conversion.detail_region')}>
     {#if detail.error}
       <p class="border-l-2 border-line-strong py-0.5 pl-3 text-[13px] text-ink-2" role="status">
         {detail.error instanceof ApiError && detail.error.code === 'stale_boot' ? t('conversion.stale_boot') : t('conversion.gone')}
@@ -129,7 +129,7 @@
             <div class="absolute inset-y-0 w-0.5 bg-ink" style="left: {(job.position_ticks / Math.max(1, job.duration_ticks)) * 100}%"></div>
           {/if}
         </div>
-        <p class="mt-1.5 text-xs text-ink-3">Generation progress, not watched progress</p>
+        <p class="mt-1.5 text-xs text-ink-3">{t('conversion.generation_note')}</p>
         {#if job.ranges_truncated}<p class="text-xs text-ink-3">{t('conversion.ranges_truncated')}</p>{/if}
       </div>
 

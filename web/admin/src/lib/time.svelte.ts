@@ -29,7 +29,8 @@ function isPreset(v: string | null): v is Preset {
   return !!v && (PRESETS as readonly string[]).includes(v);
 }
 
-function validDate(v: string | null): Date | null {
+/** Parses a URL date parameter; null when missing or not a date. */
+export function validDate(v: string | null): Date | null {
   if (!v) return null;
   const d = new Date(v);
   return Number.isNaN(d.getTime()) ? null : d;

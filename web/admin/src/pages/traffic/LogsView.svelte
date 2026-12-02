@@ -16,12 +16,24 @@
   import { bytes, dateTime, ms, time, humanize } from '../../lib/format';
   import { t, tx } from '../../lib/i18n/index.svelte';
   import { href, router, setQuery } from '../../lib/router.svelte';
-  import { clockState } from '../../lib/time.svelte';
+  import { clockState, validDate } from '../../lib/time.svelte';
 
   const WINDOWS: Record<string, number> = { '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400 };
+  const MAX_SPAN_MS = WINDOWS['24h'] * 1000;
   let q = $derived(router.route.query);
   let view = $derived(q.get('view') === 'audit' ? 'audit' : 'errors');
-  let win = $derived(q.get('window') && WINDOWS[q.get('window')!] ? q.get('window')! : q.get('start') && q.get('end') ? 'custom' : '24h');
+  let presetWindow = $derived(q.get('window') && WINDOWS[q.get('window')!] ? q.get('window')! : null);
+  // A hand-edited or truncated link must not break the page: start/end count
+  // only when both parse, start < end and the span fits the audit API's 24 h.
+  let custom = $derived.by(() => {
+    const from = validDate(q.get('start'));
+    const to = validDate(q.get('end'));
+    return from && to && from < to && to.getTime() - from.getTime() <= MAX_SPAN_MS ? { from, to } : null;
+  });
+  let win = $derived(presetWindow ?? (custom ? 'custom' : '24h'));
+  $effect(() => {
+    if (!presetWindow && !custom && (q.get('start') || q.get('end'))) setQuery({ start: null, end: null });
+  });
   let filters = $derived({ direction: q.get('direction') ?? '', error_kind: q.get('error_kind') ?? '', event: q.get('event') ?? '', user_id: q.get('user_id') ?? '' });
   let activeFilters = $derived(Object.values(filters).filter(Boolean).length);
   let showFilters = $state(false);
@@ -31,11 +43,7 @@
   });
 
   let span = $derived.by(() => {
-    if (win === 'custom') {
-      const s = new Date(q.get('start')!);
-      const e = new Date(q.get('end')!);
-      return { from: s, to: e };
-    }
+    if (win === 'custom' && custom) return custom;
     const now = Math.floor(clockState.now / 60_000) * 60_000 + 60_000;
     return { from: new Date(now - WINDOWS[win] * 1000), to: new Date(now) };
   });
@@ -85,7 +93,7 @@
   </div>
   <Button onclick={() => (showFilters = true)}>
     {#snippet icon()}<SlidersHorizontal class="size-4" />{/snippet}
-    {t('logs.filters')}{#if activeFilters}<span class="num bg-accent px-1.5 text-[11px] text-white">{activeFilters}</span>{/if}
+    {t('logs.filters')}{#if activeFilters}<span class="num bg-accent px-1.5 text-[11px] text-accent-ink">{activeFilters}</span>{/if}
   </Button>
   <span class="text-xs text-ink-3">{dateTime(span.from)} – {dateTime(span.to)}</span>
 </div>
