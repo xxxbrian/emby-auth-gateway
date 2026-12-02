@@ -43,8 +43,7 @@ func FirstMatch(policies []Policy, method, path string) (Policy, bool) {
 	canonical := canonicalEmbyPath(path)
 	matched := make([]Policy, 0, len(policies))
 	for _, p := range policies {
-		if p.Enabled && methodMatches(p.Method, method) &&
-			(matchPolicyPath(p.Path, canonical) || canonical != path && matchPolicyPath(p.Path, path)) {
+		if p.Enabled && methodMatches(p.Method, method) && MatchPath(p.Path, canonical) {
 			matched = append(matched, p)
 		}
 	}
@@ -88,17 +87,6 @@ func canonicalEmbyPath(path string) string {
 	return path
 }
 
-func matchPolicyPath(pattern, path string) bool {
-	if prefix, ok := strings.CutSuffix(strings.TrimSpace(pattern), "/*"); ok && strings.Contains(prefix, "{") {
-		patternParts := strings.Split(prefix, "/")
-		pathParts := strings.SplitN(path, "/", len(patternParts)+1)
-		if len(pathParts) > len(patternParts) && matchSegments(patternParts, pathParts) {
-			return true
-		}
-	}
-	return MatchPath(pattern, path)
-}
-
 // MatchPath retains legacy exact and terminal-star behavior, while parameters
 // match exactly one decoded path segment.
 func MatchPath(pattern, path string) bool {
@@ -111,18 +99,17 @@ func MatchPath(pattern, path string) bool {
 	}
 	patternParts := strings.Split(normalizePath(pattern), "/")
 	pathParts := strings.Split(normalizePath(path), "/")
-	return len(patternParts) == len(pathParts) && matchSegments(patternParts, pathParts)
-}
-
-func matchSegments(pattern, path []string) bool {
-	for index, segment := range pattern {
+	if len(patternParts) != len(pathParts) {
+		return false
+	}
+	for index, segment := range patternParts {
 		if parameter(segment) {
-			if path[index] == "" {
+			if pathParts[index] == "" {
 				return false
 			}
 			continue
 		}
-		if !strings.EqualFold(segment, path[index]) {
+		if !strings.EqualFold(segment, pathParts[index]) {
 			return false
 		}
 	}
@@ -167,8 +154,12 @@ func Defaults() []Policy {
 		}
 	}
 	add(1000, "account recovery", "POST", "/Users/ForgotPassword", "/Users/ForgotPassword/Pin", "/Users/{id}/Password", "/Users/{id}/EasyPassword")
-	add(950, "user administration", "POST", "/Users/New", "/Users/{id}/Delete", "/Users/{id}/Policy", "/Users/{id}/Configuration", "/Users/{id}/Configuration/Partial", "/Users/{userId}/TypedSettings/{key}", "/Users/{id}/Images/*")
-	add(950, "user administration", "DELETE", "/Users/{id}", "/Users/{id}/Images/*")
+	add(950, "user administration", "POST", "/Users/New", "/Users/{id}/Delete", "/Users/{id}/Policy", "/Users/{id}/Configuration", "/Users/{id}/Configuration/Partial", "/Users/{userId}/TypedSettings/{key}")
+	add(950, "user administration", "DELETE", "/Users/{id}")
+	add(950, "user administration", "POST",
+		"/Users/{id}/Images/{type}", "/Users/{id}/Images/{type}/{index}",
+		"/Users/{id}/Images/{type}/Delete", "/Users/{id}/Images/{type}/{index}/Delete")
+	add(950, "user administration", "DELETE", "/Users/{id}/Images/{type}", "/Users/{id}/Images/{type}/{index}")
 	add(900, "system mutation", "POST", "/System/Restart", "/System/Shutdown", "/System/Configuration", "/System/Configuration/Partial", "/System/Configuration/{key}")
 	add(900, "sensitive system read", "GET", "/System/Configuration", "/System/Configuration/{key}", "/System/Logs/Query", "/System/Logs/{name}", "/System/Logs/{name}/Lines")
 	add(850, "scheduled task mutation", "POST", "/ScheduledTasks/{id}/Triggers", "/ScheduledTasks/Running/{id}", "/ScheduledTasks/Running/{id}/Delete")

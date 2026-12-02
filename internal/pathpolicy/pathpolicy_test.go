@@ -36,9 +36,14 @@ func TestDefaultProfileImageMutationPolicy(t *testing.T) {
 		method, path string
 		allowed      bool
 	}{
+		{"POST", "/users/local/images/Primary", false},
 		{"POST", "/users/local/images/Primary/0", false},
+		{"POST", "/Users/local/Images/Primary/Delete", false},
+		{"POST", "/Users/local/Images/Primary/0/Delete", false},
 		{"DELETE", "/Users/local/Images/Primary", false},
+		{"DELETE", "/Users/local/Images/Primary/0", false},
 		{"GET", "/Users/local/Images/Primary", true},
+		{"GET", "/Users/local/Images/Primary/0", true},
 		{"POST", "/users//images/Primary", true},
 		{"POST", "/users/local/ImagesBackup/Primary", true},
 	} {
@@ -64,6 +69,16 @@ func TestPolicyOrderingAndMethods(t *testing.T) {
 	}
 }
 
+func TestDecideKeepsLiteralBracesInTerminalStarPatterns(t *testing.T) {
+	policies := []Policy{{ID: "literal", Method: "GET", Path: "/Items/{section}/*", Action: "deny", Enabled: true}}
+	if got := Decide(policies, "GET", "/Items/{section}/Details"); got.Allowed || got.PolicyID != "literal" {
+		t.Fatalf("literal prefix decision = %#v, want deny by literal policy", got)
+	}
+	if got := Decide(policies, "GET", "/Items/Sample/Details"); !got.Allowed || got.PolicyID != "" {
+		t.Fatalf("other segment decision = %#v, want default allow", got)
+	}
+}
+
 func TestPolicyMatchesCanonicalEmbyRoute(t *testing.T) {
 	policies := []Policy{
 		{ID: "canonical", Method: "*", Path: "/Items/Sample", Action: "deny", Enabled: true},
@@ -78,10 +93,10 @@ func TestPolicyMatchesCanonicalEmbyRoute(t *testing.T) {
 		{"/Emby/MediaBrowser/Items/Sample", "canonical"},
 		{"/EmbyExtras/Items/Sample", ""},
 		{"/Other/Emby/Items/Sample", ""},
-		{"/Emby/Items/Legacy", "legacy"},
+		{"/Emby/Items/Legacy", ""},
 	} {
-		if got := Decide(policies, "GET", tc.path); got.PolicyID != tc.policyID {
-			t.Errorf("policy for %q = %q, want %q", tc.path, got.PolicyID, tc.policyID)
+		if got := Decide(policies, "GET", tc.path); got.PolicyID != tc.policyID || got.Allowed != (tc.policyID == "") {
+			t.Errorf("decision for %q = %#v, want policy %q", tc.path, got, tc.policyID)
 		}
 	}
 }
@@ -108,8 +123,8 @@ func TestDefaultsAreUnique(t *testing.T) {
 			t.Fatalf("invalid default %#v", p)
 		}
 	}
-	if len(seen) != 49 {
-		t.Fatalf("catalog count = %d, want 49", len(seen))
+	if len(seen) != 53 {
+		t.Fatalf("catalog count = %d, want 53", len(seen))
 	}
 }
 
@@ -117,7 +132,9 @@ func TestDefaultCatalogTuplesAndDecisions(t *testing.T) {
 	want := []string{
 		"POST|/Users/ForgotPassword|1000|account recovery", "POST|/Users/ForgotPassword/Pin|1000|account recovery", "POST|/Users/{id}/Password|1000|account recovery", "POST|/Users/{id}/EasyPassword|1000|account recovery",
 		"POST|/Users/New|950|user administration", "POST|/Users/{id}/Delete|950|user administration", "POST|/Users/{id}/Policy|950|user administration", "POST|/Users/{id}/Configuration|950|user administration", "POST|/Users/{id}/Configuration/Partial|950|user administration", "POST|/Users/{userId}/TypedSettings/{key}|950|user administration", "DELETE|/Users/{id}|950|user administration",
-		"POST|/Users/{id}/Images/*|950|user administration", "DELETE|/Users/{id}/Images/*|950|user administration",
+		"POST|/Users/{id}/Images/{type}|950|user administration", "POST|/Users/{id}/Images/{type}/{index}|950|user administration",
+		"POST|/Users/{id}/Images/{type}/Delete|950|user administration", "POST|/Users/{id}/Images/{type}/{index}/Delete|950|user administration",
+		"DELETE|/Users/{id}/Images/{type}|950|user administration", "DELETE|/Users/{id}/Images/{type}/{index}|950|user administration",
 		"POST|/System/Restart|900|system mutation", "POST|/System/Shutdown|900|system mutation", "POST|/System/Configuration|900|system mutation", "POST|/System/Configuration/Partial|900|system mutation", "POST|/System/Configuration/{key}|900|system mutation",
 		"GET|/System/Configuration|900|sensitive system read", "GET|/System/Configuration/{key}|900|sensitive system read", "GET|/System/Logs/Query|900|sensitive system read", "GET|/System/Logs/{name}|900|sensitive system read", "GET|/System/Logs/{name}/Lines|900|sensitive system read",
 		"POST|/ScheduledTasks/{id}/Triggers|850|scheduled task mutation", "POST|/ScheduledTasks/Running/{id}|850|scheduled task mutation", "POST|/ScheduledTasks/Running/{id}/Delete|850|scheduled task mutation", "DELETE|/ScheduledTasks/Running/{id}|850|scheduled task mutation",
@@ -147,6 +164,6 @@ func TestDefaultCatalogTuplesAndDecisions(t *testing.T) {
 }
 
 func instantiate(path string) string {
-	return strings.NewReplacer("{id}", "x", "{userId}", "x", "{key}", "x", "{name}", "x", "*", "Primary/0").Replace(path)
+	return strings.NewReplacer("{id}", "x", "{userId}", "x", "{key}", "x", "{name}", "x", "{type}", "Primary", "{index}", "0").Replace(path)
 }
 func itoa(n int) string { return strconv.Itoa(n) }
