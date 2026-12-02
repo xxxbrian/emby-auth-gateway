@@ -299,7 +299,7 @@ func TestSanitizeCrossOriginRedirectPreservesRawQuerySegments(t *testing.T) {
 		t.Fatal("raw query changed without a token match")
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "https://target.test?signature=a%2Bb&token=remove&name=hello+world&token=keep&broken=%ZZ", nil)
+	req = httptest.NewRequest(http.MethodGet, "https://target.test?signature=a%2Bb&token=remove&reference=%72emove&name=hello+world&token=keep&broken=%ZZ", nil)
 	sanitizeCrossOriginRedirect(req, map[string]struct{}{"remove": {}})
 	if req.URL.RawQuery != "signature=a%2Bb&name=hello+world&token=keep&broken=%ZZ" {
 		t.Fatal("raw query segments were not preserved")

@@ -82,24 +82,24 @@ func (a *audioSourceAccess) snapshot(ctx context.Context) (upstreamRequestSnapsh
 	return upstream, nil
 }
 
-func (a *audioSourceAccess) refresh(ctx context.Context, upstream upstreamRequestSnapshot, revision uint64) error {
+func (a *audioSourceAccess) refresh(ctx context.Context, upstream upstreamRequestSnapshot, revision uint64) (upstreamRequestSnapshot, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if revision != a.revision {
-		return nil
+		return upstream, nil
 	}
-	info, err := a.server.fetchDownloadPlaybackInfo(ctx, a.itemID, a.media.ID, upstream)
+	info, upstream, err := a.server.fetchDownloadPlaybackInfo(ctx, a.itemID, a.media.ID, upstream)
 	if err != nil {
-		return transcode.ErrSource
+		return upstream, transcode.ErrSource
 	}
 	source, ok := selectDownloadMediaSource(info.MediaSources, a.media.ID)
 	if !ok || source.Size != nil && *source.Size != a.media.Size {
-		return transcode.ErrSource
+		return upstream, transcode.ErrSource
 	}
 	a.reference = rewriteMediaReference(source.DirectStreamURL, &a.session, upstream, a.token, a.server.gatewayBaseForRequest(a.request), a.server.cfg.GatewayServerID, false)
 	a.headers = source.RequiredHTTPHeaders
 	a.revision++
-	return nil
+	return upstream, nil
 }
 
 func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
@@ -131,7 +131,7 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		if attempt == 0 {
 			if raw := parsed.Query().Get("exp"); raw != "" {
 				if expires, e := strconv.ParseInt(raw, 10, 64); e == nil && expires < time.Now().Add(30*time.Second).Unix() {
-					if err = a.refresh(ctx, upstream, revision); err != nil {
+					if upstream, err = a.refresh(ctx, upstream, revision); err != nil {
 						return nil, err
 					}
 					continue
@@ -171,7 +171,7 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 				}
 				upstream = refreshed
 			}
-			if err = a.refresh(ctx, upstream, revision); err != nil {
+			if upstream, err = a.refresh(ctx, upstream, revision); err != nil {
 				return nil, err
 			}
 			continue

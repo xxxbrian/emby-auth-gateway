@@ -120,7 +120,7 @@ func removeSensitiveQuerySegments(rawQuery string, tokens map[string]struct{}) s
 			removed = true
 			continue
 		}
-		if key == genericQueryAuthKey && hasValue {
+		if hasValue {
 			decoded, err := url.QueryUnescape(value)
 			if err == nil {
 				if _, sensitive := tokens[decoded]; sensitive {

@@ -220,6 +220,7 @@ func TestResourceCookieAuthenticatesNativeMediaRange(t *testing.T) {
 		if q.Get("MediaSourceId") != "source" || q.Get("Static") != "true" || q.Get("exp") != "1" || q.Get("sig") != "signed" {
 			t.Fatalf("backend query = %q", r.URL.RawQuery)
 		}
+		w.Header().Set("Content-Type", "video/x-matroska")
 		w.Header().Set("Content-Range", "bytes 0-3/4")
 		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("ETag", `"tag"`)

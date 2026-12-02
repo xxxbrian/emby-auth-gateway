@@ -42,7 +42,7 @@ func proxyRewritesBody(r *http.Request, rel string, resp *http.Response) bool {
 		return false
 	}
 	ct := resp.Header.Get("Content-Type")
-	if isM3U8ContentType(ct) || responseIsM3U8(resp) {
+	if isM3U8ContentType(ct) || responseIsM3U8(resp) || proxyScrubsText(resp) {
 		return true
 	}
 	if isMediaStreamResponse(r, rel, resp) || isImageContentType(ct) {

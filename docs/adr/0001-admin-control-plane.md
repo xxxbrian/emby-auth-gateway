@@ -38,7 +38,8 @@ ops surface. Schema is 0.7 canonical/exact-validate with no application migratio
   `Path=/admin`, absolute 8h, idle 30m.
 - The admin API enforces PocketBase's `SuperuserIPs` policy using `RealIP()`.
 - Writes require CSRF token + same-origin checks: `Origin` must equal the
-  current request origin (`scheme://Host`, with `X-Forwarded-Proto` when set),
+  current request origin (`scheme://Host`, honoring forwarded host and scheme
+  when PocketBase trusted proxy headers are configured),
   or when `Origin` is absent `Sec-Fetch-Site: same-origin` is required.
   Logout takes the same-origin check too (since 0.13.0), so a cross-site POST
   cannot clear the cookie.

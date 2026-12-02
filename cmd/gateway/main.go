@@ -233,11 +233,12 @@ func newGatewayApp() *pocketbase.PocketBase {
 			return err
 		}
 		webReady := webReadyForRootRedirect(web)
+		trustedProxy := trustedProxyFromSettings(e.App)
 		captionCfg, captionEnabled, captionErr := subtitleConfig(os.LookupEnv, registry.BootID())
 		var webMarker *webcontext.Manager
 		captionReason := ""
 		if captionEnabled && webReady {
-			webMarker, err = webcontext.New()
+			webMarker, err = webcontext.New(func() bool { return len(trustedProxy().Headers) > 0 })
 			if err != nil {
 				captionReason = "context_unavailable"
 			}
@@ -277,7 +278,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 			Subtitles:                captions,
 			WebContext:               webMarker,
 			WebSubtitlesEnabled:      captionEnabled,
-			TrustedProxy:             trustedProxyFromSettings(e.App),
+			TrustedProxy:             trustedProxy,
 		}, pbstore.New(e.App))
 		registry.SetMediaBufferProvider(gw.MediaBufferControllerSnapshot)
 		// Telemetry consumer is best-effort; never block gateway start.

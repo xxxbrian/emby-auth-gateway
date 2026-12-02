@@ -281,7 +281,7 @@ func RecordWebSocketProbeResult(ctx context.Context, app core.App, endpointID st
 	record.Set("websocket_capable", capable)
 	record.Set("websocket_probed_at", time.Now().UTC())
 	if probeErr != nil {
-		message := probeErr.Error()
+		message := sanitizeWebSocketProbeError(probeErr).Error()
 		if len(message) > 512 {
 			message = message[:512]
 		}
@@ -293,6 +293,10 @@ func RecordWebSocketProbeResult(ctx context.Context, app core.App, endpointID st
 }
 
 func endpointDTOFromRecord(record *core.Record) EndpointDTO {
+	probeError := record.GetString("websocket_probe_error")
+	if strings.HasPrefix(probeError, "websocket probe request failed: ") {
+		probeError = "websocket probe transport failed"
+	}
 	dto := EndpointDTO{
 		ID:                  record.Id,
 		Key:                 record.GetString("key"),
@@ -300,7 +304,7 @@ func endpointDTOFromRecord(record *core.Record) EndpointDTO {
 		Enabled:             record.GetBool("enabled"),
 		IsDefault:           record.GetBool("is_default"),
 		WebSocketCapable:    record.GetBool("websocket_capable"),
-		WebSocketProbeError: record.GetString("websocket_probe_error"),
+		WebSocketProbeError: probeError,
 	}
 	if t := record.GetDateTime("websocket_probed_at"); !t.IsZero() {
 		tt := t.Time().UTC()

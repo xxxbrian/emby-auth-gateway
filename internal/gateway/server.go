@@ -20,6 +20,7 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 	"github.com/xxxbrian/emby-auth-gateway/internal/version"
+	"github.com/xxxbrian/emby-auth-gateway/internal/webcontext"
 )
 
 const gatewayVersionHeader = "X-Emby-Auth-Gateway-Version"
@@ -335,8 +336,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	if resp.StatusCode == http.StatusForbidden {
 		if fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken); fallbackErr == nil {
 			_ = resp.Body.Close()
-			resp = fallback
-			wrapResponseBodyOnce(resp)
+			resp, upstream = fallback.resp, fallback.upstream
 			defer resp.Body.Close()
 		}
 	}
@@ -608,6 +608,12 @@ func rewriteProxyUserPath(escapedRel, syntheticID, upstreamID string) string {
 
 func (s *Server) rewriteRequestHeaders(h http.Header, upstream upstreamRequestSnapshot) {
 	stripResourceCookie(h)
+	for name := range h {
+		lower := strings.ToLower(name)
+		if lower == "forwarded" || lower == "x-real-ip" || strings.HasPrefix(lower, "x-forwarded-") {
+			delete(h, name)
+		}
+	}
 	// Set replaces all values for a key, collapsing duplicate client headers.
 	for _, name := range []string{"X-Emby-Token", "X-MediaBrowser-Token"} {
 		if len(h.Values(name)) > 0 {
@@ -713,22 +719,11 @@ func (s *Server) gatewayBaseForRequest(r *http.Request) string {
 	if strings.TrimSpace(s.cfg.PublicBaseURL) != "" {
 		return s.publicGatewayBase()
 	}
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
-	}
-	if host == "" {
+	origin := webcontext.RequestOrigin(r, len(s.trustedProxy().Headers) > 0)
+	if origin.Host == "" {
 		return s.publicGatewayBase()
 	}
-	scheme := r.Header.Get("X-Forwarded-Proto")
-	if scheme == "" {
-		if r.TLS != nil {
-			scheme = "https"
-		} else {
-			scheme = "http"
-		}
-	}
-	return strings.TrimRight(scheme+"://"+host, "/") + strings.TrimRight(s.cfg.GatewayBasePath, "/")
+	return origin.String() + strings.TrimRight(s.cfg.GatewayBasePath, "/")
 }
 
 func equalPath(a, b string) bool {
