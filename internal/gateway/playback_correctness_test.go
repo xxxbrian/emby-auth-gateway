@@ -13,12 +13,12 @@ import (
 
 type faultInjectPlaybackStore struct {
 	*MemoryStore
-	findErr        error
-	saveErr        error
-	eventErr       error
-	resolutionErr  error
-	findCalls      int
-	saveCalls      int
+	findErr         error
+	saveErr         error
+	eventErr        error
+	resolutionErr   error
+	findCalls       int
+	saveCalls       int
 	resolutionCalls int
 }
 
@@ -404,5 +404,45 @@ func TestSavePlaybackResolutionFailureFailsClosedOnPersonalFavorite(t *testing.T
 	}
 	if strings.Contains(string(body), "backend unavailable") {
 		t.Fatalf("store resolution failure should not report backend unavailable: %s", body)
+	}
+}
+
+func TestPlaybackReportPartialItemKeepsFullFingerprint(t *testing.T) {
+	store := NewMemoryStore()
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	const full = "type=Episode|name=Pilot|seriesid=series-1"
+	if err := store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-1", ItemName: "Pilot", ItemType: "Episode", SeriesID: "series-1", Fingerprint: full}); err != nil {
+		t.Fatal(err)
+	}
+	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+	defer gw.Close()
+
+	report := func(body string) *PlaybackState {
+		t.Helper()
+		req := mustRequest(t, http.MethodPost, gw.URL+"/emby/Sessions/Playing/Progress?api_key=gateway-token", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := do(t, req)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", resp.StatusCode)
+		}
+		state, err := store.FindPlaybackState(context.Background(), "u1", "item-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+
+	state := report(`{"ItemId":"item-1","PositionTicks":100,"Item":{"Id":"item-1","Name":"Pilot (Director's Cut)"}}`)
+	if state.Fingerprint != full {
+		t.Fatalf("partial report downgraded fingerprint to %q", state.Fingerprint)
+	}
+	if state.ItemName != "Pilot (Director's Cut)" || state.PlaybackPositionTicks != 100 {
+		t.Fatalf("partial report fields not applied: %#v", state)
+	}
+
+	state = report(`{"ItemId":"item-1","PositionTicks":200,"Item":{"Id":"item-1","Type":"Episode","Name":"Pilot (Director's Cut)","SeriesId":"series-1"}}`)
+	if want := "type=Episode|name=Pilot (Director's Cut)|seriesid=series-1"; state.Fingerprint != want {
+		t.Fatalf("covering report fingerprint = %q, want %q", state.Fingerprint, want)
 	}
 }

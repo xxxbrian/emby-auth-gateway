@@ -1323,9 +1323,7 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	if details.HasRunTimeTicks {
 		state.RunTimeTicks = details.RunTimeTicks
 	}
-	if details.Fingerprint != "" {
-		state.Fingerprint = details.Fingerprint
-	}
+	mergeFingerprint(state, details.Fingerprint)
 	if details.HasPositionTicks {
 		state.PlaybackPositionTicks = details.PositionTicks
 	}

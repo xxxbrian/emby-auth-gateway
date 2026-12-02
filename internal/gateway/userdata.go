@@ -1106,7 +1106,14 @@ func mergeItemMetadata(state *PlaybackState, item map[string]any) {
 	if v, ok := int64Field(item, "RunTimeTicks"); ok {
 		state.RunTimeTicks = v
 	}
-	newFP := itemFingerprint(item)
+	mergeFingerprint(state, itemFingerprint(item))
+}
+
+// mergeFingerprint replaces the stored fingerprint only when the new one
+// covers every key of the old one, so partial metadata (for example a
+// progress report whose nested Item carries only Name) never weakens later
+// mismatch detection.
+func mergeFingerprint(state *PlaybackState, newFP string) {
 	if newFP == "" {
 		return
 	}
