@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,9 +15,9 @@ import (
 )
 
 const (
-	superuserCollectionName = "_superusers"
+	superuserCollectionName = core.CollectionNameSuperusers
 
-	// 10 attempts / minute per RealIP for PB superuser password auth.
+	// 10 attempts / minute per IPv4 address or IPv6 subnet.
 	superuserAuthRateLimit  = 10
 	superuserAuthRateWindow = time.Minute
 
@@ -32,46 +33,42 @@ func superuserAuthCollectionIDs(app core.App) []string {
 	if app == nil {
 		return ids
 	}
-	col, err := app.FindCollectionByNameOrId(superuserCollectionName)
+	col, err := app.FindCachedCollectionByNameOrId(superuserCollectionName)
 	if err != nil || col == nil {
 		return ids
 	}
-	if id := strings.TrimSpace(col.Id); id != "" && id != superuserCollectionName {
+	if id := col.Id; id != "" && id != superuserCollectionName {
 		ids = append(ids, id)
 	}
 	return ids
 }
 
-// isSuperuserAuthRateLimitedPath reports whether path is a superuser
-// auth-with-password or auth-refresh endpoint for one of the given collection identities.
 func isSuperuserAuthRateLimitedPath(path string, collectionIDs []string) bool {
-	if len(collectionIDs) == 0 {
-		collectionIDs = []string{superuserCollectionName}
+	rest, ok := strings.CutPrefix(path, "/api/collections/")
+	if !ok {
+		return false
 	}
-	for _, id := range collectionIDs {
-		if id == "" {
-			continue
-		}
-		if path == "/api/collections/"+id+"/auth-with-password" ||
-			path == "/api/collections/"+id+"/auth-refresh" {
-			return true
-		}
+	collection, action, ok := strings.Cut(rest, "/")
+	if !ok || collection == "" || (!strings.EqualFold(collection, superuserCollectionName) && !slices.Contains(collectionIDs, collection)) {
+		return false
 	}
-	return false
+	switch action {
+	case "auth-with-password", "auth-with-otp", "auth-with-oauth2", "auth-refresh",
+		"request-otp", "request-password-reset", "confirm-password-reset",
+		"request-verification", "confirm-verification", "request-email-change", "confirm-email-change":
+		return true
+	default:
+		id, ok := strings.CutPrefix(action, "impersonate/")
+		return ok && id != "" && !strings.Contains(id, "/")
+	}
 }
 
-// bindSuperuserAuthRateLimit registers early middleware that rate-limits
-// PocketBase superuser password auth (and refresh) by RealIP.
-// collectionIDs should include "_superusers" and the resolved collection id.
 func bindSuperuserAuthRateLimit(r *router.Router[*core.RequestEvent], limiter *adminauth.RateLimiter, collectionIDs ...string) {
 	if r == nil {
 		return
 	}
 	if limiter == nil {
 		limiter = adminauth.NewRateLimiter(superuserAuthRateLimit, superuserAuthRateWindow)
-	}
-	if len(collectionIDs) == 0 {
-		collectionIDs = []string{superuserCollectionName}
 	}
 	r.Bind(superuserAuthRateLimitMiddleware(limiter, collectionIDs))
 }
@@ -89,8 +86,7 @@ func superuserAuthRateLimitMiddleware(limiter *adminauth.RateLimiter, collection
 			if !isSuperuserAuthRateLimitedPath(e.Request.URL.Path, ids) {
 				return e.Next()
 			}
-			ip := e.RealIP()
-			if !limiter.Allow("ip:" + ip) {
+			if !limiter.Allow(adminauth.IPRateKey(e.RealIP())) {
 				h := e.Response.Header()
 				h.Set("Cache-Control", "no-store")
 				return e.TooManyRequestsError("superuser auth rate limit exceeded", nil)

@@ -36,7 +36,7 @@ ops surface. Schema is 0.7 canonical/exact-validate with no application migratio
 - Server stores session id → PB JWT in memory only.
 - Cookie: `__Secure-eag_admin_session`, `Secure`, `HttpOnly`, `SameSite=Strict`,
   `Path=/admin`, absolute 8h, idle 30m.
-- Early path-scoped middleware injects `Authorization` before PB auth loading.
+- The admin API enforces PocketBase's `SuperuserIPs` policy using `RealIP()`.
 - Writes require CSRF token + same-origin checks: `Origin` must equal the
   current request origin (`scheme://Host`, with `X-Forwarded-Proto` when set),
   or when `Origin` is absent `Sec-Fetch-Site: same-origin` is required.
@@ -105,8 +105,8 @@ media streams, and charts read them from `/history/metrics`. Session liveness
   `policy_conflict` / `rule_conflict` / `endpoint_conflict`).
 - Upstream: reconfigure existing singleton only (no first-time create in admin).
   Requires fresh reauth ticket bound to admin session (password + MFA when
-  enabled). Reauth accepts only a superuser token issued within the last two
-  minutes and swaps it into the current session in place (same session id,
+  enabled). Reauth accepts only tokens from password or OTP sign-in in the last
+  two minutes and swaps the token into the current session (same session id,
   cookie and CSRF token). Empty backend password reuses the stored secret for
   probe and reconfigure when a source exists. Order: bind body → validate →
   probe the new upstream → take the media gate → consume the ticket → swap; a

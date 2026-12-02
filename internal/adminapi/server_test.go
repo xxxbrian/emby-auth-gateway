@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
@@ -202,6 +203,54 @@ func TestSessionCreateAndGet(t *testing.T) {
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("write without csrf code=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestAdminSuperuserIPPolicy(t *testing.T) {
+	t.Parallel()
+	app := newTestApp(t)
+	app.Settings().SuperuserIPs = []string{"192.0.2.10", "2001:db8::/64"}
+	h := buildHandler(t, app, adminauth.NewStore(10))
+	for _, tc := range []struct {
+		remote string
+		status int
+		code   string
+	}{
+		{"192.0.2.10:1234", http.StatusBadRequest, "invalid_request"},
+		{"[2001:db8::5]:1234", http.StatusBadRequest, "invalid_request"},
+		{"192.0.2.11:1234", http.StatusForbidden, "forbidden"},
+	} {
+		req := withSameOrigin(httptest.NewRequest(http.MethodPost, "/admin/api/v1/session", strings.NewReader("{}")))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = tc.remote
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		decodeEnvelope(t, rr, tc.status, tc.code)
+	}
+}
+
+func TestSessionLookupRetainsSessionOnDatabaseError(t *testing.T) {
+	t.Parallel()
+	f := newReauthFixture(t, noMediaGate)
+	if err := f.app.ConcurrentDB().(*dbx.DB).Close(); err != nil {
+		t.Fatal(err)
+	}
+	decodeEnvelope(t, f.do(t, http.MethodGet, "/admin/api/v1/session", nil, nil), http.StatusServiceUnavailable, "unavailable")
+	if _, err := f.sessions.Get(f.cookie.Value); err != nil {
+		t.Fatalf("session was lost: %v", err)
+	}
+}
+
+func TestSessionLookupDeletesRevokedSession(t *testing.T) {
+	t.Parallel()
+	f := newReauthFixture(t, noMediaGate)
+	f.su.RefreshTokenKey()
+	if err := f.app.Save(f.su); err != nil {
+		t.Fatal(err)
+	}
+	decodeEnvelope(t, f.do(t, http.MethodGet, "/admin/api/v1/session", nil, nil), http.StatusUnauthorized, "unauthorized")
+	if _, err := f.sessions.Get(f.cookie.Value); err != adminauth.ErrSessionMissing {
+		t.Fatalf("session lookup error = %v, want missing", err)
 	}
 }
 

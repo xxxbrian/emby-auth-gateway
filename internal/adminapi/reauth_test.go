@@ -15,6 +15,7 @@ import (
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/router"
 	"github.com/pocketbase/pocketbase/tools/security"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
@@ -83,6 +84,17 @@ func (f *reauthFixture) freshToken(t *testing.T) string {
 	return token
 }
 
+func (f *reauthFixture) credentialToken(t *testing.T, method string) string {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	event := &core.RequestEvent{App: f.app, Event: router.Event{Request: httptest.NewRequest(http.MethodPost, "/", nil), Response: rr}}
+	if err := apis.RecordAuthResponse(event, f.su, method, nil); err != nil {
+		t.Fatal(err)
+	}
+	token, _ := decodeObject(t, rr)["token"].(string)
+	return token
+}
+
 // tokenIssuedAgo signs a refreshable superuser auth token as if issued `ago` earlier.
 func (f *reauthFixture) tokenIssuedAgo(t *testing.T, ago time.Duration) string {
 	t.Helper()
@@ -92,6 +104,7 @@ func (f *reauthFixture) tokenIssuedAgo(t *testing.T, ago time.Duration) string {
 		core.TokenClaimId:           f.su.Id,
 		core.TokenClaimCollectionId: col.Id,
 		core.TokenClaimRefreshable:  true,
+		credentialAuthTimeClaim:     time.Now().Add(-ago).Unix(),
 	}, f.su.TokenKey()+col.AuthToken.Secret, col.AuthToken.DurationTime()-ago)
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +133,7 @@ func (f *reauthFixture) do(t *testing.T, method, path string, body any, headers 
 
 func (f *reauthFixture) ticket(t *testing.T) string {
 	t.Helper()
-	rr := f.do(t, http.MethodPost, "/admin/api/v1/session/reauth", map[string]string{"token": f.freshToken(t)}, nil)
+	rr := f.do(t, http.MethodPost, "/admin/api/v1/session/reauth", map[string]string{"token": f.credentialToken(t, core.MFAMethodPassword)}, nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("reauth code=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -139,8 +152,7 @@ func TestReauthRefreshesSessionInPlace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Issued a second "later" so it differs from the login token.
-	token := f.tokenIssuedAgo(t, -time.Second)
+	token := f.credentialToken(t, core.MFAMethodOTP)
 	rr := f.do(t, http.MethodPost, "/admin/api/v1/session/reauth", map[string]string{"token": token}, nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("reauth code=%d body=%s", rr.Code, rr.Body.String())
@@ -168,6 +180,9 @@ func TestReauthRefreshesSessionInPlace(t *testing.T) {
 
 func TestReauthRejectsStaleOrStaticTokens(t *testing.T) {
 	f := newReauthFixture(t, noMediaGate)
+	if reauthTokenFresh(f.freshToken(t), time.Now()) {
+		t.Fatal("a token without credential provenance should not qualify for reauth")
+	}
 	static, err := f.su.NewStaticAuthToken(time.Hour)
 	if err != nil {
 		t.Fatal(err)
