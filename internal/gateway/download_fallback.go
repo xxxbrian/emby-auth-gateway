@@ -149,7 +149,7 @@ func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, itemID, mediaSou
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return playback, result.upstream, errDownloadFallbackUnavailable
 	}
-	data, err := readLimited(response.Body, proxyJSONLimit)
+	data, err := decodeRewritableBody(response, proxyJSONLimit)
 	if err != nil {
 		return playback, result.upstream, err
 	}

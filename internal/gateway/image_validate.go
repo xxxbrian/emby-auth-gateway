@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
+func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, commit func()) {
 	var first [imageValidationTailSize]byte
 	readStarted := time.Now()
 	n, err := resp.Body.Read(first[:])
@@ -31,7 +31,7 @@ func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request,
 		s.meter.AddIngress(int64(n))
 	}
 
-	commitProxyResponseHeaders(w.Header(), r, resp, proxyResponseImage, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+	commit()
 	setContentLength(w.Header(), resp.ContentLength)
 	w.WriteHeader(resp.StatusCode)
 	fullImage := resp.StatusCode == http.StatusOK && strings.TrimSpace(r.Header.Get("Range")) == "" && strings.TrimSpace(resp.Header.Get("Content-Range")) == ""
@@ -141,13 +141,7 @@ func (v *imageStreamValidator) validate() error {
 }
 
 func (s *Server) rejectInvalidImageResponse(w http.ResponseWriter, r *http.Request, rel string, session *Session, message string) {
-	clearUpstreamResponseHeaders(w)
-	if resourceRouteFromContext(r) == resourceRouteImage {
-		w.Header().Set("Cache-Control", "private, no-store")
-		mergeVaryCookie(w.Header())
-	} else {
-		w.Header().Set("Cache-Control", "no-store")
-	}
+	setProxyFailureCachePolicy(w.Header(), r, http.StatusBadGateway)
 	s.audit(r.Context(), AuditLog{GatewayUserID: sessionGatewayUserID(session), SyntheticUserID: sessionSyntheticUserID(session), Event: "proxy_invalid_image", Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
 	http.Error(w, "invalid image response", http.StatusBadGateway)
 }

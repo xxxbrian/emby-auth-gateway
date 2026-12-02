@@ -4,15 +4,13 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 )
 
 var errUnsupportedContentEncoding = errors.New("unsupported upstream content encoding")
 
-// proxyResponseKind classifies an upstream response once so Range refetching,
-// HEAD adjustment, media write-deadline clearing, header policy, and body
-// writing all follow the same decision.
 type proxyResponseKind uint8
 
 const (
@@ -26,316 +24,191 @@ const (
 	proxyResponseRewrittenBytes
 )
 
-// rewritesBody reports whether the gateway rewrites the representation's bytes,
-// invalidating upstream byte ranges and entity validators.
-func (k proxyResponseKind) rewritesBody() bool {
-	return k == proxyResponseJSON || k == proxyResponseM3U8 || k == proxyResponseScrubbedText || k == proxyResponseRewrittenBytes
+func (kind proxyResponseKind) rewritesBody() bool {
+	return kind == proxyResponseJSON || kind == proxyResponseM3U8 || kind == proxyResponseScrubbedText || kind == proxyResponseRewrittenBytes
 }
 
-func (k proxyResponseKind) isMedia() bool { return k == proxyResponseMedia }
-
-// classifyProxyResponse assigns a single proxyResponseKind for resp.
-// It ignores method and body-less status codes so HEAD, 206, 416, and 200 share
-// the same representation classification; callers check responseAllowsBody.
 func classifyProxyResponse(r *http.Request, rel string, resp *http.Response) proxyResponseKind {
-	if proxyScrubsText(resp) {
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	mediaType, _, mediaTypeErr := mime.ParseMediaType(contentType)
+	status := resp.StatusCode
+	success := status >= http.StatusOK && status < http.StatusMultipleChoices
+	upstreamPlaylist := responseIsM3U8(resp)
+	plainTextPlaylist := mediaTypeErr == nil && mediaType == "text/plain" && success && upstreamPlaylist
+	if !plainTextPlaylist && isProxyTextContentType(contentType, mediaType, mediaTypeErr) {
 		return proxyResponseScrubbedText
 	}
-	ct := resp.Header.Get("Content-Type")
-	trimmedCT := strings.TrimSpace(ct)
-	if resp.StatusCode == http.StatusNotModified && !isJSONContentType(ct) && !isM3U8ContentType(ct) && !isImageContentType(ct) && !isM3U8PathResponse(rel, resp) {
-		if isMediaResourcePath(rel) {
-			return proxyResponseMedia
-		}
-		if isResourceRedirectPath(rel) {
-			return proxyResponseImage
-		}
-		return proxyResponsePassthrough
-	}
+	streaming := strings.HasPrefix(mediaType, "audio/") || strings.HasPrefix(mediaType, "video/") || mediaType == "application/octet-stream"
 	switch {
-	case isM3U8ContentType(ct):
-		if isM3U8PlaylistStatus(resp.StatusCode) {
+	case isJSONMediaType(mediaType):
+		return proxyResponseJSON
+	case strings.HasPrefix(mediaType, "image/"):
+		return proxyResponseImage
+	}
+	switch mediaType {
+	case "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl":
+		if success {
 			return proxyResponseM3U8
 		}
 		return proxyResponseRewrittenBytes
-	case isJSONContentType(ct):
-		return proxyResponseJSON
-	case isImageContentType(ct):
-		return proxyResponseImage
-	case isM3U8PathResponse(rel, resp):
-		if isM3U8PlaylistStatus(resp.StatusCode) && isM3U8FallbackContentType(trimmedCT) {
+	}
+	if isM3U8Path(rel) || upstreamPlaylist {
+		if success && (contentType == "" || plainTextPlaylist || streaming) {
 			return proxyResponseM3U8
 		}
-		if trimmedCT == "" || isTextContentType(trimmedCT) {
+		if status == http.StatusNotModified || contentType == "" {
 			return proxyResponseRewrittenBytes
 		}
 		return proxyResponsePassthrough
-	case isStreamingContentType(ct):
+	}
+	if streaming {
 		return proxyResponseMedia
-	case isMediaResourcePath(rel) && isRangedOrPartialMedia(r, resp):
-		return proxyResponseMedia
-	case trimmedCT == "":
-		if resp.StatusCode == http.StatusOK {
-			return proxyResponseSniff
-		}
-		if isMediaResourcePath(rel) {
+	}
+	switch resourcePathKind(rel) {
+	case resourceRouteMedia:
+		if status == http.StatusNotModified || status == http.StatusPartialContent ||
+			status == http.StatusRequestedRangeNotSatisfiable || resp.Header.Get("Content-Range") != "" ||
+			(contentType == "" && (status != http.StatusOK || r.Method == http.MethodHead)) ||
+			(contentType != "" && r.Header.Get("Range") != "") {
 			return proxyResponseMedia
 		}
+	case resourceRouteImage:
+		if status == http.StatusNotModified || (contentType == "" && (status == http.StatusPartialContent || r.Method == http.MethodHead)) {
+			return proxyResponseImage
+		}
+		if status == http.StatusRequestedRangeNotSatisfiable {
+			return proxyResponsePassthrough
+		}
+	}
+	if contentType == "" {
+		if status == http.StatusOK && r.Method != http.MethodHead {
+			return proxyResponseSniff
+		}
 		return proxyResponseRewrittenBytes
-	default:
-		return proxyResponsePassthrough
 	}
+	return proxyResponsePassthrough
 }
 
-func isM3U8PathResponse(rel string, resp *http.Response) bool {
-	if strings.HasSuffix(strings.ToLower(rel), ".m3u8") {
-		return true
-	}
-	return resp != nil && resp.Request != nil && resp.Request.URL != nil && strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), ".m3u8")
+func responseIsM3U8(resp *http.Response) bool {
+	return resp.Request != nil && resp.Request.URL != nil && isM3U8Path(resp.Request.URL.Path)
 }
 
-func isM3U8PlaylistStatus(status int) bool {
-	return (status >= http.StatusOK && status < http.StatusMultipleChoices) || status == http.StatusRequestedRangeNotSatisfiable
+func isM3U8Path(rel string) bool {
+	return len(rel) >= len(".m3u8") && strings.EqualFold(rel[len(rel)-len(".m3u8"):], ".m3u8")
 }
 
-func isM3U8FallbackContentType(trimmedCT string) bool {
-	return trimmedCT == "" || isStreamingContentType(trimmedCT) || strings.HasPrefix(strings.ToLower(trimmedCT), "text/plain")
-}
+var conditionalRequestHeaders = [...]string{"If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since", "If-Range"}
 
-func isTextContentType(ct string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "text/")
-}
-
-func isMediaResourcePath(rel string) bool {
-	if len(rel) < 2 || rel[0] != '/' {
-		return false
-	}
-	parts := strings.Split(rel[1:], "/")
-	if len(parts) >= 3 && (strings.EqualFold(parts[0], "Videos") || strings.EqualFold(parts[0], "Audio")) && parts[1] != "" {
-		return true
-	}
-	return len(parts) == 3 && strings.EqualFold(parts[0], "Items") && parts[1] != "" && strings.EqualFold(parts[2], "Download")
-}
-
-func isRangedOrPartialMedia(r *http.Request, resp *http.Response) bool {
-	return resp.StatusCode == http.StatusPartialContent ||
-		resp.StatusCode == http.StatusRequestedRangeNotSatisfiable ||
-		strings.TrimSpace(resp.Header.Get("Content-Range")) != "" ||
-		(r != nil && strings.TrimSpace(r.Header.Get("Range")) != "")
-}
-
-func shouldRefetchRewrittenRange(r *http.Request, rel string, kind proxyResponseKind, resp *http.Response) bool {
-	if r == nil || r.Method != http.MethodGet {
-		return false
-	}
-	if resp.StatusCode == http.StatusPartialContent && kind.rewritesBody() {
-		return !promoteCompleteRange(resp)
-	}
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && strings.TrimSpace(r.Header.Get("Range")) != "" {
-		// On non-media routes (JSON APIs, playlists) a client Range can elicit
-		// a 416 even with text/plain or empty Content-Type; retry whole.
-		return kind.rewritesBody() || !routeMayServeUnrewrittenValidators(r, rel)
-	}
-	return false
-}
-
-var conditionalRequestHeaders = [...]string{"If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since"}
-
-// withoutConditionalHeaders removes HTTP validator preconditions, cloning only when needed.
 func withoutConditionalHeaders(h http.Header) http.Header {
-	if h == nil {
-		return nil
-	}
 	for _, name := range conditionalRequestHeaders {
 		if len(h.Values(name)) > 0 {
-			cloned := h.Clone()
+			h = h.Clone()
 			for _, key := range conditionalRequestHeaders {
-				cloned.Del(key)
+				h.Del(key)
 			}
-			return cloned
+			break
 		}
 	}
 	return h
 }
 
-// routeMayServeUnrewrittenValidators reports whether rel serves unrewritten
-// resources whose upstream ETag/Last-Modified remain valid for conditionals.
-func routeMayServeUnrewrittenValidators(r *http.Request, rel string) bool {
-	if isM3U8PathResponse(rel, nil) {
-		return false
-	}
-	return resourceRoute(r, rel) != resourceRouteNone || isMediaResourcePath(rel) || isResourceRedirectPath(rel)
+func routeMayServeUnrewrittenValidators(rel string) bool {
+	return !isM3U8Path(rel) && isResourceRedirectPath(rel)
 }
 
 func connectionNominatedHeaders(h http.Header) map[string]struct{} {
-	var nominated map[string]struct{}
-	for _, raw := range h.Values("Connection") {
-		for _, part := range strings.Split(raw, ",") {
-			if token := strings.TrimSpace(part); token != "" {
-				if nominated == nil {
-					nominated = make(map[string]struct{})
-				}
-				nominated[http.CanonicalHeaderKey(token)] = struct{}{}
-			}
+	values := h.Values("Connection")
+	if len(values) == 0 {
+		return nil
+	}
+	nominated := make(map[string]struct{})
+	for _, value := range values {
+		for part := range strings.SplitSeq(value, ",") {
+			nominated[http.CanonicalHeaderKey(strings.TrimSpace(part))] = struct{}{}
 		}
 	}
 	return nominated
 }
 
-// commitProxyResponseHeaders writes allowed upstream headers and gateway
-// cache/Vary policy for kind onto dst right before committing the status.
 func commitProxyResponseHeaders(dst http.Header, r *http.Request, resp *http.Response, kind proxyResponseKind, rel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) {
 	cookieRoute := resourceRouteFromContext(r)
-	if cookieRoute != resourceRouteNone {
-		dst.Del("Cache-Control")
-		dst.Del("Vary")
-	}
+	dst.Del("Cache-Control")
 	nominated := connectionNominatedHeaders(resp.Header)
-	for k, vals := range resp.Header {
-		canonical := http.CanonicalHeaderKey(k)
-		if isHopHeader(canonical) || canonical == "Content-Length" {
+	rewritten := kind.rewritesBody() || resp.Uncompressed
+	for key, values := range resp.Header {
+		key = http.CanonicalHeaderKey(key)
+		if _, hop := nominated[key]; hop || !allowedUpstreamResponseHeader(key, rewritten) {
 			continue
 		}
-		if _, hop := nominated[canonical]; hop || !allowedUpstreamResponseHeader(canonical, kind) {
-			continue
-		}
-		for _, val := range vals {
-			if canonical == "Location" || canonical == "Content-Location" {
-				if val = rewriteResponseLocation(val, rel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID); val == "" {
+		for _, value := range values {
+			if key == "Location" || key == "Content-Location" {
+				value = rewriteResponseLocation(value, rel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+				if value == "" {
 					continue
 				}
 			} else if session != nil {
-				val = rewriteStringWithSnapshot(val, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+				value = rewriteStringWithSnapshot(value, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
 			}
-			dst.Add(canonical, val)
+			dst.Add(key, value)
 		}
 	}
-	if kind.rewritesBody() {
-		dropEntityRangeHeaders(dst)
-		for _, name := range []string{"ETag", "Last-Modified", "Content-MD5", "Digest", "Content-Encoding", "Content-Length"} {
-			dst.Del(name)
-		}
+	if !rewritten && cookieRoute != resourceRouteNone {
+		applyResourceCachePolicy(dst, cookieRoute, resp.StatusCode)
+	} else {
+		applyPersonalizedCachePolicy(dst, cookieRoute)
 	}
-	applyProxyCachePolicy(dst, r, resp, kind, cookieRoute)
 }
 
-// allowedUpstreamResponseHeader enforces a per-class allow-list of upstream
-// response headers, blocking origin-scoped headers (HSTS, Alt-Svc, NEL, CSP,
-// CORS, Server, Set-Cookie, CF-*, etc.) and invalid validators on rewrites.
-func allowedUpstreamResponseHeader(canonical string, kind proxyResponseKind) bool {
-	switch canonical {
+func allowedUpstreamResponseHeader(name string, rewritten bool) bool {
+	switch name {
 	case "Content-Type", "Content-Language", "Content-Disposition", "Location", "Content-Location", "Retry-After", "Date", "Vary":
 		return true
-	case "Cache-Control":
-		return !kind.rewritesBody() && kind != proxyResponseImage
-	case "Etag", "Last-Modified", "Content-Md5", "Digest", "Accept-Ranges", "Content-Range", "Content-Encoding":
-		return !kind.rewritesBody()
+	case "Cache-Control", "Etag", "Last-Modified", "Content-Md5", "Digest", "Accept-Ranges", "Content-Range", "Content-Encoding":
+		return !rewritten
 	default:
 		return false
 	}
 }
 
-func applyProxyCachePolicy(dst http.Header, r *http.Request, resp *http.Response, kind proxyResponseKind, cookieRoute resourceRouteKind) {
-	if !kind.rewritesBody() && cookieRoute != resourceRouteNone {
-		applyResourceCachePolicy(dst, cookieRoute, resp.StatusCode)
-		return
-	}
-	// Authenticated responses must never inherit shared upstream caching
-	// directives; only media resource routes keep private cacheability.
+func applyPersonalizedCachePolicy(dst http.Header, cookieRoute resourceRouteKind) {
 	dst.Set("Cache-Control", "private, no-store")
-	mergeProxyCredentialVary(dst, r, cookieRoute)
-}
-
-func mergeProxyCredentialVary(dst http.Header, r *http.Request, cookieRoute resourceRouteKind) {
-	tokens := make([]string, 0, 5)
-	if cookieRoute != resourceRouteNone {
-		tokens = append(tokens, "Cookie")
-	}
-	if r != nil {
-		for _, name := range []string{"Authorization", "X-Emby-Authorization", "X-Emby-Token", "X-MediaBrowser-Token"} {
-			if len(r.Header.Values(name)) > 0 {
-				tokens = append(tokens, name)
-			}
-		}
-	}
-	if len(tokens) == 0 {
-		tokens = append(tokens, "Authorization", "X-Emby-Authorization", "X-Emby-Token")
+	tokens := []string{"Authorization", "X-Emby-Authorization", "X-Emby-Token", "X-MediaBrowser-Token", "Cookie"}
+	if cookieRoute == resourceRouteNone {
+		tokens = tokens[:len(tokens)-1]
 	}
 	mergeVaryTokens(dst, tokens...)
 }
 
-func mergeVaryTokens(h http.Header, tokens ...string) {
-	values := h.Values("Vary")
-	for _, value := range values {
-		if strings.TrimSpace(value) == "*" {
-			return
-		}
-	}
-	seen := make(map[string]bool, len(values)+len(tokens))
-	parts := make([]string, 0, len(values)+len(tokens))
-	appendToken := func(token string) {
-		token = strings.TrimSpace(token)
-		if key := strings.ToLower(token); token != "" && !seen[key] {
-			seen[key] = true
-			parts = append(parts, token)
-		}
-	}
-	for _, value := range values {
-		for _, part := range strings.Split(value, ",") {
-			appendToken(part)
-		}
-	}
-	for _, token := range tokens {
-		appendToken(token)
-	}
-	h.Del("Vary")
-	if len(parts) > 0 {
-		h.Set("Vary", strings.Join(parts, ", "))
-	}
-}
-
-func clearUpstreamResponseHeaders(w http.ResponseWriter) {
-	versionVal := w.Header().Get(gatewayVersionHeader)
-	for name := range w.Header() {
-		delete(w.Header(), name)
-	}
-	if versionVal != "" {
-		w.Header().Set(gatewayVersionHeader, versionVal)
-	}
-}
-
 func decodeRewritableBody(resp *http.Response, limit int64) ([]byte, error) {
-	reader, closeReader, err := openSniffableBody(resp)
+	reader, decoder, err := proxyBodyReader(resp)
 	if err != nil {
 		return nil, err
 	}
-	defer closeReader()
+	if decoder != nil {
+		defer decoder.Close()
+	}
 	return readLimited(reader, limit)
 }
 
-func openSniffableBody(resp *http.Response) (io.Reader, func(), error) {
-	switch normalizeContentEncoding(resp.Header.Values("Content-Encoding")) {
-	case "", "identity":
-		return resp.Body, func() {}, nil
-	case "gzip", "x-gzip":
-		gz, err := gzip.NewReader(resp.Body)
-		if err != nil {
-			return nil, nil, err
-		}
-		return gz, func() { _ = gz.Close() }, nil
-	default:
-		return nil, nil, errUnsupportedContentEncoding
-	}
-}
-
-func normalizeContentEncoding(values []string) string {
-	var codings []string
-	for _, raw := range values {
-		for _, part := range strings.Split(raw, ",") {
-			if token := strings.ToLower(strings.TrimSpace(part)); token != "" && token != "identity" {
-				codings = append(codings, token)
+func proxyBodyReader(resp *http.Response) (io.Reader, *gzip.Reader, error) {
+	var compressed bool
+	for _, value := range resp.Header.Values("Content-Encoding") {
+		for part := range strings.SplitSeq(value, ",") {
+			switch strings.ToLower(strings.TrimSpace(part)) {
+			case "", "identity":
+				continue
+			case "gzip", "x-gzip":
+				if !compressed {
+					compressed = true
+					continue
+				}
 			}
+			return nil, nil, errUnsupportedContentEncoding
 		}
 	}
-	return strings.Join(codings, ",")
+	if !compressed {
+		return resp.Body, nil, nil
+	}
+	decoder, err := gzip.NewReader(resp.Body)
+	return decoder, decoder, err
 }

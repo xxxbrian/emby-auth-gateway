@@ -236,6 +236,7 @@ func TestProxyRefetchUsesRefreshedUpstreamSnapshot(t *testing.T) {
 	const upstreamBase = "https://upstream.test"
 	const freshUser, freshToken = "refreshed-fixture-user", "refreshed-fixture-token"
 	const page = "fixture page"
+	const streamPath = "/Videos/fixture/stream"
 	const byteRange, ifRange = "bytes=0-3", `"fixture-tag"`
 	wantAttempts := []struct{ userID, token, rangeValue, ifRangeValue string }{
 		{"backend-user", "backend-token", byteRange, ifRange},
@@ -253,7 +254,7 @@ func TestProxyRefetchUsesRefreshedUpstreamSnapshot(t *testing.T) {
 			body = `{"AccessToken":"` + freshToken + `","ServerId":"backend-server","User":{"Id":"` + freshUser + `"}}`
 		case "/Sessions/Logout":
 			status = http.StatusNoContent
-		case "/Items/fixture":
+		case streamPath:
 			if attempts >= len(wantAttempts) {
 				return nil, errors.New("unexpected extra fixture request")
 			}
@@ -284,7 +285,7 @@ func TestProxyRefetchUsesRefreshedUpstreamSnapshot(t *testing.T) {
 	store := testStore(upstreamBase)
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	srv := NewServer(Config{HTTPClient: client}, store)
-	req := httptest.NewRequest(http.MethodGet, "https://gateway.test/emby/Items/fixture?UserId=gateway-user", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://gateway.test/emby"+streamPath+"?UserId=gateway-user", nil)
 	req.Header.Set("X-Emby-Token", "gateway-token")
 	req.Header.Set("Range", byteRange)
 	req.Header.Set("If-Range", ifRange)

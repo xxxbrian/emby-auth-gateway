@@ -7,18 +7,16 @@ import (
 	"time"
 )
 
-func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
-	kind := classifyProxyResponse(r, rel, resp)
-	if !responseAllowsBody(r.Method, resp.StatusCode) {
-		if kind == proxyResponseSniff && !isMediaResourcePath(rel) {
-			kind = proxyResponseRewrittenBytes
-		}
+func (s *Server) writeProxyResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, kind proxyResponseKind, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
+	commit := func() {
 		commitProxyResponseHeaders(w.Header(), r, resp, kind, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+	}
+	if !responseAllowsBody(r.Method, resp.StatusCode) {
+		commit()
 		status := resp.StatusCode
 		if kind.rewritesBody() {
-			// The GET body would be rewritten and served whole: upstream
-			// lengths and ranges do not apply.
-			if status == http.StatusPartialContent || status == http.StatusRequestedRangeNotSatisfiable {
+			if status == http.StatusPartialContent ||
+				(status == http.StatusRequestedRangeNotSatisfiable && shouldIgnoreUnsatisfiedRange(rel, kind, resp)) {
 				status = http.StatusOK
 			}
 		} else if status != http.StatusNotModified && status != http.StatusNoContent {
@@ -27,9 +25,10 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 		w.WriteHeader(status)
 		return
 	}
-	if kind.isMedia() {
+
+	if kind == proxyResponseMedia {
 		s.clearMediaWriteDeadlineNow(w, r, rel, resp, session)
-		commitProxyResponseHeaders(w.Header(), r, resp, kind, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+		commit()
 		s.writeMediaResponseOrAbort(w, r, rel, resp, session)
 		return
 	}
@@ -40,7 +39,7 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 			s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend text response could not be safely scrubbed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
 			return
 		}
-		commitProxyResponseHeaders(w.Header(), r, resp, kind, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+		commit()
 		w.WriteHeader(resp.StatusCode)
 		_, _ = countEgressWrite(w, s.meter, nil, data)
 		return
@@ -51,53 +50,44 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 			s.rejectInvalidImageResponse(w, r, rel, session, "backend returned an empty image")
 			return
 		}
-		s.writeImageProxyResponse(w, r, rel, resp, session, upstream, gatewayToken, publicGatewayBase)
+		s.writeImageProxyResponse(w, r, rel, resp, session, commit)
 		return
 	}
-
-	if kind == proxyResponseM3U8 {
-		readStarted := time.Now()
-		data, err := decodeRewritableBody(resp, proxyM3U8Limit)
-		if err != nil {
-			s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
-			return
-		}
-		if s.meter != nil && len(data) > 0 {
-			s.meter.AddIngress(int64(len(data)))
-		}
-		rewritten := rewriteM3U8WithSnapshot(data, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
-		commitProxyResponseHeaders(w.Header(), r, resp, kind, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
-		w.WriteHeader(resp.StatusCode)
-		_, _ = countEgressWrite(w, s.meter, nil, rewritten)
-		return
-	}
-
 	if kind == proxyResponseSniff {
 		s.writeMissingContentTypeResponse(w, r, rel, resp, session, upstream, gatewayToken, publicGatewayBase)
 		return
 	}
-
-	if kind == proxyResponseJSON || kind == proxyResponseRewrittenBytes {
+	if kind.rewritesBody() {
 		readStarted := time.Now()
-		data, err := decodeRewritableBody(resp, proxyJSONLimit)
+		limit := int64(proxyJSONLimit)
+		if kind == proxyResponseM3U8 {
+			limit = proxyM3U8Limit
+		}
+		data, err := decodeRewritableBody(resp, limit)
 		if err != nil {
-			s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
+			s.writeProxyReadFailure(w, r, rel, session, err, readStarted, resp.StatusCode)
 			return
 		}
-		if (kind == proxyResponseJSON || looksLikeJSON(data)) && s.tryWriteProxyJSON(w, r, rel, resp, session, upstream, gatewayToken, publicGatewayBase, data, readStarted) {
+		if kind != proxyResponseM3U8 && (kind == proxyResponseJSON || looksLikeJSON(data)) &&
+			s.tryWriteProxyJSON(w, r, rel, resp, session, upstream, gatewayToken, publicGatewayBase, data, readStarted) {
 			return
 		}
 		if s.meter != nil && len(data) > 0 {
 			s.meter.AddIngress(int64(len(data)))
 		}
-		out := rewriteBytesWithSnapshot(data, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
-		commitProxyResponseHeaders(w.Header(), r, resp, proxyResponseRewrittenBytes, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+		var out []byte
+		if kind == proxyResponseM3U8 {
+			out = rewriteM3U8WithSnapshot(data, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+		} else {
+			out = rewriteBytesWithSnapshot(data, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+		}
+		commit()
 		w.WriteHeader(resp.StatusCode)
 		_, _ = countEgressWrite(w, s.meter, nil, out)
 		return
 	}
 
-	commitProxyResponseHeaders(w.Header(), r, resp, kind, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+	commit()
 	setContentLength(w.Header(), resp.ContentLength)
 	w.WriteHeader(resp.StatusCode)
 	s.copyProxyBodyOrAbort(w, r, rel, resp.Body, session)

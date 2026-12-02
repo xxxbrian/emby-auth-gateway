@@ -13,21 +13,23 @@ const missingContentTypeSniffSize = 512
 
 func (s *Server) writeMissingContentTypeResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
 	started := time.Now()
-	body, closeBody, err := openSniffableBody(resp)
+	body, decoder, err := proxyBodyReader(resp)
 	if err != nil {
-		s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: resp.StatusCode})
+		s.writeProxyReadFailure(w, r, rel, session, err, started, resp.StatusCode)
 		return
 	}
-	defer closeBody()
+	if decoder != nil {
+		defer decoder.Close()
+	}
 	reader, jsonCandidate, err := sniffMissingContentType(body)
 	if err != nil {
-		s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: resp.StatusCode})
+		s.writeProxyReadFailure(w, r, rel, session, err, started, resp.StatusCode)
 		return
 	}
 	if jsonCandidate {
 		data, readErr := readLimited(reader, proxyJSONLimit)
 		if readErr != nil {
-			s.handlePreHeaderProxyFailure(w, r, rel, session, readErr, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: resp.StatusCode})
+			s.writeProxyReadFailure(w, r, rel, session, readErr, started, resp.StatusCode)
 			return
 		}
 		if s.tryWriteProxyJSON(w, r, rel, resp, session, upstream, gatewayToken, publicGatewayBase, data, started) {
@@ -37,15 +39,12 @@ func (s *Server) writeMissingContentTypeResponse(w http.ResponseWriter, r *http.
 	}
 
 	s.clearMediaWriteDeadlineNow(w, r, rel, resp, session)
-	commitProxyResponseHeaders(w.Header(), r, resp, proxyResponseMedia, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
-	expectedLength := resp.ContentLength
-	if normalizeContentEncoding(resp.Header.Values("Content-Encoding")) != "" {
-		w.Header().Del("Content-Encoding")
-		w.Header().Del("Content-Length")
-		expectedLength = -1
-	} else {
-		setContentLength(w.Header(), expectedLength)
+	kind, expectedLength := proxyResponseMedia, resp.ContentLength
+	if decoder != nil {
+		kind, expectedLength = proxyResponseRewrittenBytes, -1
 	}
+	commitProxyResponseHeaders(w.Header(), r, resp, kind, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+	setContentLength(w.Header(), expectedLength)
 	w.WriteHeader(resp.StatusCode)
 	s.copyMediaReaderOrAbort(w, r, rel, reader, expectedLength, resp.StatusCode, session)
 }

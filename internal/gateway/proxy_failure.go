@@ -40,9 +40,7 @@ func classifyProxyFailure(ctx context.Context, err error) proxyFailureClass {
 func (s *Server) handlePreHeaderProxyFailure(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error, details proxyFailureDetails) {
 	class := classifyProxyFailure(r.Context(), err)
 	if class == proxyFailureCanceled {
-		for name := range w.Header() {
-			delete(w.Header(), name)
-		}
+		clear(w.Header())
 		panic(http.ErrAbortHandler)
 	}
 	status := http.StatusBadGateway
@@ -51,13 +49,7 @@ func (s *Server) handlePreHeaderProxyFailure(w http.ResponseWriter, r *http.Requ
 		status = http.StatusGatewayTimeout
 		errorKind = "upstream_timeout"
 	}
-	clearUpstreamResponseHeaders(w)
-	cookieRoute := resourceRouteFromContext(r)
-	if cookieRoute != resourceRouteNone {
-		applyResourceCachePolicy(w.Header(), cookieRoute, status)
-	} else {
-		w.Header().Set("Cache-Control", "no-store")
-	}
+	setProxyFailureCachePolicy(w.Header(), r, status)
 	s.audit(r.Context(), AuditLog{
 		GatewayUserID:     sessionGatewayUserID(session),
 		SyntheticUserID:   sessionSyntheticUserID(session),
@@ -75,6 +67,18 @@ func (s *Server) handlePreHeaderProxyFailure(w http.ResponseWriter, r *http.Requ
 		ResponseCommitted: false,
 	})
 	http.Error(w, details.ClientBody, status)
+}
+
+func setProxyFailureCachePolicy(header http.Header, r *http.Request, status int) {
+	if kind := resourceRouteFromContext(r); kind != resourceRouteNone {
+		applyResourceCachePolicy(header, kind, status)
+	} else {
+		header.Set("Cache-Control", "no-store")
+	}
+}
+
+func (s *Server) writeProxyReadFailure(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error, started time.Time, status int) {
+	s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: status})
 }
 
 func isTimeoutError(err error) bool {

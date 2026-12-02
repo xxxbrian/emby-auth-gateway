@@ -17,10 +17,8 @@ var (
 	escapedTextByte    = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
 )
 
-func proxyScrubsText(resp *http.Response) bool {
-	contentType := resp.Header.Get("Content-Type")
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
+func isProxyTextContentType(contentType, mediaType string, parseErr error) bool {
+	if parseErr != nil {
 		leading, _, _ := strings.Cut(contentType, ";")
 		leading = strings.TrimSpace(leading)
 		if isProxyTextMediaType(strings.ToLower(leading)) {
@@ -41,9 +39,6 @@ func proxyScrubsText(resp *http.Response) bool {
 			subtype = subtype[:end]
 		}
 		return subtype != "" && isProxyTextMediaType(strings.ToLower(kind+"/"+subtype))
-	}
-	if mediaType == "text/plain" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && isM3U8PathResponse("", resp) {
-		return false
 	}
 	return isProxyTextMediaType(mediaType)
 }

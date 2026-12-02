@@ -34,7 +34,6 @@ func (s *Server) tryWriteProxyJSON(w http.ResponseWriter, r *http.Request, rel s
 	}
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		if err := s.negotiateAudioResponse(r, value, session, upstream, gatewayToken); err != nil {
-			clearUpstreamResponseHeaders(w)
 			writeAudioError(w, err)
 			return true
 		}

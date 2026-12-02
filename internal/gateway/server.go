@@ -221,6 +221,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		writeCredentialQueryError(w, err)
 		return
 	}
+	if resourceKind == resourceRouteNone && !isWebSocketUpgradeRoute(r, rel) {
+		applyPersonalizedCachePolicy(w.Header(), resourceRouteNone)
+	}
 	playbackItemID, isPlaybackInfo := playbackInfoItemID(r.Method, rel)
 	if (s.cfg.Subtitles != nil || s.cfg.WebSubtitlesEnabled) && s.handleWebSubtitleRoute(w, r, rel, session) {
 		return
@@ -287,7 +290,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	var denied bool
 	initialUpstream := upstream
 	inbound := r.Header
-	if !routeMayServeUnrewrittenValidators(r, rel) {
+	if !routeMayServeUnrewrittenValidators(rel) {
 		inbound = withoutConditionalHeaders(inbound)
 	}
 	call := upstreamCall{
@@ -322,11 +325,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	}
 	resp, upstream := result.resp, result.upstream
 	defer resp.Body.Close()
+	kind := classifyProxyResponse(r, rel, resp)
 	// A 206 whose Content-Range spans the whole entity is promoted to 200; a
 	// true partial or 416 on a rewritten body is refetched whole without Range.
-	if kind := classifyProxyResponse(r, rel, resp); shouldRefetchRewrittenRange(r, rel, kind, resp) {
+	if shouldRefetchRewrittenRange(r, rel, kind, resp) {
 		_ = resp.Body.Close()
-		inbound = withoutRangeHeaders(inbound)
+		inbound = withoutConditionalHeaders(withoutRangeHeaders(inbound))
 		result, err = s.doUpstreamWithRefresh(r.Context(), upstream, call)
 		if err != nil {
 			s.writeUpstreamCallError(w, r, rel, session, err)
@@ -334,6 +338,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		}
 		resp, upstream = result.resp, result.upstream
 		defer resp.Body.Close()
+		kind = classifyProxyResponse(r, rel, resp)
 	}
 	if denied {
 		s.writeConcurrentPlaybackDenied(w, r, rel, session, guardKey)
@@ -344,7 +349,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			_ = resp.Body.Close()
 			resp, upstream = fallback.resp, fallback.upstream
 			defer resp.Body.Close()
+			kind = classifyProxyResponse(r, rel, resp)
 		}
+	}
+	if r.Method != http.MethodHead && resp.StatusCode == http.StatusPartialContent && kind.rewritesBody() && !promoteCompleteRange(resp) {
+		s.writeProxyReadFailure(w, r, rel, session, io.ErrUnexpectedEOF, time.Now(), resp.StatusCode)
+		return
 	}
 	if isPlaybackInfo && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		s.playbackGuards.clearIfGeneration(guardKey, guardGeneration)
@@ -354,7 +364,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	if cookieAuthenticated {
 		rewriteToken = ""
 	}
-	s.writeProxyResponseWithSnapshot(w, r, rel, resp, session, upstream, rewriteToken, s.gatewayBaseForRequest(r))
+	s.writeProxyResponse(w, r, rel, resp, kind, session, upstream, rewriteToken, s.gatewayBaseForRequest(r))
 }
 
 // writeUpstreamCallError answers a proxied request whose upstream call failed

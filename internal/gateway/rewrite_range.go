@@ -34,6 +34,22 @@ func withoutRangeHeaders(h http.Header) http.Header {
 	return h
 }
 
+func shouldRefetchRewrittenRange(r *http.Request, rel string, kind proxyResponseKind, resp *http.Response) bool {
+	if r.Method != http.MethodGet || kind == proxyResponseMedia || kind == proxyResponseImage {
+		return false
+	}
+	if resp.StatusCode == http.StatusPartialContent && kind.rewritesBody() {
+		return !promoteCompleteRange(resp)
+	}
+	return resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && r.Header.Get("Range") != "" &&
+		shouldIgnoreUnsatisfiedRange(rel, kind, resp)
+}
+
+func shouldIgnoreUnsatisfiedRange(rel string, kind proxyResponseKind, resp *http.Response) bool {
+	return !routeMayServeUnrewrittenValidators(rel) ||
+		(kind.rewritesBody() && (kind != proxyResponseScrubbedText || responseIsM3U8(resp)))
+}
+
 // promoteCompleteRange turns a 206 whose Content-Range spans the whole
 // entity (bytes 0-(N-1)/N, the usual result of a CDN slice larger than an API
 // response) into the equivalent 200. It reports false for a true partial.
@@ -72,11 +88,4 @@ func completeContentRange(value string) (int64, bool) {
 		return 0, false
 	}
 	return size, true
-}
-
-// dropEntityRangeHeaders removes upstream headers that describe byte ranges
-// of the pre-rewrite body.
-func dropEntityRangeHeaders(h http.Header) {
-	h.Del("Content-Range")
-	h.Del("Accept-Ranges")
 }

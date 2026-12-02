@@ -98,13 +98,15 @@ func TestRewriteResponseLocation(t *testing.T) {
 	}
 }
 
-func TestCopyResponseHeadersRewritesLocations(t *testing.T) {
+func TestProxyResponseHeadersRewriteLocations(t *testing.T) {
 	session := testSession()
 	dst := make(http.Header)
-	copyResponseHeadersWithSnapshot(dst, http.Header{
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{
 		"Location":         []string{"https://backend.example.com/emby/Items/a?api_key=backend-token"},
 		"Content-Location": []string{"/emby/Items/b?api_key=backend-token"},
-	}, "/Items/a", session, testResponseUpstreamSnapshot("https://backend.example.com/emby"), "gateway-token", "https://media.example.com/emby", "gateway-server")
+	}}
+	req := lifecycleGatewayRequest("/emby/Items/a")
+	commitProxyResponseHeaders(dst, req, resp, proxyResponsePassthrough, "/Items/a", session, testResponseUpstreamSnapshot("https://backend.example.com/emby"), "gateway-token", "https://media.example.com/emby", "gateway-server")
 	if got := dst.Get("Location"); got != "https://media.example.com/emby/Items/a" {
 		t.Fatalf("Location = %q", got)
 	}

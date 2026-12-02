@@ -130,7 +130,7 @@ func TestProxyRewrittenJSONIgnoresSliceSpanningWholeBody(t *testing.T) {
 
 // A true partial of a rewritten body is fetched again without Range.
 func TestProxyRewrittenJSONRefetchesPartialRange(t *testing.T) {
-	for _, rangeValue := range []string{"bytes=0-9", "bytes=20-"} {
+	for _, rangeValue := range []string{"bytes=0-9", "bytes=20-", "bytes=99999-"} {
 		t.Run(rangeValue, func(t *testing.T) {
 			rb, gw, token := newRangeGateway(t)
 			resp, body := rangeGet(t, gw+"/emby/Users/gateway-user/Views", token, rangeValue)
