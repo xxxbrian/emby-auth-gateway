@@ -31,9 +31,19 @@ e2e_build_spa() {
   fi
   local lock="${TMPDIR:-/tmp}/eag-e2e-spa.lock" waited=0
   until mkdir "${lock}" 2>/dev/null; do
+    # A runner killed mid-build (Ctrl-C, SIGKILL) never removes its lock;
+    # take over a lock whose owner is gone instead of waiting it out.
+    local owner
+    owner="$(cat "${lock}/pid" 2>/dev/null || true)"
+    if [[ -n "${owner}" ]] && ! kill -0 "${owner}" 2>/dev/null; then
+      echo "Removing stale ${lock} (owner ${owner} is gone)" >&2
+      rm -rf "${lock}"
+      continue
+    fi
     sleep 1; waited=$((waited + 1))
     if [[ ${waited} -ge 600 ]]; then echo "Timed out waiting for ${lock}" >&2; return 1; fi
   done
+  echo "$$" > "${lock}/pid"
   local rc=0
   (
     cd "${E2E_ADMIN_DIR}"
@@ -42,7 +52,7 @@ e2e_build_spa() {
     npx tsc --noEmit -p tsconfig.e2e.json
     npm run build
   ) || rc=$?
-  rmdir "${lock}" 2>/dev/null || true
+  rm -rf "${lock}"
   return ${rc}
 }
 
