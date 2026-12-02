@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -84,19 +85,44 @@ func (profile *Profile) UnmarshalJSON(data []byte) error {
 	type deviceProfile Profile
 	wire := struct {
 		*deviceProfile
-		MaxStreamingBitrate *json.Number `json:"MaxStreamingBitrate"`
+		MaxStreamingBitrate *json.RawMessage `json:"MaxStreamingBitrate"`
 	}{deviceProfile: (*deviceProfile)(profile)}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	if wire.MaxStreamingBitrate != nil {
-		bitrate, err := wire.MaxStreamingBitrate.Int64()
-		if err != nil {
+	if wire.MaxStreamingBitrate == nil {
+		return nil
+	}
+	text := string(*wire.MaxStreamingBitrate)
+	if text[0] == '"' {
+		if err := json.Unmarshal(*wire.MaxStreamingBitrate, &text); err != nil {
 			return err
 		}
+	}
+	bitrate, err := ParseMaxStreamingBitrate(text)
+	if err == nil {
 		profile.MaxStreamingBitrate = bitrate
 	}
-	return nil
+	return err
+}
+
+// ParseMaxStreamingBitrate normalizes the bitrate sent in playback parameters and device profiles.
+func ParseMaxStreamingBitrate(text string) (int64, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return 0, nil
+	}
+	if bitrate, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return bitrate, nil
+	}
+	bitrate, err := strconv.ParseFloat(text, 64)
+	if err != nil || !json.Valid([]byte(text)) {
+		return 0, strconv.ErrSyntax
+	}
+	if bitrate < 0 || bitrate >= 1<<63 {
+		return 0, strconv.ErrRange
+	}
+	return int64(bitrate), nil
 }
 
 type FormatProfile struct {

@@ -5,10 +5,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
+	"github.com/xxxbrian/emby-auth-gateway/internal/webcontext"
 )
 
 func TestPlaybackOptionsNormalizeQueryAndJSON(t *testing.T) {
@@ -48,6 +50,31 @@ func TestNullablePlaybackOptionsUseDefaults(t *testing.T) {
 	}
 }
 
+func TestPlaybackOptionsNormalizeBitrate(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, wire, query string
+		want              int64
+	}{
+		{name: "decimal number", wire: `7200000.75`, query: "7200000", want: 7200000},
+		{name: "quoted decimal", wire: `"7200000.25"`, query: "7.2e6", want: 7200000},
+		{name: "empty string", wire: `""`},
+		{name: "large integer", wire: `"9007199254740993"`, query: "9007199254740993", want: 9007199254740993},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := `{"MaxStreamingBitrate":` + test.wire + `,"DeviceProfile":{"MaxStreamingBitrate":` + test.wire + `}}`
+			query := url.Values{"MaxStreamingBitrate": {test.query}}
+			options, err := parsePlaybackOptions(http.MethodPost, query, []byte(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if options.request.MaxStreamingBitrate != test.want || options.request.Profile.MaxStreamingBitrate != test.want {
+				t.Fatalf("request and profile bitrates = %d, %d, want %d", options.request.MaxStreamingBitrate, options.request.Profile.MaxStreamingBitrate, test.want)
+			}
+		})
+	}
+}
+
 func TestPlaybackOptionsReplayUnsupportedRequests(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -60,6 +87,9 @@ func TestPlaybackOptionsReplayUnsupportedRequests(t *testing.T) {
 		{name: "opaque source ID", body: `{"MediaSourceId":7}`, query: "?MediaSourceId=007"},
 		{name: "integer overflow", body: `{"StartTimeTicks":9223372036854775808}`},
 		{name: "fractional integer", body: `{"AudioStreamIndex":1.5}`},
+		{name: "ambiguous bitrate", body: `{"MaxStreamingBitrate":8000000.5}`, query: "?MaxStreamingBitrate=9000000"},
+		{name: "bitrate overflow", body: `{"MaxStreamingBitrate":9223372036854775808.0}`},
+		{name: "unsupported profile bitrate", body: `{"DeviceProfile":{"MaxStreamingBitrate":"unlimited"}}`},
 		{name: "future profile", body: `{"DeviceProfile":{"CodecProfiles":"future-profile-shape"}}`},
 		{name: "invalid JSON", body: `{"DeviceProfile":{}{"StartTimeTicks":1}}`},
 		{name: "trailing JSON", body: `{} {}`},
@@ -115,23 +145,47 @@ func TestPlaybackOptionsReplayBodyReadError(t *testing.T) {
 	}
 }
 
-func TestGatewayPreservesNativePlaybackNegotiation(t *testing.T) {
+func TestGatewayPlaybackCapabilityFallback(t *testing.T) {
+	t.Parallel()
+	const video = `{"Index":0,"Type":"Video","Codec":"h264"}`
+	const audio = `{"Index":1,"Type":"Audio","Codec":"eac3","Channels":6,"BitRate":448000}`
+	const profile = `{"DeviceProfile":{"TranscodingProfiles":[{"Type":"Video","Container":"ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac"}]}}`
 	for _, test := range []struct {
-		name   string
-		query  string
-		body   string
-		size   string
-		status int
+		name, query, body, size, streams  string
+		unknownBitrate, upstreamTranscode bool
+		webPreview                        bool
+		status                            int
 	}{
 		{name: "empty capabilities", body: `{"DeviceProfile":{}}`, size: `10`, status: 200},
 		{name: "new profile shape", body: `{"DeviceProfile":{"CodecProfiles":"future"}}`, size: `10`, status: 200},
+		{name: "incomplete HLS profile", body: `{"DeviceProfile":{"TranscodingProfiles":[{"Type":"Video","Container":"ts","Protocol":"hls","VideoCodec":"h264"}]}}`, size: `10`, status: 200},
+		{name: "audio only", body: profile, size: `10`, streams: audio, upstreamTranscode: true, status: 200},
+		{name: "silent video", body: profile, size: `10`, streams: video, status: 200},
+		{name: "unknown video bitrate", body: profile, size: `10`, unknownBitrate: true, status: 200},
+		{name: "Web preview with hidden subtitle", query: "&IsPlayback=false&SubtitleStreamIndex=2", body: profile, size: `10`, streams: video + "," + audio + `,{"Index":2,"Type":"Subtitle","Codec":"subrip"}`, webPreview: true, status: 200},
 		{name: "contradictory options", query: "&AudioStreamIndex=1", body: `{"AudioStreamIndex":2,"DeviceProfile":{}}`, size: `10`, status: 200},
 		{name: "unknown media field representation", body: `{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mkv"}]}}`, size: `"unknown"`, status: 200},
 		{name: "invalid body rejected by Emby", body: `{"DeviceProfile":`, status: 422},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			streams := test.streams
+			if streams == "" {
+				streams = video + "," + audio
+			}
+			bitrate := "1000000"
+			if test.unknownBitrate {
+				bitrate = "0"
+			}
+			transcoding := `"SupportsTranscoding":false`
+			if test.upstreamTranscode {
+				transcoding = `"SupportsTranscoding":true,"TranscodingUrl":"/Videos/item/master.m3u8?api_key=backend-token"`
+			}
 			received := make(chan string, 1)
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != "/emby/Items/item/PlaybackInfo" {
+					http.NotFound(w, req)
+					return
+				}
 				data, err := io.ReadAll(req.Body)
 				if err != nil || req.Header.Get("X-Emby-Token") != "backend-token" || req.URL.Query().Get("api_key") != "backend-token" {
 					http.Error(w, "invalid upstream request", http.StatusBadRequest)
@@ -143,17 +197,37 @@ func TestGatewayPreservesNativePlaybackNegotiation(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"PlaySessionId":"upstream-play","MediaSources":[{"Id":"0007","Container":"mkv","Size":`+test.size+`,"SupportsDirectPlay":true,"DirectStreamUrl":"/Videos/item/original.mkv?api_key=backend-token","MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":1,"Type":"Audio","Codec":"aac"}]}]}`)
+				_, _ = io.WriteString(w, `{"PlaySessionId":"upstream-play","MediaSources":[{"Id":"0007","Container":"mkv","Size":`+test.size+`,"Bitrate":`+bitrate+`,"RunTimeTicks":600000000,"SupportsDirectPlay":true,"SupportsDirectStream":true,`+transcoding+`,"DirectStreamUrl":"/Videos/item/original.mkv?api_key=backend-token","MediaStreams":[`+streams+`]}]}`)
 			}))
 			defer backend.Close()
 			store := NewMemoryStore()
 			configureTestUpstream(store, backend.URL+"/emby")
-			store.Sessions[HashToken("gateway-token")] = testSession()
-			server := NewServer(Config{GatewayBasePath: "/emby", Transcoder: new(transcode.Manager)}, store)
-			r := httptest.NewRequest(http.MethodPost, "/emby/Items/item/PlaybackInfo?IsPlayback=true&api_key=gateway-token"+test.query, strings.NewReader(test.body))
+			session := testSession()
+			store.Sessions[HashToken("gateway-token")] = session
+			cfg := Config{GatewayBasePath: "/emby", Transcoder: new(transcode.Manager)}
+			target := "/emby/Items/item/PlaybackInfo?api_key=gateway-token" + test.query
+			if !test.webPreview {
+				target += "&IsPlayback=true"
+			}
+			r := httptest.NewRequest(http.MethodPost, target, strings.NewReader(test.body))
+			if test.webPreview {
+				marker, err := webcontext.New()
+				if err != nil {
+					t.Fatal(err)
+				}
+				session.Client = "Emby Web"
+				cfg.WebContext, cfg.WebSubtitlesEnabled = marker, true
+				page := httptest.NewRecorder()
+				marker.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = io.WriteString(w, "<html></html>")
+				})).ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/emby/web/", nil))
+				for _, cookie := range page.Result().Cookies() {
+					r.AddCookie(cookie)
+				}
+			}
 			r.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
-			server.ServeHTTP(response, r)
+			NewServer(cfg, store).ServeHTTP(response, r)
 			if response.Code != test.status {
 				t.Fatalf("status=%d, want %d: %s", response.Code, test.status, response.Body)
 			}
@@ -166,10 +240,19 @@ func TestGatewayPreservesNativePlaybackNegotiation(t *testing.T) {
 				t.Fatal("request did not reach Emby")
 			}
 			if test.status == 200 && (!strings.Contains(response.Body.String(), `"SupportsDirectPlay":true`) ||
+				!strings.Contains(response.Body.String(), `"SupportsDirectStream":true`) ||
 				!strings.Contains(response.Body.String(), `"PlaySessionId":"upstream-play"`) ||
 				!strings.Contains(response.Body.String(), `api_key=gateway-token`) ||
 				strings.Contains(response.Body.String(), `backend-token`)) {
 				t.Fatalf("upstream result was not safely preserved: %s", response.Body)
+			}
+			if test.upstreamTranscode && (!strings.Contains(response.Body.String(), `"SupportsTranscoding":true`) ||
+				!strings.Contains(response.Body.String(), `"TranscodingUrl":"/Videos/item/master.m3u8?api_key=gateway-token"`)) {
+				t.Fatalf("upstream HLS was not preserved: %s", response.Body)
+			}
+			if test.webPreview && (!strings.Contains(response.Body.String(), `"DefaultSubtitleStreamIndex":-1`) ||
+				!strings.Contains(response.Body.String(), `"SupportsTranscoding":true`) || strings.Contains(response.Body.String(), `"TranscodingUrl"`)) {
+				t.Fatalf("preview did not advertise audio conversion for the visible subtitle choice: %s", response.Body)
 			}
 		})
 	}

@@ -55,16 +55,11 @@ func (s *Server) negotiateAudioResponse(r *http.Request, value any, session *Ses
 		return nil
 	}
 	request := options.request
-	if filtered, _ := r.Context().Value(subtitlesFilteredKey{}).(bool); filtered && options.playback {
+	if filtered, _ := r.Context().Value(subtitlesFilteredKey{}).(bool); filtered {
 		request.SubtitleStreamIndex = media.DefaultSubtitleStreamIndex
 	}
 	plan, err := transcode.Choose(media, request)
-	if err != nil {
-		selected["SupportsDirectPlay"], selected["SupportsDirectStream"], selected["SupportsTranscoding"] = false, false, false
-		delete(selected, "TranscodingUrl")
-		return nil
-	}
-	if plan == nil {
+	if err != nil || plan == nil {
 		return nil
 	}
 	// A metadata preview advertises capability without registering an execution

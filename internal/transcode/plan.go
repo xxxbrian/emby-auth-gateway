@@ -40,11 +40,14 @@ func Choose(source MediaSource, req Request) (*Plan, error) {
 		return nil, ErrUnsupported
 	}
 	bitrate := source.Bitrate
-	if bitrate <= 0 {
+	if bitrate <= 0 && video.BitRate > 0 && audio.BitRate > 0 {
 		bitrate = video.BitRate + audio.BitRate
 	}
+	if bitrate <= 0 {
+		return nil, nil
+	}
 	maxBitrate := minPositive(req.MaxStreamingBitrate, req.Profile.MaxStreamingBitrate)
-	bandwidthOK := maxBitrate <= 0 || bitrate > 0 && bitrate <= maxBitrate
+	bandwidthOK := maxBitrate <= 0 || bitrate <= maxBitrate
 	if allowed(req.EnableDirectPlay) || allowed(req.EnableDirectStream) {
 		for _, p := range req.Profile.DirectPlayProfiles {
 			if p.Type != "Video" || !matches(p.Container, source.Container) || !matches(p.VideoCodec, video.Codec) || !matches(p.AudioCodec, audio.Codec) {
@@ -80,7 +83,8 @@ func Choose(source MediaSource, req Request) (*Plan, error) {
 		}
 	}
 	for _, p := range req.Profile.TranscodingProfiles {
-		if p.Type != "Video" || p.Context != "" && p.Context != "Streaming" || p.Protocol != "hls" || !copyableVideoProfile(p.VideoCodec, video.Codec) {
+		if p.Type != "Video" || p.Context != "" && p.Context != "Streaming" || p.Protocol != "hls" ||
+			strings.TrimSpace(p.VideoCodec) == "" || strings.TrimSpace(p.AudioCodec) == "" || !copyableVideoProfile(p.VideoCodec, video.Codec) {
 			continue
 		}
 		container := "mp4"

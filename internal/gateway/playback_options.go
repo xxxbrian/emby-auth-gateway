@@ -110,17 +110,22 @@ func parsePlaybackOptions(method string, query url.Values, data []byte) (*playba
 	if channels != nil {
 		options.request.MaxAudioChannels = int(*channels)
 	}
-	for _, field := range []struct {
-		name string
-		dest *int64
-	}{{"MaxStreamingBitrate", &options.request.MaxStreamingBitrate}, {"StartTimeTicks", &options.start}} {
-		value, err := playbackInteger(params, field.name, 0, 1<<63-1)
-		if err != nil {
-			return nil, err
+	bitrate, err := playbackOption(params, "MaxStreamingBitrate", true, transcode.ParseMaxStreamingBitrate)
+	if err != nil {
+		return nil, err
+	}
+	if bitrate != nil {
+		if *bitrate < 0 {
+			return nil, errPlaybackOption
 		}
-		if value != nil {
-			*field.dest = *value
-		}
+		options.request.MaxStreamingBitrate = *bitrate
+	}
+	start, err := playbackInteger(params, "StartTimeTicks", 0, 1<<63-1)
+	if err != nil {
+		return nil, err
+	}
+	if start != nil {
+		options.start = *start
 	}
 	if options.sourceID, err = playbackID(params, "MediaSourceId"); err != nil {
 		return nil, err
