@@ -247,14 +247,7 @@ func TestInvalidMediaBufferEnvDoesNotAffectUnrelatedCommands(t *testing.T) {
 }
 
 func TestTerminateAndResetRunsHook(t *testing.T) {
-	previous, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(previous) })
+	t.Chdir(t.TempDir())
 	app := newCLIApp()
 	terminated := 0
 	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {

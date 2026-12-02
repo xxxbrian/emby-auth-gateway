@@ -17,86 +17,22 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 )
 
-// v060DataFixture was created from v0.6.0 tag 39df68c7f2dd19c8a08cb4828ffdb577f6a45231
-// with PocketBase v0.39.6: real application migrations, canonical collection
-// allowlist cleanup, generic application bookkeeping rows, and VACUUM.
-// 0.12.6 upgrades this exact schema once (with a backup); 0.13.0 removes the
-// upgrade together with this fixture.
-//
-//go:embed testdata/v060-final/v060-final.fixture
-var v060Fixture []byte
-
-const v060FixtureSHA256 = "105f94a11c7ea603e51f59d46dd323bf83e9d17d8f373ce202d5f1d9d7200b5e"
-
-// v0126Fixture is v060Fixture after the production 0.12.6 upgrade plus VACUUM
-// (see TestWriteV0126Fixture). It pins the current schema contract.
+// v0126Fixture is the frozen 0.12.6 database: the v0.6.0-final fixture
+// (v0.6.0 tag 39df68c7f2dd19c8a08cb4828ffdb577f6a45231, PocketBase v0.39.6)
+// after the 0.12.6 transitional upgrade plus VACUUM. It pins the current
+// schema contract and is the "previous pinned fixture" for the next
+// transitional release. The upgrade that produced it is gone, so it cannot be
+// regenerated; never rewrite it.
 //
 //go:embed testdata/v0126/v0126.fixture
 var v0126Fixture []byte
 
 const v0126FixtureSHA256 = "79adaecdb33c0c54ea4fbd5200a79bef42b88f4bf934be2633d8d7511e2a85a7"
 
-var (
-	legacyApplicationCollections  = []string{"audit_logs", "display_preferences", "gateway_sessions", "item_child_counts", "path_policies", "playback_events", "route_rules", "upstream_endpoints", "upstream_sources", "user_item_data", "users"}
-	historyCollectionNames        = map[string]bool{"metric_rollups": true, "playback_sessions": true, "media_streams": true}
-	currentApplicationCollections = []string{"audit_logs", "display_preferences", "gateway_sessions", "item_child_counts", "media_streams", "metric_rollups", "path_policies", "playback_events", "playback_sessions", "route_rules", "upstream_endpoints", "upstream_sources", "user_item_data", "users"}
-)
-
-func TestProductionBootstrapUpgradesFrozenV060SchemaOnce(t *testing.T) {
-	enterTempDir(t)
-	if got := fixtureSHA256(v060Fixture); got != v060FixtureSHA256 {
-		t.Fatalf("fixture sha256 = %s", got)
-	}
-	writeFixtureDB(t, v060Fixture)
-
-	seed := pocketbase.New()
-	if err := seed.Bootstrap(); err != nil {
-		t.Fatalf("bootstrap fixture database: %v", err)
-	}
-	assertApplicationCollectionSet(t, seed, legacyApplicationCollections)
-	seedFrozenState(t, seed)
-	before := fixtureFingerprint(t, seed, historyCollectionNames)
-	if err := seed.ResetBootstrapState(); err != nil {
-		t.Fatalf("reset fixture database: %v", err)
-	}
-
-	app := newGatewayApp()
-	if err := app.Bootstrap(); err != nil {
-		t.Fatalf("production bootstrap frozen v060 schema: %v", err)
-	}
-	if after := fixtureFingerprint(t, app, historyCollectionNames); after != before {
-		t.Fatal("0.12.6 upgrade changed frozen v060 schema or durable state")
-	}
-	for name := range historyCollectionNames {
-		if _, err := app.FindCollectionByNameOrId(name); err != nil {
-			t.Fatalf("upgrade did not create %s: %v", name, err)
-		}
-	}
-	assertFixtureIntegrity(t, app)
-	backups, err := filepath.Glob(filepath.Join("pb_data", "backups", "pre-0-12-6-schema-*.zip"))
-	if err != nil || len(backups) != 1 {
-		t.Fatalf("pre-upgrade backups = %v, %v", backups, err)
-	}
-	upgraded := fixtureFingerprint(t, app, nil)
-	if err := app.ResetBootstrapState(); err != nil {
-		t.Fatal(err)
-	}
-
-	again := newGatewayApp()
-	if err := again.Bootstrap(); err != nil {
-		t.Fatalf("second bootstrap: %v", err)
-	}
-	t.Cleanup(func() { _ = again.ResetBootstrapState() })
-	if fixtureFingerprint(t, again, nil) != upgraded {
-		t.Fatal("bootstrap of an upgraded schema must be write-free")
-	}
-	if backups, _ := filepath.Glob(filepath.Join("pb_data", "backups", "*.zip")); len(backups) != 1 {
-		t.Fatalf("second bootstrap created another backup: %v", backups)
-	}
-}
+var currentApplicationCollections = []string{"audit_logs", "display_preferences", "gateway_sessions", "item_child_counts", "media_streams", "metric_rollups", "path_policies", "playback_events", "playback_sessions", "route_rules", "upstream_endpoints", "upstream_sources", "user_item_data", "users"}
 
 func TestProductionBootstrapAcceptsV0126SchemaWithoutWrites(t *testing.T) {
-	enterTempDir(t)
+	t.Chdir(t.TempDir())
 	if got := fixtureSHA256(v0126Fixture); got != v0126FixtureSHA256 {
 		t.Fatalf("fixture sha256 = %s", got)
 	}
@@ -108,7 +44,7 @@ func TestProductionBootstrapAcceptsV0126SchemaWithoutWrites(t *testing.T) {
 	}
 	assertApplicationCollectionSet(t, seed, currentApplicationCollections)
 	seedFrozenState(t, seed)
-	before := fixtureFingerprint(t, seed, nil)
+	before := fixtureFingerprint(t, seed)
 	if err := seed.ResetBootstrapState(); err != nil {
 		t.Fatalf("reset fixture database: %v", err)
 	}
@@ -118,61 +54,10 @@ func TestProductionBootstrapAcceptsV0126SchemaWithoutWrites(t *testing.T) {
 		t.Fatalf("production bootstrap v0126 schema: %v", err)
 	}
 	t.Cleanup(func() { _ = app.ResetBootstrapState() })
-	if after := fixtureFingerprint(t, app, nil); after != before {
+	if after := fixtureFingerprint(t, app); after != before {
 		t.Fatal("production bootstrap changed the 0.12.6 schema or durable state")
 	}
 	assertFixtureIntegrity(t, app)
-}
-
-// TestWriteV0126Fixture regenerates the pinned 0.12.6 schema fixture from the
-// frozen v060 fixture through the production upgrade. Run deliberately:
-//
-//	GATEWAY_WRITE_V0126_FIXTURE=1 go test ./cmd/gateway -run '^TestWriteV0126Fixture$'
-//
-// then update v0126FixtureSHA256.
-func TestWriteV0126Fixture(t *testing.T) {
-	if os.Getenv("GATEWAY_WRITE_V0126_FIXTURE") != "1" {
-		t.Skip("set GATEWAY_WRITE_V0126_FIXTURE=1 to regenerate")
-	}
-	target, err := filepath.Abs(filepath.Join("testdata", "v0126", "v0126.fixture"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	enterTempDir(t)
-	writeFixtureDB(t, v060Fixture)
-	app := newGatewayApp()
-	if err := app.Bootstrap(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := app.DB().NewQuery("VACUUM").Execute(); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.ResetBootstrapState(); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join("pb_data", "data.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(target, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("wrote %s sha256=%s", target, fixtureSHA256(data))
-}
-
-func enterTempDir(t *testing.T) {
-	t.Helper()
-	previous, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(previous) })
 }
 
 func writeFixtureDB(t *testing.T, data []byte) {
@@ -253,25 +138,16 @@ func saveFixtureRecord(t *testing.T, app core.App, record *core.Record) {
 }
 
 // fixtureFingerprint captures every table, row, collection definition and
-// migration entry except the excluded collections (and their tables).
-func fixtureFingerprint(t *testing.T, app core.App, exclude map[string]bool) string {
+// migration entry.
+func fixtureFingerprint(t *testing.T, app core.App) string {
 	t.Helper()
 	var tableNames string
 	if err := app.DB().NewQuery("SELECT coalesce(group_concat(name, ','), '') FROM (SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name)").Row(&tableNames); err != nil {
 		t.Fatal(err)
 	}
-	excluded := make([]string, 0, len(exclude))
-	for name := range exclude {
-		excluded = append(excluded, "'"+name+"'")
-	}
-	sort.Strings(excluded)
-	notExcluded := "''"
-	if len(excluded) > 0 {
-		notExcluded = strings.Join(excluded, ",")
-	}
 	parts := make([]string, 0, 32)
 	for _, table := range strings.Split(tableNames, ",") {
-		if table == "" || exclude[table] {
+		if table == "" {
 			continue
 		}
 		info, err := app.TableInfo(table)
@@ -286,15 +162,11 @@ func fixtureFingerprint(t *testing.T, app core.App, exclude map[string]bool) str
 		if err != nil {
 			t.Fatal(err)
 		}
-		where := ""
-		if table == "_collections" {
-			where = " WHERE name NOT IN (" + notExcluded + ")"
-		}
-		parts = append(parts, table, string(physical), rawTableRows(t, app, table, info, where))
+		parts = append(parts, table, string(physical), rawTableRows(t, app, table, info))
 	}
 	for _, query := range []string{
-		"SELECT coalesce(group_concat(entry, '\n'), '') FROM (SELECT id || ':' || name || ':' || fields || ':' || options AS entry FROM _collections WHERE name NOT IN (" + notExcluded + ") ORDER BY id)",
-		"SELECT coalesce(group_concat(entry, '\n'), '') FROM (SELECT type || ':' || name || ':' || coalesce(sql, '') AS entry FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND tbl_name NOT IN (" + notExcluded + ") ORDER BY type, name)",
+		"SELECT coalesce(group_concat(entry, '\n'), '') FROM (SELECT id || ':' || name || ':' || fields || ':' || options AS entry FROM _collections ORDER BY id)",
+		"SELECT coalesce(group_concat(entry, '\n'), '') FROM (SELECT type || ':' || name || ':' || coalesce(sql, '') AS entry FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name)",
 		"SELECT coalesce(group_concat(entry, '\n'), '') FROM (SELECT file || ':' || applied AS entry FROM _migrations ORDER BY file)",
 		"SELECT coalesce(group_concat(id || ':' || value, '\n'), '') FROM fixture_raw ORDER BY id",
 	} {
@@ -307,7 +179,7 @@ func fixtureFingerprint(t *testing.T, app core.App, exclude map[string]bool) str
 	return fmt.Sprintf("%x", strings.Join(parts, "\n---\n"))
 }
 
-func rawTableRows(t *testing.T, app core.App, table string, info []*core.TableInfoRow, where string) string {
+func rawTableRows(t *testing.T, app core.App, table string, info []*core.TableInfoRow) string {
 	t.Helper()
 	columns := make([]string, 0, len(info))
 	order := make([]string, 0, len(info))
@@ -324,7 +196,7 @@ func rawTableRows(t *testing.T, app core.App, table string, info []*core.TableIn
 		}
 	}
 	var rows string
-	query := "SELECT coalesce(group_concat(row, char(10)), '') FROM (SELECT " + strings.Join(columns, " || '|' || ") + " AS row FROM " + quoteIdentifier(table) + where + " ORDER BY " + strings.Join(order, ", ") + ")"
+	query := "SELECT coalesce(group_concat(row, char(10)), '') FROM (SELECT " + strings.Join(columns, " || '|' || ") + " AS row FROM " + quoteIdentifier(table) + " ORDER BY " + strings.Join(order, ", ") + ")"
 	if err := app.DB().NewQuery(query).Row(&rows); err != nil {
 		t.Fatal(err)
 	}

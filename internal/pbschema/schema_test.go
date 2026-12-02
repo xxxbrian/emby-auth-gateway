@@ -106,6 +106,72 @@ func TestEnsureRejectsPartialSchema(t *testing.T) {
 	}
 }
 
+func TestPartialHistorySchemaIsUnsupported(t *testing.T) {
+	app := testApp(t)
+	if err := Ensure(app); err != nil {
+		t.Fatal(err)
+	}
+	deleteCollections(t, app, "media_streams")
+	before := fullFingerprint(t, app)
+	err := Ensure(app)
+	if !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("partial history = %v", err)
+	}
+	if strings.Contains(err.Error(), "0.12.6") {
+		t.Fatalf("partial history reported as a pre-0.12.6 database: %v", err)
+	}
+	if fullFingerprint(t, app) != before {
+		t.Fatal("Ensure changed a partial history schema")
+	}
+}
+
+// pre0126App returns an app holding the complete, populated schema of a
+// gateway older than 0.12.6: a fresh canonical schema with rows in every
+// table and the history collections removed.
+func pre0126App(t *testing.T) core.App {
+	t.Helper()
+	app := testApp(t)
+	if err := Ensure(app); err != nil {
+		t.Fatal(err)
+	}
+	seedRequiredRows(t, app)
+	deleteCollections(t, app, historyNames...)
+	return app
+}
+
+func TestPre0126SchemaPointsAtV0126WithoutWrites(t *testing.T) {
+	app := pre0126App(t)
+	before := fullFingerprint(t, app)
+	err := Ensure(app)
+	if !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("pre-0.12.6 schema = %v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "predates 0.12.6") || !strings.Contains(msg, "start v0.12.6 once") || !strings.Contains(msg, "then start 0.13.x") {
+		t.Fatalf("pre-0.12.6 error does not explain the upgrade path: %v", err)
+	}
+	if fullFingerprint(t, app) != before {
+		t.Fatal("Ensure changed a pre-0.12.6 database")
+	}
+	for _, name := range historyNames {
+		if _, err := app.FindCollectionByNameOrId(name); err == nil {
+			t.Fatalf("Ensure created %s on a pre-0.12.6 database", name)
+		}
+	}
+}
+
+func deleteCollections(t *testing.T, app core.App, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		collection, err := app.FindCollectionByNameOrId(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := app.Delete(collection); err != nil {
+			t.Fatalf("delete %s: %v", name, err)
+		}
+	}
+}
+
 func TestA_GeneratedIDsAndRelations(t *testing.T) {
 	first, second := testApp(t), testApp(t)
 	for i, app := range []core.App{first, second} {

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,14 +12,7 @@ import (
 
 func newProductionGatewayApp(t *testing.T) *pocketbase.PocketBase {
 	t.Helper()
-	previous, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(previous) })
+	t.Chdir(t.TempDir())
 	app := newGatewayApp()
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)

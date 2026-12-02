@@ -19,20 +19,21 @@ var ErrUnsupportedSchema = errors.New("unsupported PocketBase schema")
 
 var errPhysicalSchemaMismatch = errors.New("physical schema mismatch")
 
-// legacyNames is the frozen v0.6.0-final application schema.
-var legacyNames = []string{
+// requiredNames is every application collection besides users.
+var requiredNames = []string{
 	"gateway_sessions", "audit_logs", "playback_events", "user_item_data",
 	"item_child_counts", "display_preferences", "path_policies", "route_rules", "upstream_sources", "upstream_endpoints",
+	"metric_rollups", "playback_sessions", "media_streams",
 }
 
-var requiredNames = append(append([]string(nil), legacyNames...), historyNames...)
+// historyNames are the admin history collections added in 0.12.6. A database
+// holding every other required collection but none of these was last opened
+// by an older gateway and must pass through v0.12.6 first.
+var historyNames = []string{"metric_rollups", "playback_sessions", "media_streams"}
 
 // Ensure initializes a pristine PocketBase database or validates an existing
-// gateway schema. The one exception is the 0.12.6 transitional upgrade: a
-// database that exactly matches the frozen v0.6.0-final schema is backed up
-// and receives the history collections in a single transaction. Any other
-// existing database is never modified; partial or mismatched schemas fail
-// closed.
+// gateway schema. An existing database is never modified; partial or
+// mismatched schemas fail closed with ErrUnsupportedSchema.
 func Ensure(app core.App) error {
 	snapshot, err := loadCollections(app)
 	if err != nil {
@@ -45,8 +46,8 @@ func Ensure(app core.App) error {
 	switch state {
 	case existingSchema:
 		return validate(app)
-	case legacySchema:
-		return upgradeLegacy(app, snapshot)
+	case pre0126Schema:
+		return fmt.Errorf("%w: database predates 0.12.6; start v0.12.6 once to upgrade it, then start 0.13.x", ErrUnsupportedSchema)
 	case freshSchema:
 	default:
 		return fmt.Errorf("%w: required collections are partial or users is not pristine", ErrUnsupportedSchema)
@@ -130,8 +131,9 @@ const (
 	unsupportedSchema schemaState = iota
 	freshSchema
 	existingSchema
-	// legacySchema is an exact v0.6.0-final schema without history collections.
-	legacySchema
+	// pre0126Schema has every core collection and no history collection: a
+	// database last opened by a gateway older than 0.12.6.
+	pre0126Schema
 )
 
 type collectionSnapshot struct {
@@ -203,13 +205,13 @@ func classify(app core.App, snapshot *collectionSnapshot) (schemaState, error) {
 	if users == nil {
 		return unsupportedSchema, fmt.Errorf("%w: users missing", ErrUnsupportedSchema)
 	}
-	legacy, history := countPresent(snapshot, legacyNames), countPresent(snapshot, historyNames)
+	present, history := countPresent(snapshot, requiredNames), countPresent(snapshot, historyNames)
 	switch {
-	case legacy == len(legacyNames) && history == len(historyNames):
+	case present == len(requiredNames):
 		return existingSchema, nil
-	case legacy == len(legacyNames) && history == 0:
-		return legacySchema, nil
-	case legacy != 0 || history != 0:
+	case history == 0 && present == len(requiredNames)-len(historyNames):
+		return pre0126Schema, nil
+	case present != 0:
 		return unsupportedSchema, nil
 	}
 	count, err := app.CountRecords(users)
@@ -253,14 +255,6 @@ func validate(app core.App) error {
 }
 
 func validateSnapshot(app core.App, snapshot *collectionSnapshot) error {
-	return validateSet(app, snapshot, requiredNames, collections)
-}
-
-func validateLegacySnapshot(app core.App, snapshot *collectionSnapshot) error {
-	return validateSet(app, snapshot, legacyNames, legacyCollections)
-}
-
-func validateSet(app core.App, snapshot *collectionSnapshot, names []string, expectedFor func(map[string]string) []*core.Collection) error {
 	users := snapshot.byName["users"]
 	if users == nil {
 		return fmt.Errorf("%w: users missing", ErrUnsupportedSchema)
@@ -268,12 +262,11 @@ func validateSet(app core.App, snapshot *collectionSnapshot, names []string, exp
 	if users.Id != "_pb_users_auth_" || !collectionEqual(users, configuredUsers()) || !validAuthSecrets(users) {
 		return fmt.Errorf("%w: users differs from the canonical schema", ErrUnsupportedSchema)
 	}
-	ids, err := canonicalIDs(snapshot, users, names)
+	ids, err := canonicalIDs(snapshot, users, requiredNames)
 	if err != nil {
 		return err
 	}
-	expected := expectedFor(ids)
-	for _, want := range expected {
+	for _, want := range collections(ids) {
 		got := snapshot.byName[want.Name]
 		if got == nil || !collectionEqual(got, want) {
 			if got != nil {

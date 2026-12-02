@@ -3,10 +3,8 @@ package pbschema
 import "github.com/pocketbase/pocketbase/core"
 
 // Durable admin history added in 0.12.6. These collections carry no relations
-// so they can be created on top of the frozen v060 schema in one step and stay
-// readable in the PocketBase dashboard even after a user record is removed.
-var historyNames = []string{"metric_rollups", "playback_sessions", "media_streams"}
-
+// so they stay readable in the PocketBase dashboard even after a user record
+// is removed.
 func historyCollections() []*core.Collection {
 	return []*core.Collection{metricRollups(), playbackSessions(), mediaStreams()}
 }

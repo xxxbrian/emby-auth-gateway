@@ -4,13 +4,7 @@ import "github.com/pocketbase/pocketbase/core"
 
 // collections is the complete canonical application schema.
 func collections(ids map[string]string) []*core.Collection {
-	return append(legacyCollections(ids), historyCollections()...)
-}
-
-// legacyCollections is the frozen v0.6.0-final application schema that 0.12.6
-// upgrades in one step. It is removed together with the upgrade in 0.13.0.
-func legacyCollections(ids map[string]string) []*core.Collection {
-	return []*core.Collection{sessions(ids["users"]), audit(ids["users"]), playback(ids["users"]), userData(ids["users"]), childCounts(), preferences(ids["users"]), policies(), routeRules(), sources(), endpoints(ids["upstream_sources"])}
+	return append([]*core.Collection{sessions(ids["users"]), audit(ids["users"]), playback(ids["users"]), userData(ids["users"]), childCounts(), preferences(ids["users"]), policies(), routeRules(), sources(), endpoints(ids["upstream_sources"])}, historyCollections()...)
 }
 func base(name string) *core.Collection { c := core.NewBaseCollection(name); lock(c); return c }
 func dates(c *core.Collection) {
