@@ -17,14 +17,13 @@ import (
 const (
 	sessionTTL  = 5 * time.Minute
 	playbackTTL = 90 * time.Second
-	secBuckets  = 3600
-	minBuckets  = 1440
 
-	// Series point counts by window.
-	series15mSec = 900  // 15m @ 1s
-	series1hMin  = 60   // 1h @ 1m
-	series6hMin  = 360  // 6h @ 1m
-	series24hMin = 1440 // 24h @ 1m
+	// The rings hold only what /live and the history recorder read: the 1s
+	// ring covers the 10s rates plus the 1s peaks of minutes the recorder has
+	// not flushed yet; the 1m ring covers the 15m rates and recorder lag.
+	// Charts come from persisted history, never from these rings.
+	secBuckets = 300
+	minBuckets = 60
 
 	// Rate windows.
 	rpsWindowSec       = 10
@@ -65,9 +64,8 @@ type Registry struct {
 
 	mediaMu            sync.RWMutex
 	mediaProvider      MediaBufferControllerProvider
-	mediaSec           *mediaBufferGaugeRing
 	mediaMin           *mediaBufferGaugeRing
-	mediaRecent        *mediaBufferCompletionRing
+	mediaDone          *mediaBufferCompletionQueue
 	mediaTicker        func() (<-chan time.Time, func())
 	mediaLatest        MediaBufferAggregate
 	mediaLatestPresent bool
@@ -93,9 +91,8 @@ func New(emitter *observe.Emitter) *Registry {
 		stopped:         NewHandoff[Playback](stoppedPlaybackCapacity),
 		sec:             newTimeRing(time.Second, secBuckets),
 		min:             newTimeRing(time.Minute, minBuckets),
-		mediaSec:        newMediaBufferGaugeRing(time.Second, secBuckets),
 		mediaMin:        newMediaBufferGaugeRing(time.Minute, minBuckets),
-		mediaRecent:     newMediaBufferCompletionRing(),
+		mediaDone:       newMediaBufferCompletionQueue(MediaBufferCompletionCapacity),
 		mediaTicker: func() (<-chan time.Time, func()) {
 			ticker := time.NewTicker(time.Second)
 			return ticker.C, ticker.Stop
@@ -312,56 +309,11 @@ func (r *Registry) HandoffDrops() uint64 {
 	return r.stopped.Drops() + r.meter.EndedDrops()
 }
 
-// HasActiveMediaLoad reports whether any playbacks or live transfers are active.
-func (r *Registry) HasActiveMediaLoad() bool {
-	if r == nil {
-		return false
-	}
-	if r.meter != nil && r.meter.ActiveTransferCount() > 0 {
-		return true
-	}
-	now := r.now()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.expireLocked(now)
-	return len(r.playbacks) > 0
-}
-
-// ParseSeriesWindow maps a query value to a supported series window.
-// Unknown or empty values default to 15m.
-func ParseSeriesWindow(s string) SeriesWindow {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case string(Window1h):
-		return Window1h
-	case string(Window6h):
-		return Window6h
-	case string(Window24h):
-		return Window24h
-	default:
-		return Window15m
-	}
-}
-
-// Snapshot returns a race-safe metrics snapshot with the default 15m series window.
-func (r *Registry) Snapshot() Snapshot {
-	return r.SnapshotWindow(Window15m)
-}
-
-// SnapshotWindow returns a race-safe metrics snapshot with series for the given window.
-func (r *Registry) SnapshotWindow(window SeriesWindow) Snapshot {
-	return r.snapshot(window, true)
-}
-
-// LiveSnapshot returns the current-state snapshot without chart series.
+// LiveSnapshot returns a race-safe current-state metrics snapshot.
 func (r *Registry) LiveSnapshot() Snapshot {
-	return r.snapshot(Window15m, false)
-}
-
-func (r *Registry) snapshot(window SeriesWindow, withSeries bool) Snapshot {
 	if r == nil {
 		return Snapshot{}
 	}
-	window = ParseSeriesWindow(string(window))
 	now := r.now()
 	audio := r.TranscodingSnapshot().Aggregate
 
@@ -388,7 +340,7 @@ func (r *Registry) snapshot(window SeriesWindow, withSeries bool) Snapshot {
 		uptime = 0
 	}
 
-	snap := Snapshot{
+	return Snapshot{
 		TS:        now,
 		BootID:    r.bootID,
 		UptimeSec: uptime,
@@ -418,56 +370,6 @@ func (r *Registry) snapshot(window SeriesWindow, withSeries bool) Snapshot {
 			HeapBytes:  ms.HeapAlloc,
 		},
 		Transcoding: audio,
-	}
-	if withSeries {
-		snap.Series = r.buildSeriesLocked(now, window)
-	}
-	return snap
-}
-
-// buildSeriesLocked selects ring resolution and point count for the window.
-// Caller must hold r.mu.
-func (r *Registry) buildSeriesLocked(now time.Time, window SeriesWindow) SeriesData {
-	switch window {
-	case Window1h:
-		return seriesFromRing(r.min, now, series1hMin, time.Minute, window)
-	case Window6h:
-		return seriesFromRing(r.min, now, series6hMin, time.Minute, window)
-	case Window24h:
-		return seriesFromRing(r.min, now, series24hMin, time.Minute, window)
-	default:
-		// 15m: prefer 1s buckets for smoothness (900 points).
-		return seriesFromRing(r.sec, now, series15mSec, time.Second, Window15m)
-	}
-}
-
-func seriesFromRing(ring *timeRing, now time.Time, n int, bucket time.Duration, window SeriesWindow) SeriesData {
-	bucketSec := bucket.Seconds()
-	if bucketSec <= 0 {
-		bucketSec = 1
-	}
-	interval := "1s"
-	if bucket >= time.Minute {
-		interval = "1m"
-	}
-	return SeriesData{
-		Window:   string(window),
-		Interval: interval,
-		RPS: ring.series(now, n, func(c counters) float64 {
-			return float64(c.Requests) / bucketSec
-		}),
-		MbpsIn: ring.series(now, n, func(c counters) float64 {
-			return float64(c.BytesIn) * 8 / 1_000_000 / bucketSec
-		}),
-		MbpsOut: ring.series(now, n, func(c counters) float64 {
-			return float64(c.BytesOut) * 8 / 1_000_000 / bucketSec
-		}),
-		Errors: ring.series(now, n, func(c counters) float64 {
-			return float64(c.Errors) // count per bucket
-		}),
-		Playbacks: ring.series(now, n, func(c counters) float64 {
-			return float64(c.PlaybacksMax)
-		}),
 	}
 }
 

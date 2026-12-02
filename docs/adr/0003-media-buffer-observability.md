@@ -13,8 +13,7 @@ Amended by ADR 0006 (0.12.6, revised 0.13.0): completed streams that are
 problems (a failure caused by Emby or the gateway, or one continuous wait past
 the thresholds in "Timed conditions" below) are persisted to the `media_streams`
 collection by the history recorder, which reads completions after the fact and
-never feeds buffering. The in-memory completion ring and the per-boot drop
-counters below are unchanged and remain the only live, per-boot sources.
+never feeds buffering. The per-boot drop counters below are unchanged.
 
 Amended in 0.13.0 (admin API cleanup): `GET /admin/api/v1/overview`,
 `/metrics/stream`, `/media-buffer`, `/media-buffer/series`,
@@ -23,8 +22,12 @@ the admin SPA had no consumer for them. The current aggregate reaches the SPA
 only through the `/live` SSE frame (`overview.media_buffer`), and history only
 through `/history/*` (ADR 0006). `/media-buffer/streams` and
 `/media-buffer/streams/{stream_id}` are the surviving media-buffer routes. The
-sections below that specify the removed routes are kept as history of the
-original contract.
+in-memory gauge history keeps only the one-minute ring the recorder reads (60
+buckets, no one-second ring and no 15m/1h/6h/24h series), and completion
+retention is a fixed 2,048-entry sequenced handoff the recorder drains: no age
+expiry, paging, filtering or detail lookup, and no `completion_id`. The
+sections below that specify the removed routes, series windows and completion
+paging are kept as history of the original contract.
 
 This ADR uses RFC 2119 meanings for normative `MUST`, `MUST NOT`, `SHOULD`, and
 `MAY` terms.
@@ -678,16 +681,15 @@ Completion ordering MUST be:
    copy path. The offer MUST occur before audit and before return/panic.
 
 The media gate MUST always be released by the existing copy cleanup path even if
-the completion ring is full or unavailable. Completion retention is in memory,
-bounded to 2,048 entries or 24 hours, whichever is reached first, and resets
-on boot. (The ADR 0006 recorder persists only the problem completions it reads
-from this ring; everything else is still dropped on boot.) Capacity eviction is deterministic by completion sequence. Age expiry
-uses completion timestamps and handles out-of-order offers with bounded in-place
-compaction on the sampler/API side; it never runs on the media path. Accepted
-records receive a monotonic boot-scoped `completion_id` at retention, distinct
-from `stream_id`. Eviction counts are distinct from terminal-offer drops.
-Each drain handles at most 2,048 offers, even if concurrent producers refill the
-queue. Retention checks skip scans until the earliest retained expiry is due.
+the completion ring is full or unavailable. Since 0.13.0, completion retention
+is a fixed 2,048-entry sequenced handoff queue in memory that resets on boot:
+each drained completion gets the next boot-scoped sequence number, the newest
+2,048 are kept, and the ADR 0006 recorder reads them by sequence cursor and
+counts a gap when entries it had not read were overwritten. The recorder
+persists only problem completions; everything else is dropped. Capacity
+eviction is deterministic by sequence and never runs on the media path.
+Eviction counts are distinct from terminal-offer drops. Each drain handles at
+most 2,048 offers, even if concurrent producers refill the queue.
 
 Registration and the terminal nonblocking completion offer are the only two
 request-lifecycle observer interactions on the request path. Neither appears in

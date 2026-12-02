@@ -5,7 +5,8 @@ import (
 	"time"
 )
 
-// Snapshot is a JSON-friendly operational metrics view.
+// Snapshot is the current-state metrics view carried by the admin /live
+// frame. It holds no chart series: charts read persisted history.
 type Snapshot struct {
 	TS        time.Time `json:"ts"`
 	BootID    string    `json:"boot_id"`
@@ -16,22 +17,7 @@ type Snapshot struct {
 	Traffic     TrafficStatus       `json:"traffic"`
 	Reliability ReliabilityStatus   `json:"reliability"`
 	Runtime     RuntimeStatus       `json:"runtime"`
-	Series      SeriesData          `json:"series"`
-	MediaBuffer MediaBufferStatus   `json:"media_buffer"`
 	Transcoding transcode.Aggregate `json:"transcoding"`
-}
-
-// MediaBufferStatus is the bounded aggregate state of adaptive media buffering.
-type MediaBufferStatus struct {
-	Enabled          bool  `json:"enabled"`
-	HardBudgetBytes  int64 `json:"hard_budget_bytes"`
-	AllocatedBytes   int64 `json:"allocated_bytes"`
-	OwnedBytes       int64 `json:"owned_bytes"`
-	FreeBytes        int64 `json:"free_bytes"`
-	ActiveRequests   int   `json:"active_requests"`
-	BaseOnlyRequests int   `json:"base_only_requests"`
-	IndebtedRequests int   `json:"indebted_requests"`
-	RequestDebtBytes int64 `json:"request_debt_bytes"`
 }
 
 // Backend auth wire values for UpstreamStatus.AuthState.
@@ -92,39 +78,6 @@ type ReliabilityStatus struct {
 type RuntimeStatus struct {
 	Goroutines int    `json:"goroutines"`
 	HeapBytes  uint64 `json:"heap_bytes"`
-}
-
-// SeriesWindow selects historical chart coverage for Snapshot.Series.
-type SeriesWindow string
-
-const (
-	Window15m SeriesWindow = "15m"
-	Window1h  SeriesWindow = "1h"
-	Window6h  SeriesWindow = "6h"
-	Window24h SeriesWindow = "24h"
-)
-
-// SeriesData holds recent chart points (low-cardinality values only).
-//
-// Metric semantics per bucket:
-//   - rps: average requests per second over the bucket
-//   - mbps_in / mbps_out: average megabits per second over the bucket
-//   - errors: error count in the bucket (not a rate)
-//   - playbacks: max active playbacks observed in the bucket
-type SeriesData struct {
-	Window    string        `json:"window"`             // 15m|1h|6h|24h
-	Interval  string        `json:"interval,omitempty"` // 1s|1m bucket size
-	RPS       []SeriesPoint `json:"rps"`
-	MbpsIn    []SeriesPoint `json:"mbps_in"`
-	MbpsOut   []SeriesPoint `json:"mbps_out"`
-	Errors    []SeriesPoint `json:"errors"`
-	Playbacks []SeriesPoint `json:"playbacks"`
-}
-
-// SeriesPoint is a single chart sample.
-type SeriesPoint struct {
-	T time.Time `json:"t"`
-	V float64   `json:"v"`
 }
 
 // Playback is an active playback session (current-state map entry).

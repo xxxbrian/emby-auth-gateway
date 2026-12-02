@@ -136,30 +136,6 @@ func (r *timeRing) sum(now time.Time, windowUnits int64) counters {
 	return out
 }
 
-// series returns the last n points (oldest first) as (time, value) using extract.
-func (r *timeRing) series(now time.Time, n int, extract func(counters) float64) []SeriesPoint {
-	u := r.unit(now)
-	r.advanceTo(u)
-	if n <= 0 {
-		return nil
-	}
-	if n > r.size {
-		n = r.size
-	}
-	out := make([]SeriesPoint, 0, n)
-	// oldest first: age = n-1 .. 0
-	for age := n - 1; age >= 0; age-- {
-		idx := r.headIdx - age
-		if idx < 0 {
-			idx += r.size
-		}
-		slotUnix := r.headUnix - int64(age)
-		ts := time.Unix(0, slotUnix*int64(r.interval)).UTC()
-		out = append(out, SeriesPoint{T: ts, V: extract(r.slots[idx])})
-	}
-	return out
-}
-
 // at returns the counters stored for the absolute unit containing t, if the
 // ring still retains it. It never advances the ring.
 func (r *timeRing) at(t time.Time) (counters, bool) {

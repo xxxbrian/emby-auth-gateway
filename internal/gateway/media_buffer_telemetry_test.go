@@ -7,47 +7,37 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
-func TestServerMediaBufferSnapshot(t *testing.T) {
-	var nilServer *Server
-	if got := nilServer.MediaBufferSnapshot(); got != (telemetry.MediaBufferStatus{}) {
-		t.Fatalf("nil server snapshot=%+v", got)
-	}
-	disabled := NewServer(Config{}, NewMemoryStore())
-	if got := disabled.MediaBufferSnapshot(); got != (telemetry.MediaBufferStatus{}) {
-		t.Fatalf("disabled snapshot=%+v", got)
-	}
-
+func TestServerMediaBufferControllerSnapshotCopiesController(t *testing.T) {
 	controller, err := NewMediaBuffer(2 * mediaBufferChunkSize)
 	if err != nil {
 		t.Fatal(err)
 	}
 	enabled := NewServer(Config{MediaBuffer: controller}, NewMemoryStore())
-	if got, want := enabled.MediaBufferSnapshot(), (telemetry.MediaBufferStatus{Enabled: true, HardBudgetBytes: 2 * mediaBufferChunkSize}); got != want {
-		t.Fatalf("initial snapshot=%+v want %+v", got, want)
-	}
-
 	first := controller.controller.register()
 	firstLeases := []mediaBufferLease{
 		requireAcceptedMediaBufferLease(t, first),
 		requireAcceptedMediaBufferLease(t, first),
 	}
 	second := controller.controller.register()
-	controllerSnapshot := controller.controller.Snapshot()
-	want := telemetry.MediaBufferStatus{
-		Enabled:          controllerSnapshot.Enabled,
-		HardBudgetBytes:  controllerSnapshot.HardBudget,
-		AllocatedBytes:   controllerSnapshot.Allocated,
-		OwnedBytes:       controllerSnapshot.Owned,
-		FreeBytes:        controllerSnapshot.Free,
-		ActiveRequests:   controllerSnapshot.ActiveRequests,
-		BaseOnlyRequests: controllerSnapshot.BaseOnlyRequests,
-		IndebtedRequests: controllerSnapshot.IndebtedRequests,
-		RequestDebtBytes: controllerSnapshot.RequestDebtBytes,
+	c := controller.controller.Snapshot()
+	want := telemetry.MediaBufferControllerSnapshot{
+		Enabled:                  c.Enabled,
+		Available:                true,
+		HardBudgetBytes:          c.HardBudget,
+		AllocatedBytes:           c.Allocated,
+		OwnedBytes:               c.Owned,
+		FreeBytes:                c.Free,
+		UnallocatedOptionalBytes: c.HardBudget - c.Allocated,
+		PrivateBaseBytes:         int64(c.ActiveRequests) * mediaBufferChunkSize,
+		ActiveRequests:           c.ActiveRequests,
+		BaseOnlyRequests:         c.BaseOnlyRequests,
+		IndebtedRequests:         c.IndebtedRequests,
+		RequestDebtBytes:         c.RequestDebtBytes,
 	}
 	if want.ActiveRequests != 2 || want.BaseOnlyRequests != 1 || want.IndebtedRequests != 1 || want.RequestDebtBytes != mediaBufferChunkSize {
 		t.Fatalf("fixture aggregate=%+v", want)
 	}
-	if got := enabled.MediaBufferSnapshot(); !reflect.DeepEqual(got, want) {
+	if got := enabled.MediaBufferControllerSnapshot(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("nonzero snapshot=%+v want %+v", got, want)
 	}
 	if err := first.releaseOptional(firstLeases[0]); err != nil {

@@ -121,22 +121,10 @@ func (r *Registry) MediaBufferCompletionsAfter(after uint64, limit int) (items [
 	if limit <= 0 || limit > MediaBufferCompletionCapacity {
 		limit = MediaBufferCompletionCapacity
 	}
-	now := r.now()
-	r.drainMediaBufferCompletions(now)
+	r.drainMediaBufferCompletions(r.now())
 	r.mediaMu.Lock()
 	defer r.mediaMu.Unlock()
-	ring := r.mediaRecent
-	ring.expire(now)
-	gap = ring.evictedThrough > after
-	for i := 0; i < ring.count && len(items) < limit; i++ {
-		x := ring.slots[(ring.start+i)%len(ring.slots)]
-		if x.sequence <= after {
-			continue
-		}
-		items = append(items, x.value)
-		last = max(last, x.sequence)
-	}
-	return items, last, gap
+	return r.mediaDone.after(after, limit)
 }
 
 // ActiveTranscodes returns the running plus queued gateway audio transcodes.

@@ -137,33 +137,26 @@ func TestSelectedConditionAlwaysUsesFinitePriority(t *testing.T) {
 
 func TestMediaBufferGaugeAndCompletionStoresFixedBacking(t *testing.T) {
 	r := New(nil)
-	if len(r.mediaSec.slots) != secBuckets || cap(r.mediaSec.slots) != secBuckets || len(r.mediaMin.slots) != minBuckets || cap(r.mediaMin.slots) != minBuckets {
-		t.Fatalf("gauge lengths sec=%d/%d min=%d/%d", len(r.mediaSec.slots), cap(r.mediaSec.slots), len(r.mediaMin.slots), cap(r.mediaMin.slots))
+	if len(r.mediaMin.slots) != minBuckets || cap(r.mediaMin.slots) != minBuckets {
+		t.Fatalf("gauge length min=%d/%d", len(r.mediaMin.slots), cap(r.mediaMin.slots))
 	}
-	if len(r.mediaRecent.slots) != MediaBufferCompletionCapacity || cap(r.mediaRecent.slots) != MediaBufferCompletionCapacity {
-		t.Fatalf("completion length=%d/%d", len(r.mediaRecent.slots), cap(r.mediaRecent.slots))
+	if len(r.mediaDone.slots) != MediaBufferCompletionCapacity || cap(r.mediaDone.slots) != MediaBufferCompletionCapacity {
+		t.Fatalf("completion length=%d/%d", len(r.mediaDone.slots), cap(r.mediaDone.slots))
 	}
-	secBacking := unsafe.SliceData(r.mediaSec.slots)
 	minBacking := unsafe.SliceData(r.mediaMin.slots)
-	recentBacking := unsafe.SliceData(r.mediaRecent.slots)
+	doneBacking := unsafe.SliceData(r.mediaDone.slots)
 	base := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
-	for i := 0; i < secBuckets+100; i++ {
+	for i := 0; i < minBuckets+100; i++ {
 		a := MediaBufferAggregate{Health: MediaBufferHealthHealthy, HealthReasons: []string{"pool_contention"}}
-		r.mediaSec.put(base.Add(time.Duration(i)*time.Second), a)
 		r.mediaMin.put(base.Add(time.Duration(i)*time.Minute), a)
 	}
 	for i := 0; i < MediaBufferCompletionCapacity+100; i++ {
-		r.mediaRecent.add(base, MediaBufferCompletionDTO{StreamID: idString(uint64(i + 1)), CompletedAt: base})
-	}
-	_ = r.mediaSec.series(base.Add(secBuckets*time.Second), secBuckets)
-	_ = r.mediaMin.series(base.Add(minBuckets*time.Minute), minBuckets)
-	if unsafe.SliceData(r.mediaSec.slots) != secBacking || len(r.mediaSec.slots) != secBuckets || cap(r.mediaSec.slots) != secBuckets {
-		t.Fatal("second gauge backing changed")
+		r.mediaDone.push(MediaBufferCompletionDTO{StreamID: idString(uint64(i + 1)), CompletedAt: base})
 	}
 	if unsafe.SliceData(r.mediaMin.slots) != minBacking || len(r.mediaMin.slots) != minBuckets || cap(r.mediaMin.slots) != minBuckets {
 		t.Fatal("minute gauge backing changed")
 	}
-	if unsafe.SliceData(r.mediaRecent.slots) != recentBacking || len(r.mediaRecent.slots) != MediaBufferCompletionCapacity || cap(r.mediaRecent.slots) != MediaBufferCompletionCapacity || r.mediaRecent.count != MediaBufferCompletionCapacity {
+	if unsafe.SliceData(r.mediaDone.slots) != doneBacking || len(r.mediaDone.slots) != MediaBufferCompletionCapacity || cap(r.mediaDone.slots) != MediaBufferCompletionCapacity || r.mediaDone.count != MediaBufferCompletionCapacity {
 		t.Fatal("completion backing or capacity changed")
 	}
 }
@@ -200,37 +193,24 @@ func TestMediaBufferAggregateNAnchorCompletenessAndComposition(t *testing.T) {
 	}
 }
 
-func TestMediaBufferGaugeZeroDeltaGapsAndWindowNormalization(t *testing.T) {
+func TestMediaBufferGaugeZeroDeltaCommitsAndGaps(t *testing.T) {
 	r := New(nil)
 	base := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
-	now := base.Add(2 * time.Second)
-	r.now = func() time.Time { return now }
+	r.now = func() time.Time { return base.Add(3 * time.Minute) }
 	calls := 0
 	r.SetMediaBufferProvider(func() MediaBufferControllerSnapshot {
 		calls++
 		return MediaBufferControllerSnapshot{Available: true, Enabled: true}
 	})
-	if !r.SampleMediaBufferOnce(base) || !r.SampleMediaBufferOnce(base.Add(2*time.Second)) || calls != 2 {
+	if !r.SampleMediaBufferOnce(base) || !r.SampleMediaBufferOnce(base.Add(2*time.Minute)) || calls != 2 {
 		t.Fatalf("samples/calls=%d", calls)
 	}
-	series := r.MediaBufferSeries(Window15m)
-	last := series.Points[len(series.Points)-3:]
-	if !last[0].Present || last[1].Present || !last[2].Present || last[1].Aggregate != nil || last[1].Domains != nil {
-		t.Fatalf("gap points=%+v", last)
-	}
-	for _, tc := range []struct {
-		in               SeriesWindow
-		window, interval string
-		n                int
-	}{{"bogus", "15m", "1s", 900}, {Window1h, "1h", "1m", 60}, {Window6h, "6h", "1m", 360}, {Window24h, "24h", "1m", 1440}} {
-		got := r.MediaBufferSeries(tc.in)
-		if got.Window != tc.window || got.Interval != tc.interval || len(got.Points) != tc.n {
-			t.Fatalf("%q: %s/%s/%d", tc.in, got.Window, got.Interval, len(got.Points))
-		}
+	if !gaugeSlotAt(r.mediaMin, base).present || gaugeSlotAt(r.mediaMin, base.Add(time.Minute)).present || !gaugeSlotAt(r.mediaMin, base.Add(2*time.Minute)).present {
+		t.Fatal("zero-delta cycles must commit and skipped minutes must stay gaps")
 	}
 }
 
-func TestMediaBufferCompletionOrderingRetentionAgeAndDrop(t *testing.T) {
+func TestMediaBufferCompletionHandoffOrderingCapacityAndDrop(t *testing.T) {
 	r := New(nil)
 	base := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
 	now := base
@@ -242,17 +222,12 @@ func TestMediaBufferCompletionOrderingRetentionAgeAndDrop(t *testing.T) {
 		}
 		r.drainMediaBufferCompletions(base.Add(time.Duration(i) * time.Millisecond))
 	}
-	if r.mediaRecent.count != MediaBufferCompletionCapacity || r.mediaRecent.next != MediaBufferCompletionCapacity+7 {
-		t.Fatalf("count/seq=%d/%d", r.mediaRecent.count, r.mediaRecent.next)
+	if r.mediaDone.count != MediaBufferCompletionCapacity || r.mediaDone.next != MediaBufferCompletionCapacity+7 {
+		t.Fatalf("count/seq=%d/%d", r.mediaDone.count, r.mediaDone.next)
 	}
-	recent := r.MediaBufferRecent(2)
-	if recent.Items[0].StreamID != idString(MediaBufferCompletionCapacity+7) || recent.Items[1].StreamID != idString(MediaBufferCompletionCapacity+6) {
-		t.Fatalf("ordering=%+v", recent.Items)
-	}
-	now = base.Add(mediaBufferRecentAge + 10*time.Second)
-	_ = r.MediaBufferRecent(200)
-	if r.mediaRecent.count != 0 {
-		t.Fatalf("age retained=%d", r.mediaRecent.count)
+	items, last, gap := r.MediaBufferCompletionsAfter(0, MediaBufferCompletionCapacity)
+	if !gap || len(items) != MediaBufferCompletionCapacity || last != MediaBufferCompletionCapacity+7 || items[0].StreamID != idString(8) || items[len(items)-1].StreamID != idString(MediaBufferCompletionCapacity+7) {
+		t.Fatalf("handoff gap=%v len=%d last=%d", gap, len(items), last)
 	}
 	for i := 0; i < mediaBufferCompletionCapacity; i++ {
 		if !r.mediaBufferLive.OfferCompletion(MediaBufferCompletion{}) {
@@ -320,10 +295,9 @@ func TestMediaBufferConcurrentSamplingAndReads(t *testing.T) {
 				if id%2 == 0 {
 					r.SampleMediaBufferOnce(at)
 				} else {
-					_ = r.MediaBufferSeries(Window15m)
 					_ = r.MediaBufferAggregateSnapshot()
 					_, _ = r.MediaBufferStreamDetail(1)
-					_ = r.MediaBufferRecent(10)
+					_, _, _ = r.MediaBufferCompletionsAfter(0, 10)
 				}
 			}
 		}(worker)

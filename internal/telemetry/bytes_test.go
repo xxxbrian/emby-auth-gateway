@@ -74,7 +74,7 @@ func TestLiveBytesDriveSnapshotMbpsWithoutPhaseEnd(t *testing.T) {
 	r.sec.add(base, func(c *counters) { c.BytesOut += 2_500_000 })
 	r.mu.Unlock()
 
-	snap := r.Snapshot()
+	snap := r.LiveSnapshot()
 	// 2.5e6 bytes * 8 / 1e6 / 10s = 2 Mbps
 	if snap.Traffic.MbpsOut < 1.9 || snap.Traffic.MbpsOut > 2.1 {
 		t.Fatalf("MbpsOut=%v want ~2", snap.Traffic.MbpsOut)
@@ -83,7 +83,7 @@ func TestLiveBytesDriveSnapshotMbpsWithoutPhaseEnd(t *testing.T) {
 	// A finished request must not add bytes to rings (bytes come only
 	// from the live meter sample).
 	r.handle(observe.Event{Kind: observe.KindRequest, At: base, StatusClass: observe.Status2xx, Outcome: observe.OutcomeOK})
-	snap2 := r.Snapshot()
+	snap2 := r.LiveSnapshot()
 	if snap2.Traffic.MbpsOut != snap.Traffic.MbpsOut {
 		t.Fatalf("request event changed bandwidth: before=%v after=%v", snap.Traffic.MbpsOut, snap2.Traffic.MbpsOut)
 	}
@@ -105,7 +105,7 @@ func TestSampleLiveBytesOnceWhileTransferOpen(t *testing.T) {
 	if r.Meter().ActiveTransferCount() != 1 {
 		t.Fatal("transfer should remain open")
 	}
-	snap := r.Snapshot()
+	snap := r.LiveSnapshot()
 	if snap.Traffic.MbpsOut < 1.9 || snap.Traffic.MbpsOut > 2.1 {
 		t.Fatalf("MbpsOut=%v want ~2 while stream open", snap.Traffic.MbpsOut)
 	}
@@ -115,7 +115,7 @@ func TestSampleLiveBytesOnceWhileTransferOpen(t *testing.T) {
 
 	// Second sample with no new bytes is a no-op.
 	r.SampleLiveBytesOnce(base.Add(time.Second), &prevIn, &prevOut)
-	snap2 := r.Snapshot()
+	snap2 := r.LiveSnapshot()
 	if snap2.Traffic.MbpsOut != snap.Traffic.MbpsOut {
 		t.Fatalf("idle sample changed MbpsOut: %v -> %v", snap.Traffic.MbpsOut, snap2.Traffic.MbpsOut)
 	}
@@ -124,10 +124,8 @@ func TestSampleLiveBytesOnceWhileTransferOpen(t *testing.T) {
 	// body is counted once by its KindRequest event.
 	r.Meter().NoteError()
 	r.SampleLiveBytesOnce(base.Add(2*time.Second), &prevIn, &prevOut)
-	for _, p := range r.Snapshot().Series.Errors {
-		if p.V != 0 {
-			t.Fatalf("meter error sampled as request error: %+v", p)
-		}
+	if c := r.sec.sum(base.Add(2*time.Second), rpsWindowSec); c.Errors != 0 {
+		t.Fatalf("meter error sampled as request error: %+v", c)
 	}
 
 	h.End(nil)

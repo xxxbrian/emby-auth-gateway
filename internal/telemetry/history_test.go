@@ -63,7 +63,7 @@ func TestMediaBufferCompletionsAfterIsCursorOrdered(t *testing.T) {
 	r := New(nil)
 	r.now = func() time.Time { return now }
 	for i := 0; i < 3; i++ {
-		r.mediaRecent.add(now, MediaBufferCompletionDTO{StreamID: idString(uint64(i + 1)), CompletedAt: now})
+		r.mediaDone.push(MediaBufferCompletionDTO{StreamID: idString(uint64(i + 1)), CompletedAt: now})
 	}
 	items, last, gap := r.MediaBufferCompletionsAfter(0, 2)
 	if len(items) != 2 || last != 2 || gap {
