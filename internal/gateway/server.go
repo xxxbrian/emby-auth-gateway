@@ -394,11 +394,11 @@ func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, prox
 			}
 			return nil
 		},
-		ErrorHandler: func(_ http.ResponseWriter, r *http.Request, err error) {
+		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
 			if trackedWriter.finalResponse.Load() || trackedWriter.hijacked.Load() {
 				return
 			}
-			s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Since(started)})
+			s.handlePreHeaderProxyFailure(w, inbound, rel, session, err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Since(started)})
 		},
 	}
 	proxy.ServeHTTP(trackedWriter, r)

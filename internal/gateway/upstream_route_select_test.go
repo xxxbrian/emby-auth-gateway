@@ -70,30 +70,61 @@ func TestSelectUpstreamSnapshotDefaultsWhenNoRuleMatches(t *testing.T) {
 	store.UpstreamEndpoints["primary"] = runtime.Endpoints[0]
 	store.UpstreamEndpoints["cf"] = runtime.Endpoints[1]
 	store.RouteRules = []RouteRule{
-		{ID: "r1", Path: "/*", Transport: "websocket", Target: "cf", Priority: 10, Enabled: true},
+		{ID: "r1", Method: "GET", Path: "/socket", Transport: "websocket", Target: "cf", Priority: 10, Enabled: true},
 	}
 	server := NewServer(Config{}, store)
 
-	for _, tt := range []struct {
-		name, method, path, upgrade string
-	}{
-		{name: "ordinary socket request", method: http.MethodGet, path: "/socket"},
-		{name: "non-GET socket request", method: http.MethodPost, path: "/socket", upgrade: "websocket"},
-		{name: "non-WebSocket protocol", method: http.MethodGet, path: "/socket", upgrade: "fixture"},
-		{name: "non-socket path", method: http.MethodGet, path: "/fixture", upgrade: "websocket"},
-		{name: "socket descendant", method: http.MethodGet, path: "/socket/fixture", upgrade: "websocket"},
+	// Ordinary request to an unrelated path -> default.
+	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items", nil)
+	snapshot, err := server.selectUpstreamSnapshot(context.Background(), runtime, req, "/Items")
+	if err != nil {
+		t.Fatalf("select snapshot: %v", err)
+	}
+	if snapshot.baseURL != "https://default.example" {
+		t.Fatalf("default snapshot base = %q", snapshot.baseURL)
+	}
+	if snapshot.endpointKey != "primary" {
+		t.Fatalf("default endpoint key = %q", snapshot.endpointKey)
+	}
+}
+
+func TestGatewayKeepsOrdinaryRequestsOnHTTP(t *testing.T) {
+	t.Parallel()
+	store := testStore("http://backend.test/emby")
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://socket.test/emby", Enabled: true}
+	store.RouteRules = []RouteRule{{ID: "r1", Path: "/*", Transport: "websocket", Target: "cf", Enabled: true}}
+	for _, tt := range []struct{ method, path, upgrade string }{
+		{http.MethodGet, "/fixture", "websocket"},
+		{http.MethodPost, "/socket", "websocket"},
+		{http.MethodGet, "/socket/fixture", "websocket"},
+		{http.MethodGet, "/socket", "fixture"},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			hits := 0
+			transport := lifecycleRoundTripper(func(req *http.Request) (*http.Response, error) {
+				hits++
+				if req.Method != tt.method || req.URL.Host != "backend.test" || req.URL.Path != "/emby"+tt.path {
+					t.Errorf("upstream request = %s %s, want %s http://backend.test/emby%s", req.Method, req.URL, tt.method, tt.path)
+				}
+				if req.Header.Get("Connection") != "" || req.Header.Get("Upgrade") != "" || req.Header.Get("X-Emby-Token") != "backend-token" {
+					t.Error("ordinary upstream request must carry mapped auth and omit upgrade headers")
+				}
+				body := newLifecycleCloseBody(`{"Fixture":"backend-token backend-user backend-server"}`, nil)
+				return lifecycleResponse(http.StatusOK, "application/json", body), nil
+			})
+			server := NewServer(Config{HTTPClient: &http.Client{Transport: transport}, GatewayServerID: "gateway-server"}, store)
 			req := httptest.NewRequest(tt.method, "http://gateway.test/emby"+tt.path, nil)
+			req.Header.Set("X-Emby-Token", "gateway-token")
 			req.Header.Set("Connection", "Upgrade")
 			req.Header.Set("Upgrade", tt.upgrade)
-
-			snapshot, err := server.selectUpstreamSnapshot(req.Context(), runtime, req, tt.path)
-			if err != nil {
-				t.Fatalf("select snapshot: %v", err)
+			writer := httptest.NewRecorder()
+			server.ServeHTTP(writer, req)
+			if hits != 1 || writer.Code != http.StatusOK {
+				t.Fatalf("upstream requests = %d, status = %d, want one request and 200", hits, writer.Code)
 			}
-			if snapshot.baseURL != "https://default.example" || snapshot.endpointKey != "primary" {
-				t.Fatalf("default snapshot = %q/%q, want default.example/primary", snapshot.baseURL, snapshot.endpointKey)
+			if got, want := strings.TrimSpace(writer.Body.String()), `{"Fixture":"gateway-token gateway-user gateway-server"}`; got != want {
+				t.Errorf("response payload = %q, want %q", got, want)
 			}
 		})
 	}

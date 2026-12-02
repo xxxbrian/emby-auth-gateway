@@ -239,6 +239,7 @@ func TestUpgradeProxySuppressesFailureAfterSuccessfulHijack(t *testing.T) {
 
 func TestUpgradeProxyRejectsNonSwitchingResponses(t *testing.T) {
 	t.Parallel()
+	const clientIP = "192.0.2.25"
 	for _, status := range []int{http.StatusOK, http.StatusFound, http.StatusUnauthorized} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			reader := strings.NewReader("fixture response")
@@ -257,15 +258,17 @@ func TestUpgradeProxyRejectsNonSwitchingResponses(t *testing.T) {
 				resp.Header.Set("Location", "/fixture")
 				return resp, nil
 			})
-			server := NewServer(Config{HTTPClient: &http.Client{Transport: transport}}, NewMemoryStore())
+			store := NewMemoryStore()
+			trusted := func() TrustedProxy { return TrustedProxy{Headers: []string{"X-Forwarded-For"}} }
+			server := NewServer(Config{HTTPClient: &http.Client{Transport: transport}, TrustedProxy: trusted}, store)
 			req := httptest.NewRequest(http.MethodGet, "/emby/socket", nil)
 			req.Header.Set("Connection", "Upgrade")
 			req.Header.Set("Upgrade", "websocket")
+			req.Header.Set("X-Forwarded-For", clientIP)
 			writer := httptest.NewRecorder()
 			writer.Header().Set("X-Gateway-Fixture", "gateway")
 			target := &url.URL{Scheme: "http", Host: "backend.test", Path: "/emby/socket"}
 			upstream := upstreamRequestSnapshot{baseURL: "http://backend.test/emby"}
-
 			server.handleUpgradeProxy(writer, req, target, &Session{}, upstream, "", "/socket")
 
 			resp := writer.Result()
@@ -278,6 +281,9 @@ func TestUpgradeProxyRejectsNonSwitchingResponses(t *testing.T) {
 			}
 			if body.closeCount() != 1 || int64(reader.Len()) != reader.Size() {
 				t.Errorf("body closed %d times, read %d bytes, want one close and no reads", body.closeCount(), reader.Size()-int64(reader.Len()))
+			}
+			if audits := store.AuditLogs; len(audits) != 1 || audits[0].RemoteIP != clientIP {
+				t.Errorf("audit records = %+v, want one record for %s", audits, clientIP)
 			}
 		})
 	}
