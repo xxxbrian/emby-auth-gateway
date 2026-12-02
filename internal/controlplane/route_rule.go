@@ -53,10 +53,9 @@ func UpsertRouteRule(ctx context.Context, app core.App, rule routepolicy.Rule) (
 	if err := ctx.Err(); err != nil {
 		return RouteRuleDTO{}, err
 	}
+	// Keep "http" distinct from any-transport: an HTTP-only rule must not
+	// capture WebSocket upgrades on the same path.
 	rule.Transport = strings.ToLower(strings.TrimSpace(rule.Transport))
-	if rule.Transport == routepolicy.TransportHTTP {
-		rule.Transport = ""
-	}
 	if err := rule.Valid(); err != nil {
 		return RouteRuleDTO{}, err
 	}
