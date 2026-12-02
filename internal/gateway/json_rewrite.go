@@ -129,12 +129,6 @@ func copyRequestHeaders(dst, src http.Header) {
 	stripResourceCookie(dst)
 }
 
-func removeHopHeaders(h http.Header) {
-	for _, key := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
-		h.Del(key)
-	}
-}
-
 func isHopHeader(k string) bool {
 	switch strings.ToLower(k) {
 	case "connection", "proxy-connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade":

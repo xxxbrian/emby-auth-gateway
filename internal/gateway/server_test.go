@@ -1142,18 +1142,6 @@ func TestPublicSystemInfoFallsBackWithoutBackendVersion(t *testing.T) {
 	}
 }
 
-func TestCompareVersionsPrefersReleaseOverPrerelease(t *testing.T) {
-	if compareVersions("4.9.0.30", "4.9.0.30-beta") <= 0 {
-		t.Fatal("release version should compare greater than matching prerelease")
-	}
-	if compareVersions("4.9.0.30", "4.9.0.30-beta.2") <= 0 {
-		t.Fatal("release version should compare greater than matching prerelease with numeric suffix")
-	}
-	if compareVersions("4.10.0", "4.9.9") <= 0 {
-		t.Fatal("numeric version comparison should compare each segment")
-	}
-}
-
 func TestAuthenticateByNameAcceptsFormBody(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/emby/Users/AuthenticateByName" {
@@ -4433,54 +4421,6 @@ func (c *countingPlaybackStore) ListPlaybackStatesByItemIDs(ctx context.Context,
 func (c *countingPlaybackStore) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter PlaybackStateFilter) ([]PlaybackState, error) {
 	c.listCalls++
 	return c.MemoryStore.ListPlaybackStates(ctx, gatewayUserID, filter)
-}
-
-func TestPersonalFilterIDsUsesSingleListPlaybackStates(t *testing.T) {
-	store := &countingPlaybackStore{MemoryStore: NewMemoryStore()}
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "both", Played: true, IsFavorite: true})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "played-only", Played: true})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "fav-only", IsFavorite: true})
-
-	s := NewServer(Config{}, store)
-	q := url.Values{}
-	q.Set("Filters", "IsPlayed,IsFavorite")
-	positive, hasPositive, exclude, err := s.personalFilterIDs(context.Background(), "u1", q)
-	if err != nil {
-		t.Fatalf("personalFilterIDs: %v", err)
-	}
-	if store.listCalls != 1 {
-		t.Fatalf("ListPlaybackStates calls = %d, want 1 (not one per filter)", store.listCalls)
-	}
-	if !hasPositive {
-		t.Fatal("expected hasPositive")
-	}
-	if len(exclude) != 0 {
-		t.Fatalf("exclude = %#v, want empty", exclude)
-	}
-	if len(positive) != 1 || positive[0] != "both" {
-		t.Fatalf("positive = %#v, want [both]", positive)
-	}
-	if q.Get("Filters") != "" {
-		t.Fatalf("Filters should be cleared after personal consumption, got %q", q.Get("Filters"))
-	}
-
-	// No personal filters → no store call.
-	store.listCalls = 0
-	q2 := url.Values{}
-	q2.Set("Filters", "IsFolder")
-	_, hasPos, _, err := s.personalFilterIDs(context.Background(), "u1", q2)
-	if err != nil {
-		t.Fatalf("personalFilterIDs passthrough: %v", err)
-	}
-	if hasPos {
-		t.Fatal("non-personal Filters should not set hasPositive")
-	}
-	if store.listCalls != 0 {
-		t.Fatalf("ListPlaybackStates calls = %d, want 0 when no personal filters", store.listCalls)
-	}
-	if q2.Get("Filters") != "IsFolder" {
-		t.Fatalf("remaining Filters = %q, want IsFolder", q2.Get("Filters"))
-	}
 }
 
 func hasAuditEvent(store *MemoryStore, event string) bool {

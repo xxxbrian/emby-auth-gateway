@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"crypto/sha1"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
+	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 	"github.com/xxxbrian/emby-auth-gateway/internal/subtitles"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
@@ -358,17 +358,7 @@ type PathPolicy = pathpolicy.Policy
 type PathPolicyDecision = pathpolicy.Decision
 
 // RouteRule maps a method/path/transport request to an upstream endpoint key.
-type RouteRule struct {
-	ID        string
-	Method    string // "" or "*" = any
-	Path      string // pathpolicy syntax
-	Transport string // routepolicy.TransportAny/HTTP/WebSocket
-	Target    string // endpoint key
-	Priority  int
-	Enabled   bool
-	Reason    string
-	Updated   time.Time
-}
+type RouteRule = routepolicy.Rule
 
 type PlaybackEvent struct {
 	ID               string
@@ -479,10 +469,6 @@ func DecidePathPolicy(policies []PathPolicy, method, path string) PathPolicyDeci
 	return pathpolicy.Decide(policies, method, path)
 }
 
-func FirstMatchingPathPolicy(policies []PathPolicy, method, path string) (PathPolicy, bool) {
-	return pathpolicy.FirstMatch(policies, method, path)
-}
-
 type GatewayUser struct {
 	ID              string
 	Username        string
@@ -522,19 +508,6 @@ func (i BackendClientIdentity) WithDefaults() BackendClientIdentity {
 		i.Version = defaults.Version
 	}
 	return i
-}
-
-func StableBackendDeviceID(seed string) string {
-	sum := sha1.Sum([]byte(seed))
-	sum[6] = (sum[6] & 0x0f) | 0x50
-	sum[8] = (sum[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08X-%04X-%04X-%04X-%012X",
-		uint32(sum[0])<<24|uint32(sum[1])<<16|uint32(sum[2])<<8|uint32(sum[3]),
-		uint16(sum[4])<<8|uint16(sum[5]),
-		uint16(sum[6])<<8|uint16(sum[7]),
-		uint16(sum[8])<<8|uint16(sum[9]),
-		uint64(sum[10])<<40|uint64(sum[11])<<32|uint64(sum[12])<<24|uint64(sum[13])<<16|uint64(sum[14])<<8|uint64(sum[15]),
-	)
 }
 
 type Session struct {

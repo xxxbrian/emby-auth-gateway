@@ -61,11 +61,6 @@ func (r Rule) Valid() error {
 	return nil
 }
 
-// NormalizedIdentity mirrors pathpolicy normalization for storage dedupe.
-func NormalizedIdentity(r Rule) (string, string, string) {
-	return normalizeMethod(r.Method), strings.ToLower(pathpolicyNormalizedPath(r.Path)), normalizeTransport(r.Transport)
-}
-
 // Select returns the target endpoint key of the best matching enabled rule for
 // the request, or "" when no rule matches. Matching is deterministic:
 // deny-style precedence does not apply; higher priority wins, and ties break
@@ -77,11 +72,6 @@ func Select(rules []Rule, req Request) string {
 		return ""
 	}
 	return rule.Target
-}
-
-// SelectRule is Select with the winning rule returned (for preview/audit).
-func SelectRule(rules []Rule, req Request) (Rule, bool) {
-	return selectRule(rules, req)
 }
 
 func selectRule(rules []Rule, req Request) (Rule, bool) {
@@ -150,22 +140,6 @@ func normalizeTransport(value string) string {
 	default:
 		return TransportAny
 	}
-}
-
-func normalizeMethod(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" || value == "*" {
-		return "*"
-	}
-	return strings.ToUpper(value)
-}
-
-func pathpolicyNormalizedPath(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" || value == "/" {
-		return value
-	}
-	return strings.TrimRight(value, "/")
 }
 
 // transportSpecificity: an exact transport rule beats an any-transport rule

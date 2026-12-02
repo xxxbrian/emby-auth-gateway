@@ -22,10 +22,6 @@ type AnonymousImageNamespaceError struct {
 
 func (e *AnonymousImageNamespaceError) Error() string { return e.Err.Error() }
 func (e *AnonymousImageNamespaceError) Unwrap() error { return e.Err }
-func IsAnonymousImageNamespaceTransient(err error) bool {
-	var e *AnonymousImageNamespaceError
-	return errors.As(err, &e) && e.Kind == AnonymousImageNamespaceTransientError
-}
 
 const anonymousImageNamespaceMaxAge = 2 * time.Hour
 

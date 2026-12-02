@@ -111,7 +111,8 @@ func TestAnonymousImageNamespaceClassifiesFailuresAndTTL(t *testing.T) {
 		t.Fatal("stale namespace served")
 	}
 	status = http.StatusServiceUnavailable
-	if !IsAnonymousImageNamespaceTransient(s.ValidateAnonymousImageNamespace(context.Background())) {
+	var namespaceErr *AnonymousImageNamespaceError
+	if err := s.ValidateAnonymousImageNamespace(context.Background()); !errors.As(err, &namespaceErr) || namespaceErr.Kind != AnonymousImageNamespaceTransientError {
 		t.Fatal("5xx not transient")
 	}
 }

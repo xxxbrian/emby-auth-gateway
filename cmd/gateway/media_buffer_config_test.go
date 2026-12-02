@@ -555,12 +555,12 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 				t.Fatalf("telemetry started before provider wiring: %+v", status)
 			}
 		}
-		newGatewayServerForServe = func(cfg gateway.Config, _ gateway.Store) *gateway.Server {
+		newGatewayServerForServe = func(cfg gateway.Config, store gateway.Store) *gateway.Server {
 			stages = append(stages, "gateway-construction")
 			if (cfg.MediaBuffer != nil) != wantProvider || cfg.MediaBufferLive == nil {
 				t.Fatalf("gateway media buffer enabled=%v live=%v want provider=%v", cfg.MediaBuffer != nil, cfg.MediaBufferLive != nil, wantProvider)
 			}
-			return gateway.NewServer(cfg, gateway.NewMemoryStore())
+			return gateway.NewServer(cfg, store)
 		}
 		mountGatewayRoutesForServe = func(*router.Router[*core.RequestEvent], http.Handler, http.Handler, bool) {
 			stages = append(stages, "gateway-routes")

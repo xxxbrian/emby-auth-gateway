@@ -54,12 +54,9 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	if isStreamingContentType(ct) {
-		if isImageContentType(ct) {
-			s.writeImageProxyResponse(w, r, rel, resp, session)
-			return
-		}
-		s.writeMediaResponseOrAbort(w, r, rel, resp, session)
+	// Every other streaming type was taken by isMediaStreamResponse above.
+	if isImageContentType(ct) {
+		s.writeImageProxyResponse(w, r, rel, resp, session)
 		return
 	}
 	if resp.StatusCode == http.StatusOK && strings.TrimSpace(ct) == "" {

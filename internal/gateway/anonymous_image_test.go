@@ -231,7 +231,11 @@ func TestAnonymousFullImageFormatValidation(t *testing.T) {
 			t.Fatalf("format validation failed for %s", tc.contentType)
 		}
 	}
-	if !validAnonymousContentRange("bytes 0-0/4", 1) || validAnonymousContentRange("bytes 1-0/4", 1) || validAnonymousContentRange("bytes 0-1/4", 1) {
+	validRange := func(value string, contentLength int64) bool {
+		_, ok := anonymousContentRangeLength(value, contentLength)
+		return ok
+	}
+	if !validRange("bytes 0-0/4", 1) || validRange("bytes 1-0/4", 1) || validRange("bytes 0-1/4", 1) {
 		t.Fatal("Content-Range validation mismatch")
 	}
 }

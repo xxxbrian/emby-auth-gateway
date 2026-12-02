@@ -608,129 +608,6 @@ func nextUpPlayedItemIDs(states []PlaybackState) map[string]bool {
 	}))
 }
 
-func (s *Server) personalFilterIDs(ctx context.Context, gatewayUserID string, q url.Values) ([]string, bool, []string, error) {
-	filters := splitFilterValues(q["Filters"])
-	remaining := make([]string, 0, len(filters))
-	type personalFilterOp struct {
-		positive bool
-		filter   PlaybackStateFilter
-	}
-	ops := make([]personalFilterOp, 0, 6)
-	for _, filter := range filters {
-		switch strings.ToLower(filter) {
-		case "isplayed":
-			v := true
-			ops = append(ops, personalFilterOp{positive: true, filter: PlaybackStateFilter{Played: &v}})
-		case "isfavorite":
-			v := true
-			ops = append(ops, personalFilterOp{positive: true, filter: PlaybackStateFilter{Favorite: &v}})
-		case "isresumable":
-			v := true
-			ops = append(ops, personalFilterOp{positive: true, filter: PlaybackStateFilter{Resumable: &v}})
-		case "isunplayed":
-			v := true
-			ops = append(ops, personalFilterOp{positive: false, filter: PlaybackStateFilter{Played: &v}})
-		default:
-			remaining = append(remaining, filter)
-		}
-	}
-	for _, name := range []string{"IsPlayed", "IsFavorite", "IsResumable"} {
-		raw := q.Get(name)
-		if raw == "" {
-			continue
-		}
-		value, err := strconv.ParseBool(raw)
-		if err != nil {
-			q.Del(name)
-			continue
-		}
-		var filter PlaybackStateFilter
-		switch name {
-		case "IsPlayed":
-			v := true
-			filter = PlaybackStateFilter{Played: &v}
-		case "IsFavorite":
-			v := true
-			filter = PlaybackStateFilter{Favorite: &v}
-		case "IsResumable":
-			v := true
-			filter = PlaybackStateFilter{Resumable: &v}
-		}
-		ops = append(ops, personalFilterOp{positive: value, filter: filter})
-		q.Del(name)
-	}
-	q.Del("Filters")
-	if len(remaining) > 0 {
-		q.Set("Filters", strings.Join(remaining, ","))
-	}
-	if len(ops) == 0 {
-		return nil, false, nil, nil
-	}
-
-	allStates, err := s.store.ListPlaybackStates(ctx, gatewayUserID, PlaybackStateFilter{})
-	if err != nil {
-		return nil, false, nil, err
-	}
-
-	var positive map[string]bool
-	hasPositive := false
-	exclude := map[string]bool{}
-	intersectPositive := func(states []PlaybackState) {
-		ids := playbackStateSet(states)
-		if !hasPositive {
-			positive = ids
-			hasPositive = true
-			return
-		}
-		for id := range positive {
-			if !ids[id] {
-				delete(positive, id)
-			}
-		}
-	}
-	for _, op := range ops {
-		matched := statesMatchingFilter(allStates, op.filter)
-		if op.positive {
-			intersectPositive(matched)
-		} else {
-			for _, state := range matched {
-				exclude[state.ItemID] = true
-			}
-		}
-	}
-	return sortedSetKeys(positive), hasPositive, sortedSetKeys(exclude), nil
-}
-
-// statesMatchingFilter applies the same field checks as MemoryStore.ListPlaybackStates.
-func statesMatchingFilter(states []PlaybackState, filter PlaybackStateFilter) []PlaybackState {
-	out := make([]PlaybackState, 0, len(states))
-	for _, state := range states {
-		if !filter.IncludeOrphaned && state.OrphanedAt != nil {
-			continue
-		}
-		if filter.Played != nil && state.Played != *filter.Played {
-			continue
-		}
-		if filter.Favorite != nil && state.IsFavorite != *filter.Favorite {
-			continue
-		}
-		if filter.Resumable != nil {
-			resumable := state.IsResumable()
-			if resumable != *filter.Resumable {
-				continue
-			}
-		}
-		if filter.SeriesID != "" && state.SeriesID != filter.SeriesID {
-			continue
-		}
-		if filter.SeasonID != "" && state.SeasonID != filter.SeasonID {
-			continue
-		}
-		out = append(out, state)
-	}
-	return out
-}
-
 func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session *Session, gatewayToken string, ids []string) ([]any, error) {
 	if len(ids) == 0 {
 		return []any{}, nil
@@ -1180,11 +1057,6 @@ func isLatestItemsPath(rel string) bool {
 	return len(parts) == 4 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items") && strings.EqualFold(parts[3], "Latest")
 }
 
-func isItemsPath(rel string) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	return len(parts) == 3 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items")
-}
-
 func shouldLocalizePersonalFilter(rel string, q url.Values) bool {
 	return queryHasPersonalFilter(q) && isAllowedPersonalItemListPath(rel)
 }
@@ -1259,18 +1131,6 @@ func playbackStateSet(states []PlaybackState) map[string]bool {
 	return set
 }
 
-func sortedSetKeys(set map[string]bool) []string {
-	if len(set) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(set))
-	for key := range set {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 func filterStates(states []PlaybackState, keep func(PlaybackState) bool) []PlaybackState {
 	filtered := make([]PlaybackState, 0, len(states))
 	for _, state := range states {
@@ -1319,20 +1179,6 @@ type episodeIndex struct {
 	season  int
 	episode int
 	valid   bool
-}
-
-func lastWatchedEpisodeIndex(states []PlaybackState, seriesID string) episodeIndex {
-	last := episodeIndex{}
-	for _, state := range states {
-		if state.SeriesID != seriesID || state.OrphanedAt != nil || (!state.Played && state.PlaybackPositionTicks == 0) {
-			continue
-		}
-		idx := episodeIndex{season: state.ParentIndexNumber, episode: state.IndexNumber, valid: true}
-		if !last.valid || indexAfter(idx, last) {
-			last = idx
-		}
-	}
-	return last
 }
 
 func lastWatchedEpisodeIndexFromItems(episodes []map[string]any, states []PlaybackState) episodeIndex {

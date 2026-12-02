@@ -171,9 +171,6 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, failedToken string, re
 	if authoritative.Source.AuthGenerationID != update.ExpectedGenerationID && authoritative.Source.AuthGenerationID != update.GenerationID {
 		return authoritative, nil
 	}
-	if authoritative.Source.AuthGenerationID == update.ExpectedGenerationID {
-		return nil, errors.New("upstream authentication persistence mismatch")
-	}
 	return nil, errors.New("upstream authentication persistence mismatch")
 }
 

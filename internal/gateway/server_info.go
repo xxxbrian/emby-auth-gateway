@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -94,84 +93,4 @@ func (s *Server) RefreshUpstreamServerInfo(ctx context.Context) error {
 		return refreshErr
 	}
 	return validationErr
-}
-
-func compareVersions(a, b string) int {
-	aparts := versionParts(a)
-	bparts := versionParts(b)
-	max := len(aparts)
-	if len(bparts) > max {
-		max = len(bparts)
-	}
-	for i := 0; i < max; i++ {
-		av, bv := 0, 0
-		if i < len(aparts) {
-			av = aparts[i]
-		}
-		if i < len(bparts) {
-			bv = bparts[i]
-		}
-		if av > bv {
-			return 1
-		}
-		if av < bv {
-			return -1
-		}
-	}
-	if isPlainNumericVersion(a) && !isPlainNumericVersion(b) {
-		return 1
-	}
-	if !isPlainNumericVersion(a) && isPlainNumericVersion(b) {
-		return -1
-	}
-	return strings.Compare(a, b)
-}
-func isPlainNumericVersion(version string) bool {
-	version = strings.TrimSpace(version)
-	if version == "" {
-		return false
-	}
-	for _, r := range version {
-		if (r < '0' || r > '9') && r != '.' {
-			return false
-		}
-	}
-	return true
-}
-func versionParts(version string) []int {
-	version = numericVersionCore(version)
-	parts := []int{}
-	start := -1
-	for i, r := range version {
-		if r >= '0' && r <= '9' {
-			if start < 0 {
-				start = i
-			}
-			continue
-		}
-		if start >= 0 {
-			parts = append(parts, atoiZero(version[start:i]))
-			start = -1
-		}
-	}
-	if start >= 0 {
-		parts = append(parts, atoiZero(version[start:]))
-	}
-	return parts
-}
-func numericVersionCore(version string) string {
-	version = strings.TrimSpace(version)
-	for i, r := range version {
-		if (r < '0' || r > '9') && r != '.' {
-			return version[:i]
-		}
-	}
-	return version
-}
-func atoiZero(value string) int {
-	parsed, err := strconv.Atoi(value)
-	if err != nil {
-		return 0
-	}
-	return parsed
 }

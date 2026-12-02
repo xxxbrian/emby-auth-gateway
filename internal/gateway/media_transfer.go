@@ -33,16 +33,12 @@ func mediaItemIDForRequest(rel string) string {
 	return ""
 }
 
-func (s *Server) copyMediaBodyOrAbort(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session) {
-	s.copyMediaReaderOrAbort(w, r, rel, resp.Body, resp.ContentLength, resp.StatusCode, session)
-}
-
 func (s *Server) writeMediaResponseOrAbort(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session) {
 	owner, eligible := resp.Body.(*onceReadCloser)
 	if s.mediaBuffer == nil || !eligible {
 		setContentLength(w.Header(), resp.ContentLength)
 		w.WriteHeader(resp.StatusCode)
-		s.copyMediaBodyOrAbort(w, r, rel, resp, session)
+		s.copyMediaReaderOrAbort(w, r, rel, resp.Body, resp.ContentLength, resp.StatusCode, session)
 		return
 	}
 

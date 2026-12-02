@@ -240,11 +240,6 @@ func (s *Server) copyAnonymousImageRangeOrAbort(w http.ResponseWriter, r *http.R
 	panic(http.ErrAbortHandler)
 }
 
-func validAnonymousContentRange(value string, contentLength int64) bool {
-	_, ok := anonymousContentRangeLength(value, contentLength)
-	return ok
-}
-
 func anonymousContentRangeLength(value string, contentLength int64) (int64, bool) {
 	parts := strings.Fields(value)
 	if len(parts) != 2 || parts[0] != "bytes" {

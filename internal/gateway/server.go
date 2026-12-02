@@ -522,14 +522,7 @@ func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRu
 	}
 	endpointKey := ""
 	if len(rules) > 0 {
-		converted := make([]routepolicy.Rule, 0, len(rules))
-		for _, rule := range rules {
-			converted = append(converted, routepolicy.Rule{
-				ID: rule.ID, Method: rule.Method, Path: rule.Path, Transport: rule.Transport,
-				Target: rule.Target, Priority: rule.Priority, Enabled: rule.Enabled, Reason: rule.Reason,
-			})
-		}
-		endpointKey = routepolicy.Select(converted, routepolicy.Request{Method: r.Method, Path: rel, Transport: transport})
+		endpointKey = routepolicy.Select(rules, routepolicy.Request{Method: r.Method, Path: rel, Transport: transport})
 		if endpointKey != "" && runtime.Endpoints.EnabledByKey(endpointKey) == nil {
 			// Stale rule: target endpoint is disabled or missing. Fall back to
 			// the default endpoint (audit below via the caller is not required).

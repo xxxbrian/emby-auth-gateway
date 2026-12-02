@@ -145,24 +145,6 @@ func TestValidRejectsBadTransportAndEmptyTargetPath(t *testing.T) {
 	}
 }
 
-func TestNormalizedIdentity(t *testing.T) {
-	method, path, transport := NormalizedIdentity(Rule{Method: "get", Path: "/items/ ", Transport: "WebSocket"})
-	if method != "GET" || path != "/items" || transport != "websocket" {
-		t.Fatalf("NormalizedIdentity = %q/%q/%q", method, path, transport)
-	}
-}
-
-func TestSelectRuleReturnsWinningRule(t *testing.T) {
-	rules := []Rule{rule("x", "GET", "/only", TransportWebSocket, "ws", 5, true)}
-	got, ok := SelectRule(rules, Request{Method: "GET", Path: "/only", Transport: TransportWebSocket})
-	if !ok || got.ID != "x" {
-		t.Fatalf("SelectRule = %+v ok=%v", got, ok)
-	}
-	if _, ok := SelectRule(rules, Request{Method: "GET", Path: "/other", Transport: TransportWebSocket}); ok {
-		t.Fatalf("SelectRule matched unrelated path")
-	}
-}
-
 func TestTransportNormalization(t *testing.T) {
 	if normalizeTransport("") != TransportAny || normalizeTransport("HTTP") != TransportHTTP || normalizeTransport("WebSocket") != TransportWebSocket {
 		t.Fatalf("normalizeTransport broken")

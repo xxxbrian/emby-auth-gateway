@@ -41,9 +41,6 @@ func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request,
 		if _, writeErr := countEgressWrite(w, s.meter, nil, first[:n]); writeErr != nil {
 			return
 		}
-		if err != nil && err != io.EOF {
-			s.abortProxyBody(r, rel, session, err)
-		}
 		if err != io.EOF {
 			s.copyProxyBodyOrAbort(w, r, rel, resp.Body, session)
 		}
@@ -55,9 +52,7 @@ func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request,
 	if _, writeErr := validator.Write(first[:n]); writeErr != nil {
 		s.abortProxyBody(r, rel, session, writeErr)
 	}
-	if err != nil && err != io.EOF {
-		s.abortProxyBody(r, rel, session, err)
-	}
+	// A read error other than EOF already returned above.
 	if err != io.EOF {
 		src := newCountedReader(resp.Body, s.meter, nil)
 		if _, copyErr := io.Copy(validator, src); copyErr != nil {
