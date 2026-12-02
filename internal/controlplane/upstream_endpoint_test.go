@@ -276,7 +276,7 @@ func TestRecordWebSocketProbeResult(t *testing.T) {
 	if got := updated.WebSocketProbeError; strings.Contains(got, "marker") || !strings.Contains(got, context.DeadlineExceeded.Error()) {
 		t.Fatalf("expected a query-free timeout diagnostic, got %q", got)
 	}
-	record, err := endpointRecordByID(t.Context(), app, primary.ID)
+	record, err := app.FindRecordById(UpstreamEndpoints, primary.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
