@@ -46,7 +46,7 @@ func resourceRoute(r *http.Request, rel string) resourceRouteKind {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return resourceRouteNone
 	}
-	if isUpgradeRequest(r) {
+	if isWebSocketUpgradeRoute(r, rel) {
 		return resourceRouteNone
 	}
 	if !canonicalResourceRoute(r, rel) {

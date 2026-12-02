@@ -256,7 +256,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		http.Error(w, "backend authentication failed", http.StatusBadGateway)
 		return
 	}
-	if isUpgradeRequest(r) {
+	webSocketUpgrade := isWebSocketUpgradeRoute(r, rel)
+	if webSocketUpgrade {
 		upstream = s.prepareBackendUpgrade(r.Context(), r, rel, session, upstream)
 	}
 	r = withObservedMediaSource(r, upstream)
@@ -271,7 +272,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		http.Error(w, "bad backend url", http.StatusBadGateway)
 		return
 	}
-	if isUpgradeRequest(r) {
+	if webSocketUpgrade {
 		s.handleUpgradeProxy(w, r, proxyURL, session, upstream, gatewayToken, rel)
 		return
 	}
@@ -368,6 +369,13 @@ func (s *Server) writeUpstreamCallError(w http.ResponseWriter, r *http.Request, 
 // errUpstreamURL marks a retry whose upstream URL could not be built.
 var errUpstreamURL = errors.New("backend url unavailable")
 
+func isWebSocketUpgradeRoute(r *http.Request, rel string) bool {
+	return r.Method == http.MethodGet &&
+		(equalPath(rel, "/embywebsocket") || equalPath(rel, "/socket")) &&
+		strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		headerHasToken(r.Header, "Connection", "upgrade")
+}
+
 func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, proxyURL *url.URL, session *Session, upstream upstreamRequestSnapshot, gatewayToken, rel string) {
 	started := time.Now()
 	inbound := r
@@ -375,16 +383,18 @@ func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, prox
 	trackedWriter := &upgradeResponseWriter{ResponseWriter: w}
 	proxy := &httputil.ReverseProxy{
 		Transport: &upgradeRetryTransport{base: s.proxyClient.Transport, server: s, original: inbound, session: session, upstream: upstream, gatewayToken: gatewayToken, rel: rel},
-		// Director is deprecated in favour of Rewrite, which also strips client
-		// forwarding headers; the upgrade path keeps Director until the
-		// websocket request rewrite lands.
-		//lint:ignore SA1019 Director semantics are replaced together with the upgrade rewrite.
-		Director: func(req *http.Request) {
-			req.URL = proxyURL
-			req.Host = proxyURL.Host
-			s.rewriteRequestHeaders(req.Header, upstream)
+		Rewrite: func(req *httputil.ProxyRequest) {
+			req.Out.URL = proxyURL
+			req.Out.Host = proxyURL.Host
+			s.rewriteRequestHeaders(req.Out.Header, upstream)
 		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				return errors.New("backend did not switch protocols")
+			}
+			return nil
+		},
+		ErrorHandler: func(_ http.ResponseWriter, r *http.Request, err error) {
 			if trackedWriter.finalResponse.Load() || trackedWriter.hijacked.Load() {
 				return
 			}
@@ -540,7 +550,7 @@ func pathHex(c byte) bool {
 // endpoint so a stale/misconfigured rule can never break proxying.
 func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRuntime, r *http.Request, rel string) (upstreamRequestSnapshot, error) {
 	transport := routepolicy.TransportHTTP
-	if isUpgradeRequest(r) {
+	if isWebSocketUpgradeRoute(r, rel) {
 		transport = routepolicy.TransportWebSocket
 	}
 	rules, err := s.store.ListRouteRules(ctx)

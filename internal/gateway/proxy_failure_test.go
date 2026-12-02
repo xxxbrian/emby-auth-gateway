@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"testing"
@@ -232,6 +234,52 @@ func TestUpgradeProxySuppressesFailureAfterSuccessfulHijack(t *testing.T) {
 	server.handleUpgradeProxy(wrappedWriter, req, target, &Session{}, upstreamRequestSnapshot{}, "", "/socket")
 	if len(store.AuditLogs) != 0 || writer.writeHeaders != 0 || writer.writes != 0 || !writer.hijacked {
 		t.Fatal("post-hijack upgrade failure produced an audit or fallback response")
+	}
+}
+
+func TestUpgradeProxyRejectsNonSwitchingResponses(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusOK, http.StatusFound, http.StatusUnauthorized} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			reader := strings.NewReader("fixture response")
+			body := &lifecycleCloseBody{Reader: reader}
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/emby/System/Info" {
+					return testTransportResponse(http.StatusOK, ""), nil
+				}
+				if status == http.StatusFound {
+					trace := httptrace.ContextClientTrace(req.Context())
+					if err := trace.Got1xxResponse(http.StatusEarlyHints, textproto.MIMEHeader{"X-Fixture-Hint": {"hint"}}); err != nil {
+						return nil, err
+					}
+				}
+				resp := lifecycleResponse(status, "text/plain", body)
+				resp.Header.Set("Location", "/fixture")
+				return resp, nil
+			})
+			server := NewServer(Config{HTTPClient: &http.Client{Transport: transport}}, NewMemoryStore())
+			req := httptest.NewRequest(http.MethodGet, "/emby/socket", nil)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+			writer := httptest.NewRecorder()
+			writer.Header().Set("X-Gateway-Fixture", "gateway")
+			target := &url.URL{Scheme: "http", Host: "backend.test", Path: "/emby/socket"}
+			upstream := upstreamRequestSnapshot{baseURL: "http://backend.test/emby"}
+
+			server.handleUpgradeProxy(writer, req, target, &Session{}, upstream, "", "/socket")
+
+			resp := writer.Result()
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway || writer.Body.String() != "backend unavailable\n" {
+				t.Errorf("status = %d, body = %q, want generic 502", resp.StatusCode, writer.Body.String())
+			}
+			if resp.Header.Get("Location") != "" || resp.Header.Get("X-Fixture-Hint") != "" || resp.Header.Get("X-Gateway-Fixture") != "gateway" {
+				t.Errorf("response headers = %v, want gateway headers only", resp.Header)
+			}
+			if body.closeCount() != 1 || int64(reader.Len()) != reader.Size() {
+				t.Errorf("body closed %d times, read %d bytes, want one close and no reads", body.closeCount(), reader.Size()-int64(reader.Len()))
+			}
+		})
 	}
 }
 

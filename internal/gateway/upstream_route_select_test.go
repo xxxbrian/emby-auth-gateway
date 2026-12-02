@@ -70,21 +70,32 @@ func TestSelectUpstreamSnapshotDefaultsWhenNoRuleMatches(t *testing.T) {
 	store.UpstreamEndpoints["primary"] = runtime.Endpoints[0]
 	store.UpstreamEndpoints["cf"] = runtime.Endpoints[1]
 	store.RouteRules = []RouteRule{
-		{ID: "r1", Method: "GET", Path: "/socket", Transport: "websocket", Target: "cf", Priority: 10, Enabled: true},
+		{ID: "r1", Path: "/*", Transport: "websocket", Target: "cf", Priority: 10, Enabled: true},
 	}
 	server := NewServer(Config{}, store)
 
-	// Ordinary request to an unrelated path -> default.
-	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items", nil)
-	snapshot, err := server.selectUpstreamSnapshot(context.Background(), runtime, req, "/Items")
-	if err != nil {
-		t.Fatalf("select snapshot: %v", err)
-	}
-	if snapshot.baseURL != "https://default.example" {
-		t.Fatalf("default snapshot base = %q", snapshot.baseURL)
-	}
-	if snapshot.endpointKey != "primary" {
-		t.Fatalf("default endpoint key = %q", snapshot.endpointKey)
+	for _, tt := range []struct {
+		name, method, path, upgrade string
+	}{
+		{name: "ordinary socket request", method: http.MethodGet, path: "/socket"},
+		{name: "non-GET socket request", method: http.MethodPost, path: "/socket", upgrade: "websocket"},
+		{name: "non-WebSocket protocol", method: http.MethodGet, path: "/socket", upgrade: "fixture"},
+		{name: "non-socket path", method: http.MethodGet, path: "/fixture", upgrade: "websocket"},
+		{name: "socket descendant", method: http.MethodGet, path: "/socket/fixture", upgrade: "websocket"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, "http://gateway.test/emby"+tt.path, nil)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", tt.upgrade)
+
+			snapshot, err := server.selectUpstreamSnapshot(req.Context(), runtime, req, tt.path)
+			if err != nil {
+				t.Fatalf("select snapshot: %v", err)
+			}
+			if snapshot.baseURL != "https://default.example" || snapshot.endpointKey != "primary" {
+				t.Fatalf("default snapshot = %q/%q, want default.example/primary", snapshot.baseURL, snapshot.endpointKey)
+			}
+		})
 	}
 }
 

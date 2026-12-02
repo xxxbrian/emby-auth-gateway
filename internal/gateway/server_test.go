@@ -436,6 +436,10 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 			if r.URL.Query().Get("api_key") == backendToken && r.Header.Get("X-Emby-Token") == backendToken {
 				sawBackendToken = true
 			}
+			auth := ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
+			if auth.Token != backendToken || auth.UserID != backendUserID || r.Header.Get("X-Fixture-Hop") != "" {
+				t.Error("backend handshake must carry mapped authorization and omit the fixture hop header")
+			}
 			if r.URL.Query().Get("deviceId") != "web-device" || r.Header.Get("Cookie") != "other=keep" {
 				t.Fatalf("websocket query/cookie = %q/%q", r.URL.RawQuery, r.Header.Get("Cookie"))
 			}
@@ -501,7 +505,8 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 	defer conn.Close()
 	_, _ = conn.Write([]byte("GET /emby/embywebsocket?api_key=" + gatewayToken + "&deviceId=web-device HTTP/1.1\r\n" +
 		"Host: " + gwURL.Host + "\r\n" +
-		"Connection: Upgrade\r\n" +
+		"Connection: Upgrade, X-Fixture-Hop\r\n" +
+		"X-Fixture-Hop: fixture\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Cookie: " + resourceCookieName + "=" + gatewayToken + "; other=keep\r\n" +
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +

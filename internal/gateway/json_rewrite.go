@@ -163,10 +163,6 @@ func isImageContentType(ct string) bool {
 	return strings.HasPrefix(mt, "image/")
 }
 
-func isUpgradeRequest(r *http.Request) bool {
-	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && headerHasToken(r.Header, "Connection", "upgrade")
-}
-
 func headerHasToken(h http.Header, name, token string) bool {
 	for _, value := range h.Values(name) {
 		for _, part := range strings.Split(value, ",") {

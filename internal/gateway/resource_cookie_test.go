@@ -110,8 +110,9 @@ func TestResourceRouteClassifierCanonicalMediaScope(t *testing.T) {
 	upgrade := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Videos/i/file", nil)
 	upgrade.Header.Set("Connection", "Upgrade")
 	upgrade.Header.Set("Upgrade", "websocket")
-	if got := resourceRoute(upgrade, "/Videos/i/file"); got != resourceRouteNone {
-		t.Fatalf("websocket route = %d", got)
+	upgrade.AddCookie(&http.Cookie{Name: resourceCookieName, Value: "gateway-token"})
+	if _, kind, ok := resourceCookieToken(upgrade, "/Videos/i/file"); !ok || kind != resourceRouteMedia {
+		t.Fatalf("media cookie route = %d, accepted = %v", kind, ok)
 	}
 }
 
@@ -124,7 +125,7 @@ func TestServeHTTPRejectsUnsafeCookieResourceRoutesWithoutUpstream(t *testing.T)
 		{
 			name: "websocket upgrade",
 			setup: func(req *http.Request) {
-				req.URL.Path = "/emby/Videos/item/file"
+				req.URL.Path = "/emby/embywebsocket"
 				req.Header.Set("Connection", "Upgrade")
 				req.Header.Set("Upgrade", "websocket")
 			},
