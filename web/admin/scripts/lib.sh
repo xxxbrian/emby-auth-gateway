@@ -18,7 +18,8 @@ export ADMIN_E2E_PASSWORD="${ADMIN_E2E_PASSWORD:-adminpass123}"
 
 e2e_go() {
   if command -v mise >/dev/null 2>&1; then
-    mise exec "go@$(sed -n 's/^go //p' "${E2E_ROOT}/go.mod")" -- go "$@"
+    # mise.toml pins the same toolchain as go.mod's toolchain line.
+    mise exec -- go "$@"
   else go "$@"; fi
 }
 

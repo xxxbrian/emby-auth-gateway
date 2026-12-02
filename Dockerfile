@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 
 ARG VERSION=dev
 ARG REVISION=unknown
@@ -10,10 +10,10 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/xxxbrian/emby-auth-gateway/internal/version.Version=${VERSION} -X github.com/xxxbrian/emby-auth-gateway/internal/version.Commit=${REVISION} -X github.com/xxxbrian/emby-auth-gateway/internal/version.Date=${BUILD_DATE}" -o /out/gateway ./cmd/gateway
 
-FROM --platform=$BUILDPLATFORM alpine:3.22 AS runtime-assets
+FROM --platform=$BUILDPLATFORM alpine:3.24 AS runtime-assets
 RUN apk add --no-cache ca-certificates tzdata
 
-FROM alpine:3.22 AS runtime-base
+FROM alpine:3.24 AS runtime-base
 
 ARG VERSION=dev
 ARG REVISION=unknown
