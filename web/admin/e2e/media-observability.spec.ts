@@ -83,8 +83,21 @@ interface Options {
   staleBoot?: boolean;
 }
 
+// Unmocked admin API calls of the running test; asserted empty after each test.
+let currentUnmatched: string[] = [];
+
+test.beforeEach(() => {
+  currentUnmatched = [];
+});
+
+test.afterEach(() => {
+  expect(currentUnmatched, 'unmocked admin API calls').toEqual([]);
+});
+
 async function mockAPI(page: Page, opts: Options = {}) {
   const calls: string[] = [];
+  const unmatched: string[] = [];
+  currentUnmatched = unmatched;
   let detailCalls = 0;
   const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
   await page.route('**/api/collections/_superusers/auth-with-password', (route) => json(route, { token: 'mock-token' }));
@@ -123,9 +136,10 @@ async function mockAPI(page: Page, opts: Options = {}) {
     if (p === '/sessions') return json(route, { items: [] });
     if (p === '/subtitles') return json(route, { enabled: false, boot_id: 'boot-qa', jobs: [], total_jobs: 0, next_cursor: '' });
     if (p === '/transcoding/jobs') return json(route, { boot_id: 'boot-qa', at: iso(0), aggregate: { enabled: false }, items: [], next_cursor: '' });
-    return json(route, {});
+    unmatched.push(`${route.request().method()} ${p}${url.search}`);
+    return json(route, { error: 'not_mocked', message: `unmocked ${p}` }, 501);
   });
-  return { calls, detailCalls: () => detailCalls };
+  return { calls, unmatched, detailCalls: () => detailCalls };
 }
 
 async function open(page: Page, hash: string) {

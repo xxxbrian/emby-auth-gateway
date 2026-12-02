@@ -2,6 +2,7 @@
 # Fresh local gateway + generated media + pinned, unmodified Emby Web assets.
 # Optional EMBY_WEB_TEST_ASSETS reuses an already prepared vendor asset tree.
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 AUDIO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 AUDIO_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/eag-audio-e2e.XXXXXX")"
@@ -14,12 +15,6 @@ cleanup() {
   echo "Audio test artifacts: ${AUDIO_TEMP}"
 }
 trap cleanup EXIT
-
-audio_go() {
-  if command -v mise >/dev/null 2>&1; then
-    mise exec "go@$(sed -n 's/^go //p' "${AUDIO_ROOT}/go.mod")" -- go "$@"
-  else go "$@"; fi
-}
 
 cd "${AUDIO_ROOT}"
 if [[ -n "${EMBY_WEB_TEST_ASSETS:-}" ]]; then
@@ -43,9 +38,9 @@ with tarfile.open(archive) as package:
 PY
 fi
 
-(cd web/admin && npm ci && npm run check && npx tsc --noEmit -p tsconfig.e2e.json && npm run build)
-audio_go build -o "${AUDIO_TEMP}/gateway" ./cmd/gateway
-audio_go build -o "${AUDIO_TEMP}/fixture" ./internal/transcode/testdata/fixture
+e2e_build_spa
+e2e_gateway_binary "${AUDIO_TEMP}/gateway"
+e2e_go build -o "${AUDIO_TEMP}/fixture" ./internal/transcode/testdata/fixture
 "${AUDIO_TEMP}/fixture" --dir "${AUDIO_TEMP}/media" --http 127.0.0.1:0 >"${AUDIO_TEMP}/upstream.log" 2>&1 &
 AUDIO_UPSTREAM_PID=$!
 for _ in {1..120}; do
@@ -67,7 +62,7 @@ export AUDIO_E2E_ARTIFACTS="${AUDIO_TEMP}/artifacts"
 for audio_user in audio-one audio-two audio-three; do
   "${AUDIO_TEMP}/gateway" --dev=false --dir "${AUDIO_TEMP}/pb" setup user --gateway-username "${audio_user}" --gateway-password viewer-password --synthetic-user-id "gateway-${audio_user}"
 done
-"${AUDIO_TEMP}/gateway" --dev=false --dir "${AUDIO_TEMP}/pb" superuser create admin@test.local adminpass123
+"${AUDIO_TEMP}/gateway" --dev=false --dir "${AUDIO_TEMP}/pb" superuser create "${ADMIN_E2E_EMAIL}" "${ADMIN_E2E_PASSWORD}"
 env GATEWAY_PUBLIC_URL="${AUDIO_E2E_BASE}/emby" GATEWAY_WEB_ASSETS_DIR="${AUDIO_WEB}" \
   GATEWAY_AUDIO_TRANSCODING_ENABLED=true GATEWAY_AUDIO_TRANSCODING_WORKERS=2 \
   GATEWAY_AUDIO_CACHE_DIR="${AUDIO_TEMP}/cache" GATEWAY_AUDIO_CACHE_BUDGET=32MiB \
@@ -79,5 +74,5 @@ for _ in {1..60}; do
   sleep 0.25
 done
 cd web/admin
-if [[ "${SKIP_BROWSER_INSTALL:-0}" != 1 ]]; then npx playwright install chromium; fi
+e2e_install_browser
 npx playwright test --config playwright.audio.config.js

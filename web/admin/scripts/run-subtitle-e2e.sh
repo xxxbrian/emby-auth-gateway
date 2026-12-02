@@ -2,6 +2,7 @@
 # Fresh local gateway + generated media + pinned, unmodified Emby Web assets.
 # Optional EMBY_WEB_TEST_ASSETS reuses an already prepared vendor asset tree.
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 SUBTITLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SUBTITLE_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/eag-subtitle-e2e.XXXXXX")"
@@ -14,12 +15,6 @@ cleanup() {
   echo "Subtitle test artifacts: ${SUBTITLE_TEMP}"
 }
 trap cleanup EXIT
-
-subtitle_go() {
-  if command -v mise >/dev/null 2>&1; then
-    mise exec "go@$(sed -n 's/^go //p' "${SUBTITLE_ROOT}/go.mod")" -- go "$@"
-  else go "$@"; fi
-}
 
 cd "${SUBTITLE_ROOT}"
 if [[ -n "${EMBY_WEB_TEST_ASSETS:-}" ]]; then
@@ -43,15 +38,9 @@ with tarfile.open(archive) as package:
 PY
 fi
 
-if [[ "${SUBTITLE_E2E_SKIP_ADMIN_BUILD:-0}" != 1 ]]; then
-  (cd web/admin && npm ci && npm run check && npx tsc --noEmit -p tsconfig.e2e.json && npm run build)
-fi
-if [[ -n "${SUBTITLE_E2E_GATEWAY_BINARY:-}" ]]; then
-  cp "${SUBTITLE_E2E_GATEWAY_BINARY}" "${SUBTITLE_TEMP}/gateway"
-else
-  subtitle_go build -o "${SUBTITLE_TEMP}/gateway" ./cmd/gateway
-fi
-subtitle_go build -o "${SUBTITLE_TEMP}/fixture" ./internal/subtitleindex/testdata/fixture
+e2e_build_spa
+e2e_gateway_binary "${SUBTITLE_TEMP}/gateway"
+e2e_go build -o "${SUBTITLE_TEMP}/fixture" ./internal/subtitleindex/testdata/fixture
 "${SUBTITLE_TEMP}/fixture" --dir "${SUBTITLE_TEMP}/media" --http 127.0.0.1:0 --file "${SUBTITLE_E2E_MEDIA_FILE:-}" >"${SUBTITLE_TEMP}/upstream.log" 2>&1 &
 SUBTITLE_UPSTREAM_PID=$!
 for _ in {1..120}; do
@@ -74,7 +63,7 @@ export SUBTITLE_E2E_ARTIFACTS="${SUBTITLE_TEMP}/artifacts"
 for subtitle_user in subtitle-one subtitle-two; do
   "${SUBTITLE_TEMP}/gateway" --dev=false --dir "${SUBTITLE_TEMP}/pb" setup user --gateway-username "${subtitle_user}" --gateway-password viewer-password --synthetic-user-id "gateway-${subtitle_user}"
 done
-"${SUBTITLE_TEMP}/gateway" --dev=false --dir "${SUBTITLE_TEMP}/pb" superuser create admin@test.local adminpass123
+"${SUBTITLE_TEMP}/gateway" --dev=false --dir "${SUBTITLE_TEMP}/pb" superuser create "${ADMIN_E2E_EMAIL}" "${ADMIN_E2E_PASSWORD}"
 env GATEWAY_PUBLIC_URL="${SUBTITLE_E2E_BASE}/emby" GATEWAY_WEB_ASSETS_DIR="${SUBTITLE_WEB}" \
   GATEWAY_AUDIO_TRANSCODING_ENABLED=true GATEWAY_AUDIO_TRANSCODING_WORKERS=2 \
   GATEWAY_AUDIO_CACHE_DIR="${SUBTITLE_TEMP}/audio-cache" GATEWAY_AUDIO_CACHE_BUDGET=32MiB \
@@ -88,5 +77,5 @@ for _ in {1..60}; do
   sleep 0.25
 done
 cd web/admin
-if [[ "${SKIP_BROWSER_INSTALL:-0}" != 1 ]]; then npx playwright install chromium; fi
+e2e_install_browser
 npx playwright test --config playwright.subtitle.config.js

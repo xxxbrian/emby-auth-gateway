@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
 
 const diagnostics = new WeakMap<Page, string[]>();
 
+const adminEmail = process.env.ADMIN_E2E_EMAIL || 'admin@test.local';
+const adminPassword = process.env.ADMIN_E2E_PASSWORD || 'adminpass123';
 const base = process.env.SUBTITLE_E2E_BASE || 'http://127.0.0.1:18094';
 const upstream = process.env.SUBTITLE_E2E_UPSTREAM || 'http://127.0.0.1:18096/emby';
 type Stream = { Index: number; Type: string; Codec: string; DeliveryUrl?: string; DisplayTitle?: string };
@@ -23,8 +25,8 @@ async function snapshot(request: APIRequestContext) {
 
 async function loginAdmin(page: Page) {
   await page.goto(`${base}/admin/`);
-  await page.locator('#identity').fill('admin@test.local');
-  await page.locator('#password').fill('adminpass123');
+  await page.locator('#identity').fill(adminEmail);
+  await page.locator('#password').fill(adminPassword);
   await page.getByRole('button', { name: 'Sign In', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
 }

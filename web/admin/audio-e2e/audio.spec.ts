@@ -1,7 +1,9 @@
 import { test, expect, type Page } from '@playwright/test';
 import fs from 'node:fs/promises';
-import type { TranscodeJobs as TranscodingPage } from '../src/lib/api/types';
+import type { HistoryPlayback, LiveFrame, TranscodeJobs as TranscodingPage } from '../src/lib/api/types';
 
+const adminEmail = process.env.ADMIN_E2E_EMAIL || 'admin@test.local';
+const adminPassword = process.env.ADMIN_E2E_PASSWORD || 'adminpass123';
 const base = process.env.AUDIO_E2E_BASE || 'http://127.0.0.1:18093';
 type MediaVideo = HTMLVideoElement & { webkitAudioDecodedByteCount?: number };
 
@@ -56,7 +58,7 @@ test.afterEach(async ({browser},info)=>{
   const context=await browser.newContext();
   try {
     const page=await context.newPage();await page.goto(`${base}/admin/`);
-    await page.locator('#identity').fill('admin@test.local');await page.locator('#password').fill('adminpass123');
+    await page.locator('#identity').fill(adminEmail);await page.locator('#password').fill(adminPassword);
     await page.getByRole('button',{name:'Sign In',exact:true}).click();
     await page.getByRole('heading',{name:'Overview',exact:true}).waitFor();
     for(const endpoint of ['jobs','recent']){
@@ -105,8 +107,8 @@ test('original Emby Web converts audio, seeks, switches tracks, and exposes isol
   const adminContext = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
   const admin = await adminContext.newPage();
   await admin.goto(`${base}/admin/`);
-  await admin.locator('#identity').fill('admin@test.local');
-  await admin.locator('#password').fill('adminpass123');
+  await admin.locator('#identity').fill(adminEmail);
+  await admin.locator('#password').fill(adminPassword);
   await admin.getByRole('button', { name: 'Sign In', exact: true }).click();
   await expect(admin.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
   const jobs = async () => {
@@ -114,6 +116,25 @@ test('original Emby Web converts audio, seeks, switches tracks, and exposes isol
     expect(response.status()).toBe(200);
     return response.json() as Promise<TranscodingPage>;
   };
+  // One /live SSE frame while the first viewer is still playing.
+  const liveText = await admin.evaluate(async () => {
+    const res = await fetch('/admin/api/v1/live');
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (!buf.includes('\n\n')) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+    }
+    await reader.cancel();
+    return buf;
+  });
+  const dataLine = liveText.split('\n').find(l => l.startsWith('data:'));
+  expect(dataLine, 'live frame data line').toBeTruthy();
+  const frame = JSON.parse(dataLine!.slice(5).trim()) as LiveFrame;
+  expect(frame.overview).toBeTruthy();
+  expect(Array.isArray(frame.playbacks)).toBe(true);
   await expect.poll(async () => {
     const result = await jobs();
     return result.items.some(j => j.id === switchedID && j.audio_source === 'aac') && !result.items.some(j => j.id === initialID);
@@ -146,6 +167,14 @@ test('original Emby Web converts audio, seeks, switches tracks, and exposes isol
   await page.mouse.move(600, 600);
   await page.getByRole('button', { name: 'Back', exact: true }).click();
   await expect.poll(async () => (await jobs()).items.some(j => j.id === switchedID)).toBe(false);
+  // Stopping playback must end its history record.
+  await expect.poll(async () => {
+    const res = await adminContext.request.get(`${base}/admin/api/v1/history/playbacks?limit=100`);
+    expect(res.status()).toBe(200);
+    const body = await res.json() as { items: HistoryPlayback[] };
+    const mine = body.items.filter(p => p.username === 'audio-one');
+    return mine.length > 0 && mine.every(p => !!p.ended_at);
+  }, { intervals: [500, 1000], timeout: 30_000 }).toBe(true);
   await seek(peers[0].page, 45);
   await pause(peers[1].page,true);
   // Run through the entire fractional-frame-rate fixture, crossing every

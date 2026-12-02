@@ -15,6 +15,7 @@
 #   ADMIN_E2E_EMAIL      Superuser email (default: admin@test.local)
 #   ADMIN_E2E_PASSWORD   Superuser password (default: adminpass123)
 #   SKIP_BROWSER_INSTALL Set to 1 to skip `npx playwright install chromium`
+#   E2E_SKIP_SPA_BUILD / E2E_GATEWAY_BINARY: see lib.sh
 #
 # This closure runner always builds SPA + a fresh gateway binary.
 # Do not point it at an external base; that would risk testing a stale embed.
@@ -23,9 +24,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADMIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT="$(cd "${ADMIN_DIR}/../.." && pwd)"
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
 
-EMAIL="${ADMIN_E2E_EMAIL:-admin@test.local}"
-PASSWORD="${ADMIN_E2E_PASSWORD:-adminpass123}"
+EMAIL="${ADMIN_E2E_EMAIL}"
+PASSWORD="${ADMIN_E2E_PASSWORD}"
 PORT="${ADMIN_E2E_PORT:-18090}"
 
 STARTED_GATEWAY=0
@@ -70,37 +73,11 @@ finally:
 PY
 }
 
-build_admin_spa() {
-  echo "=== Building current admin SPA ==="
-  cd "${ADMIN_DIR}"
-
-  if [[ -f package-lock.json ]]; then
-    echo "Running npm ci..."
-    npm ci
-  else
-    echo "No package-lock.json; running npm install..."
-    npm install
-  fi
-
-  echo "Running npm run check..."
-  npm run check
-
-  echo "Typechecking e2e specs..."
-  npx tsc --noEmit -p tsconfig.e2e.json
-
-  echo "Running npm run build (updates internal/adminui/dist)..."
-  npm run build
-}
-
 build_fresh_gateway() {
   TMP_BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/admin-e2e-bin.XXXXXX")"
   GATEWAY_BIN="${TMP_BIN_DIR}/gateway"
-  echo "=== Building fresh gateway binary at ${GATEWAY_BIN} ==="
-  if command -v mise >/dev/null 2>&1; then
-    (cd "${ROOT}" && mise exec "go@$(sed -n 's/^go //p' go.mod)" -- go build -o "${GATEWAY_BIN}" ./cmd/gateway)
-  else
-    (cd "${ROOT}" && go build -o "${GATEWAY_BIN}" ./cmd/gateway)
-  fi
+  echo "=== Preparing gateway binary at ${GATEWAY_BIN} ==="
+  e2e_gateway_binary "${GATEWAY_BIN}"
 }
 
 start_gateway() {
@@ -144,7 +121,7 @@ start_gateway() {
 }
 
 # 1–3: always install, typecheck, and build the SPA into the embed dir.
-build_admin_spa
+e2e_build_spa
 
 # 4–5: always start a fresh temporary gateway with the just-built embed.
 if [[ -n "${ADMIN_E2E_BASE:-}" ]]; then
@@ -160,9 +137,7 @@ export ADMIN_E2E_PASSWORD="${PASSWORD}"
 
 cd "${ADMIN_DIR}"
 
-if [[ "${SKIP_BROWSER_INSTALL:-0}" != "1" ]]; then
-  npx playwright install chromium
-fi
+e2e_install_browser
 
 # 6: run Playwright against the (freshly built) SPA served by the gateway.
 echo "=== Running Playwright admin e2e against ${ADMIN_E2E_BASE} ==="

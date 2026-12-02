@@ -1,4 +1,7 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // Real-backend regression: a fresh gateway (no upstream) started by
 // scripts/run-admin-e2e.sh. Browser locale is en-US.
@@ -21,20 +24,20 @@ async function fillLogin(page: Page, identity: string, pass: string): Promise<vo
   await page.getByRole('button', { name: 'Sign In' }).click();
 }
 
-async function login(page: Page): Promise<void> {
+const anonymous = { cookies: [], origins: [] };
+const sessionState = path.join(os.tmpdir(), `eag-admin-e2e-${process.pid}.json`);
+fs.writeFileSync(sessionState, JSON.stringify(anonymous)); // replaced by the beforeAll login
+
+// Real sign-in through the form (no stored session).
+async function loginFresh(page: Page): Promise<void> {
   await fillLogin(page, email, password);
-  const heading = page.getByRole('heading', { name: 'Overview', exact: true });
-  try {
-    await expect(heading).toBeVisible({ timeout: 6000 });
-  } catch {
-    // PocketBase rate-limits superuser auth; wait out the window once.
-    const error = page.getByTestId('login-error');
-    if ((await error.count()) && /too many|rate/i.test((await error.textContent()) ?? '')) {
-      await page.waitForTimeout(30_000);
-      await fillLogin(page, email, password);
-    }
-    await expect(heading).toBeVisible({ timeout: 10_000 });
-  }
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible({ timeout: 10_000 });
+}
+
+// Uses the session saved once in beforeAll.
+async function login(page: Page): Promise<void> {
+  await page.goto('/admin/');
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible({ timeout: 10_000 });
 }
 
 async function noHorizontalOverflow(page: Page): Promise<void> {
@@ -44,11 +47,22 @@ async function noHorizontalOverflow(page: Page): Promise<void> {
 
 test.describe.configure({ mode: 'serial' });
 
-test.beforeAll(async ({ request }) => {
+test.use({ storageState: sessionState });
+
+test.beforeAll(async ({ request, browser }) => {
   await assertBaseReachable(request);
+  const context = await browser.newContext({ baseURL, storageState: anonymous });
+  try {
+    await loginFresh(await context.newPage());
+    await context.storageState({ path: sessionState });
+  } finally {
+    await context.close();
+  }
 });
 
-test('login page renders and rejects a wrong password', async ({ page }) => {
+test('login page renders and rejects a wrong password', async ({ browser }) => {
+  const context = await browser.newContext({ baseURL, storageState: anonymous });
+  const page = await context.newPage();
   await page.goto('/admin/');
   await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
   await page.fill('#identity', email);
@@ -56,14 +70,17 @@ test('login page renders and rejects a wrong password', async ({ page }) => {
   await page.getByRole('button', { name: 'Sign In' }).click();
   await expect(page.getByTestId('login-error')).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toHaveCount(0);
+  await context.close();
 });
 
-test('login reaches Overview without storing credentials', async ({ page }) => {
+test('login reaches Overview without storing credentials', async ({ browser }) => {
+  const context = await browser.newContext({ baseURL, storageState: anonymous });
+  const page = await context.newPage();
   let token = '';
   page.on('response', async (res) => {
     if (res.url().includes('auth-with-password') && res.ok()) token = ((await res.json()) as { token?: string }).token ?? '';
   });
-  await login(page);
+  await loginFresh(page);
   const stored = await page.evaluate(() => {
     const all: string[] = [];
     for (const s of [localStorage, sessionStorage]) for (let i = 0; i < s.length; i++) all.push(`${s.key(i)}=${s.getItem(s.key(i)!)}`);
@@ -75,6 +92,7 @@ test('login reaches Overview without storing credentials', async ({ page }) => {
     expect(entry.toLowerCase()).not.toContain('token');
   }
   await expect(page.getByRole('region', { name: 'Service health' })).toBeVisible();
+  await context.close();
 });
 
 test('every section is reachable from the navigation', async ({ page }) => {
