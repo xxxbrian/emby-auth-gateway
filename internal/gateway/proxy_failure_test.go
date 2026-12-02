@@ -373,10 +373,10 @@ func TestCookieMediaBufferedPreHeaderReadFailureCachePolicy(t *testing.T) {
 			ctx := context.WithValue(context.Background(), resourceCookieContextKey{}, resourceRouteMedia)
 			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby"+tt.path, nil).WithContext(ctx)
 			writer := httptest.NewRecorder()
-			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{tt.contentType}, "Cache-Control": []string{"public"}, "Vary": []string{"Origin"}}, Body: io.NopCloser(errorMediaReader{err: tt.err}), ContentLength: -1, Request: req}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{tt.contentType}, "Cache-Control": []string{"public"}, "ETag": []string{`"stale"`}, "Vary": []string{"Origin"}}, Body: io.NopCloser(errorMediaReader{err: tt.err}), ContentLength: -1, Request: req}
 			server.writeProxyResponseWithSnapshot(writer, req, tt.path, resp, &Session{}, upstreamRequestSnapshot{}, "", "")
-			if writer.Code != tt.want || writer.Header().Get("Cache-Control") != "private, no-store" || writer.Header().Get("Vary") != "Origin, Cookie" {
-				t.Fatalf("status/cache/vary = %d/%q/%q", writer.Code, writer.Header().Get("Cache-Control"), writer.Header().Get("Vary"))
+			if writer.Code != tt.want || writer.Header().Get("Cache-Control") != "private, no-store" || writer.Header().Get("Vary") != "Cookie" || writer.Header().Get("ETag") != "" {
+				t.Fatalf("status/cache/vary/etag = %d/%q/%q/%q", writer.Code, writer.Header().Get("Cache-Control"), writer.Header().Get("Vary"), writer.Header().Get("ETag"))
 			}
 		})
 	}

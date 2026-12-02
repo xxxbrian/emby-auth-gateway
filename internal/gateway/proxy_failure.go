@@ -51,7 +51,13 @@ func (s *Server) handlePreHeaderProxyFailure(w http.ResponseWriter, r *http.Requ
 		status = http.StatusGatewayTimeout
 		errorKind = "upstream_timeout"
 	}
-	applyResourceCachePolicy(w.Header(), resourceRouteFromContext(r), status)
+	clearUpstreamResponseHeaders(w)
+	cookieRoute := resourceRouteFromContext(r)
+	if cookieRoute != resourceRouteNone {
+		applyResourceCachePolicy(w.Header(), cookieRoute, status)
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	s.audit(r.Context(), AuditLog{
 		GatewayUserID:     sessionGatewayUserID(session),
 		SyntheticUserID:   sessionSyntheticUserID(session),

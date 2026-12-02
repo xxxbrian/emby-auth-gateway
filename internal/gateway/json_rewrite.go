@@ -99,31 +99,21 @@ func rewriteStringWithSnapshot(s string, session *Session, upstream upstreamRequ
 }
 
 func copyResponseHeadersWithSnapshot(dst, src http.Header, rel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) {
-	for k, vals := range src {
-		if isHopHeader(k) || strings.EqualFold(k, "Content-Length") {
-			continue
-		}
-		for _, val := range vals {
-			if strings.EqualFold(k, "Set-Cookie") && strings.HasPrefix(strings.TrimSpace(val), resourceCookieName+"=") {
-				continue
-			}
-			if strings.EqualFold(k, "Location") || strings.EqualFold(k, "Content-Location") {
-				val = rewriteResponseLocation(val, rel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
-			} else {
-				val = rewriteStringWithSnapshot(val, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
-			}
-			dst.Add(k, val)
-		}
-	}
+	commitProxyResponseHeaders(dst, nil, &http.Response{StatusCode: http.StatusOK, Header: src}, proxyResponsePassthrough, rel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
 }
 
 func copyRequestHeaders(dst, src http.Header) {
+	nominated := connectionNominatedHeaders(src)
 	for k, vals := range src {
-		if isHopHeader(k) || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Accept-Encoding") {
+		canonical := http.CanonicalHeaderKey(k)
+		if isHopHeader(canonical) || canonical == "Content-Length" || canonical == "Accept-Encoding" {
+			continue
+		}
+		if _, hop := nominated[canonical]; hop {
 			continue
 		}
 		for _, val := range vals {
-			dst.Add(k, val)
+			dst.Add(canonical, val)
 		}
 	}
 	stripResourceCookie(dst)

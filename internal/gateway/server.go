@@ -285,8 +285,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	// Only replayable bodies are retried after a token refresh; a denial for
 	// concurrent playback is answered locally instead of refreshing.
 	var denied bool
-	inbound := r.Header
 	initialUpstream := upstream
+	inbound := r.Header
+	if !routeMayServeUnrewrittenValidators(r, rel) {
+		inbound = withoutConditionalHeaders(inbound)
+	}
 	call := upstreamCall{
 		build: func(up upstreamRequestSnapshot, retry bool) (*http.Request, error) {
 			target, reqBody := proxyURL, body
@@ -319,12 +322,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	}
 	resp, upstream := result.resp, result.upstream
 	defer resp.Body.Close()
-	// A slice of a body the gateway rewrites is useless (see rewrite_range.go):
-	// a slice spanning the whole entity is the full body, and a true partial is
-	// fetched again whole. GET carries no body, so the refetch is safe.
-	if resp.StatusCode == http.StatusPartialContent && r.Method == http.MethodGet && proxyRewritesBody(r, rel, resp) && !promoteCompleteRange(resp) {
+	// A 206 whose Content-Range spans the whole entity is promoted to 200; a
+	// true partial or 416 on a rewritten body is refetched whole without Range.
+	if kind := classifyProxyResponse(r, rel, resp); shouldRefetchRewrittenRange(r, rel, kind, resp) {
 		_ = resp.Body.Close()
-		inbound = withoutRangeHeaders(r.Header)
+		inbound = withoutRangeHeaders(inbound)
 		result, err = s.doUpstreamWithRefresh(r.Context(), upstream, call)
 		if err != nil {
 			s.writeUpstreamCallError(w, r, rel, session, err)

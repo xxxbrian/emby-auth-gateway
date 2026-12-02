@@ -132,23 +132,24 @@ func TestProxyTextContentTypeAtPlaylistPath(t *testing.T) {
 	}{
 		{
 			name: "playlist", contentType: "text/plain; charset=utf-8",
-			body:     "#EXTM3U\n#EXTINF:1,\nsegment.ts\n",
-			wantBody: "#EXTM3U\n#EXTINF:1,\n" + gatewayBase + "/Videos/fixture/segment.ts\n",
-			status:   http.StatusOK, wantStatus: http.StatusOK,
+			body:      "#EXTM3U\n#EXTINF:1,\nsegment.ts\n",
+			wantBody:  "#EXTM3U\n#EXTINF:1,\n" + gatewayBase + "/Videos/fixture/segment.ts\n",
+			wantCache: "private, no-store",
+			status:    http.StatusOK, wantStatus: http.StatusOK,
 		},
 		{
 			name: "HTML", contentType: "text/html", body: "<p>Fixture notice</p>",
-			wantBody: "<p>Fixture notice</p>", wantCache: "no-store",
+			wantBody: "<p>Fixture notice</p>", wantCache: "private, no-store",
 			status: http.StatusOK, wantStatus: http.StatusOK,
 		},
 		{
 			name: "XML", contentType: "application/xml", body: "<notice>Fixture</notice>",
-			wantBody: "<notice>Fixture</notice>", wantCache: "no-store",
+			wantBody: "<notice>Fixture</notice>", wantCache: "private, no-store",
 			status: http.StatusOK, wantStatus: http.StatusOK,
 		},
 		{
 			name: "text error", contentType: "text/plain", body: "Fixture unavailable",
-			wantBody: "Fixture unavailable", wantCache: "no-store",
+			wantBody: "Fixture unavailable", wantCache: "private, no-store",
 			status: http.StatusNotFound, wantStatus: http.StatusNotFound,
 		},
 		{

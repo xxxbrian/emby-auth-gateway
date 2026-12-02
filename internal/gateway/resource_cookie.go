@@ -158,6 +158,9 @@ func resourceCookieToken(r *http.Request, rel string) (string, resourceRouteKind
 }
 
 func resourceRouteFromContext(r *http.Request) resourceRouteKind {
+	if r == nil {
+		return resourceRouteNone
+	}
 	kind, _ := r.Context().Value(resourceCookieContextKey{}).(resourceRouteKind)
 	return kind
 }
@@ -205,29 +208,7 @@ func hasNoStoreDirective(values []string) bool {
 }
 
 func mergeVaryCookie(h http.Header) {
-	values := h.Values("Vary")
-	for _, value := range values {
-		if strings.TrimSpace(value) == "*" {
-			return
-		}
-	}
-	seen := map[string]bool{}
-	parts := []string{}
-	for _, value := range values {
-		for _, part := range strings.Split(value, ",") {
-			part = strings.TrimSpace(part)
-			if part == "" || seen[strings.ToLower(part)] {
-				continue
-			}
-			seen[strings.ToLower(part)] = true
-			parts = append(parts, part)
-		}
-	}
-	if !seen["cookie"] {
-		parts = append(parts, "Cookie")
-	}
-	h.Del("Vary")
-	h.Set("Vary", strings.Join(parts, ", "))
+	mergeVaryTokens(h, "Cookie")
 }
 
 func resourceCookieMatches(r *http.Request, token string) bool {

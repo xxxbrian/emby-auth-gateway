@@ -34,23 +34,6 @@ func withoutRangeHeaders(h http.Header) http.Header {
 	return h
 }
 
-// proxyRewritesBody reports whether writeProxyResponseWithSnapshot rewrites
-// the body of a non-200 response; it mirrors that function's branch order.
-// (A 200 without Content-Type is sniffed later, but a 200 is never partial.)
-func proxyRewritesBody(r *http.Request, rel string, resp *http.Response) bool {
-	if !responseAllowsBody(r.Method, resp.StatusCode) {
-		return false
-	}
-	ct := resp.Header.Get("Content-Type")
-	if isM3U8ContentType(ct) || responseIsM3U8(resp) || proxyScrubsText(resp) {
-		return true
-	}
-	if isMediaStreamResponse(r, rel, resp) || isImageContentType(ct) {
-		return false
-	}
-	return isJSONContentType(ct) || strings.TrimSpace(ct) == ""
-}
-
 // promoteCompleteRange turns a 206 whose Content-Range spans the whole
 // entity (bytes 0-(N-1)/N, the usual result of a CDN slice larger than an API
 // response) into the equivalent 200. It reports false for a true partial.

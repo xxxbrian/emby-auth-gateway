@@ -42,7 +42,7 @@ func proxyScrubsText(resp *http.Response) bool {
 		}
 		return subtype != "" && isProxyTextMediaType(strings.ToLower(kind+"/"+subtype))
 	}
-	if mediaType == "text/plain" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && responseIsM3U8(resp) {
+	if mediaType == "text/plain" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && isM3U8PathResponse("", resp) {
 		return false
 	}
 	return isProxyTextMediaType(mediaType)
@@ -88,12 +88,4 @@ func textContainsCredential(text, token string) bool {
 		return value
 	})
 	return strings.Contains(decoded, token) || strings.Contains(html.UnescapeString(decoded), token)
-}
-
-func scrubbedTextHeaders(header http.Header) {
-	dropEntityRangeHeaders(header)
-	for _, name := range []string{"Content-Length", "Content-Encoding", "ETag", "Last-Modified", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest"} {
-		header.Del(name)
-	}
-	header.Set("Cache-Control", "no-store")
 }

@@ -13,7 +13,13 @@ const missingContentTypeSniffSize = 512
 
 func (s *Server) writeMissingContentTypeResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
 	started := time.Now()
-	reader, jsonCandidate, err := sniffMissingContentType(resp.Body)
+	body, closeBody, err := openSniffableBody(resp)
+	if err != nil {
+		s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: resp.StatusCode})
+		return
+	}
+	defer closeBody()
+	reader, jsonCandidate, err := sniffMissingContentType(body)
 	if err != nil {
 		s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: resp.StatusCode})
 		return
@@ -31,9 +37,17 @@ func (s *Server) writeMissingContentTypeResponse(w http.ResponseWriter, r *http.
 	}
 
 	s.clearMediaWriteDeadlineNow(w, r, rel, resp, session)
-	setContentLength(w.Header(), resp.ContentLength)
+	commitProxyResponseHeaders(w.Header(), r, resp, proxyResponseMedia, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+	expectedLength := resp.ContentLength
+	if normalizeContentEncoding(resp.Header.Values("Content-Encoding")) != "" {
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("Content-Length")
+		expectedLength = -1
+	} else {
+		setContentLength(w.Header(), expectedLength)
+	}
 	w.WriteHeader(resp.StatusCode)
-	s.copyMediaReaderOrAbort(w, r, rel, reader, resp.ContentLength, resp.StatusCode, session)
+	s.copyMediaReaderOrAbort(w, r, rel, reader, expectedLength, resp.StatusCode, session)
 }
 
 func sniffMissingContentType(body io.Reader) (*bufio.Reader, bool, error) {
