@@ -227,7 +227,7 @@ func (s *Server) writePositivePersonalItems(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": pq.start})
 }
 
-func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string, pq personalQuery) {
+func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Request, escapedRel string, session *Session, gatewayToken string, pq personalQuery) {
 	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{})
 	if err != nil {
 		http.Error(w, "items unavailable", http.StatusInternalServerError)
@@ -254,7 +254,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 		q := cloneQuery(pq.backend)
 		q.Set("StartIndex", strconv.Itoa(backendStart))
 		q.Set("Limit", strconv.Itoa(batchLimit))
-		value, backendStatus, upstream, err := s.fetchBackendJSON(r.Context(), r, rel, q.Encode(), session, gatewayToken)
+		value, backendStatus, upstream, err := s.fetchBackendJSON(r.Context(), r, escapedRel, q.Encode(), session, gatewayToken)
 		if err != nil {
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 			return
@@ -316,7 +316,7 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 		}
 		batchIDs := ids[start:end]
 		q.Set("Ids", strings.Join(batchIDs, ","))
-		value, status, upstream, err := s.fetchBackendJSON(ctx, r, "/Users/"+session.SyntheticUserID+"/Items", q.Encode(), session, gatewayToken)
+		value, status, upstream, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
 		if err != nil || status < 200 || status >= 300 {
 			if err != nil {
 				return nil, err
@@ -384,7 +384,7 @@ func (s *Server) filterResolvedPersonalItemsWithBackend(ctx context.Context, r *
 		}
 		q := queryForBackendIDFilter(pq.backend)
 		q.Set("Ids", strings.Join(ids[start:end], ","))
-		value, status, upstream, err := s.fetchBackendJSON(ctx, r, "/Users/"+session.SyntheticUserID+"/Items", q.Encode(), session, gatewayToken)
+		value, status, upstream, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
 		if err != nil || status < 200 || status >= 300 {
 			if err != nil {
 				return nil, err

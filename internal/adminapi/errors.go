@@ -105,6 +105,8 @@ func sentinelError(err error) *apiError {
 		return &apiError{Status: http.StatusBadRequest, Code: "invalid_cursor", Message: "Invalid cursor", cause: err}
 	case errors.Is(err, controlplane.ErrUserExists):
 		return &apiError{Status: http.StatusConflict, Code: "user_exists", Message: "User already exists", cause: err}
+	case errors.Is(err, controlplane.ErrInvalidSyntheticUserID):
+		return &apiError{Status: http.StatusBadRequest, Code: "invalid_synthetic_user_id", Message: err.Error(), cause: err}
 	case errors.Is(err, controlplane.ErrPolicyConflict):
 		return &apiError{Status: http.StatusConflict, Code: "policy_conflict", Message: "Policy was modified; reload and retry", cause: err}
 	case errors.Is(err, controlplane.ErrRuleConflict):

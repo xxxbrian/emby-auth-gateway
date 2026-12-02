@@ -364,7 +364,7 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, original *http.Request, s
 	if err != nil || upstream.serverID != captured.serverID || upstream.userID != captured.userID {
 		return nil, "", subtitles.ErrUnavailable
 	}
-	target, err := s.proxyURL(upstream, session, u.Path, u.RawQuery, token)
+	target, err := s.proxyURL(upstream, session, u.EscapedPath(), u.RawQuery, token)
 	if err != nil {
 		return nil, "", err
 	}

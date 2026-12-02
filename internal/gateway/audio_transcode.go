@@ -78,7 +78,7 @@ func (s *Server) negotiateAudioResponse(r *http.Request, value any, session *Ses
 	identity := transcode.Identity{Owner: session.GatewayTokenHash, UserID: session.GatewayUserID, Username: session.GatewayUsername, Device: session.Device, ItemID: itemID}
 	identity.SourceRef = MediaSourceRef(upstream.serverID, upstream.userID)
 	nameCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	if value, status, _, err := s.fetchBackendJSON(nameCtx, r, "/Users/"+session.SyntheticUserID+"/Items/"+url.PathEscape(itemID), "", session, gatewayToken); err == nil && status == http.StatusOK {
+	if value, status, _, err := s.fetchBackendJSON(nameCtx, r, userItemsPath(session.SyntheticUserID)+"/"+url.PathEscape(itemID), "", session, gatewayToken); err == nil && status == http.StatusOK {
 		if item, ok := value.(map[string]any); ok {
 			identity.ItemName, _ = item["Name"].(string)
 		}

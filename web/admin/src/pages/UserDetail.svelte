@@ -4,6 +4,7 @@
   import TabPanel from '../lib/components/ui/TabPanel.svelte';
   import Tabs from '../lib/components/ui/Tabs.svelte';
   import LoadMore from '../lib/components/ui/LoadMore.svelte';
+  import Notice from '../lib/components/ui/Notice.svelte';
   import Button from '../lib/components/ui/Button.svelte';
   import Badge from '../lib/components/ui/Badge.svelte';
   import Progress from '../lib/components/ui/Progress.svelte';
@@ -68,6 +69,10 @@
       {/if}
     </div>
   </div>
+
+  {#if !/^[0-9a-f]{32}$/.test(u.synthetic_user_id)}
+    <Notice tone="warning" size="sm" class="mb-5">{t('users.synthetic_legacy')}</Notice>
+  {/if}
 
   <div class="mb-5"><NowPlaying userId={id} compact hideEmpty /></div>
 

@@ -71,7 +71,7 @@ func (s *Server) fetchItemChildCount(ctx context.Context, r *http.Request, sessi
 	q.Set("Recursive", "true")
 	q.Set("IncludeItemTypes", "Episode")
 	q.Set("Limit", "0")
-	value, status, _, err := s.fetchBackendJSON(ctx, r, "/Users/"+session.SyntheticUserID+"/Items", q.Encode(), session, gatewayToken)
+	value, status, _, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
 	if err != nil || status < 200 || status >= 300 {
 		return 0
 	}

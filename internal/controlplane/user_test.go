@@ -31,7 +31,7 @@ func TestCreateUserFailsIfExistsWithoutChangingPassword(t *testing.T) {
 	in := UpsertUserInput{
 		Username:        "alice",
 		Password:        "first-password",
-		SyntheticUserID: "synthetic-alice",
+		SyntheticUserID: "0123456789abcdef0123456789abcdef",
 	}
 	if err := CreateUser(context.Background(), app, in); err != nil {
 		t.Fatalf("first create: %v", err)
@@ -48,7 +48,7 @@ func TestCreateUserFailsIfExistsWithoutChangingPassword(t *testing.T) {
 	err = CreateUser(context.Background(), app, UpsertUserInput{
 		Username:        "alice",
 		Password:        "second-password",
-		SyntheticUserID: "synthetic-alice-2",
+		SyntheticUserID: "fedcba9876543210fedcba9876543210",
 	})
 	if !errors.Is(err, ErrUserExists) {
 		t.Fatalf("second create: got %v, want ErrUserExists", err)
@@ -67,33 +67,43 @@ func TestCreateUserFailsIfExistsWithoutChangingPassword(t *testing.T) {
 	if rec.ValidatePassword("second-password") {
 		t.Fatal("second password must not have been applied")
 	}
-	if rec.GetString("synthetic_user_id") != "synthetic-alice" {
+	if rec.GetString("synthetic_user_id") != in.SyntheticUserID {
 		t.Fatalf("synthetic id changed: %q", rec.GetString("synthetic_user_id"))
 	}
 }
 
-func TestUpsertUserStillUpdatesPassword(t *testing.T) {
+func TestUpsertUserPreservesLegacySyntheticID(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
-	in := UpsertUserInput{
-		Username:        "bob",
-		Password:        "first-password",
-		SyntheticUserID: "synthetic-bob",
-	}
-	if err := UpsertUser(context.Background(), app, in); err != nil {
-		t.Fatal(err)
-	}
-	if err := UpsertUser(context.Background(), app, UpsertUserInput{
-		Username:        "bob",
-		Password:        "second-password",
-		SyntheticUserID: "synthetic-bob",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	rec, err := app.FindFirstRecordByData("users", "username", "bob")
+	users, err := app.FindCollectionByNameOrId("users")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rec.ValidatePassword("second-password") {
-		t.Fatal("upsert should update password")
+	rec := core.NewRecord(users)
+	rec.Set("username", "bob")
+	rec.SetEmail("bob@gateway.local")
+	rec.SetPassword("first-password")
+	const legacyID = "synthetic-bob"
+	rec.Set("synthetic_user_id", legacyID)
+	if err := app.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, step := range []struct{ id, password, wantPassword string }{
+		{legacyID, "second-password", "second-password"},
+		{"", "third-password", "third-password"},
+		{"0123456789abcdef0123456789abcdef", "other-password", "third-password"},
+	} {
+		in := UpsertUserInput{Username: "bob", Password: step.password, SyntheticUserID: step.id}
+		if err := UpsertUser(t.Context(), app, in); (err == nil) != (step.password == step.wantPassword) {
+			t.Fatalf("upsert with ID %q returned %v", step.id, err)
+		}
+		updated, err := app.FindRecordById("users", rec.Id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !updated.ValidatePassword(step.wantPassword) || updated.GetBool("enabled") || updated.GetString("synthetic_user_id") != legacyID {
+			t.Fatalf("unexpected user state after upsert with ID %q", step.id)
+		}
 	}
 }

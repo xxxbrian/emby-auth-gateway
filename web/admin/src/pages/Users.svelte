@@ -16,7 +16,7 @@
   import { revokeAll, toggleUser } from './users/UserActions';
   import { api, ApiError } from '../lib/api/client.svelte';
   import { queryClient } from '../lib/api/queries';
-  import type { ClientSession, User } from '../lib/api/types';
+  import type { ClientSession, CreateUserInput, User } from '../lib/api/types';
   import { live } from '../lib/live.svelte';
   import { relative } from '../lib/format';
   import { errorText, toast } from '../lib/ui.svelte';
@@ -40,32 +40,31 @@
   // Create user
   let creating = $state(false);
   let form = $state({ username: '', password: '', synthetic: '' });
-  let syntheticTouched = $state(false);
   let createError = $state('');
   let busy = $state(false);
   let pwdUser = $state<User | null>(null);
 
   function openCreate() {
     form = { username: '', password: '', synthetic: '' };
-    syntheticTouched = false;
     createError = '';
     creating = true;
-  }
-  function onUsername(v: string) {
-    form.username = v;
-    if (!syntheticTouched) form.synthetic = v.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
   }
   async function create(e: SubmitEvent) {
     e.preventDefault();
     busy = true;
     createError = '';
     try {
-      const u = await api<User>('/users', { method: 'POST', body: { username: form.username.trim(), password: form.password, synthetic_user_id: form.synthetic.trim() } });
+      const body: CreateUserInput = { username: form.username.trim(), password: form.password, synthetic_user_id: form.synthetic || undefined };
+      const u = await api<User>('/users', { method: 'POST', body });
       toast('success', t('users.created', { name: u.username }));
       creating = false;
       void queryClient.invalidateQueries({ queryKey: ['users'] });
     } catch (err) {
-      createError = err instanceof ApiError && err.status === 409 ? t('users.exists') : err instanceof ApiError && err.data?.password ? t('users.password_short') : errorText(err);
+      if (err instanceof ApiError && err.code === 'invalid_synthetic_user_id') {
+        createError = t('users.synthetic_invalid');
+      } else {
+        createError = err instanceof ApiError && err.status === 409 ? t('users.exists') : err instanceof ApiError && err.data?.password ? t('users.password_short') : errorText(err);
+      }
     } finally {
       busy = false;
     }
@@ -144,12 +143,12 @@
 </TabPanel>
 
 <FormModal open={creating} onclose={() => (creating = false)} title={t('users.create')} id="create-user" onsubmit={create} busy={busy} error={createError} submitLabel={t('users.create_submit')}>
-  <div><label class="label" for="username">{t('users.username')}</label><input id="username" class="field" autocomplete="off" required maxlength="255" value={form.username} oninput={(e) => onUsername(e.currentTarget.value)} /></div>
+  <div><label class="label" for="username">{t('users.username')}</label><input id="username" class="field" autocomplete="off" required maxlength="255" bind:value={form.username} /></div>
   <div><label class="label" for="password">{t('users.password')}</label><input id="password" class="field" type="password" autocomplete="new-password" required minlength="8" bind:value={form.password} /></div>
   <div>
     <label class="label" for="syn_id">{t('users.synthetic')}</label>
-    <input id="syn_id" class="field font-mono" required maxlength="80" value={form.synthetic} oninput={(e) => { syntheticTouched = true; form.synthetic = e.currentTarget.value; }} />
-    <p class="hint">{t('users.synthetic_hint')}</p>
+    <input id="syn_id" class="field font-mono" autocomplete="off" maxlength="32" pattern={'[0-9a-f]{32}'} aria-describedby="syn_id_hint" bind:value={form.synthetic} />
+    <p id="syn_id_hint" class="hint">{t('users.synthetic_hint')}</p>
   </div>
 </FormModal>
 

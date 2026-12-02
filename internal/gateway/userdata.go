@@ -46,7 +46,7 @@ func (s *Server) handlePersonalDataRequest(w http.ResponseWriter, r *http.Reques
 		s.writeLatestItems(w, r, rel, session, gatewayToken)
 		return true
 	case isSessionsPath(rel):
-		s.writeFilteredSessions(w, r, rel, session, gatewayToken)
+		s.writeFilteredSessions(w, r, session, gatewayToken)
 		return true
 	case queryHasPersonalFilter(r.URL.Query()) && !isAllowedPersonalItemListPath(rel) && !isClearlyNonItemEndpoint(rel):
 		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
@@ -261,11 +261,12 @@ func (s *Server) writePersonalFilteredItems(w http.ResponseWriter, r *http.Reque
 		s.writePositivePersonalItems(w, r, rel, session, gatewayToken, pq)
 		return
 	}
+	escapedRel := s.escapedRelativePath(r.URL)
 	if pq.hasOnlyNegative() {
-		s.writeNegativePersonalItems(w, r, rel, session, gatewayToken, pq)
+		s.writeNegativePersonalItems(w, r, escapedRel, session, gatewayToken, pq)
 		return
 	}
-	value, status, upstream, err := s.fetchBackendJSON(r.Context(), r, rel, pq.backend.Encode(), session, gatewayToken)
+	value, status, upstream, err := s.fetchBackendJSON(r.Context(), r, escapedRel, pq.backend.Encode(), session, gatewayToken)
 	if err != nil {
 		http.Error(w, "backend unavailable", http.StatusBadGateway)
 		return
@@ -292,9 +293,10 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 	requestLimit := limit
 	status := http.StatusOK
 	items := []any{}
+	escapedRel := s.escapedRelativePath(r.URL)
 	for requestLimit <= latestBackfillLimit {
 		q.Set("Limit", strconv.Itoa(requestLimit))
-		value, backendStatus, upstream, err := s.fetchBackendJSON(r.Context(), r, rel, q.Encode(), session, gatewayToken)
+		value, backendStatus, upstream, err := s.fetchBackendJSON(r.Context(), r, escapedRel, q.Encode(), session, gatewayToken)
 		if err != nil {
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 			return
@@ -323,8 +325,8 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 	writeJSON(w, status, items)
 }
 
-func (s *Server) writeFilteredSessions(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string) {
-	value, status, upstream, err := s.fetchBackendJSON(r.Context(), r, rel, r.URL.RawQuery, session, gatewayToken)
+func (s *Server) writeFilteredSessions(w http.ResponseWriter, r *http.Request, session *Session, gatewayToken string) {
+	value, status, upstream, err := s.fetchBackendJSON(r.Context(), r, s.escapedRelativePath(r.URL), r.URL.RawQuery, session, gatewayToken)
 	if err != nil {
 		http.Error(w, "backend unavailable", http.StatusBadGateway)
 		return
@@ -409,7 +411,7 @@ func (s *Server) repairIncompleteNextUpStates(ctx context.Context, r *http.Reque
 	q.Set("Ids", strings.Join(ids, ","))
 	q.Set("Limit", strconv.Itoa(len(ids)))
 	q.Set("EnableTotalRecordCount", "true")
-	value, status, _, err := s.fetchBackendJSON(ctx, r, "/Users/"+session.SyntheticUserID+"/Items", q.Encode(), session, gatewayToken)
+	value, status, _, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
 	if err != nil || status < 200 || status >= 300 {
 		return states
 	}
@@ -434,7 +436,7 @@ func (s *Server) fetchCompleteSeriesEpisodes(ctx context.Context, r *http.Reques
 		q.Set("StartIndex", strconv.Itoa(start))
 		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
 		q.Set("EnableTotalRecordCount", "true")
-		value, status, snap, err := s.fetchBackendJSON(ctx, r, "/Shows/"+seriesID+"/Episodes", q.Encode(), session, gatewayToken)
+		value, status, snap, err := s.fetchBackendJSON(ctx, r, "/Shows/"+url.PathEscape(seriesID)+"/Episodes", q.Encode(), session, gatewayToken)
 		if err != nil || status < 200 || status >= 300 {
 			if start == 0 {
 				return nil, false, snap, false
@@ -623,7 +625,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session 
 		}
 		batchIDs := ids[start:end]
 		q.Set("Ids", strings.Join(batchIDs, ","))
-		value, status, upstream, err := s.fetchBackendJSON(ctx, r, "/Users/"+session.SyntheticUserID+"/Items", q.Encode(), session, gatewayToken)
+		value, status, upstream, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
 		if err != nil || status < 200 || status >= 300 {
 			continue
 		}
@@ -729,7 +731,11 @@ func lowerSet(values []string) map[string]bool {
 	return set
 }
 
-func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, rel, rawQuery string, session *Session, gatewayToken string) (any, int, upstreamRequestSnapshot, error) {
+func userItemsPath(syntheticID string) string {
+	return "/Users/" + url.PathEscape(syntheticID) + "/Items"
+}
+
+func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, escapedRel, rawQuery string, session *Session, gatewayToken string) (any, int, upstreamRequestSnapshot, error) {
 	runtime, err := s.upstreamAuth.Ensure(ctx)
 	if err != nil {
 		// Confirmed Ensure failure only; cancellation/deadline must not flip auth state.
@@ -744,14 +750,14 @@ func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, rel, raw
 	}
 	result, err := s.doUpstreamWithRefresh(ctx, upstream, upstreamCall{
 		build: func(up upstreamRequestSnapshot, _ bool) (*http.Request, error) {
-			u, err := s.proxyURL(up, session, rel, rawQuery, gatewayToken)
+			u, err := s.proxyURL(up, session, escapedRel, rawQuery, gatewayToken)
 			if err != nil {
 				return nil, err
 			}
 			// The whole body is parsed, so a client Range must not reach it.
 			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, withoutRangeHeaders(r.Header), nil, up)
 		},
-		audit: &refreshAudit{r: r, rel: rel, session: session, when: "after unauthorized response"},
+		audit: &refreshAudit{r: r, rel: escapedRel, session: session, when: "after unauthorized response"},
 	})
 	if err != nil {
 		return nil, 0, upstreamRequestSnapshot{}, err
@@ -788,7 +794,7 @@ func (s *Server) enrichPlaybackStateMetadata(ctx context.Context, r *http.Reques
 	if state == nil || state.ItemID == "" {
 		return
 	}
-	value, status, _, err := s.fetchBackendJSON(ctx, r, "/Users/"+session.SyntheticUserID+"/Items/"+state.ItemID, "", session, gatewayToken)
+	value, status, _, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID)+"/"+url.PathEscape(state.ItemID), "", session, gatewayToken)
 	if err != nil || status < 200 || status >= 300 {
 		return
 	}

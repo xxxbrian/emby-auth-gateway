@@ -301,6 +301,12 @@ export interface User {
   updated: string;
 }
 
+export interface CreateUserInput {
+  username: string;
+  password: string;
+  synthetic_user_id?: string;
+}
+
 export interface ClientSession {
   id: string;
   gateway_user_id: string;

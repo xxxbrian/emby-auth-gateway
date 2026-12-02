@@ -128,14 +128,16 @@ test('create a user, reject a duplicate, then disable and re-enable it', async (
   await page.getByRole('button', { name: 'Create user' }).first().click();
   await page.fill('#username', name);
   await page.fill('#password', 'e2e-password-1');
-  await expect(page.locator('#syn_id')).toHaveValue(name);
+  await expect(page.locator('#syn_id')).toHaveValue('');
   const created = page.waitForResponse((r) => r.url().endsWith('/admin/api/v1/users') && r.request().method() === 'POST');
   await page.getByRole('dialog').getByRole('button', { name: 'Create user' }).click();
   const res = await created;
   expect(res.status()).toBe(200);
-  const body = (await res.json()) as { id: string; username: string; enabled: boolean };
+  expect(res.request().postDataJSON()).not.toHaveProperty('synthetic_user_id');
+  const body = (await res.json()) as { id: string; username: string; enabled: boolean; synthetic_user_id: string };
   expect(body.username).toBe(name);
   expect(body.enabled).toBe(true);
+  expect(body.synthetic_user_id).toMatch(/^[0-9a-f]{32}$/);
   await expect(page.getByRole('link', { name: new RegExp(name) }).first()).toBeVisible();
 
   await page.getByRole('button', { name: 'Create user' }).first().click();

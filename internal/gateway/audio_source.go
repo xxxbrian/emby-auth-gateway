@@ -142,7 +142,7 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		if err != nil || !decision.Allowed {
 			return nil, transcode.ErrSource
 		}
-		target, err := a.server.proxyURL(upstream, &a.session, parsed.Path, parsed.RawQuery, a.token)
+		target, err := a.server.proxyURL(upstream, &a.session, parsed.EscapedPath(), parsed.RawQuery, a.token)
 		if err != nil {
 			return nil, transcode.ErrSource
 		}

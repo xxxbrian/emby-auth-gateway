@@ -255,9 +255,10 @@ For a fresh installation, create the singleton upstream, then create gateway use
 
 ./bin/gateway setup user \
   --gateway-username alice \
-  --gateway-password 'replace-with-a-strong-password' \
-  --synthetic-user-id gateway-alice-001
+  --gateway-password 'replace-with-a-strong-password'
 ```
+
+The gateway generates a 32-character lowercase hexadecimal Emby user ID for each new user. Use `--synthetic-user-id` to supply an ID in that format. When updating a user, omit the flag to keep the stored ID.
 
 Use `--backend-user-agent`, `--backend-authorization-client`, `--backend-authorization-device`, and `--backend-authorization-version` on `setup upstream create` only when the backend requires a different client identity. The setup command generates and persists the upstream device ID.
 
