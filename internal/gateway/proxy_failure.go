@@ -79,16 +79,6 @@ func isTimeoutError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func closeResponseOnError(resp *http.Response) int {
-	if resp == nil {
-		return 0
-	}
-	if resp.Body != nil {
-		_ = resp.Body.Close()
-	}
-	return resp.StatusCode
-}
-
 type upgradeResponseWriter struct {
 	http.ResponseWriter
 	informationalHeader http.Header

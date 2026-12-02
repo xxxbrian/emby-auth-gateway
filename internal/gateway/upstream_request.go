@@ -57,11 +57,15 @@ func (s *Server) doUpstream(client *http.Client, req *http.Request) (*http.Respo
 	}
 	started := time.Now()
 	resp, err := client.Do(req)
-	wrapResponseBodyOnce(resp)
 	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
 		s.emitUpstreamAttempt(started, 0, err)
-		return nil, &upstreamAttemptError{err: err, elapsed: time.Since(started), status: closeResponseOnError(resp)}
+		return nil, &upstreamAttemptError{err: err, elapsed: time.Since(started), status: status}
 	}
+	wrapResponseBodyOnce(resp)
 	s.emitUpstreamAttempt(started, resp.StatusCode, nil)
 	return resp, nil
 }

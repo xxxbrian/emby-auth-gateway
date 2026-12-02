@@ -7,15 +7,17 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 )
 
 func TestProxyClientRedirectSameOriginPreservesHeaders(t *testing.T) {
 	server := NewServer(Config{}, NewMemoryStore())
-	req := httptest.NewRequest(http.MethodGet, "https://EXAMPLE.test/video", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://EXAMPLE.test/base/video", nil)
+	req = req.WithContext(server.withRedirectPathPolicy(req.Context(), "https://EXAMPLE.test/base"))
 	req.Header.Set("Authorization", "credential")
 	req.Header.Set("X-Emby-Token", "token")
-	next := httptest.NewRequest(http.MethodGet, "https://example.test/next", nil)
+	next := httptest.NewRequest(http.MethodGet, "https://example.test/base/next", nil)
 	next.Header = req.Header.Clone()
 
 	if err := server.proxyClient.CheckRedirect(next, []*http.Request{req}); err != nil {
@@ -26,8 +28,104 @@ func TestProxyClientRedirectSameOriginPreservesHeaders(t *testing.T) {
 	}
 }
 
+func TestProxyRedirectPathPolicyStopsDispatch(t *testing.T) {
+	t.Parallel()
+	const (
+		upstreamBase = "https://upstream.test/edge%20media"
+		upstreamPath = "/edge media"
+		nextPath     = "/Fixture/next clip"
+		nextEscaped  = "/Fixture/next%20clip"
+		downloadPath = "/Items/fixture/Download"
+		playbackPath = "/Items/fixture/PlaybackInfo"
+		mediaPath    = "/Videos/fixture/original.mkv"
+	)
+	tests := []struct {
+		name, method, rel, redirectFrom, redirectedMethod string
+		redirectStatus                                    int
+	}{
+		{"proxy", http.MethodPost, "/Fixture/start", "/Fixture/start", http.MethodGet, http.StatusSeeOther},
+		{"download playback info", http.MethodGet, downloadPath, playbackPath, http.MethodPost, http.StatusTemporaryRedirect},
+		{"download media", http.MethodHead, downloadPath, mediaPath, http.MethodHead, http.StatusFound},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := testStore(upstreamBase)
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			store.PathPolicies = []PathPolicy{{
+				ID: "fixture-policy", Method: test.redirectedMethod, Path: nextPath, Action: "deny", Enabled: true,
+			}}
+			redirectBody := newLifecycleCloseBody("redirect fixture", nil)
+			nativeBody := newLifecycleCloseBody("native fixture response", nil)
+			playbackBody := newLifecycleCloseBody(`{"MediaSources":[{"Id":"fixture","DirectStreamUrl":"`+mediaPath+`","SupportsDirectStream":true}]}`, nil)
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
+				switch req.URL.Path {
+				case upstreamPath + test.redirectFrom:
+					resp := lifecycleResponse(test.redirectStatus, "text/plain", redirectBody)
+					resp.Header.Set("Location", upstreamBase+nextEscaped)
+					return resp, nil
+				case upstreamPath + downloadPath:
+					return lifecycleResponse(http.StatusForbidden, "text/plain", nativeBody), nil
+				case upstreamPath + playbackPath:
+					return lifecycleResponse(http.StatusOK, "application/json", playbackBody), nil
+				default:
+					t.Errorf("unexpected dispatch to %s %s", req.Method, req.URL.EscapedPath())
+					return nil, errors.New("unexpected fixture dispatch")
+				}
+			})
+			server := NewServer(Config{HTTPClient: &http.Client{Transport: transport}}, store)
+			direct := httptest.NewRecorder()
+			server.ServeHTTP(direct, httptest.NewRequest(test.redirectedMethod, "https://gateway.test/emby"+nextEscaped, nil))
+			if direct.Code != http.StatusForbidden {
+				t.Fatalf("direct fixture decision status = %d, want %d", direct.Code, http.StatusForbidden)
+			}
+			req := httptest.NewRequest(test.method, "https://gateway.test/emby"+test.rel, strings.NewReader("{}"))
+			req.Header.Set("X-Emby-Token", "gateway-token")
+			req.Header.Set("Content-Type", "application/json")
+			actual := httptest.NewRecorder()
+			server.ServeHTTP(actual, req)
+			if actual.Code != direct.Code || actual.Body.String() != direct.Body.String() || actual.Header().Get("Location") != "" {
+				t.Fatalf("response = %d %q, want %d %q without Location", actual.Code, actual.Body.String(), direct.Code, direct.Body.String())
+			}
+			for _, name := range []string{"Cache-Control", "Content-Type", "X-Content-Type-Options"} {
+				if got, want := actual.Header().Get(name), direct.Header().Get(name); got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+			}
+			if redirectBody.closeCount() != 1 || (test.rel == downloadPath && nativeBody.closeCount() != 1) {
+				t.Errorf("redirect/native body closes = %d/%d", redirectBody.closeCount(), nativeBody.closeCount())
+			}
+			if len(store.AuditLogs) != 2 {
+				t.Fatalf("audit entries = %d, want 2", len(store.AuditLogs))
+			}
+			if entry := store.AuditLogs[1]; entry.Event != "path_denied" || entry.Method != test.method || entry.Path != test.rel || entry.GatewayUserID != "u1" {
+				t.Errorf("redirect policy audit = %+v", entry)
+			}
+		})
+	}
+}
+
+func TestProxyRedirectPathPolicyValidatesDestination(t *testing.T) {
+	t.Parallel()
+	server := NewServer(Config{}, NewMemoryStore())
+	initial := httptest.NewRequest(http.MethodGet, "https://upstream.test/base/start", nil)
+	initial = initial.WithContext(server.withRedirectPathPolicy(initial.Context(), "https://upstream.test/base/"))
+	for _, target := range []string{"/base/fixture%2Fclip", "/base-other/fixture"} {
+		next := httptest.NewRequest(http.MethodGet, "https://upstream.test"+target, nil)
+		if err := server.proxyClient.CheckRedirect(next, []*http.Request{initial}); !errors.Is(err, errInvalidRedirectPath) {
+			t.Errorf("redirect check for %s = %v, want %v", target, err, errInvalidRedirectPath)
+		}
+	}
+}
+
 func TestProxyClientRedirectCrossOriginSanitizesHeadersAndTokens(t *testing.T) {
+	store := NewMemoryStore()
+	store.PathPolicies = []PathPolicy{{Path: "*", Action: "deny", Enabled: true}}
+	server := NewServer(Config{}, store)
 	initial := httptest.NewRequest(http.MethodGet, "https://origin.test/video", nil)
+	initial = initial.WithContext(server.withRedirectPathPolicy(initial.Context(), "https://origin.test"))
 	initial.Header.Set("Authorization", "credential")
 	initial.Header.Set("Proxy-Authorization", "credential")
 	initial.Header.Set("WWW-Authenticate", "credential")
@@ -50,7 +148,7 @@ func TestProxyClientRedirectCrossOriginSanitizesHeadersAndTokens(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			next := httptest.NewRequest(http.MethodGet, target+"?token=auth-token&token=keep&api_key=header-token&access_token=other&X-Emby-Token=official&signature=cdn", nil)
 			next.Header = initial.Header.Clone()
-			if err := newProxyClient(nil).CheckRedirect(next, []*http.Request{initial}); err != nil {
+			if err := server.proxyClient.CheckRedirect(next, []*http.Request{initial}); err != nil {
 				t.Fatal("cross-origin redirect rejected")
 			}
 			for name := range next.Header {

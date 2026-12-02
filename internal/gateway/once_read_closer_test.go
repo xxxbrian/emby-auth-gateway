@@ -35,15 +35,31 @@ func TestOnceReadCloserNilAndDoErrorResponseSafety(t *testing.T) {
 	if isConcurrentPlaybackDenial(nil) || isConcurrentPlaybackDenial(&http.Response{}) {
 		t.Fatal("nil response or body matched playback denial")
 	}
-	closeErr := errors.New("close after Do error")
-	underlying := newLifecycleCloseBody("partial", closeErr)
-	response := &http.Response{StatusCode: http.StatusBadGateway, Body: underlying}
-	owner := wrapResponseBodyOnce(response)
-	if status := closeResponseOnError(response); status != http.StatusBadGateway {
-		t.Fatalf("status=%d", status)
+	stop := errors.New("redirect stopped")
+	underlying := newLifecycleCloseBody("partial", nil)
+	client := &http.Client{
+		Transport: lifecycleRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/start" {
+				t.Fatalf("unexpected dispatch to %s", req.URL.Path)
+			}
+			response := lifecycleResponse(http.StatusFound, "text/plain", underlying)
+			response.Header.Set("Location", "/next")
+			return response, nil
+		}),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return stop },
 	}
-	if err := owner.Close(); !errors.Is(err, closeErr) || underlying.closeCount() != 1 {
-		t.Fatalf("close=%v count=%d", err, underlying.closeCount())
+	server := NewServer(Config{HTTPClient: client}, NewMemoryStore())
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://upstream.test/start", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := server.doUpstream(nil, req)
+	var attempt *upstreamAttemptError
+	if resp != nil || !errors.As(err, &attempt) || !errors.Is(err, stop) || attempt.status != http.StatusFound {
+		t.Fatalf("response = %v, upstream error = %v", resp, err)
+	}
+	if underlying.closeCount() != 1 {
+		t.Errorf("body closes = %d, want 1", underlying.closeCount())
 	}
 }
 

@@ -304,7 +304,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 					reqBody = s.rewriteRequestBodyData(rawBody, session, up, gatewayToken)
 				}
 			}
-			return s.newUpstreamRequest(withRedirectCredentialTokens(r.Context(), gatewayToken, up.token), r.Method, target, reqBody, inbound, nil, up)
+			ctx := s.withRedirectPathPolicy(r.Context(), up.baseURL)
+			return s.newUpstreamRequest(withRedirectCredentialTokens(ctx, gatewayToken, up.token), r.Method, target, reqBody, inbound, nil, up)
 		},
 		noRetry: func(resp *http.Response) bool {
 			denied = isPlaybackInfo && isConcurrentPlaybackDenial(resp)
@@ -338,10 +339,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		return
 	}
 	if resp.StatusCode == http.StatusForbidden {
-		if fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken); fallbackErr == nil {
+		fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken)
+		var policyErr *pathPolicyFailure
+		switch {
+		case fallbackErr == nil:
 			_ = resp.Body.Close()
 			resp, upstream = fallback.resp, fallback.upstream
 			defer resp.Body.Close()
+		case errors.As(fallbackErr, &policyErr):
+			s.writeUpstreamCallError(w, r, rel, session, fallbackErr)
+			return
 		}
 	}
 	if isPlaybackInfo && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
@@ -359,7 +366,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 // before any response.
 func (s *Server) writeUpstreamCallError(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error) {
 	var attemptErr *upstreamAttemptError
+	var policyErr *pathPolicyFailure
 	switch {
+	case errors.As(err, &policyErr) && classifyProxyFailure(r.Context(), err) != proxyFailureCanceled:
+		s.writePathPolicyFailure(w, r, rel, policyErr)
 	case errors.As(err, &attemptErr):
 		s.handlePreHeaderProxyFailure(w, r, rel, session, attemptErr.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: attemptErr.elapsed, UpstreamStatus: attemptErr.status})
 	case errors.Is(err, errUpstreamURL):
@@ -487,24 +497,43 @@ func (s *Server) upstreamSnapshotUnauthorized(ctx context.Context, upstream upst
 	return resp.StatusCode == http.StatusUnauthorized, nil
 }
 
-func (s *Server) pathPolicyAllows(w http.ResponseWriter, r *http.Request, rel string) bool {
-	decision, err := s.store.CheckPathPolicy(r.Context(), r.Method, rel)
-	if err != nil {
-		s.audit(r.Context(), s.auditForRequest(r, rel, "path_policy_error", "path policy check failed", http.StatusInternalServerError))
-		http.Error(w, "path policy unavailable", http.StatusInternalServerError)
-		return false
+type pathPolicyFailure struct {
+	decision PathPolicyDecision
+	err      error
+}
+
+func (e *pathPolicyFailure) Error() string { return "path policy blocked request" }
+func (e *pathPolicyFailure) Unwrap() error { return e.err }
+
+func (s *Server) checkPathPolicy(ctx context.Context, method, rel string) *pathPolicyFailure {
+	decision, err := s.store.CheckPathPolicy(ctx, method, rel)
+	if err != nil || !decision.Allowed {
+		return &pathPolicyFailure{decision: decision, err: err}
 	}
-	if !decision.Allowed {
-		message := "path policy denied request"
-		if decision.PolicyID != "" || decision.Reason != "" {
-			message = fmt.Sprintf("path policy denied request: policy=%s reason=%s", decision.PolicyID, decision.Reason)
-		}
-		s.audit(r.Context(), s.auditForRequest(r, rel, "path_denied", message, http.StatusForbidden))
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "forbidden", http.StatusForbidden)
+	return nil
+}
+
+func (s *Server) pathPolicyAllows(w http.ResponseWriter, r *http.Request, rel string) bool {
+	if failure := s.checkPathPolicy(r.Context(), r.Method, rel); failure != nil {
+		s.writePathPolicyFailure(w, r, rel, failure)
 		return false
 	}
 	return true
+}
+
+func (s *Server) writePathPolicyFailure(w http.ResponseWriter, r *http.Request, rel string, failure *pathPolicyFailure) {
+	if failure.err != nil {
+		s.audit(r.Context(), s.auditForRequest(r, rel, "path_policy_error", "path policy check failed", http.StatusInternalServerError))
+		http.Error(w, "path policy unavailable", http.StatusInternalServerError)
+		return
+	}
+	message := "path policy denied request"
+	if decision := failure.decision; decision.PolicyID != "" || decision.Reason != "" {
+		message = fmt.Sprintf("path policy denied request: policy=%s reason=%s", decision.PolicyID, decision.Reason)
+	}
+	s.audit(r.Context(), s.auditForRequest(r, rel, "path_denied", message, http.StatusForbidden))
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "forbidden", http.StatusForbidden)
 }
 
 func validRequestPath(r *http.Request) bool {
