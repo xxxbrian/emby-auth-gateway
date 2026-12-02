@@ -1510,23 +1510,28 @@ func TestPathPolicyCanonicalBoundary(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL)
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	store.PathPolicies = []PathPolicy{
-		{ID: "fixture-deny", Method: http.MethodGet, Path: blockedPath, Action: "deny", Reason: "fixture rule", Enabled: true},
-		{Method: http.MethodGet, Path: "/Emby" + openPath, Action: "deny", Enabled: true},
-	}
+	store.PathPolicies = append(pathpolicy.Defaults(),
+		PathPolicy{ID: "fixture-deny", Method: http.MethodGet, Path: blockedPath, Action: "deny", Reason: "fixture rule", Enabled: true},
+		PathPolicy{Method: http.MethodGet, Path: "/Emby" + openPath, Action: "deny", Enabled: true},
+	)
 	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
 	for _, tc := range []struct {
-		path   string
-		status int
+		method      string
+		path        string
+		status      int
+		auditDetail string
 	}{
-		{blockedPath, http.StatusForbidden},
-		{"/Emby" + blockedPath, http.StatusForbidden},
-		{"/MediaBrowser" + blockedPath, http.StatusForbidden},
-		{openPath, http.StatusNoContent},
+		{http.MethodGet, blockedPath, http.StatusForbidden, "policy=fixture-deny reason=fixture rule"},
+		{http.MethodGet, "/Emby" + blockedPath, http.StatusForbidden, "policy=fixture-deny reason=fixture rule"},
+		{http.MethodGet, "/MediaBrowser" + blockedPath, http.StatusForbidden, "policy=fixture-deny reason=fixture rule"},
+		{http.MethodPost, "/Users/fixture/EasyPassword", http.StatusForbidden, "reason=account recovery"},
+		{http.MethodPost, "/Users/fixture/Images/Primary", http.StatusForbidden, "reason=user administration"},
+		{http.MethodDelete, "/Users/fixture/Images/Primary/0", http.StatusForbidden, "reason=user administration"},
+		{http.MethodGet, openPath, http.StatusNoContent, ""},
 	} {
-		t.Run(tc.path, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/emby"+tc.path, nil)
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/emby"+tc.path, nil)
 			req.Header.Set("X-Emby-Token", "gateway-token")
 			resp := httptest.NewRecorder()
 			auditCount := len(store.AuditLogs)
@@ -1549,7 +1554,7 @@ func TestPathPolicyCanonicalBoundary(t *testing.T) {
 			if len(store.AuditLogs) != auditCount+1 {
 				t.Fatalf("new audit entries = %d, want 1", len(store.AuditLogs)-auditCount)
 			}
-			if audit := store.AuditLogs[auditCount]; audit.Event != "path_denied" || audit.Status != resp.Code || audit.Path != tc.path || !strings.Contains(audit.Message, "policy=fixture-deny reason=fixture rule") {
+			if audit := store.AuditLogs[auditCount]; audit.Event != "path_denied" || audit.Status != resp.Code || audit.Path != tc.path || !strings.Contains(audit.Message, tc.auditDetail) {
 				t.Fatalf("denial audit = %#v", audit)
 			}
 		})
