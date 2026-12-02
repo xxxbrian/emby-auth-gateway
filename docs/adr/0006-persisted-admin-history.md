@@ -25,17 +25,48 @@ of migration files had become error-prone to maintain.
 |---|---|---|
 | `metric_rollups` | one closed minute (`1m`) or hour (`1h`): request/error/byte counters, peak 1 s bandwidth, upstream latency, playback/session/transfer/transcode peaks, media-buffer peaks | `1m` 30 days, `1h` forever |
 | `playback_sessions` | one observed playback, first to last report, with play method, position, runtime and attributed bytes | forever |
-| `media_streams` | one completed buffered media stream (the ADR 0003 completion DTO) | 90 days |
+| `media_streams` | one completed buffered media stream that is a problem (the ADR 0003 completion DTO; see below) | 90 days |
 
 Retention is configurable with `GATEWAY_ADMIN_HISTORY_{MINUTE,HOUR,PLAYBACK,STREAM}_DAYS`
 (`0` keeps rows forever).
 
 The `Recorder` runs on its own goroutine, composed only in `cmd/gateway`. Every
 10 s it reads telemetry snapshots (`MinuteSample`, active playbacks/transfers,
-`MediaBufferCompletionsAfter`) and writes rows. Observation stays one-way: the
-recorder never feeds telemetry, buffering or proxying; write failures are
-logged, counted in `/history/status`, and dropped. Hour rollups and retention
-run every 10 minutes.
+`MediaBufferCompletionsAfter`) and writes that cycle's minute, playback and
+stream rows in one transaction. Observation stays one-way: the recorder never
+feeds telemetry, buffering or proxying; write failures are logged, counted in
+`/history/status`, and dropped. Hour rollups and retention run every 10 minutes.
+
+### Revisions in 0.13.0
+
+Counters. `requests` counts client requests: the gateway emits exactly one
+request observation per `/emby` request when its handler finishes, with the
+final status class, including unauthenticated and rejected requests. `errors`
+counts requests answered 5xx or failed after the response was committed; a
+request the client abandoned is not an error. Upstream attempts, backend auth
+refreshes, logins and capacity rejects no longer add to `requests`/`errors`
+(they keep `upstream_*`, auth state and `rejects`). `userdata_fails` and
+`overlay_fails` count real failed personal-state saves and failed UserData
+overlay loads, which also write `userdata_write_failure` / `overlay_failure`
+audit events. Rows written by 0.12.6 count events, not requests, so request
+and error history has a discontinuity at the 0.13.0 upgrade.
+
+Playbacks. Telemetry hands the recorder the final record of every explicitly
+stopped playback and the final byte count of every ended item transfer through
+bounded, non-blocking queues (drops are reported in `/history/status`). A
+playback shorter than one cycle is therefore recorded with its final position,
+bytes sent after the last sample are kept, and an ended playback collects tail
+bytes for 30 s. Bytes go to the playback of the same client session and item,
+else to the most recently started playback of the same user and item. The
+playback duration shown is the session span (first to last report, pauses
+included), not time spent watching.
+
+Streams. `media_streams` keeps only problem streams: an invariant, an outcome
+other than success, canceled or downstream_error, or one continuous upstream
+stall, consumer starvation, pool contention or close-join stall past its ADR
+0003 threshold. The same definition filters the stream query. Ordinary streams
+are not stored; their bytes still reach their playback through the transfer
+that carried them.
 
 `history.Reader` serves bounded queries: `/history/metrics` returns columnar
 series with an automatic step (≤ 360 points; minute rows inside minute
@@ -72,7 +103,15 @@ release that removes it. There is never a migration chain.
 ## Consequences
 
 - Trends survive restarts and cover months; `/_/` shows the history tables.
-- Disk use is bounded: about 43 k minute rows per 30 days, 8.8 k hour rows per year.
-- Playback history depends on clients sending playback reports, and attributed
-  bytes are sampled every 10 s (the tail of a transfer may be missed).
+- Metric rows are bounded: about 43 k minute rows per 30 days and 8.8 k hour
+  rows per year. `media_streams` grows with problem streams only (bounded by
+  stream retention); `playback_sessions` grows with playbacks and is kept
+  forever by default.
+- Each recorder cycle is one SQLite write transaction, so history contends with
+  UserData writes once per cycle rather than once per row.
+- Playback history depends on clients sending playback reports. Attribution is
+  exact for ended transfers and stopped playbacks; only records dropped by a
+  full handoff queue are lost, and they are counted.
+- Request and error history before 0.13.0 used event counts; compare across
+  the upgrade with care.
 - Media stream history exists only while media buffering is enabled.

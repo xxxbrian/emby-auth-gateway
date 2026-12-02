@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted. Amended by ADR 0006 (0.12.6): metric history is persisted, and the
+0.13.0 request-counting and reliability semantics are described there.
 
 ## Context
 
@@ -70,7 +71,10 @@ Product-focused signals only:
 Active session = request activity within 5 minutes (memory last_seen).  
 Active playback = progress within 90s TTL.
 
-No schema changes for last_seen or metric series. Series live in memory only.
+No schema changes for last_seen. Metric series are no longer memory-only:
+ADR 0006 persists closed minutes, hourly rollups, playback sessions and problem
+media streams, and charts read them from `/history/metrics`. Session liveness
+(`last_seen`) stays in memory.
 
 ### Mutations
 

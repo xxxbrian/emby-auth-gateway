@@ -9,6 +9,13 @@ telemetry` decision and the matching aggregate-only acceptance bullets. ADR 0002
 continues to govern buffering mechanics, allocation, fairness, cancellation,
 copy correctness, configuration, rollout, and rollback.
 
+Amended by ADR 0006 (0.12.6, revised 0.13.0): completed streams that are
+problems (a failure caused by Emby or the gateway, or one continuous wait past
+the thresholds in "Timed conditions" below) are persisted to the `media_streams`
+collection by the history recorder, which reads completions after the fact and
+never feeds buffering. The in-memory completion ring and the per-boot drop
+counters below are unchanged and remain the only live, per-boot sources.
+
 This ADR uses RFC 2119 meanings for normative `MUST`, `MUST NOT`, `SHOULD`, and
 `MAY` terms.
 
@@ -84,8 +91,9 @@ This ADR MUST NOT introduce:
 - a buffering algorithm, admission rule, fairness policy, queue protocol, or
   cancellation rule;
 - runtime configuration, dynamic budgets, quotas, or per-stream tuning;
-- persistent telemetry, a second metrics/event framework, per-chunk events, or
-  per-stream historical series;
+- a second metrics/event framework, per-chunk events, or per-stream
+  historical series (persistence of problem-stream completions and minute
+  peaks was later added by ADR 0006, outside the media path);
 - frontend inference of identity, joins, rates, health, or state;
 - raw errors, URLs, paths, queries, headers, tokens, IPs, session hashes, or
   unbounded identifiers in new buffer DTOs;
@@ -526,7 +534,8 @@ permanently force current completeness to `limited`. An absent provider is
 
 The completeness status is independent of buffer health and carries no identity
 or reason string. Drop counters and completeness reset with the Registry boot;
-no cross-boot history or linkage is permitted. Counts and drops are privacy-safe
+no cross-boot linkage is permitted. (ADR 0006 history rows carry the boot ID
+of the process that wrote them and are never joined across boots.) Counts and drops are privacy-safe
 aggregate numbers only.
 
 The controller fields and cached base-only, indebted, and debt counters are
@@ -661,7 +670,8 @@ Completion ordering MUST be:
 The media gate MUST always be released by the existing copy cleanup path even if
 the completion ring is full or unavailable. Completion retention is in memory,
 bounded to 2,048 entries or 24 hours, whichever is reached first, and resets
-on boot. Capacity eviction is deterministic by completion sequence. Age expiry
+on boot. (The ADR 0006 recorder persists only the problem completions it reads
+from this ring; everything else is still dropped on boot.) Capacity eviction is deterministic by completion sequence. Age expiry
 uses completion timestamps and handles out-of-order offers with bounded in-place
 compaction on the sampler/API side; it never runs on the media path. Accepted
 records receive a monotonic boot-scoped `completion_id` at retention, distinct
