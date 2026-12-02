@@ -14,13 +14,13 @@ const PRESET_SECONDS: Record<Preset, number> = {
   '1y': 365 * 86400,
 };
 
-export interface TimeRange {
+interface TimeRange {
   preset: Preset | null;
   from: Date;
   to: Date;
 }
 
-export const DEFAULT_PRESET: Preset = '24h';
+const DEFAULT_PRESET: Preset = '24h';
 
 /** The shared range follows the user across pages and lives in the URL. */
 const shared = $state<{ preset: Preset | null; from: string | null; to: string | null }>({ preset: DEFAULT_PRESET, from: null, to: null });
@@ -86,15 +86,15 @@ export function rangeState() {
   return shared;
 }
 
-export function presetSeconds(p: Preset): number {
-  return PRESET_SECONDS[p];
-}
-
-/** Query key part that changes only when the range selection changes. */
-export function rangeKey(): string {
-  return shared.preset ?? `${shared.from}|${shared.to}`;
-}
-
 /** Wall clock that advances every 30 s so preset ranges roll forward. */
 export const clockState = $state<{ now: number }>({ now: Date.now() });
 setInterval(() => (clockState.now = Date.now()), 30_000);
+
+/**
+ * The current range with presets anchored to the shared clock, floored to
+ * stepMs. Reactive: the result changes when the selection or the bucket
+ * changes, so query keys built from it roll forward without refetchInterval.
+ */
+export function rollingRange(stepMs = 30_000): TimeRange {
+  return currentRange(Math.floor(clockState.now / stepMs) * stepMs);
+}

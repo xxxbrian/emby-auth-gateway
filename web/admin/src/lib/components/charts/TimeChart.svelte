@@ -15,7 +15,7 @@
   // was recorded, restart markers, and drag-to-zoom that updates the shared
   // time range.
   import uPlot from 'uplot';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { theme } from '../../ui.svelte';
   import { i18n, intlLocale, t } from '../../i18n/index.svelte';
 
@@ -115,15 +115,17 @@
     tooltip.style.top = `${Math.max(0, (u.cursor.top ?? 0) - 10)}px`;
   }
 
+  // The plot is built once per structure (series definitions, theme, locale,
+  // height) and then updated in place: new data goes through setData and
+  // width changes through setSize. Everything the hooks read (times, markers,
+  // format, yMax, ...) is read lazily so in-place updates stay current.
   function build() {
     plot?.destroy();
     plot = null;
-    if (!host || width < 50) return;
-    void theme.resolved;
-    void i18n.locale;
+    if (!host) return;
     const grid = cssVar('--grid');
     const ink3 = cssVar('--ink-3');
-    const span = times.length ? times[times.length - 1] - times[0] + stepSeconds : 3600;
+    const spanNow = () => (times.length ? times[times.length - 1] - times[0] + stepSeconds : 3600);
     const opts: uPlot.Options = {
       width,
       height,
@@ -146,7 +148,7 @@
           font: '10px ui-monospace, SFMono-Regular, Menlo, monospace',
           size: 28,
           space: 64,
-          values: (_u, splits) => splits.map((s) => timeLabel(s, span)),
+          values: (_u, splits) => splits.map((s) => timeLabel(s, spanNow())),
         },
         {
           stroke: ink3,
@@ -222,14 +224,39 @@
     plot = new uPlot(opts, data, host);
   }
 
+  let structure = $derived(series.map((s) => `${s.key}|${s.color}|${s.kind ?? ''}|${s.label}`).join(';'));
+  let ready = $derived(width >= 50);
+
   $effect(() => {
-    void times;
-    void series;
-    void width;
+    void structure;
+    void height;
+    void integer;
     void theme.resolved;
     void i18n.locale;
+    if (!ready) {
+      untrack(() => {
+        plot?.destroy();
+        plot = null;
+      });
+      return;
+    }
+    untrack(build);
+  });
+
+  $effect(() => {
+    const data: uPlot.AlignedData = [times, ...series.map((s) => s.values)];
+    void format;
+    void yMax;
+    void stepSeconds;
     void markers;
-    build();
+    untrack(() => plot?.setData(data));
+  });
+
+  $effect(() => {
+    const w = width;
+    untrack(() => {
+      if (plot && w >= 50) plot.setSize({ width: w, height });
+    });
   });
 
   onDestroy(() => plot?.destroy());

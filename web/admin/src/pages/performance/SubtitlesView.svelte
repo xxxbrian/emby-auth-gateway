@@ -7,6 +7,7 @@
   import Sheet from '../../lib/components/ui/Sheet.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
   import type { SubtitleJob, SubtitleSnapshot, SubtitleTrack } from '../../lib/api/types';
   import { bytes, dateTime, num, humanize, relative } from '../../lib/format';
@@ -40,7 +41,7 @@
 
 <h2 class="sr-only">{t('performance.tab.subtitles')}</h2>
 {#if snap.error && !s}
-  <ErrorState error={snap.error} onretry={() => snap.refetch()} />
+  <QueryState query={snap} />
 {:else if s && !s.enabled}
   <Card title={t('subtitles.disabled')}>
     <p class="text-sm text-ink-2">{s.reason ? tx(`subtitles.reason.${s.reason}`, humanize(s.reason)) : t('subtitles.disabled_body')}</p>

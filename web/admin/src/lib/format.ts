@@ -78,10 +78,6 @@ export function clock(ticks: number | null | undefined): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`;
 }
 
-export function ticksToSeconds(ticks: number): number {
-  return ticks / TICKS_PER_SECOND;
-}
-
 export function toDate(v: string | number | Date | null | undefined): Date | null {
   if (v == null || v === '') return null;
   const d = v instanceof Date ? v : new Date(typeof v === 'number' ? v : v);

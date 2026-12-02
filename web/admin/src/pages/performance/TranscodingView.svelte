@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Notice from '../../lib/components/ui/Notice.svelte';
   import { createQuery } from '@tanstack/svelte-query';
   import Card from '../../lib/components/ui/Card.svelte';
   import Stat from '../../lib/components/ui/Stat.svelte';
@@ -9,6 +10,7 @@
   import Segmented from '../../lib/components/ui/Segmented.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
   import MediaTitle from '../../lib/components/media/MediaTitle.svelte';
   import { api, ApiError } from '../../lib/api/client.svelte';
   import type { TranscodeJob, TranscodeJobs } from '../../lib/api/types';
@@ -56,7 +58,7 @@
 </script>
 
 {#if jobs.error && !jobs.data}
-  <ErrorState error={jobs.error} onretry={() => jobs.refetch()} />
+  <QueryState query={jobs} />
 {:else if agg && !agg.enabled}
   <Card title={t('conversion.disabled')}><p class="text-sm text-ink-2">{t('conversion.disabled_body')}</p></Card>
 {:else}
@@ -107,15 +109,15 @@
 <Sheet open={!!jobId} onclose={() => setQuery({ job: null, boot: null })} title={t('conversion.detail_title')} subtitle={job?.item_name} width="lg">
   <section aria-label={t('conversion.detail_region')}>
     {#if detail.error}
-      <p class="border-l-2 border-line-strong py-0.5 pl-3 text-[13px] text-ink-2" role="status">
+      <Notice tone="neutral" size="sm" role="status">
         {detail.error instanceof ApiError && detail.error.code === 'stale_boot' ? t('conversion.stale_boot') : t('conversion.gone')}
-      </p>
+      </Notice>
     {:else if !job}
       <div class="h-40 animate-pulse bg-surface-2"></div>
     {:else}
       <MediaTitle id={job.item_id} source={job.source_ref} fallback={job.item_name} size="lg" sub={job.source_name} />
       <p class="mt-4 text-sm text-ink-2">{tx(`conversion.reason.${job.reason}`, humanize(job.reason))}</p>
-      {#if job.failure}<p class="mt-2 border-l-2 border-critical py-0.5 pl-3 text-[13px] text-critical-ink">{tx(`conversion.reason.${job.failure}`, humanize(job.failure))}</p>{/if}
+      {#if job.failure}<Notice tone="critical" size="sm" class="mt-2">{tx(`conversion.reason.${job.failure}`, humanize(job.failure))}</Notice>{/if}
 
       <div class="mt-5">
         <div class="mb-1.5 flex justify-between text-xs text-ink-2">

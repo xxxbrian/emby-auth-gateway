@@ -18,7 +18,7 @@
   import { metricsQuery } from '../lib/api/queries';
   import type { AuditPage, PlaybackSummary, SystemInfo } from '../lib/api/types';
   import { live } from '../lib/live.svelte';
-  import { clockState, currentRange, rangeKey, setAbsolute, syncRangeFromURL } from '../lib/time.svelte';
+  import { clockState, rollingRange, setAbsolute, syncRangeFromURL } from '../lib/time.svelte';
   import { compact, duration, mbps, ms, num, pct, relative, bytes, humanize, stepLabel } from '../lib/format';
   import { t, tx } from '../lib/i18n/index.svelte';
   import { href, router } from '../lib/router.svelte';
@@ -28,22 +28,19 @@
     syncRangeFromURL();
   });
 
-  let range = $derived.by(() => {
-    void rangeKey();
-    return currentRange(clockState.now);
-  });
+  let range = $derived(rollingRange());
 
-  const metrics = createQuery(() => ({ ...metricsQuery(range.from, range.to), refetchInterval: range.preset ? 60_000 : false }));
+  const metrics = createQuery(() => ({ ...metricsQuery(range.from, range.to) }));
   const summary = createQuery(() => ({
     queryKey: ['history', 'summary', range.from.toISOString().slice(0, 16), range.to.toISOString().slice(0, 16)],
     queryFn: ({ signal }) => api<PlaybackSummary>('/history/summary', { query: { from: range.from.toISOString(), to: range.to.toISOString() }, signal }),
   }));
   const system = createQuery(() => ({ queryKey: ['system'], queryFn: ({ signal }) => api<SystemInfo>('/system', { signal }), staleTime: 300_000 }));
+  let minute = $derived(Math.floor(clockState.now / 60_000) * 60_000);
   const problems = createQuery(() => ({
-    queryKey: ['audit', 'overview-errors', Math.floor(clockState.now / 60_000)],
+    queryKey: ['audit', 'overview-errors', minute],
     queryFn: ({ signal }) =>
-      api<AuditPage>('/audit', { query: { view: 'errors', limit: 5, from: new Date(clockState.now - 86400_000).toISOString(), to: new Date(clockState.now).toISOString() }, signal }),
-    refetchInterval: 60_000,
+      api<AuditPage>('/audit', { query: { view: 'errors', limit: 5, from: new Date(minute - 86400_000).toISOString(), to: new Date(minute).toISOString() }, signal }),
   }));
 
   let ov = $derived(live.frame?.overview);

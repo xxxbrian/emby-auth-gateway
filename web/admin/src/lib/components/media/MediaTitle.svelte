@@ -3,7 +3,7 @@
   // batches when the row is on screen; the fallback name (from playback
   // reports) shows until then. Clicking opens the media detail sheet.
   import { Film } from '../../icons';
-  import { cachedMedia, openMedia, requestMedia, visibility } from '../../media.svelte';
+  import { cachedMedia, openMedia, visibility, watchMedia } from '../../media.svelte';
   import { episode } from '../../format';
   import { t } from '../../i18n/index.svelte';
 
@@ -23,9 +23,7 @@
 
   $effect(() => {
     if (!visible || !id) return;
-    requestMedia(id, source);
-    const timer = setInterval(() => requestMedia(id, source), 10_000);
-    return () => clearInterval(timer);
+    return watchMedia(id, source);
   });
   $effect(() => {
     void item?.image;

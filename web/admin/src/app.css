@@ -42,17 +42,12 @@
 
   --good: #0aac23;
   --good-ink: #006c10;
-  --good-soft: rgba(10, 172, 35, 0.1);
   --warning: #f2a600;
   --warning-ink: #8a5a00;
-  --warning-soft: rgba(242, 166, 0, 0.12);
   --serious: #f18a59;
-  --serious-ink: #a8481a;
-  --serious-soft: rgba(241, 138, 89, 0.12);
   --critical: #dc3c3d;
   --critical-ink: #b42526;
   --critical-soft: rgba(220, 60, 61, 0.08);
-  --neutral-soft: rgba(0, 0, 0, 0.05);
 }
 
 :root[data-theme='dark'] {
@@ -84,32 +79,17 @@
 
   --good: #22c55e;
   --good-ink: #4ade80;
-  --good-soft: rgba(34, 197, 94, 0.1);
   --warning: #eab308;
   --warning-ink: #facc15;
-  --warning-soft: rgba(234, 179, 8, 0.1);
   --serious: #f18a59;
-  --serious-ink: #f5a47d;
-  --serious-soft: rgba(241, 138, 89, 0.1);
   --critical: #ef4444;
   --critical-ink: #f87171;
   --critical-soft: rgba(239, 68, 68, 0.1);
-  --neutral-soft: rgba(255, 255, 255, 0.06);
 }
 
 @theme inline {
   --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
-
-  /* Square everywhere. */
-  --radius-xs: 0;
-  --radius-sm: 0;
-  --radius-md: 0;
-  --radius-lg: 0;
-  --radius-xl: 0;
-  --radius-2xl: 0;
-  --radius-3xl: 0;
-  --radius-4xl: 0;
 
   --color-page: var(--page);
   --color-surface: var(--surface);
@@ -122,31 +102,16 @@
   --color-ink-2: var(--ink-2);
   --color-ink-3: var(--ink-3);
   --color-accent: var(--accent);
-  --color-accent-soft: var(--accent-soft);
   --color-accent-ink: var(--accent-ink);
   --color-good: var(--good);
   --color-good-ink: var(--good-ink);
-  --color-good-soft: var(--good-soft);
   --color-warning: var(--warning);
   --color-warning-ink: var(--warning-ink);
-  --color-warning-soft: var(--warning-soft);
   --color-serious: var(--serious);
-  --color-serious-ink: var(--serious-ink);
-  --color-serious-soft: var(--serious-soft);
   --color-critical: var(--critical);
   --color-critical-ink: var(--critical-ink);
   --color-critical-soft: var(--critical-soft);
-  --color-neutral-soft: var(--neutral-soft);
-  --color-series-1: var(--series-1);
-  --color-series-2: var(--series-2);
-  --color-series-3: var(--series-3);
-  --color-series-4: var(--series-4);
-  --color-series-5: var(--series-5);
-  --color-series-6: var(--series-6);
-  --color-series-7: var(--series-7);
   --color-series-8: var(--series-8);
-  --shadow-card: none;
-  --shadow-pop: 0 0 0 1px var(--border-strong);
 }
 
 @layer base {

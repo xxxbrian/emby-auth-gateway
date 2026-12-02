@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Notice from '../ui/Notice.svelte';
   // Persisted playback detail (?playback=<id>): what was watched, how far,
   // how it was delivered, and every media stream that served it.
   import { createQuery } from '@tanstack/svelte-query';
@@ -6,6 +7,7 @@
   import KeyValue from '../ui/KeyValue.svelte';
   import Badge from '../ui/Badge.svelte';
   import ErrorState from '../ui/ErrorState.svelte';
+  import QueryState from '../ui/QueryState.svelte';
   import Skeleton from '../ui/Skeleton.svelte';
   import MediaTitle from './MediaTitle.svelte';
   import StreamOutcome from './StreamOutcome.svelte';
@@ -37,7 +39,7 @@
 
 <Sheet open={!!id} onclose={close} title={t('history.detail_title')} subtitle={p?.item_name} width="lg">
   {#if detail.error}
-    <ErrorState error={detail.error} onretry={() => detail.refetch()} />
+    <QueryState query={detail} />
   {:else if !p}
     <div class="space-y-3"><Skeleton class="h-14 w-2/3" /><Skeleton class="h-24 w-full" /></div>
   {:else}
@@ -83,7 +85,7 @@
         {/each}
       </ul>
     {:else}
-      <p class="border-l-2 border-line-strong py-0.5 pl-3 text-[13px] text-ink-3">{t('history.no_streams')}</p>
+      <Notice tone="muted" size="sm">{t('history.no_streams')}</Notice>
     {/if}
   {/if}
 </Sheet>

@@ -4,9 +4,10 @@
   import Card from '../../lib/components/ui/Card.svelte';
   import Button from '../../lib/components/ui/Button.svelte';
   import Badge from '../../lib/components/ui/Badge.svelte';
-  import Modal from '../../lib/components/ui/Modal.svelte';
+  import FormModal from '../../lib/components/ui/FormModal.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
   import { queryClient } from '../../lib/api/queries';
   import type { Endpoint, RouteRule } from '../../lib/api/types';
@@ -144,7 +145,7 @@
 <Card title={t('routing.endpoints')} padded={false} class="mb-4">
   {#snippet actions()}<Button size="sm" onclick={() => editEndpoint(null)}>{#snippet icon()}<Plus class="size-3.5" />{/snippet}{t('routing.add_endpoint')}</Button>{/snippet}
   {#if endpoints.error && !endpoints.data}
-    <div class="p-4"><ErrorState error={endpoints.error} onretry={() => endpoints.refetch()} /></div>
+    <QueryState query={endpoints} class="p-4" />
   {:else if !eps.length}
     <EmptyState title={t('routing.no_endpoints')} compact />
   {:else}
@@ -186,7 +187,7 @@
     {#if pvResult}<p class="w-full text-sm" role="status">{pvResult.target ? t('routing.result', { target: pvResult.target }) : ''} <span class="text-ink-3">{pvResult.reason ?? ''}</span></p>{/if}
   </form>
   {#if rules.error && !rules.data}
-    <div class="p-4"><ErrorState error={rules.error} onretry={() => rules.refetch()} /></div>
+    <QueryState query={rules} class="p-4" />
   {:else if !rules.data?.items.length}
     <EmptyState title={t('routing.no_rules')} compact />
   {:else}
@@ -215,27 +216,19 @@
   {/if}
 </Card>
 
-<Modal open={epOpen} onclose={() => (epOpen = false)} title={epEditing ? t('routing.edit_endpoint') : t('routing.add_endpoint')}>
-  <form id="ep-form" class="space-y-4" onsubmit={saveEndpoint}>
-    <div><label class="label" for="ep_key">{t('routing.key')}</label><input id="ep_key" class="field" required maxlength="80" bind:value={ep.key} /></div>
-    <div><label class="label" for="ep_url">{t('upstream.address')}</label><input id="ep_url" class="field font-mono" type="url" required bind:value={ep.base_url} /></div>
-    <label class="flex items-center gap-2 text-sm"><input type="checkbox" bind:checked={ep.enabled} />{t('routing.enabled')}</label>
-    <label class="flex items-center gap-2 text-sm"><input type="checkbox" bind:checked={ep.is_default} />{t('routing.is_default')}</label>
-    {#if epError}<p class="border-l-2 border-critical py-0.5 pl-3 text-[13px] text-critical-ink" role="alert">{epError}</p>{/if}
-  </form>
-  {#snippet footer()}<Button onclick={() => (epOpen = false)}>{t('common.cancel')}</Button><Button variant="primary" type="submit" form="ep-form" loading={epBusy}>{t('common.save')}</Button>{/snippet}
-</Modal>
+<FormModal open={epOpen} onclose={() => (epOpen = false)} title={epEditing ? t('routing.edit_endpoint') : t('routing.add_endpoint')} id="ep-form" onsubmit={saveEndpoint} busy={epBusy} error={epError} submitLabel={t('common.save')}>
+  <div><label class="label" for="ep_key">{t('routing.key')}</label><input id="ep_key" class="field" required maxlength="80" bind:value={ep.key} /></div>
+  <div><label class="label" for="ep_url">{t('upstream.address')}</label><input id="ep_url" class="field font-mono" type="url" required bind:value={ep.base_url} /></div>
+  <label class="flex items-center gap-2 text-sm"><input type="checkbox" bind:checked={ep.enabled} />{t('routing.enabled')}</label>
+  <label class="flex items-center gap-2 text-sm"><input type="checkbox" bind:checked={ep.is_default} />{t('routing.is_default')}</label>
+</FormModal>
 
-<Modal open={ruleOpen} onclose={() => (ruleOpen = false)} title={ruleEditing ? t('routing.edit_rule') : t('routing.add_rule')}>
-  <form id="rule-form" class="grid gap-4 sm:grid-cols-2" onsubmit={saveRule}>
-    <div class="sm:col-span-2"><label class="label" for="rr_path">{t('policies.path')}</label><input id="rr_path" class="field font-mono" required maxlength="512" placeholder="/Videos/*" bind:value={rule.path} /></div>
-    <div><label class="label" for="rr_method">{t('policies.method')}</label><select id="rr_method" class="field" bind:value={rule.method}>{#each ['', 'GET', 'POST', 'PUT', 'DELETE'] as m (m)}<option value={m}>{m || t('policies.any')}</option>{/each}</select></div>
-    <div><label class="label" for="rr_transport">{t('routing.transport')}</label><select id="rr_transport" class="field" bind:value={rule.transport}><option value="">{t('routing.transport.any')}</option><option value="http">HTTP</option><option value="websocket">WebSocket</option></select></div>
-    <div><label class="label" for="rr_target">{t('routing.target')}</label><select id="rr_target" class="field" required bind:value={rule.target}>{#each eps.filter((e) => e.enabled || e.key === rule.target) as e (e.id)}<option value={e.key}>{e.key}{e.enabled ? '' : ` (${t('routing.disabled')})`}</option>{/each}</select></div>
-    <div><label class="label" for="rr_priority">{t('policies.priority')}</label><input id="rr_priority" class="field num" type="number" bind:value={rule.priority} /></div>
-    <div class="sm:col-span-2"><label class="label" for="rr_reason">{t('policies.reason')}</label><input id="rr_reason" class="field" maxlength="255" bind:value={rule.reason} /></div>
-    <label class="flex items-center gap-2 text-sm sm:col-span-2"><input type="checkbox" bind:checked={rule.enabled} />{t('routing.enabled')}</label>
-    {#if ruleError}<p class="border-l-2 border-critical py-0.5 pl-3 text-[13px] text-critical-ink sm:col-span-2" role="alert">{ruleError}</p>{/if}
-  </form>
-  {#snippet footer()}<Button onclick={() => (ruleOpen = false)}>{t('common.cancel')}</Button><Button variant="primary" type="submit" form="rule-form" loading={ruleBusy}>{t('common.save')}</Button>{/snippet}
-</Modal>
+<FormModal open={ruleOpen} onclose={() => (ruleOpen = false)} title={ruleEditing ? t('routing.edit_rule') : t('routing.add_rule')} id="rule-form" onsubmit={saveRule} busy={ruleBusy} error={ruleError} submitLabel={t('common.save')} formClass="grid gap-4 sm:grid-cols-2">
+  <div class="sm:col-span-2"><label class="label" for="rr_path">{t('policies.path')}</label><input id="rr_path" class="field font-mono" required maxlength="512" placeholder="/Videos/*" bind:value={rule.path} /></div>
+  <div><label class="label" for="rr_method">{t('policies.method')}</label><select id="rr_method" class="field" bind:value={rule.method}>{#each ['', 'GET', 'POST', 'PUT', 'DELETE'] as m (m)}<option value={m}>{m || t('policies.any')}</option>{/each}</select></div>
+  <div><label class="label" for="rr_transport">{t('routing.transport')}</label><select id="rr_transport" class="field" bind:value={rule.transport}><option value="">{t('routing.transport.any')}</option><option value="http">HTTP</option><option value="websocket">WebSocket</option></select></div>
+  <div><label class="label" for="rr_target">{t('routing.target')}</label><select id="rr_target" class="field" required bind:value={rule.target}>{#each eps.filter((e) => e.enabled || e.key === rule.target) as e (e.id)}<option value={e.key}>{e.key}{e.enabled ? '' : ` (${t('routing.disabled')})`}</option>{/each}</select></div>
+  <div><label class="label" for="rr_priority">{t('policies.priority')}</label><input id="rr_priority" class="field num" type="number" bind:value={rule.priority} /></div>
+  <div class="sm:col-span-2"><label class="label" for="rr_reason">{t('policies.reason')}</label><input id="rr_reason" class="field" maxlength="255" bind:value={rule.reason} /></div>
+  <label class="flex items-center gap-2 text-sm sm:col-span-2"><input type="checkbox" bind:checked={rule.enabled} />{t('routing.enabled')}</label>
+</FormModal>

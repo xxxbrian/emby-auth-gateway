@@ -4,9 +4,10 @@
   import Card from '../../lib/components/ui/Card.svelte';
   import Button from '../../lib/components/ui/Button.svelte';
   import Badge from '../../lib/components/ui/Badge.svelte';
-  import Modal from '../../lib/components/ui/Modal.svelte';
+  import FormModal from '../../lib/components/ui/FormModal.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
   import { queryClient } from '../../lib/api/queries';
   import type { PathPolicy, PolicyDecision } from '../../lib/api/types';
@@ -94,7 +95,7 @@
     {/if}
   </form>
   {#if policies.error && !policies.data}
-    <div class="p-4"><ErrorState error={policies.error} onretry={() => policies.refetch()} /></div>
+    <QueryState query={policies} class="p-4" />
   {:else if !policies.data?.items.length}
     <EmptyState title={t('policies.none')} compact />
   {:else}
@@ -123,15 +124,11 @@
   {/if}
 </Card>
 
-<Modal open={open} onclose={() => (open = false)} title={editing ? t('policies.edit') : t('policies.add')}>
-  <form id="policy-form" class="grid gap-4 sm:grid-cols-2" onsubmit={save}>
-    <div class="sm:col-span-2"><label class="label" for="p_path">{t('policies.path')}</label><input id="p_path" class="field font-mono" required maxlength="512" bind:value={f.path} /></div>
-    <div><label class="label" for="p_method">{t('policies.method')}</label><select id="p_method" class="field" bind:value={f.method}>{#each ['*', 'GET', 'POST', 'PUT', 'DELETE'] as m (m)}<option value={m}>{m === '*' ? t('policies.any') : m}</option>{/each}</select></div>
-    <div><label class="label" for="p_action">{t('policies.action')}</label><select id="p_action" class="field" bind:value={f.action}><option value="deny">{t('policies.deny')}</option><option value="allow">{t('policies.allow')}</option></select></div>
-    <div><label class="label" for="p_priority">{t('policies.priority')}</label><input id="p_priority" class="field num" type="number" bind:value={f.priority} /></div>
-    <div><label class="label" for="p_reason">{t('policies.reason')}</label><input id="p_reason" class="field" maxlength="255" bind:value={f.reason} /></div>
-    <label class="flex items-center gap-2 text-sm sm:col-span-2"><input type="checkbox" bind:checked={f.enabled} />{t('routing.enabled')}</label>
-    {#if error}<p class="border-l-2 border-critical py-0.5 pl-3 text-[13px] text-critical-ink sm:col-span-2" role="alert">{error}</p>{/if}
-  </form>
-  {#snippet footer()}<Button onclick={() => (open = false)}>{t('common.cancel')}</Button><Button variant="primary" type="submit" form="policy-form" loading={busy}>{t('common.save')}</Button>{/snippet}
-</Modal>
+<FormModal open={open} onclose={() => (open = false)} title={editing ? t('policies.edit') : t('policies.add')} id="policy-form" onsubmit={save} {busy} {error} submitLabel={t('common.save')} formClass="grid gap-4 sm:grid-cols-2">
+  <div class="sm:col-span-2"><label class="label" for="p_path">{t('policies.path')}</label><input id="p_path" class="field font-mono" required maxlength="512" bind:value={f.path} /></div>
+  <div><label class="label" for="p_method">{t('policies.method')}</label><select id="p_method" class="field" bind:value={f.method}>{#each ['*', 'GET', 'POST', 'PUT', 'DELETE'] as m (m)}<option value={m}>{m === '*' ? t('policies.any') : m}</option>{/each}</select></div>
+  <div><label class="label" for="p_action">{t('policies.action')}</label><select id="p_action" class="field" bind:value={f.action}><option value="deny">{t('policies.deny')}</option><option value="allow">{t('policies.allow')}</option></select></div>
+  <div><label class="label" for="p_priority">{t('policies.priority')}</label><input id="p_priority" class="field num" type="number" bind:value={f.priority} /></div>
+  <div><label class="label" for="p_reason">{t('policies.reason')}</label><input id="p_reason" class="field" maxlength="255" bind:value={f.reason} /></div>
+  <label class="flex items-center gap-2 text-sm sm:col-span-2"><input type="checkbox" bind:checked={f.enabled} />{t('routing.enabled')}</label>
+</FormModal>

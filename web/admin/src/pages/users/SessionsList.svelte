@@ -6,6 +6,7 @@
   import Button from '../../lib/components/ui/Button.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
   import Segmented from '../../lib/components/ui/Segmented.svelte';
   import { api } from '../../lib/api/client.svelte';
   import type { ClientSession } from '../../lib/api/types';
@@ -32,7 +33,7 @@
 </div>
 
 {#if sessions.error && !sessions.data}
-  <ErrorState error={sessions.error} onretry={() => sessions.refetch()} />
+  <QueryState query={sessions} />
 {:else if sessions.isPending}
   <div class="card h-40 animate-pulse"></div>
 {:else if !rows.length}

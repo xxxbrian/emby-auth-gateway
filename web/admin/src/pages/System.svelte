@@ -1,5 +1,6 @@
 <script lang="ts">
   import PageHeader from '../lib/components/layout/PageHeader.svelte';
+  import TabPanel from '../lib/components/ui/TabPanel.svelte';
   import Tabs from '../lib/components/ui/Tabs.svelte';
   import UpstreamView from './system/UpstreamView.svelte';
   import RoutingView from './system/RoutingView.svelte';
@@ -28,4 +29,6 @@
   />
 </div>
 
-{#if tab === 'upstream'}<UpstreamView />{:else if tab === 'routing'}<RoutingView />{:else if tab === 'policies'}<PoliciesView />{:else}<AboutView />{/if}
+<TabPanel {tab}>
+  {#if tab === 'upstream'}<UpstreamView />{:else if tab === 'routing'}<RoutingView />{:else if tab === 'policies'}<PoliciesView />{:else}<AboutView />{/if}
+</TabPanel>

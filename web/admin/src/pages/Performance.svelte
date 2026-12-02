@@ -1,6 +1,7 @@
 <script lang="ts">
   import PageHeader from '../lib/components/layout/PageHeader.svelte';
   import TimeRangePicker from '../lib/components/layout/TimeRangePicker.svelte';
+  import TabPanel from '../lib/components/ui/TabPanel.svelte';
   import Tabs from '../lib/components/ui/Tabs.svelte';
   import BufferView from './performance/BufferView.svelte';
   import TranscodingView from './performance/TranscodingView.svelte';
@@ -39,4 +40,6 @@
   />
 </div>
 
-{#if tab === 'buffer'}<BufferView />{:else if tab === 'transcoding'}<TranscodingView />{:else}<SubtitlesView />{/if}
+<TabPanel {tab}>
+  {#if tab === 'buffer'}<BufferView />{:else if tab === 'transcoding'}<TranscodingView />{:else}<SubtitlesView />{/if}
+</TabPanel>

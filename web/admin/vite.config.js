@@ -11,7 +11,6 @@ export default defineConfig({
   build: {
     outDir: '../../internal/adminui/dist',
     emptyOutDir: true,
-    chunkSizeWarningLimit: 700,
   },
   server: {
     proxy: {

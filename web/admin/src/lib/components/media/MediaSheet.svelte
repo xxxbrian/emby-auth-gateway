@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Notice from '../ui/Notice.svelte';
   // Global media detail sheet driven by ?media=&media_source= in the URL.
   // A temporarily unavailable catalogue is retried automatically; the panel
   // also lists who watched this item recently.
@@ -9,6 +10,7 @@
   import KeyValue from '../ui/KeyValue.svelte';
   import Skeleton from '../ui/Skeleton.svelte';
   import ErrorState from '../ui/ErrorState.svelte';
+  import QueryState from '../ui/QueryState.svelte';
   import { api } from '../../api/client.svelte';
   import type { HistoryPlayback, MediaItem, Page } from '../../api/types';
   import { closeMedia, publishMedia, selectedMedia, cachedMedia } from '../../media.svelte';
@@ -104,17 +106,17 @@
     </div>
 
     {#if !ref.source}
-      <p class="mt-4 border-l-2 border-line-strong py-0.5 pl-3 text-sm text-ink-2">{t('media.no_source')}</p>
+      <Notice tone="neutral" class="mt-4">{t('media.no_source')}</Notice>
     {:else if detail.error}
-      <div class="mt-4"><ErrorState error={detail.error} onretry={() => detail.refetch()} /></div>
+      <QueryState query={detail} class="mt-4" />
     {:else if item?.status === 'unavailable'}
-      <p class="mt-4 flex items-center gap-2 border-l-2 border-warning py-0.5 pl-3 text-[13px] text-warning-ink" role="status">
+      <Notice tone="warning" size="sm" role="status" class="mt-4 flex items-center gap-2">
         <LoaderCircle class="size-4 shrink-0 animate-spin" />{t('media.slow_catalogue')}
-      </p>
+      </Notice>
     {:else if item?.status === 'missing'}
-      <p class="mt-4 border-l-2 border-line-strong py-0.5 pl-3 text-sm text-ink-2">{t('media.status.missing_long')}</p>
+      <Notice tone="neutral" class="mt-4">{t('media.status.missing_long')}</Notice>
     {:else if item?.status === 'source_changed'}
-      <p class="mt-4 border-l-2 border-line-strong py-0.5 pl-3 text-sm text-ink-2">{t('media.status.source_changed_long')}</p>
+      <Notice tone="neutral" class="mt-4">{t('media.status.source_changed_long')}</Notice>
     {/if}
 
     {#if item?.overview}

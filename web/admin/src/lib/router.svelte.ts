@@ -90,16 +90,6 @@ function href(path: string, query?: URLSearchParams | Record<string, string | nu
 
 export { href };
 
-export function navigate(path: string, query?: Record<string, string | null | undefined>, opts: { replace?: boolean } = {}) {
-  const target = href(path, query);
-  if (opts.replace) {
-    history.replaceState(history.state, '', target);
-    router.route = parse(target);
-  } else {
-    location.hash = target.slice(1);
-  }
-}
-
 /** Merges params into the current hash query (null removes a key). */
 export function setQuery(patch: Record<string, string | null | undefined>, opts: { replace?: boolean } = { replace: true }) {
   const q = new URLSearchParams(router.route.query);
@@ -115,8 +105,4 @@ export function setQuery(patch: Record<string, string | null | undefined>, opts:
   } else {
     location.hash = target.slice(1);
   }
-}
-
-export function queryParam(name: string): string | null {
-  return router.route.query.get(name);
 }

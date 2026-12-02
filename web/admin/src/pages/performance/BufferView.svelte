@@ -8,7 +8,8 @@
   import Progress from '../../lib/components/ui/Progress.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
-  import Button from '../../lib/components/ui/Button.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
+  import LoadMore from '../../lib/components/ui/LoadMore.svelte';
   import Segmented from '../../lib/components/ui/Segmented.svelte';
   import ChartCard from '../../lib/components/charts/ChartCard.svelte';
   import MediaTitle from '../../lib/components/media/MediaTitle.svelte';
@@ -20,7 +21,7 @@
   import { metricsQuery } from '../../lib/api/queries';
   import type { BufferStreamsPage, HistoryStream, Page } from '../../lib/api/types';
   import { live } from '../../lib/live.svelte';
-  import { clockState, currentRange, rangeKey, setAbsolute } from '../../lib/time.svelte';
+  import { rollingRange, setAbsolute } from '../../lib/time.svelte';
   import { bytes, ms, num, relative, duration } from '../../lib/format';
   import { t } from '../../lib/i18n/index.svelte';
   import { router, setQuery } from '../../lib/router.svelte';
@@ -36,11 +37,8 @@
   }));
   let summary = $derived(agg ? bufferSummary(agg, streams.data?.items.length ?? 0) : null);
 
-  let range = $derived.by(() => {
-    void rangeKey();
-    return currentRange(clockState.now);
-  });
-  const metrics = createQuery(() => ({ ...metricsQuery(range.from, range.to), refetchInterval: range.preset ? 60_000 : false }));
+  let range = $derived(rollingRange());
+  const metrics = createQuery(() => ({ ...metricsQuery(range.from, range.to) }));
   let markers = $derived(bootMarkers(metrics.data));
   let step = $derived(metrics.data?.step_seconds ?? 60);
 
@@ -82,7 +80,7 @@
 
   <Card title={t('buffer.live_streams')} padded={false} class="mb-4">
     {#if streams.error && !streams.data}
-      <div class="p-4"><ErrorState error={streams.error} onretry={() => streams.refetch()} /></div>
+      <QueryState query={streams} class="p-4" />
     {:else if !streams.data?.items.length}
       <EmptyState title={t('buffer.no_streams')} compact />
     {:else}
@@ -192,7 +190,7 @@
     />
   {/snippet}
   {#if completed.error && !completedRows.length}
-    <div class="p-4"><ErrorState error={completed.error} onretry={() => completed.refetch()} /></div>
+    <QueryState query={completed} class="p-4" />
   {:else if completed.isPending}
     <div class="h-32 animate-pulse"></div>
   {:else if !completedRows.length}
@@ -210,9 +208,7 @@
         </li>
       {/each}
     </ul>
-    {#if completed.hasNextPage}
-      <div class="flex justify-center border-t border-line p-3"><Button loading={completed.isFetchingNextPage} onclick={() => completed.fetchNextPage()}>{t('common.load_more')}</Button></div>
-    {/if}
+    <LoadMore query={completed} class="flex justify-center border-t border-line p-3" />
   {/if}
 </Card>
 

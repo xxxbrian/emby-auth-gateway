@@ -1,16 +1,19 @@
 <script lang="ts">
+  import Notice from '../../lib/components/ui/Notice.svelte';
   // Recorded requests and failures (audit_logs). The audit API is bounded to
   // a 24 h window, so logs keep their own window separate from the charts.
   import { createInfiniteQuery, createQuery } from '@tanstack/svelte-query';
   import { CircleAlert, TriangleAlert, Info, ChevronLeft, ChevronRight, SlidersHorizontal } from '../../lib/icons';
   import Card from '../../lib/components/ui/Card.svelte';
   import Segmented from '../../lib/components/ui/Segmented.svelte';
+  import LoadMore from '../../lib/components/ui/LoadMore.svelte';
   import Button from '../../lib/components/ui/Button.svelte';
   import Sheet from '../../lib/components/ui/Sheet.svelte';
   import KeyValue from '../../lib/components/ui/KeyValue.svelte';
   import Badge from '../../lib/components/ui/Badge.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
   import type { AuditPage, AuditRecord } from '../../lib/api/types';
   import { bytes, dateTime, ms, time, humanize } from '../../lib/format';
@@ -101,7 +104,7 @@
 
 <Card padded={false} label={t('logs.records')}>
   {#if records.error && !rows.length}
-    <div class="p-4"><ErrorState error={records.error} onretry={() => records.refetch()} /></div>
+    <QueryState query={records} class="p-4" />
   {:else if records.isPending}
     <div class="h-40 animate-pulse"></div>
   {:else if !rows.length}
@@ -128,7 +131,7 @@
     </ul>
     <div class="flex items-center justify-between border-t border-line px-4 py-2.5 text-xs text-ink-3 sm:px-5">
       <span>{t('logs.loaded', { n: rows.length })}</span>
-      {#if records.hasNextPage}<Button size="sm" loading={records.isFetchingNextPage} onclick={() => records.fetchNextPage()}>{t('common.load_more')}</Button>{/if}
+      <LoadMore query={records} size="sm" class="" />
     </div>
   {/if}
 </Card>
@@ -159,8 +162,8 @@
       <ErrorState error={record.error} />
     {:else if record.data}
       {@const r = record.data}
-      {#if r.message}<p class="mb-4 border-l-2 border-line-strong py-0.5 pl-3 text-sm break-words">{r.message}</p>{/if}
-      {#if r.response_committed && r.is_error}<p class="mb-4 border-l-2 border-warning py-0.5 pl-3 text-[13px] text-warning-ink">{t('logs.committed_note')}</p>{/if}
+      {#if r.message}<Notice tone="plain" class="mb-4 break-words">{r.message}</Notice>{/if}
+      {#if r.response_committed && r.is_error}<Notice tone="warning" size="sm" class="mb-4">{t('logs.committed_note')}</Notice>{/if}
       <KeyValue
         items={[
           { label: t('logs.time'), value: dateTime(r.created, true) },

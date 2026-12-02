@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Notice from '../../lib/components/ui/Notice.svelte';
   // One live buffered stream (?stream=<boot>:<id>): the delivery pipeline
   // Emby → gateway buffer → client, which side is waiting, and raw state.
   import { createQuery } from '@tanstack/svelte-query';
@@ -49,11 +50,11 @@
 
 <Sheet open={!!ref} onclose={close} title={t('stream.title', { id: ref?.id ?? '' })} subtitle={stream?.username ?? undefined} width="lg">
   {#if gone === 'stream_not_found'}
-    <p class="mb-4 border-l-2 border-line-strong py-0.5 pl-3 text-sm text-ink-2" role="status">{t('stream.finished')}</p>
+    <Notice tone="neutral" role="status" class="mb-4">{t('stream.finished')}</Notice>
   {:else if gone === 'stale_boot'}
-    <p class="mb-4 border-l-2 border-warning py-0.5 pl-3 text-[13px] text-warning-ink" role="status">{t('stream.stale_boot')}</p>
+    <Notice tone="warning" size="sm" role="status" class="mb-4">{t('stream.stale_boot')}</Notice>
   {:else if detail.error}
-    <p class="mb-4 border-l-2 border-critical py-0.5 pl-3 text-[13px] text-critical-ink" role="alert">{detail.error.message}</p>
+    <Notice tone="critical" size="sm" class="mb-4">{detail.error.message}</Notice>
   {/if}
 
   {#if stream && st}

@@ -42,16 +42,14 @@
   </Popover.Trigger>
   <Popover.Portal>
     <Popover.Content align="end" sideOffset={6} class="z-50 w-72 border border-line-strong bg-surface">
-      <ul role="listbox" aria-label={t('range.label')}>
+      <div role="listbox" aria-label={t('range.label')}>
         {#each PRESETS as p (p)}
-          <li role="option" aria-selected={sel.preset === p}>
-            <button type="button" class="flex h-8 w-full items-center justify-between px-3 text-[13px] hover:bg-hover" onclick={() => pick(p)}>
-              <span class={sel.preset === p ? 'text-ink' : 'text-ink-2'}>{t(`range.${p}` as 'range.24h')}</span>
-              {#if sel.preset === p}<Check class="size-3.5 text-ink" />{/if}
-            </button>
-          </li>
+          <button type="button" role="option" aria-selected={sel.preset === p} class="flex h-8 w-full items-center justify-between px-3 text-[13px] hover:bg-hover" onclick={() => pick(p)}>
+            <span class={sel.preset === p ? 'text-ink' : 'text-ink-2'}>{t(`range.${p}` as 'range.24h')}</span>
+            {#if sel.preset === p}<Check class="size-3.5 text-ink" />{/if}
+          </button>
         {/each}
-      </ul>
+      </div>
       <form class="space-y-2 border-t border-line p-3" onsubmit={(e) => { e.preventDefault(); apply(); }}>
         <p class="eyebrow">{t('range.custom')}</p>
         <label class="block text-xs text-ink-2">{t('range.from')}<input class="field mt-1 h-8 text-sm" type="datetime-local" bind:value={from} /></label>

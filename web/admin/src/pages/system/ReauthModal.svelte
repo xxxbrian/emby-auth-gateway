@@ -1,8 +1,7 @@
 <script lang="ts">
   // Re-enter the admin password (and email OTP when MFA is on) to obtain a
   // single-use ticket for a sensitive change.
-  import Modal from '../../lib/components/ui/Modal.svelte';
-  import Button from '../../lib/components/ui/Button.svelte';
+  import FormModal from '../../lib/components/ui/FormModal.svelte';
   import { currentEmail, otpStep, passwordStep, reauthTicket, requestOtp } from '../../lib/api/client.svelte';
   import { errorText } from '../../lib/ui.svelte';
   import { t } from '../../lib/i18n/index.svelte';
@@ -53,23 +52,16 @@
   }
 </script>
 
-<Modal {open} {onclose} {title} {description}>
-  <form id="reauth-form" class="space-y-4" onsubmit={submit}>
-    <p class="text-sm text-ink-2">{t('reauth.as', { email })}</p>
-    {#if !mfaId}
-      <div><label class="label" for="reauth-password">{t('reauth.password')}</label><input id="reauth-password" class="field" type="password" autocomplete="current-password" required bind:value={password} /></div>
-    {:else}
-      <div>
-        <label class="label" for="reauth-otp">{t('reauth.otp')}</label>
-        <input id="reauth-otp" class="field num tracking-widest" inputmode="numeric" autocomplete="one-time-code" required bind:value={otp} />
-        <p class="hint">{t('login.otp_sent', { email })}</p>
-      </div>
-    {/if}
-    {#if extra}{@render extra()}{/if}
-    {#if error}<p class="border-l-2 border-critical py-0.5 pl-3 text-[13px] text-critical-ink" role="alert">{error}</p>{/if}
-  </form>
-  {#snippet footer()}
-    <Button onclick={onclose}>{t('common.cancel')}</Button>
-    <Button variant="danger" type="submit" form="reauth-form" loading={busy}>{mfaId ? t('login.verify') : t('reauth.confirm')}</Button>
-  {/snippet}
-</Modal>
+<FormModal {open} {onclose} {title} {description} id="reauth-form" onsubmit={submit} {busy} {error} submitLabel={mfaId ? t('login.verify') : t('reauth.confirm')} submitVariant="danger">
+  <p class="text-sm text-ink-2">{t('reauth.as', { email })}</p>
+  {#if !mfaId}
+    <div><label class="label" for="reauth-password">{t('reauth.password')}</label><input id="reauth-password" class="field" type="password" autocomplete="current-password" required bind:value={password} /></div>
+  {:else}
+    <div>
+      <label class="label" for="reauth-otp">{t('reauth.otp')}</label>
+      <input id="reauth-otp" class="field num tracking-widest" inputmode="numeric" autocomplete="one-time-code" required bind:value={otp} />
+      <p class="hint">{t('login.otp_sent', { email })}</p>
+    </div>
+  {/if}
+  {#if extra}{@render extra()}{/if}
+</FormModal>

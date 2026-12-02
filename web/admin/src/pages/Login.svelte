@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Notice from '../lib/components/ui/Notice.svelte';
   import { Languages } from '../lib/icons';
   import { ApiError, otpStep, passwordStep, requestOtp, signIn } from '../lib/api/client.svelte';
   import { i18n, setLocale, t } from '../lib/i18n/index.svelte';
@@ -87,7 +88,7 @@
             <label class="label" for="password">{t('login.password')}</label>
             <input id="password" class="field" type="password" autocomplete="current-password" required bind:value={password} />
           </div>
-          {#if error}<p class="border-l-2 border-critical pl-3 text-[13px] text-critical-ink" role="alert" data-testid="login-error">{error}</p>{/if}
+          {#if error}<Notice tone="critical" size="sm" testid="login-error">{error}</Notice>{/if}
           <Button type="submit" variant="primary" class="w-full" loading={busy}>{t('login.submit')}</Button>
         </form>
       {:else}
@@ -97,7 +98,7 @@
             <input id="otp" class="field mono-num tracking-widest" inputmode="numeric" autocomplete="one-time-code" required bind:value={otp} />
             {#if hint}<p class="hint">{hint}</p>{/if}
           </div>
-          {#if error}<p class="border-l-2 border-critical pl-3 text-[13px] text-critical-ink" role="alert" data-testid="login-error">{error}</p>{/if}
+          {#if error}<Notice tone="critical" size="sm" testid="login-error">{error}</Notice>{/if}
           <Button type="submit" variant="primary" class="w-full" loading={busy}>{t('login.verify')}</Button>
           <div class="flex justify-between text-xs">
             <button type="button" class="link" onclick={back}>{t('common.back')}</button>

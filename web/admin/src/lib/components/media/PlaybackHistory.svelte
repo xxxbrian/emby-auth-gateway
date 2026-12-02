@@ -10,9 +10,10 @@
   import { cachedMedia } from '../../media.svelte';
   import MediaTitle from './MediaTitle.svelte';
   import Badge from '../ui/Badge.svelte';
-  import Button from '../ui/Button.svelte';
+  import LoadMore from '../ui/LoadMore.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
   import ErrorState from '../ui/ErrorState.svelte';
+  import QueryState from '../ui/QueryState.svelte';
   import Skeleton from '../ui/Skeleton.svelte';
 
   let { userId, search = '', from, to, showUser = true }: { userId?: string; search?: string; from?: Date; to?: Date; showUser?: boolean } = $props();
@@ -46,7 +47,7 @@
 </script>
 
 {#if list.error && !rows.length}
-  <ErrorState error={list.error} onretry={() => list.refetch()} />
+  <QueryState query={list} />
 {:else if list.isPending}
   <div class="card divide-y divide-line">
     {#each [0, 1, 2, 3] as i (i)}<div class="flex items-center gap-3 p-4"><Skeleton class="h-12 w-8" /><Skeleton class="h-4 w-1/2" /></div>{/each}
@@ -114,9 +115,5 @@
       {/each}
     </ul>
   </div>
-  {#if list.hasNextPage}
-    <div class="mt-3 flex justify-center">
-      <Button loading={list.isFetchingNextPage} onclick={() => list.fetchNextPage()}>{t('common.load_more')}</Button>
-    </div>
-  {/if}
+  <LoadMore query={list} class="mt-3 flex justify-center" />
 {/if}

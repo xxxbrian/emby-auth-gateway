@@ -7,7 +7,7 @@
 </script>
 
 <script lang="ts">
-  // Underlined page tabs (ARIA tablist). Selection is owned by the caller,
+  // Underlined page tabs (ARIA tablist; the caller renders the selected TabPanel). Selection is owned by the caller,
   // usually mirrored into the URL.
   let { items, value, onchange, label }: { items: TabItem[]; value: string; onchange: (id: string) => void; label: string } = $props();
 
@@ -28,6 +28,7 @@
         role="tab"
         type="button"
         aria-selected={value === item.id}
+        aria-controls={value === item.id ? `panel-${item.id}` : undefined}
         tabindex={value === item.id ? 0 : -1}
         class="relative -mb-px flex h-9 items-center gap-2 border-b text-[13px] transition-colors {value === item.id ? 'border-ink text-ink' : 'border-transparent text-ink-3 hover:text-ink-2'}"
         onclick={() => onchange(item.id)}

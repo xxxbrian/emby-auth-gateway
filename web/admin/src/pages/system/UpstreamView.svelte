@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Notice from '../../lib/components/ui/Notice.svelte';
   // Upstream Emby connection: current state, and a probe → confirm → apply
   // flow for changing the address or the shared backend account.
   import { createQuery } from '@tanstack/svelte-query';
@@ -8,6 +9,7 @@
   import Badge from '../../lib/components/ui/Badge.svelte';
   import KeyValue from '../../lib/components/ui/KeyValue.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
   import ReauthModal from './ReauthModal.svelte';
   import { api, ApiError } from '../../lib/api/client.svelte';
   import { queryClient } from '../../lib/api/queries';
@@ -76,7 +78,7 @@
 </script>
 
 {#if upstream.error && !u}
-  <ErrorState error={upstream.error} onretry={() => upstream.refetch()} />
+  <QueryState query={upstream} />
 {:else}
   <div class="grid gap-4 lg:grid-cols-5">
     <Card title={t('upstream.status')} class="lg:col-span-2">
@@ -89,7 +91,7 @@
           {#if u.last_login_error}<Badge tone="critical" dot>{t('upstream.login_failing')}</Badge>{:else if u.token_set}<Badge tone="good" dot>{t('upstream.signed_in')}</Badge>{:else}<Badge tone="warning" dot>{t('upstream.no_token')}</Badge>{/if}
           {#if u.endpoint_active === false}<Badge tone="warning">{t('upstream.endpoint_disabled')}</Badge>{/if}
         </div>
-        {#if u.last_login_error}<p class="mb-4 border-l-2 border-critical py-0.5 pl-3 text-[13px] break-words text-critical-ink">{u.last_login_error}</p>{/if}
+        {#if u.last_login_error}<Notice tone="critical" size="sm" class="mb-4 break-words">{u.last_login_error}</Notice>{/if}
         <KeyValue
           cols={1}
           items={[
@@ -123,15 +125,15 @@
 
         {#if probe && probe.key === formKey}
           {#if probe.result}
-            <div class="border-l-2 border-good py-0.5 pl-3 text-[13px]" role="status">
+            <Notice tone="good" size="sm" role="status">
               <p class="flex items-center gap-2 font-medium text-good-ink"><CircleCheck class="size-4" />{t('upstream.probe_ok', { latency: ms(probe.result.latency_ms) })}</p>
               <p class="mt-1 text-ink-2">{probe.result.server_name} · {probe.result.server_version}</p>
-            </div>
+            </Notice>
           {:else}
-            <div class="border-l-2 border-critical py-0.5 pl-3 text-[13px]" role="alert">
+            <Notice tone="critical" size="sm" bare>
               <p class="flex items-center gap-2 font-medium text-critical-ink"><TriangleAlert class="size-4" />{t('upstream.probe_failed')}</p>
               <p class="mt-1 break-words text-ink-2">{probe.error}</p>
-            </div>
+            </Notice>
           {/if}
         {/if}
 
@@ -148,7 +150,7 @@
 <ReauthModal open={confirming} onclose={() => (confirming = false)} onticket={apply} title={t('upstream.confirm_title')} description={t('upstream.confirm_body')}>
   {#snippet extra()}
     {#if activeMedia > 0}
-      <p class="border-l-2 border-warning py-0.5 pl-3 text-[13px] text-warning-ink">{t('upstream.active_now', { n: activeMedia })}</p>
+      <Notice tone="warning" size="sm">{t('upstream.active_now', { n: activeMedia })}</Notice>
     {/if}
     <label class="flex items-start gap-2 text-sm">
       <input type="checkbox" class="mt-1" bind:checked={force} />

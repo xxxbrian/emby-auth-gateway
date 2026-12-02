@@ -55,6 +55,29 @@ export function requestMedia(id: string | null | undefined, source: string | nul
   if (!timer) timer = setTimeout(flush, 30);
 }
 
+// On-screen rows register here; one shared sweep re-requests them so entries
+// whose TTL lapsed (or that were served stale) refresh without a timer per row.
+const SWEEP_MS = 10_000;
+const watched = new Map<symbol, { id: string; source: string | null | undefined }>();
+let sweep: ReturnType<typeof setInterval> | undefined;
+
+/** Requests the item now and keeps it fresh until the returned stop is called. */
+export function watchMedia(id: string, source: string | null | undefined): () => void {
+  const token = Symbol();
+  watched.set(token, { id, source });
+  requestMedia(id, source);
+  sweep ??= setInterval(() => {
+    for (const w of watched.values()) requestMedia(w.id, w.source);
+  }, SWEEP_MS);
+  return () => {
+    watched.delete(token);
+    if (!watched.size && sweep) {
+      clearInterval(sweep);
+      sweep = undefined;
+    }
+  };
+}
+
 function flush() {
   timer = undefined;
   while (running < MAX_IN_FLIGHT && queued.size) {

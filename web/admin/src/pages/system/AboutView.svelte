@@ -1,10 +1,12 @@
 <script lang="ts">
+  import Notice from '../../lib/components/ui/Notice.svelte';
   import { createQuery } from '@tanstack/svelte-query';
   import { Database, ExternalLink } from '../../lib/icons';
   import Card from '../../lib/components/ui/Card.svelte';
   import KeyValue from '../../lib/components/ui/KeyValue.svelte';
   import Badge from '../../lib/components/ui/Badge.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
+  import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
   import type { HistoryStatus, SystemInfo } from '../../lib/api/types';
   import { bytes, dateTime, duration, num, relative } from '../../lib/format';
@@ -20,7 +22,7 @@
 <div class="grid gap-4 lg:grid-cols-2">
   <Card title={t('about.gateway')}>
     {#if system.error && !system.data}
-      <ErrorState error={system.error} onretry={() => system.refetch()} />
+      <QueryState query={system} />
     {:else if system.data}
       {@const s = system.data}
       <KeyValue
@@ -48,7 +50,7 @@
         {:else if h.last_error && h.last_error_at && Date.now() - Date.parse(h.last_error_at) < 3600_000}<Badge tone="warning" dot>{t('about.recorder_errors')}</Badge>
         {:else}<Badge tone="good" dot>{t('about.recorder_ok')}</Badge>{/if}
       </div>
-      {#if h.last_error}<p class="mb-4 border-l-2 border-line-strong py-0.5 pl-3 font-mono text-xs break-words text-ink-2">{h.last_error} · {relative(h.last_error_at)}</p>{/if}
+      {#if h.last_error}<Notice tone="neutral" class="mb-4 font-mono text-xs break-words">{h.last_error} · {relative(h.last_error_at)}</Notice>{/if}
       <KeyValue
         items={[
           { label: t('about.last_minute'), value: h.last_minute ? relative(h.last_minute) : '—' },
