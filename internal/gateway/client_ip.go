@@ -21,11 +21,14 @@ type TrustedProxy struct {
 // ignored unless the operator configured them as trusted; otherwise the
 // connection's RemoteAddr is used.
 func (s *Server) clientIP(r *http.Request) string {
-	var trusted TrustedProxy
+	return clientIPFrom(r, s.trustedProxy())
+}
+
+func (s *Server) trustedProxy() TrustedProxy {
 	if s != nil && s.cfg.TrustedProxy != nil {
-		trusted = s.cfg.TrustedProxy()
+		return s.cfg.TrustedProxy()
 	}
-	return clientIPFrom(r, trusted)
+	return TrustedProxy{}
 }
 
 func clientIPFrom(r *http.Request, trusted TrustedProxy) string {

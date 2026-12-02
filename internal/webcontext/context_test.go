@@ -178,19 +178,28 @@ func TestSignedFutureAndUnknownVersionAreRejected(t *testing.T) {
 }
 
 func TestSecureExceptLoopbackDevelopment(t *testing.T) {
-	m := manager(t)
+	direct := manager(t)
+	trusted, err := New(func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		target, forwarded string
-		tls, secure       bool
+		target, forwarded    string
+		tls, trusted, secure bool
 	}{
-		{"http://localhost:18090/emby/web/", "", false, false},
-		{"http://127.0.0.1:18090/emby/web/", "", false, false},
-		{"http://[::1]:18090/emby/web/", "", false, false},
-		{"https://localhost:18090/emby/web/", "", false, true},
-		{"http://127.0.0.1:18090/emby/web/", "https", false, true},
-		{"http://localhost:18090/emby/web/", "", true, true},
-		{"http://gateway.example/emby/web/", "", false, true},
+		{target: "http://localhost:18090/emby/web/"},
+		{target: "http://127.0.0.1:18090/emby/web/"},
+		{target: "http://[::1]:18090/emby/web/"},
+		{target: "https://localhost:18090/emby/web/", secure: true},
+		{target: "http://127.0.0.1:18090/emby/web/", forwarded: "http, https", trusted: true, secure: true},
+		{target: "http://localhost:18090/emby/web/", forwarded: "https"},
+		{target: "http://localhost:18090/emby/web/", tls: true, secure: true},
+		{target: "http://gateway.example/emby/web/", secure: true},
 	} {
+		m := direct
+		if tc.trusted {
+			m = trusted
+		}
 		r := httptest.NewRequest("GET", tc.target, nil)
 		r.Header.Set("X-Forwarded-Proto", tc.forwarded)
 		if tc.tls {

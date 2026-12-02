@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	// CookieSecure is used when the request is TLS (or X-Forwarded-Proto=https).
+	// CookieSecure is used for an HTTPS request origin.
 	CookieSecure = "__Secure-eag_admin_session"
 	// CookieDev is used for local non-TLS development/tests.
 	CookieDev = "eag_admin_session"
@@ -287,14 +287,6 @@ func (s *Session) PublicView() Public {
 	}
 }
 
-// CookieName returns the cookie name for the request transport.
-func CookieName(r *http.Request) string {
-	if isSecureRequest(r) {
-		return CookieSecure
-	}
-	return CookieDev
-}
-
 // ReadSessionID extracts the admin session id from the request cookie.
 func ReadSessionID(r *http.Request) string {
 	if r == nil {
@@ -310,8 +302,7 @@ func ReadSessionID(r *http.Request) string {
 }
 
 // SetSessionCookie writes the session cookie.
-func SetSessionCookie(w http.ResponseWriter, r *http.Request, sessionID string, maxAge int) {
-	secure := isSecureRequest(r)
+func SetSessionCookie(w http.ResponseWriter, secure bool, sessionID string, maxAge int) {
 	name := CookieDev
 	if secure {
 		name = CookieSecure
@@ -328,8 +319,7 @@ func SetSessionCookie(w http.ResponseWriter, r *http.Request, sessionID string, 
 }
 
 // ClearSessionCookie clears both possible cookie names.
-func ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
-	secure := isSecureRequest(r)
+func ClearSessionCookie(w http.ResponseWriter, secure bool) {
 	for _, name := range []string{CookieSecure, CookieDev} {
 		http.SetCookie(w, &http.Cookie{
 			Name:     name,
@@ -341,16 +331,6 @@ func ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
 			MaxAge:   -1,
 		})
 	}
-}
-
-func isSecureRequest(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if r.TLS != nil {
-		return true
-	}
-	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
 func (s *Store) expireLocked() {

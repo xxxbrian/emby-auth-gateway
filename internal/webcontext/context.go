@@ -29,12 +29,16 @@ const (
 // invalidates existing markers; loading the Web document issues a fresh one.
 // It has no state or lifecycle relationship with native client sessions.
 type Manager struct {
-	key [32]byte
-	now func() time.Time
+	key            [32]byte
+	now            func() time.Time
+	trustForwarded func() bool
 }
 
-func New() (*Manager, error) {
+func New(trustForwarded ...func() bool) (*Manager, error) {
 	m := &Manager{now: time.Now}
+	if len(trustForwarded) > 0 {
+		m.trustForwarded = trustForwarded[0]
+	}
 	if _, err := rand.Read(m.key[:]); err != nil {
 		return nil, err
 	}
@@ -119,7 +123,7 @@ func (m *Manager) cookie(r *http.Request) *http.Cookie {
 	return &http.Cookie{
 		Name: CookieName, Value: base64.RawURLEncoding.EncodeToString(token),
 		Path: "/emby", Expires: until, MaxAge: int(lifetime / time.Second),
-		Secure: secureRequest(r), HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		Secure: m.secureRequest(r), HttpOnly: true, SameSite: http.SameSiteStrictMode,
 	}
 }
 
@@ -130,15 +134,12 @@ func (m *Manager) sign(payload []byte, host string) []byte {
 	return mac.Sum(nil)
 }
 
-func secureRequest(r *http.Request) bool {
-	if r.TLS != nil || strings.EqualFold(r.URL.Scheme, "https") || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+func (m *Manager) secureRequest(r *http.Request) bool {
+	origin := RequestOrigin(r, m.trustForwarded != nil && m.trustForwarded())
+	if origin.Scheme == "https" {
 		return true
 	}
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
+	host := origin.Hostname()
 	ip := net.ParseIP(host)
 	// A cleartext cookie is allowed only for loopback development. Public
 	// HTTP cannot establish a usable context accidentally through a proxy.

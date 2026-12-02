@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -151,7 +152,10 @@ func TestProbeEndpointWebSocket(t *testing.T) {
 		if r.Header.Get("Upgrade") == "websocket" {
 			// Tokenless probes may still be answered 101 by permissive
 			// ingress; require a token here to model credential-gated CDNs.
-			if r.Header.Get("X-Emby-Token") == "" && r.URL.Query().Get("api_key") == "" {
+			if r.URL.RawQuery != "" {
+				t.Error("probe sent a query string")
+			}
+			if r.Header.Get("X-Emby-Token") == "" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -263,5 +267,24 @@ func TestRecordWebSocketProbeResult(t *testing.T) {
 	updated = endpointByKey(t, app, "primary")
 	if updated.WebSocketCapable || updated.WebSocketProbeError != "boom" {
 		t.Fatalf("failed probe not persisted: %#v", updated)
+	}
+	transportErr := &url.Error{Op: "Get", URL: "https://fixture.test/diagnostic?marker=sample", Err: context.DeadlineExceeded}
+	if err := RecordWebSocketProbeResult(t.Context(), app, primary.ID, false, transportErr); err != nil {
+		t.Fatal(err)
+	}
+	updated = endpointByKey(t, app, "primary")
+	if got := updated.WebSocketProbeError; strings.Contains(got, "marker") || !strings.Contains(got, context.DeadlineExceeded.Error()) {
+		t.Fatalf("expected a query-free timeout diagnostic, got %q", got)
+	}
+	record, err := app.FindRecordById(UpstreamEndpoints, primary.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Set("websocket_probe_error", "websocket probe request failed: fixture diagnostic?marker=sample")
+	if err := app.Save(record); err != nil {
+		t.Fatal(err)
+	}
+	if got := endpointByKey(t, app, "primary").WebSocketProbeError; got != "websocket probe transport failed" {
+		t.Fatalf("previously stored transport diagnostic = %q", got)
 	}
 }

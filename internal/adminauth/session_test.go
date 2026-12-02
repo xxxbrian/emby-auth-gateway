@@ -1,7 +1,6 @@
 package adminauth
 
 import (
-	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
@@ -221,13 +220,13 @@ func TestRefreshSwapsTokenInPlace(t *testing.T) {
 }
 
 func TestCookieNameSecureVsDev(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "http://localhost/admin", nil)
-	if CookieName(req) != CookieDev {
-		t.Fatalf("dev name=%q", CookieName(req))
-	}
-	req.Header.Set("X-Forwarded-Proto", "https")
-	if CookieName(req) != CookieSecure {
-		t.Fatalf("secure name=%q", CookieName(req))
+	for name, secure := range map[string]bool{CookieDev: false, CookieSecure: true} {
+		recorder := httptest.NewRecorder()
+		SetSessionCookie(recorder, secure, "fixture-session", 60)
+		cookies := recorder.Result().Cookies()
+		if len(cookies) != 1 || cookies[0].Name != name || cookies[0].Secure != secure {
+			t.Fatalf("cookies = %v, want %s with Secure=%t", cookies, name, secure)
+		}
 	}
 }
 

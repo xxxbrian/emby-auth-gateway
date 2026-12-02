@@ -10,6 +10,7 @@ import (
 
 func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
 	ct := resp.Header.Get("Content-Type")
+	scrubText := proxyScrubsText(resp)
 	cookieRoute := resourceRouteFromContext(r)
 	if !responseAllowsBody(r.Method, resp.StatusCode) {
 		if cookieRoute != resourceRouteNone {
@@ -17,8 +18,11 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 		}
 		copyResponseHeadersWithSnapshot(w.Header(), resp.Header, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
 		applyResourceCachePolicy(w.Header(), cookieRoute, resp.StatusCode)
+		if scrubText {
+			scrubbedTextHeaders(w.Header())
+		}
 		status := resp.StatusCode
-		if ct := resp.Header.Get("Content-Type"); isJSONContentType(ct) || isM3U8ContentType(ct) {
+		if scrubText || isJSONContentType(ct) || isM3U8ContentType(ct) {
 			// The GET body would be rewritten and served whole: upstream
 			// lengths and ranges do not apply.
 			dropEntityRangeHeaders(w.Header())
@@ -31,10 +35,23 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 		w.WriteHeader(status)
 		return
 	}
-	s.clearMediaWriteDeadline(w, r, rel, resp, session)
+	if !scrubText {
+		s.clearMediaWriteDeadline(w, r, rel, resp, session)
+	}
 	if isImageContentType(ct) && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength == 0 {
 		s.rejectInvalidImageResponse(w, r, rel, session, "backend returned an empty image")
 		return
+	}
+	var scrubbedText []byte
+	if scrubText {
+		readStarted := time.Now()
+		data, err := s.readScrubbedProxyText(resp, session, upstream)
+		if err != nil {
+			w.Header().Set("Cache-Control", "no-store")
+			s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend text response could not be safely scrubbed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
+			return
+		}
+		scrubbedText = data
 	}
 
 	if cookieRoute != resourceRouteNone {
@@ -42,7 +59,13 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 	}
 	copyResponseHeadersWithSnapshot(w.Header(), resp.Header, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
 	applyResourceCachePolicy(w.Header(), cookieRoute, resp.StatusCode)
-	if isM3U8ContentType(ct) || strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), ".m3u8") {
+	if scrubText {
+		scrubbedTextHeaders(w.Header())
+		w.WriteHeader(resp.StatusCode)
+		_, _ = countEgressWrite(w, s.meter, nil, scrubbedText)
+		return
+	}
+	if isM3U8ContentType(ct) || responseIsM3U8(resp) {
 		readStarted := time.Now()
 		data, err := readLimited(resp.Body, proxyM3U8Limit)
 		if err != nil {

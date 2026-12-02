@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -291,14 +292,13 @@ const wsProbeTimeout = 10 * time.Second
 func ProbeEndpointWebSocket(ctx context.Context, baseURL, userAgent, token string) error {
 	probeCtx, cancel := context.WithTimeout(ctx, wsProbeTimeout)
 	defer cancel()
-	baseURL = strings.TrimRight(baseURL, "/")
-	u, err := url.Parse(baseURL + "/embywebsocket")
+	baseURL, err := NormalizeUpstreamURL(baseURL)
 	if err != nil {
-		return fmt.Errorf("invalid websocket probe url: %w", err)
+		return errors.New("invalid websocket probe URL")
 	}
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, upstreamURL(baseURL, "/embywebsocket"), nil)
 	if err != nil {
-		return fmt.Errorf("websocket probe request: %w", err)
+		return sanitizeWebSocketProbeError(err)
 	}
 	if strings.TrimSpace(userAgent) == "" {
 		userAgent = gateway.DefaultBackendClientIdentity().UserAgent
@@ -317,11 +317,6 @@ func ProbeEndpointWebSocket(ctx context.Context, baseURL, userAgent, token strin
 	}
 	if strings.TrimSpace(token) != "" {
 		req.Header.Set("X-Emby-Token", token)
-		// Emby also accepts the token as api_key on the query string for WS.
-		q := u.Query()
-		q.Set("api_key", token)
-		u.RawQuery = q.Encode()
-		req.URL = u
 	}
 
 	client := &http.Client{
@@ -330,13 +325,28 @@ func ProbeEndpointWebSocket(ctx context.Context, baseURL, userAgent, token strin
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("websocket probe request failed: %w", err)
+		return sanitizeWebSocketProbeError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		return fmt.Errorf("websocket probe: unexpected HTTP status %d (a 101 Switching Protocols response is required)", resp.StatusCode)
 	}
 	return nil
+}
+
+func sanitizeWebSocketProbeError(err error) error {
+	var transportErr *url.Error
+	if !errors.As(err, &transportErr) {
+		return err
+	}
+	switch {
+	case errors.Is(transportErr, context.Canceled):
+		return fmt.Errorf("websocket probe transport: %w", context.Canceled)
+	case transportErr.Timeout():
+		return fmt.Errorf("websocket probe transport: %w", context.DeadlineExceeded)
+	default:
+		return errors.New("websocket probe transport failed")
+	}
 }
 
 // UpstreamRequest performs an Emby HTTP request (exported for tests via pbsetup wrappers).

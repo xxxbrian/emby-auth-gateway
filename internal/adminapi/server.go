@@ -26,6 +26,7 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 	"github.com/xxxbrian/emby-auth-gateway/internal/version"
+	"github.com/xxxbrian/emby-auth-gateway/internal/webcontext"
 )
 
 const (
@@ -230,7 +231,7 @@ func (s *Server) withAuthLimited(limiter *adminauth.RateLimiter, next func(*core
 
 func (s *Server) withAuthWrite(next func(*core.RequestEvent) error) func(*core.RequestEvent) error {
 	return s.withAuth(func(e *core.RequestEvent) error {
-		if err := s.requireOrigin(e); err != nil {
+		if _, err := s.requireOrigin(e); err != nil {
 			return err
 		}
 		sess := sessionFromEvent(e)
@@ -304,53 +305,24 @@ func sessionFromEvent(e *core.RequestEvent) *adminauth.Session {
 // requireOrigin enforces same-origin CSRF for writes and session create:
 // Origin must equal the current request origin (scheme://Host), or when Origin
 // is absent Sec-Fetch-Site must be same-origin.
-func (s *Server) requireOrigin(e *core.RequestEvent) error {
-	if e == nil || e.Request == nil {
-		return e.ForbiddenError("origin required", nil)
+func (s *Server) requireOrigin(e *core.RequestEvent) (bool, error) {
+	settings := e.App.Settings()
+	expected := webcontext.RequestOrigin(e.Request, settings != nil && len(settings.TrustedProxy.Headers) > 0)
+	if expected.Host == "" {
+		return false, e.ForbiddenError("origin required", nil)
 	}
 	req := e.Request
 	origin := strings.TrimRight(strings.TrimSpace(req.Header.Get("Origin")), "/")
 	if origin == "" {
 		if site := req.Header.Get("Sec-Fetch-Site"); site == "same-origin" {
-			return nil
+			return expected.Scheme == "https", nil
 		}
-		return e.ForbiddenError("origin required", nil)
+		return false, e.ForbiddenError("origin required", nil)
 	}
-	expected := requestOrigin(req)
-	if expected == "" || origin != expected {
-		return e.ForbiddenError("origin mismatch", nil)
+	if origin != expected.String() {
+		return false, e.ForbiddenError("origin mismatch", nil)
 	}
-	return nil
-}
-
-// requestOrigin returns scheme://Host for the inbound request.
-// Scheme is https when TLS is present, else X-Forwarded-Proto when http/https, else http.
-func requestOrigin(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	} else if p := firstForwardedProto(r.Header.Get("X-Forwarded-Proto")); p == "http" || p == "https" {
-		scheme = p
-	}
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		return ""
-	}
-	return scheme + "://" + host
-}
-
-func firstForwardedProto(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if i := strings.IndexByte(raw, ','); i >= 0 {
-		raw = raw[:i]
-	}
-	return strings.ToLower(strings.TrimSpace(raw))
+	return expected.Scheme == "https", nil
 }
 
 // --- session handlers ---
@@ -360,7 +332,8 @@ type sessionCreateBody struct {
 }
 
 func (s *Server) handleSessionCreate(e *core.RequestEvent) error {
-	if err := s.requireOrigin(e); err != nil {
+	secure, err := s.requireOrigin(e)
+	if err != nil {
 		return err
 	}
 	if !s.cfg.LoginLimit.Allow(adminauth.IPRateKey(e.RealIP())) {
@@ -388,7 +361,7 @@ func (s *Server) handleSessionCreate(e *core.RequestEvent) error {
 		}
 		return e.InternalServerError("failed to create session", err)
 	}
-	adminauth.SetSessionCookie(e.Response, e.Request, sess.ID, int(adminauth.AbsoluteTTL.Seconds()))
+	adminauth.SetSessionCookie(e.Response, secure, sess.ID, int(adminauth.AbsoluteTTL.Seconds()))
 	return e.JSON(http.StatusOK, map[string]any{
 		"csrf":         sess.CSRF,
 		"superuser_id": sess.SuperuserID,
@@ -409,14 +382,15 @@ func (s *Server) handleSessionGet(e *core.RequestEvent) error {
 func (s *Server) handleSessionLogout(e *core.RequestEvent) error {
 	// Same-origin only, so a cross-site POST cannot clear the cookie. Past
 	// that, logout is best-effort: clear the cookie even without a session.
-	if err := s.requireOrigin(e); err != nil {
+	secure, err := s.requireOrigin(e)
+	if err != nil {
 		return err
 	}
 	id := adminauth.ReadSessionID(e.Request)
 	if id != "" {
 		s.cfg.Sessions.Delete(id)
 	}
-	adminauth.ClearSessionCookie(e.Response, e.Request)
+	adminauth.ClearSessionCookie(e.Response, secure)
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
 }
 

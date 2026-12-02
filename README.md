@@ -230,7 +230,7 @@ The PocketBase Admin UI is available at `http://localhost:8090/_/` when the gate
 
 The gateway always mounts a public superuser admin SPA and JSON API under `/admin` and `/admin/api/v1`. There is no feature flag to disable it.
 
-Admin write CSRF is **same-origin only**: the browser `Origin` header must match the current request origin (`scheme://Host`, honoring `X-Forwarded-Proto` when present), or when `Origin` is omitted the request must send `Sec-Fetch-Site: same-origin`. No fixed `GATEWAY_ADMIN_ORIGIN` is required for `serve`.
+Admin writes require the browser `Origin` to match the request origin. When `Origin` is absent, the request must send `Sec-Fetch-Site: same-origin`. The same scheme determines whether admin session cookies use `Secure`.
 
 Sign in with a PocketBase superuser (including MFA when enabled). The SPA exchanges the superuser JWT for an opaque admin session cookie and never stores the JWT in browser storage.
 
@@ -507,6 +507,7 @@ Hermetic HTTP canary/CORS smoke is the automated stand-in in CI.
 - Do not expose the real Emby backend directly to untrusted clients when testing gateway isolation.
 - On the public reverse proxy, expose `/emby` (and `/emby/web` when enabled). Keep PocketBase `/_/` and `/api` on a private management origin/network — path blocks on the public Emby Web origin alone are insufficient against same-origin JS.
 - Client IPs (gateway login lockout keys, `audit_logs.remote_ip`, admin rate limits) come from PocketBase's `trustedProxy` settings (Dashboard > Settings > Application, or `trustedProxy` in the settings API). With no trusted headers, the gateway uses the TCP peer address and ignores `X-Forwarded-For`. Behind a proxy, list the header your proxy sets, for example `CF-Connecting-IP` behind Cloudflare. Changes apply to the next request.
+- A configured `trustedProxy` header list also enables `X-Forwarded-Host` and `X-Forwarded-Proto` for request origins. Have the proxy closest to the gateway set those headers or append its value last, and restrict gateway access to your trusted proxy. `GATEWAY_PUBLIC_URL` takes precedence for Emby URL rewriting.
 - Do not commit `.env` files or real secrets. `.env.example` contains placeholders only.
 
 ## Troubleshooting

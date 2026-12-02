@@ -358,16 +358,41 @@ func TestNewRequiresReconfigureGate(t *testing.T) {
 	}
 }
 
-func TestRequestOrigin(t *testing.T) {
-	t.Parallel()
-	req := httptest.NewRequest(http.MethodGet, "http://example.test:8090/admin", nil)
-	req.Host = "example.test:8090"
-	if got := requestOrigin(req); got != "http://example.test:8090" {
-		t.Fatalf("got=%q", got)
+func TestAdminSessionUsesConfiguredProxyOrigin(t *testing.T) {
+	app := newTestApp(t)
+	superuser := createSuperuser(t, app, "proxy-admin@example.test", "FixturePassword1!")
+	token, err := superuser.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
 	}
-	req.Header.Set("X-Forwarded-Proto", "https, http")
-	if got := requestOrigin(req); got != "https://example.test:8090" {
-		t.Fatalf("forwarded got=%q", got)
+	body, err := json.Marshal(map[string]string{"token": token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := buildHandler(t, app, adminauth.NewStore(10))
+	for _, test := range []struct {
+		name, origin, cookie string
+		trusted              bool
+	}{
+		{name: "direct", origin: "http://admin.test:8090", cookie: adminauth.CookieDev},
+		{name: "trusted gateway", origin: "https://edge.test", cookie: adminauth.CookieSecure, trusted: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.trusted {
+				app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
+			}
+			req := httptest.NewRequest(http.MethodPost, "http://admin.test:8090/admin/api/v1/session", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Forwarded-Host", "edge.test")
+			req.Header.Set("X-Forwarded-Proto", "http, https")
+			req.Header.Set("Origin", test.origin)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+			cookies := recorder.Result().Cookies()
+			if recorder.Code != http.StatusOK || len(cookies) != 1 || cookies[0].Name != test.cookie || cookies[0].Secure != test.trusted {
+				t.Fatalf("session status = %d, cookies = %v, want %s", recorder.Code, cookies, test.cookie)
+			}
+		})
 	}
 }
 
