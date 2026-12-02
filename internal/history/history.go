@@ -1,5 +1,5 @@
 // Package history persists bounded admin history in PocketBase: per-minute
-// and per-hour metric rollups, playback sessions, and completed media streams.
+// and per-hour metric rollups, playback sessions, and problem media streams.
 //
 // The Recorder only reads telemetry snapshots on its own goroutine and writes
 // to PocketBase. It never feeds back into telemetry, buffering, or proxying,
@@ -28,6 +28,11 @@ type Source interface {
 	MinuteSample(time.Time) (telemetry.MinuteSample, bool)
 	ActivePlaybacks() []telemetry.Playback
 	ActiveTransfers() []telemetry.Transfer
+	// DrainStoppedPlaybacks and DrainEndedTransfers hand over final records
+	// of playbacks that stopped and transfers that ended since the last call.
+	DrainStoppedPlaybacks(limit int) []telemetry.Playback
+	DrainEndedTransfers(limit int) []telemetry.TransferEnd
+	HandoffDrops() uint64
 	ActiveSessionCount() int
 	ActiveTransferCount() int
 	ActiveTranscodes() int

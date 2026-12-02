@@ -421,6 +421,12 @@ func streamHealth(s MediaBufferLiveSnapshot, now time.Time) MediaBufferHealth {
 	return MediaBufferHealthHealthy
 }
 
+// MediaBufferConditionThreshold is the ADR 0003 duration after which one
+// continuous wait in condition c is unhealthy.
+func MediaBufferConditionThreshold(c MediaBufferWaitCondition) time.Duration {
+	return mediaBufferConditionThreshold(c)
+}
+
 func mediaBufferConditionThreshold(c MediaBufferWaitCondition) time.Duration {
 	if c == WaitBufferAcquire || c == WaitPoolContention || c == WaitConsumerStarvation {
 		return 2 * time.Second

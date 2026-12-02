@@ -536,17 +536,6 @@ type StreamPage struct {
 	HasMore    bool        `json:"has_more"`
 }
 
-// problemStreams selects streams an operator should look at: failures caused
-// by Emby or the gateway, and stalls a viewer could notice (one continuous
-// wait past its ADR 0003 threshold). Client disconnects and slow clients are
-// normal playback behaviour and are excluded.
-const problemStreams = `(invariant_observed = TRUE
-	OR outcome NOT IN ('success', 'canceled', 'downstream_error')
-	OR coalesce(json_extract(waits, '$.upstream_stall.max'), 0) >= 10000
-	OR coalesce(json_extract(waits, '$.consumer_starvation.max'), 0) >= 2000
-	OR coalesce(json_extract(waits, '$.pool_contention.max'), 0) >= 2000
-	OR coalesce(json_extract(waits, '$.close_join_stall.max'), 0) >= 10000)`
-
 // Streams pages completed media streams newest first.
 func (q *Reader) Streams(ctx context.Context, f StreamQuery) (StreamPage, error) {
 	if !f.From.IsZero() && !f.To.IsZero() && !f.From.Before(f.To) {

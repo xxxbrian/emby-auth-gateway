@@ -18,9 +18,23 @@ type fakeSource struct {
 	minutes     map[int64]telemetry.MinuteSample
 	playbacks   []telemetry.Playback
 	transfers   []telemetry.Transfer
+	stopped     []telemetry.Playback
+	ended       []telemetry.TransferEnd
 	sessions    int
 	completions []telemetry.MediaBufferCompletionDTO
 }
+
+func (f *fakeSource) DrainStoppedPlaybacks(int) []telemetry.Playback {
+	out := f.stopped
+	f.stopped = nil
+	return out
+}
+func (f *fakeSource) DrainEndedTransfers(int) []telemetry.TransferEnd {
+	out := f.ended
+	f.ended = nil
+	return out
+}
+func (f *fakeSource) HandoffDrops() uint64 { return 0 }
 
 func (f *fakeSource) BootID() string { return f.boot }
 func (f *fakeSource) MinuteSample(t time.Time) (telemetry.MinuteSample, bool) {
@@ -112,10 +126,10 @@ func TestSameMinuteFromTwoBootsIsMerged(t *testing.T) {
 	now := t0.Add(70 * time.Second)
 	first := newTestRecorder(app, &fakeSource{boot: "boot-a", minutes: map[int64]telemetry.MinuteSample{t0.Unix(): {Start: t0, BootID: "boot-a", Requests: 10, PeakMbpsOut: 5}}}, &now)
 	first.nextMinute, first.started, first.nextMaintain = t0, true, now.Add(time.Hour)
-	first.flushMinutes(now)
+	first.Step(now)
 	second := newTestRecorder(app, &fakeSource{boot: "boot-b", minutes: map[int64]telemetry.MinuteSample{t0.Unix(): {Start: t0, BootID: "boot-b", Requests: 7, PeakMbpsOut: 9}}}, &now)
 	second.nextMinute, second.started, second.nextMaintain = t0, true, now.Add(time.Hour)
-	second.flushMinutes(now)
+	second.Step(now)
 	rec, err := app.FindFirstRecordByFilter(collectionRollups, "resolution = '1m'")
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +144,7 @@ func seedMinutes(t *testing.T, app core.App, from time.Time, n int, boot string,
 	r := NewRecorder(app, &fakeSource{boot: boot}, DefaultRetention())
 	for i := 0; i < n; i++ {
 		row := rollupRow{BootID: boot, Samples: 1, Requests: requests, Errors: 1, BytesOut: 60 * 1_000_000 / 8, MbpsOutPeak: float64(i), UpstreamRequests: 2, UpstreamLatencySumMS: 200, UpstreamLatencyMaxMS: 150, PlaybacksPeak: int64(i % 3)}
-		if err := r.upsertRollup(resolutionMinute, from.Add(time.Duration(i)*time.Minute), row); err != nil {
+		if err := upsertRollup(r.app, resolutionMinute, from.Add(time.Duration(i)*time.Minute), row); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -243,7 +257,7 @@ func TestRecorderTracksPlaybackLifecycleAndBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	p := telemetry.Playback{SessionID: "s1", UserID: "u1", Username: "alice", Device: "TV", ItemID: "item-1", ItemName: "Pilot", SourceRef: "src", PositionTicks: 100, RunTimeTicks: 1000, PlayMethod: "DirectPlay", StartedAt: t0, LastSeen: t0}
+	p := telemetry.Playback{SessionID: "s1", UserID: "u1", Username: "alice", Device: "TV", ItemID: "item-1", ItemName: "Pilot", SourceRef: "src", PositionTicks: 100, StartPositionTicks: 100, RunTimeTicks: 1000, PlayMethod: "DirectPlay", StartedAt: t0, LastSeen: t0}
 	src := &fakeSource{boot: "boot-a", playbacks: []telemetry.Playback{p}, transfers: []telemetry.Transfer{{SessionID: "s1", UserID: "u1", ItemID: "item-1", BytesOut: 1000, StartedAt: t0}}}
 	now := t0.Add(5 * time.Second)
 	r := newTestRecorder(app, src, &now)
@@ -305,7 +319,8 @@ func TestRecorderPersistsStreamsAndDetailJoinsThem(t *testing.T) {
 	r := newTestRecorder(app, src, &now)
 	r.Step(now)
 	r.Step(now)
-	if n := countRows(t, app, collectionStreams, "1=1"); n != 3 {
+	// Only problem streams are stored.
+	if n := countRows(t, app, collectionStreams, "1=1"); n != 2 {
 		t.Fatalf("streams = %d", n)
 	}
 	q := NewReader(app, DefaultRetention())
@@ -314,12 +329,12 @@ func TestRecorderPersistsStreamsAndDetailJoinsThem(t *testing.T) {
 	if err != nil || len(errs.Items) != 2 || errs.Items[0].StreamID != "3" || errs.Items[1].StreamID != "2" {
 		t.Fatalf("problem streams = %+v, %v", errs, err)
 	}
-	pageOne, err := q.Streams(context.Background(), StreamQuery{Limit: 2})
-	if err != nil || len(pageOne.Items) != 2 || !pageOne.HasMore {
+	pageOne, err := q.Streams(context.Background(), StreamQuery{Limit: 1})
+	if err != nil || len(pageOne.Items) != 1 || !pageOne.HasMore {
 		t.Fatalf("page one = %+v, %v", pageOne, err)
 	}
-	pageTwo, err := q.Streams(context.Background(), StreamQuery{Limit: 2, Cursor: pageOne.NextCursor})
-	if err != nil || len(pageTwo.Items) != 1 || pageTwo.Items[0].StreamID != "1" {
+	pageTwo, err := q.Streams(context.Background(), StreamQuery{Limit: 1, Cursor: pageOne.NextCursor})
+	if err != nil || len(pageTwo.Items) != 1 || pageTwo.Items[0].StreamID != "2" || pageTwo.HasMore {
 		t.Fatalf("page two = %+v, %v", pageTwo, err)
 	}
 	rec, err := app.FindFirstRecordByFilter(collectionPlaybacks, "item_id = 'item-1'")
@@ -327,7 +342,7 @@ func TestRecorderPersistsStreamsAndDetailJoinsThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail, err := q.Playback(context.Background(), rec.Id)
-	if err != nil || len(detail.Streams) != 3 || !detail.Playback.Active {
+	if err != nil || len(detail.Streams) != 2 || !detail.Playback.Active {
 		t.Fatalf("detail = %+v, %v", detail, err)
 	}
 	if _, err := q.Playback(context.Background(), "missing"); err != ErrNotFound {
