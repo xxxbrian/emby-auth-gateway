@@ -85,6 +85,28 @@ func copyBufferedMediaBodyWithHooks(ctx context.Context, dst io.Writer, src io.R
 	producerDone := make(chan mediaBufferProducerResult, 1)
 	go produceBufferedMedia(producerCtx, src, request, mediaBufferCopyBuffer{data: base, base: true}, baseReady, queue, producerDone, expectedLength, hooks)
 
+	stopped := false
+	stop := func() (queued []mediaBufferCopyEvent, producerResult mediaBufferProducerResult, invariantErr error) {
+		stopped = true
+		if live != nil {
+			live.setLifecycle(telemetry.MediaBufferLifecycleClosing)
+		}
+		queued = queue.close()
+		cancelProducer()
+		defer func() { producerResult = <-producerDone }()
+		defer source.Close()
+		invariantErr = cancelBufferedOptionalRequest(request, hooks)
+		if hooks != nil && hooks.onCleanupCanceled != nil {
+			hooks.onCleanupCanceled()
+		}
+		return
+	}
+	defer func() {
+		if !stopped {
+			stop()
+		}
+	}()
+
 	type selectedResult struct {
 		direction        string
 		err              error
@@ -155,20 +177,7 @@ func copyBufferedMediaBodyWithHooks(ctx context.Context, dst io.Writer, src io.R
 		result.PrimaryDirection = selected.primaryDirection
 		result.PrimaryErr = selected.primaryErr
 	}
-	if live != nil {
-		live.setLifecycle(telemetry.MediaBufferLifecycleClosing)
-	}
-	queued := queue.close()
-	cancelProducer()
-	var invariantErr error
-	if cancelErr := cancelBufferedOptionalRequest(request, hooks); cancelErr != nil {
-		invariantErr = errors.Join(invariantErr, cancelErr)
-	}
-	if hooks != nil && hooks.onCleanupCanceled != nil {
-		hooks.onCleanupCanceled()
-	}
-	_ = source.Close()
-	producerResult := <-producerDone
+	queued, producerResult, invariantErr := stop()
 	invariantErr = errors.Join(invariantErr, producerResult.invariant)
 	for _, event := range queued {
 		if event.terminal {
@@ -205,6 +214,10 @@ func produceBufferedMedia(ctx context.Context, src io.Reader, request *mediaBuff
 	result := mediaBufferProducerResult{}
 	live := request.live
 	defer func() {
+		if recover() != nil {
+			result.invariant = errMediaBufferCopyInvariant
+			queue.publish(mediaBufferCopyEvent{terminal: true})
+		}
 		if live != nil {
 			live.setProducer(telemetry.MediaBufferProducerDone)
 		}
@@ -267,8 +280,8 @@ func produceBufferedMedia(ctx context.Context, src io.Reader, request *mediaBuff
 			if err != nil {
 				if errors.Is(err, errMediaBufferCopyInvariant) {
 					result.invariant = errors.Join(result.invariant, err)
-				}
-				if ctx.Err() == nil {
+					publishBufferedMediaEvent(queue, mediaBufferCopyEvent{terminal: true}, hooks)
+				} else if ctx.Err() == nil {
 					result.direction = mediaDirectionUpstream
 					publishBufferedMediaEvent(queue, mediaBufferCopyEvent{terminal: true, direction: result.direction, err: err}, hooks)
 				}
@@ -452,15 +465,21 @@ func (q *mediaBufferCopyQueue) publish(event mediaBufferCopyEvent) bool {
 }
 
 func (q *mediaBufferCopyQueue) next(ctx context.Context, hooks *mediaBufferCopyHooks) (mediaBufferCopyEvent, bool) {
+	locked := false
+	defer func() {
+		if locked {
+			q.mu.Unlock()
+		}
+	}()
 	for {
 		q.mu.Lock()
+		locked = true
 		if q.head < int32(len(q.events)) {
 			event := q.events[q.head]
 			if hooks != nil && hooks.onBeforeDequeue != nil {
 				hooks.onBeforeDequeue(event.terminal)
 			}
 			if ctx.Err() != nil {
-				q.mu.Unlock()
 				return mediaBufferCopyEvent{}, false
 			}
 			q.events[q.head] = mediaBufferCopyEvent{}
@@ -470,15 +489,9 @@ func (q *mediaBufferCopyQueue) next(ctx context.Context, hooks *mediaBufferCopyH
 				q.live.setQueuedPreTerminal(int64(q.bytes))
 			}
 			q.compactLocked()
-			q.mu.Unlock()
 			return event, true
 		}
-		if ctx.Err() != nil {
-			q.mu.Unlock()
-			return mediaBufferCopyEvent{}, false
-		}
-		if q.closing {
-			q.mu.Unlock()
+		if ctx.Err() != nil || q.closing {
 			return mediaBufferCopyEvent{}, false
 		}
 		var waitStarted int64
@@ -486,6 +499,7 @@ func (q *mediaBufferCopyQueue) next(ctx context.Context, hooks *mediaBufferCopyH
 			waitStarted = q.live.beginConsumerOperation(telemetry.MediaBufferConsumerWaitingForData)
 		}
 		q.mu.Unlock()
+		locked = false
 		if hooks != nil && hooks.onBeforeQueueWait != nil {
 			hooks.onBeforeQueueWait()
 		}

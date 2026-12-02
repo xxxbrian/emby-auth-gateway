@@ -137,7 +137,6 @@ func (b *mediaBuffer) register() *mediaBufferRequest {
 	b.addRequestCountersLocked(r)
 	b.recomputeTargetsLocked()
 	b.scheduleLocked()
-	b.assertAccountingLocked()
 	return r
 }
 
@@ -186,8 +185,7 @@ func (r *mediaBufferRequest) requestOptional() (<-chan struct{}, error) {
 	r.waiting = true
 	b.waiters = append(b.waiters, r)
 	b.scheduleLocked()
-	b.assertAccountingLocked()
-	return r.notify, nil
+	return r.notify, b.accountingErrorLocked()
 }
 
 func (r *mediaBufferRequest) acceptOptional() (mediaBufferLease, error) {
@@ -201,11 +199,13 @@ func (r *mediaBufferRequest) acceptOptional() (mediaBufferLease, error) {
 	if r.pending == nil {
 		return mediaBufferLease{}, errMediaBufferNoGrant
 	}
+	if err := b.accountingErrorLocked(); err != nil {
+		return mediaBufferLease{}, err
+	}
 	lease := *r.pending
 	r.pending = nil
 	drainMediaBufferNotification(r.notify)
 	r.chunks[lease.chunk] = lease.generation
-	b.assertAccountingLocked()
 	return lease, nil
 }
 
@@ -217,16 +217,16 @@ func (r *mediaBufferRequest) cancelOptionalRequest() error {
 	if r.closed {
 		return errMediaBufferClosed
 	}
+	var err error
 	switch {
 	case r.pending != nil:
-		b.reclaimPendingLocked(r)
+		err = b.reclaimPendingLocked(r)
 		b.scheduleLocked()
 	case r.waiting:
-		b.removeWaiterLocked(r)
+		err = b.removeWaiterLocked(r)
 		b.projectRequestLocked(r)
 	}
-	b.assertAccountingLocked()
-	return nil
+	return errors.Join(err, b.accountingErrorLocked())
 }
 
 func (r *mediaBufferRequest) releaseOptional(lease mediaBufferLease) error {
@@ -242,8 +242,7 @@ func (r *mediaBufferRequest) releaseOptional(lease mediaBufferLease) error {
 	}
 	b.releaseAcceptedLocked(r, lease.chunk)
 	b.scheduleLocked()
-	b.assertAccountingLocked()
-	return nil
+	return b.accountingErrorLocked()
 }
 
 func (r *mediaBufferRequest) close() error {
@@ -260,11 +259,12 @@ func (r *mediaBufferRequest) closeAndCaptureTerminal(live *mediaBufferLiveState)
 		return telemetry.MediaBufferLiveSnapshot{}, time.Time{}, nil
 	}
 	r.closed = true
+	var err error
 	if r.waiting {
-		b.removeWaiterLocked(r)
+		err = b.removeWaiterLocked(r)
 	}
 	if r.pending != nil {
-		b.reclaimPendingLocked(r)
+		err = errors.Join(err, b.reclaimPendingLocked(r))
 	} else {
 		drainMediaBufferNotification(r.notify)
 	}
@@ -279,17 +279,17 @@ func (r *mediaBufferRequest) closeAndCaptureTerminal(live *mediaBufferLiveState)
 		terminal = live.mediaBufferLiveSnapshotAt(now)
 		completedAt = live.completedAtMS(now)
 	}
-	b.removeRequestCountersLocked(r)
 	index := b.requestIndexLocked(r)
 	if index < 0 {
-		panic("media buffer request missing during close")
+		err = errors.Join(err, errMediaBufferCopyState)
+	} else {
+		b.removeRequestCountersLocked(r)
+		b.requests = append(b.requests[:index], b.requests[index+1:]...)
 	}
-	b.requests = append(b.requests[:index], b.requests[index+1:]...)
 	close(r.notify)
 	b.recomputeTargetsLocked()
 	b.scheduleLocked()
-	b.assertAccountingLocked()
-	return terminal, completedAt, nil
+	return terminal, completedAt, errors.Join(err, b.accountingErrorLocked())
 }
 
 func (r *mediaBufferRequest) snapshot() mediaBufferRequestSnapshot {
@@ -367,7 +367,6 @@ func (b *mediaBuffer) scheduleLocked() {
 		select {
 		case r.notify <- struct{}{}:
 		default:
-			panic("media buffer pending notification slot occupied")
 		}
 	}
 	for index := len(b.waiters); index < len(population); index++ {
@@ -409,14 +408,19 @@ func (b *mediaBuffer) validAcceptedLeaseLocked(r *mediaBufferRequest, lease medi
 	return ok && generation == lease.generation
 }
 
-func (b *mediaBuffer) reclaimPendingLocked(r *mediaBufferRequest) {
+func (b *mediaBuffer) reclaimPendingLocked(r *mediaBufferRequest) error {
 	lease := *r.pending
-	if lease.requestID != r.id || lease.chunk == nil || lease.chunk.ownerID != r.id || lease.chunk.generation != lease.generation {
-		panic("invalid media buffer pending lease")
-	}
 	r.pending = nil
 	drainMediaBufferNotification(r.notify)
+	_, accepted := r.chunks[lease.chunk]
+	if lease.chunk == nil || lease.chunk.ownerID != r.id || accepted {
+		return errMediaBufferOwnership
+	}
 	b.releaseOwnedChunkLocked(r, lease.chunk)
+	if lease.requestID != r.id || lease.chunk.generation != lease.generation {
+		return errMediaBufferOwnership
+	}
+	return nil
 }
 
 func (b *mediaBuffer) releaseAcceptedLocked(r *mediaBufferRequest, chunk *mediaBufferChunk) {
@@ -479,7 +483,8 @@ func (b *mediaBuffer) requestBlockerLocked(r *mediaBufferRequest) telemetry.Medi
 	return telemetry.MediaBufferBlockerNone
 }
 
-func (b *mediaBuffer) removeWaiterLocked(request *mediaBufferRequest) {
+func (b *mediaBuffer) removeWaiterLocked(request *mediaBufferRequest) error {
+	request.waiting = false
 	for index, waiter := range b.waiters {
 		if waiter != request {
 			continue
@@ -487,10 +492,9 @@ func (b *mediaBuffer) removeWaiterLocked(request *mediaBufferRequest) {
 		copy(b.waiters[index:], b.waiters[index+1:])
 		b.waiters[len(b.waiters)-1] = nil
 		b.waiters = b.waiters[:len(b.waiters)-1]
-		request.waiting = false
-		return
+		return nil
 	}
-	panic("media buffer waiter missing")
+	return errMediaBufferCopyState
 }
 
 func (b *mediaBuffer) requestIndexLocked(request *mediaBufferRequest) int {
@@ -509,15 +513,16 @@ func drainMediaBufferNotification(notify chan struct{}) {
 	}
 }
 
-func (b *mediaBuffer) assertAccountingLocked() {
+func (b *mediaBuffer) accountingErrorLocked() error {
 	if int64(len(b.free)) > b.hardBudget/mediaBufferChunkSize {
-		panic("invalid media buffer byte accounting")
+		return errMediaBufferCopyState
 	}
 	freeBytes := int64(len(b.free)) * mediaBufferChunkSize
 	if b.hardBudget < mediaBufferChunkSize || b.hardBudget%mediaBufferChunkSize != 0 ||
 		b.allocated < 0 || b.allocated%mediaBufferChunkSize != 0 || b.allocated > b.hardBudget ||
 		b.owned < 0 || b.owned%mediaBufferChunkSize != 0 || b.owned > b.allocated ||
 		freeBytes < 0 || b.allocated != b.owned+freeBytes || len(b.waiters) > len(b.requests) {
-		panic("invalid media buffer byte accounting")
+		return errMediaBufferCopyState
 	}
+	return nil
 }

@@ -31,7 +31,12 @@ func seconds(ticks int64) string {
 	return strconv.FormatFloat(float64(ticks)/float64(TicksPerSecond), 'f', 7, 64)
 }
 
-func runFFmpeg(ctx context.Context, path string, spec runSpec) error {
+func runFFmpeg(ctx context.Context, path string, spec runSpec) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = ErrWorker
+		}
+	}()
 	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -66,6 +71,13 @@ func runFFmpeg(ctx context.Context, path string, spec runSpec) error {
 	if err = cmd.Start(); err != nil {
 		return ErrWorker
 	}
+	waited := false
+	defer func() {
+		if !waited {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
 	if spec.Started != nil {
 		spec.Started(cmd.Process.Pid)
 	}
@@ -78,6 +90,7 @@ func runFFmpeg(ctx context.Context, path string, spec runSpec) error {
 	if parseErr != nil {
 		cancel()
 	}
+	waited = true
 	waitErr := cmd.Wait()
 	if errors.Is(parseErr, errWindowReady) {
 		return nil

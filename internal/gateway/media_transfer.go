@@ -50,6 +50,20 @@ func (s *Server) copyBufferedMediaResponseOrAbort(w http.ResponseWriter, r *http
 	s.beginMediaCopy()
 	defer s.endMediaCopy()
 
+	result := s.copyBufferedMediaResponse(w, r, rel, resp, session, owner, base)
+	if result.Err == nil {
+		return
+	}
+	if r.Context().Err() == nil {
+		if s.mediaBufferHooks != nil && s.mediaBufferHooks.beforeFailureAudit != nil {
+			s.mediaBufferHooks.beforeFailureAudit()
+		}
+		s.auditMediaCopyFailure(r, rel, resp.StatusCode, session, result)
+	}
+	panic(http.ErrAbortHandler)
+}
+
+func (s *Server) copyBufferedMediaResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, owner *onceReadCloser, base []byte) (result mediaCopyResult) {
 	mediaMode := mediaModeForRequest(r, rel)
 	method := ""
 	if r != nil {
@@ -58,6 +72,9 @@ func (s *Server) copyBufferedMediaResponseOrAbort(w http.ResponseWriter, r *http
 
 	request, live := s.registerMediaBufferRequest(rel, session, mediaMode, observedMediaSource(r))
 	var handle *telemetry.TransferHandle
+	result = mediaCopyResult{Err: errMediaBufferCopyInvariant, InvariantObserved: true}
+	defer func() { s.finishBufferedMediaResponse(r, request, live, handle, &result) }()
+	defer owner.Close()
 	if s.meter != nil {
 		meta := telemetry.TransferMeta{
 			ItemID:    mediaItemIDForRequest(rel),
@@ -89,7 +106,26 @@ func (s *Server) copyBufferedMediaResponseOrAbort(w http.ResponseWriter, r *http
 	if s.mediaBufferHooks != nil && s.mediaBufferHooks.afterHeaderCommit != nil {
 		s.mediaBufferHooks.afterHeaderCommit()
 	}
-	result := copyBufferedMediaBody(r.Context(), dst, src, owner, base, request, resp.ContentLength)
+	return copyBufferedMediaBody(r.Context(), dst, src, owner, base, request, resp.ContentLength)
+}
+
+func (s *Server) finishBufferedMediaResponse(r *http.Request, request *mediaBufferRequest, live *mediaBufferLiveState, handle *telemetry.TransferHandle, result *mediaCopyResult) {
+	var completion telemetry.MediaBufferCompletion
+	defer func() {
+		if handle != nil {
+			handle.End(transferError(r, result.Err))
+		}
+		if !completion.CompletedAt.IsZero() {
+			s.mediaBufferLive.OfferCompletion(completion)
+		}
+	}()
+	if live != nil && result.Err == errMediaBufferCopyInvariant {
+		live.setLifecycle(telemetry.MediaBufferLifecycleClosing)
+		live.setProducer(telemetry.MediaBufferProducerDone)
+		live.setConsumer(telemetry.MediaBufferConsumerDone)
+		live.setWritingPreTerminal(0)
+		result.BytesRead, result.BytesWritten = live.MediaBufferLiveBytes()
+	}
 	terminalSnapshot, completedAt, closeErr := request.closeAndCaptureTerminal(live)
 	if closeErr != nil {
 		result.InvariantObserved = true
@@ -98,32 +134,19 @@ func (s *Server) copyBufferedMediaResponseOrAbort(w http.ResponseWriter, r *http
 			result.Direction = mediaDirectionUpstream
 		}
 	}
-	if handle != nil {
-		handle.End(transferError(r, result.Err))
-	}
 	if live != nil {
-		s.mediaBufferLive.OfferCompletion(telemetry.MediaBufferCompletion{
+		completion = telemetry.MediaBufferCompletion{
 			Terminal:          terminalSnapshot,
-			Outcome:           string(classifyMediaCopyOutcome(result)),
+			Outcome:           string(classifyMediaCopyOutcome(*result)),
 			InvariantObserved: result.InvariantObserved,
 			BytesRead:         result.BytesRead,
 			BytesWritten:      result.BytesWritten,
 			CompletedAt:       completedAt,
-		})
-	}
-	if result.Err == nil {
-		return
-	}
-	if r.Context().Err() == nil {
-		if s.mediaBufferHooks != nil && s.mediaBufferHooks.beforeFailureAudit != nil {
-			s.mediaBufferHooks.beforeFailureAudit()
 		}
-		s.auditMediaCopyFailure(r, rel, resp.StatusCode, session, result)
 	}
-	panic(http.ErrAbortHandler)
 }
 
-func (s *Server) registerMediaBufferRequest(rel string, session *Session, mediaMode string, sourceRefs ...string) (*mediaBufferRequest, *mediaBufferLiveState) {
+func (s *Server) registerMediaBufferRequest(rel string, session *Session, mediaMode string, sourceRefs ...string) (registered *mediaBufferRequest, live *mediaBufferLiveState) {
 	if s.mediaBufferLive == nil {
 		return s.mediaBuffer.register(), nil
 	}
@@ -132,7 +155,13 @@ func (s *Server) registerMediaBufferRequest(rel string, session *Session, mediaM
 		sourceRef = sourceRefs[0]
 	}
 	s.mediaBufferLiveMu.Lock()
+	defer s.mediaBufferLiveMu.Unlock()
 	request := s.mediaBuffer.register()
+	defer func() {
+		if registered == nil {
+			_, _, _ = request.closeAndCaptureTerminal(live)
+		}
+	}()
 	candidate := newMediaBufferLiveState(mediaBufferLiveIdentity{
 		BootID:    s.mediaBufferLive.BootID(),
 		StreamID:  request.id,
@@ -147,10 +176,10 @@ func (s *Server) registerMediaBufferRequest(rel string, session *Session, mediaM
 		s.mediaBufferHooks.beforeLiveRegister(request.id)
 	}
 	accepted := s.mediaBufferLive.Register(candidate)
-	s.mediaBufferLiveMu.Unlock()
 	if !accepted {
 		return request, nil
 	}
+	live = candidate
 	request.attachLive(candidate)
 	return request, candidate
 }

@@ -226,6 +226,34 @@ func TestMediaBufferServerGateHeldThroughJoinAuditAndAbort(t *testing.T) {
 	release()
 }
 
+func TestMediaBufferServerProducerPanicRetiresResources(t *testing.T) {
+	t.Parallel()
+	controller := mustMediaBufferCopyController(t, mediaBufferChunkSize)
+	registry, meter := telemetry.New(nil).MediaBufferLive(), telemetry.NewByteMeter()
+	server := NewServer(Config{MediaBuffer: &MediaBuffer{controller: controller}, MediaBufferLive: registry, Meter: meter}, NewMemoryStore())
+	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Videos/item/stream", nil)
+	body := newMediaBufferServerBody(io.MultiReader(bytes.NewBufferString("media"), panicReadCloser{}))
+	resp := mediaBufferServerResponse(req, http.StatusOK, -1, body)
+	wrapResponseBodyOnce(resp)
+	writer := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if got := recover(); got != http.ErrAbortHandler {
+				t.Fatalf("panic = %v, want %v", got, http.ErrAbortHandler)
+			}
+		}()
+		server.writeMediaResponseOrAbort(writer, req, "/Videos/item/stream", resp, &Session{})
+	}()
+	assertMediaBufferServerIdle(t, controller)
+	completion, ok := registry.TryCompletion()
+	if !ok || !completion.Terminal.Terminal || !completion.InvariantObserved || completion.Outcome != string(mediaCopyOutcomeInvariantError) {
+		t.Fatalf("completion = %+v, ok = %t", completion, ok)
+	}
+	if writer.Body.String() != "media" || body.closeCount != 1 || meter.ActiveTransferCount() != 0 || server.ActiveMediaCopies() != 0 {
+		t.Fatalf("body = %q, closes = %d, transfers = %d, copies = %d", writer.Body.String(), body.closeCount, meter.ActiveTransferCount(), server.ActiveMediaCopies())
+	}
+}
+
 func assertMediaBufferServerPhase(t *testing.T, server *Server, controller *mediaBuffer, meter *telemetry.ByteMeter, activeCopies, activeRequests, activeTransfers, audits int) {
 	t.Helper()
 	if server.ActiveMediaCopies() != activeCopies {
