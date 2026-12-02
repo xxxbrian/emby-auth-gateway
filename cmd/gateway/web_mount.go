@@ -58,14 +58,18 @@ func mountGatewayRoutes(
 	}
 	reg := gateway.RegistrationHandler{}
 
-	webAction := func(re *core.RequestEvent) error {
-		web.ServeHTTP(re.Response, re.Request)
-		return nil
+	skipSuccessLog := apis.SkipSuccessActivityLog().Func
+	gatewayAction := func(handler http.Handler) func(*core.RequestEvent) error {
+		return func(re *core.RequestEvent) error {
+			handler.ServeHTTP(re.Response, re.Request)
+			if re.Status() < http.StatusBadRequest {
+				return skipSuccessLog(re)
+			}
+			return nil
+		}
 	}
-	apiAction := func(re *core.RequestEvent) error {
-		api.ServeHTTP(re.Response, re.Request)
-		return nil
-	}
+	webAction := gatewayAction(web)
+	apiAction := gatewayAction(api)
 	regAction := func(re *core.RequestEvent) error {
 		reg.ServeHTTP(re.Response, re.Request)
 		return nil

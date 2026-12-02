@@ -32,16 +32,25 @@ func (s *Store) LoadDefaultUpstreamRuntime(ctx context.Context) (*gateway.Upstre
 		return nil, err
 	}
 	var runtime *gateway.UpstreamRuntime
-	err := s.app.RunInTransaction(func(tx core.App) error {
+	load := func(tx *dbx.Tx) error {
 		var err error
-		runtime, err = loadDefaultUpstreamRuntime(ctx, tx)
-		if err != nil {
-			return err
-		}
-		return ctx.Err()
-	})
+		runtime, err = loadDefaultUpstreamRuntime(ctx, s.app, tx)
+		return err
+	}
+	var err error
+	switch db := s.app.ConcurrentDB().(type) {
+	case *dbx.DB:
+		err = db.TransactionalContext(ctx, &sql.TxOptions{ReadOnly: true}, load)
+	case *dbx.Tx:
+		err = load(db)
+	default:
+		return nil, fmt.Errorf("%w: upstream read pool unavailable", gateway.ErrStoreUnavailable)
+	}
 	if err != nil {
 		return nil, classifyUpstreamStoreError(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return runtime, nil
 }
@@ -77,7 +86,7 @@ func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.U
 		if affected == 1 {
 			return ctx.Err()
 		}
-		runtime, loadErr := loadDefaultUpstreamRuntime(ctx, tx)
+		runtime, loadErr := loadDefaultUpstreamRuntime(ctx, tx, tx.ConcurrentDB())
 		if loadErr != nil {
 			return loadErr
 		}
@@ -121,7 +130,7 @@ func (s *Store) UpdateUpstreamServerInfo(ctx context.Context, update gateway.Ups
 		if affected == 1 {
 			return ctx.Err()
 		}
-		runtime, loadErr := loadDefaultUpstreamRuntime(ctx, tx)
+		runtime, loadErr := loadDefaultUpstreamRuntime(ctx, tx, tx.ConcurrentDB())
 		if loadErr != nil {
 			return loadErr
 		}
@@ -150,21 +159,23 @@ func isGatewayDomainError(err error) bool {
 	return errors.Is(err, gateway.ErrInvalidCredentials) || errors.Is(err, gateway.ErrNotFound) || errors.Is(err, gateway.ErrDisabled) || errors.Is(err, gateway.ErrUnauthorized) || errors.Is(err, gateway.ErrBadRequest) || errors.Is(err, gateway.ErrUpstreamNotFound) || errors.Is(err, gateway.ErrInvalidUpstreamTopology) || errors.Is(err, gateway.ErrUpstreamAuthConflict) || errors.Is(err, gateway.ErrUpstreamServerInfoConflict) || errors.Is(err, gateway.ErrStoreUnavailable)
 }
 
-func loadDefaultUpstreamRuntime(ctx context.Context, app core.App) (*gateway.UpstreamRuntime, error) {
+func loadDefaultUpstreamRuntime(ctx context.Context, app core.App, db dbx.Builder) (*gateway.UpstreamRuntime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := app.FindCollectionByNameOrId("upstream_sources"); err != nil {
+	sourceCollection, err := app.FindCachedCollectionByNameOrId("upstream_sources")
+	if err != nil {
 		return nil, fmt.Errorf("%w: upstream_sources: %w", gateway.ErrStoreUnavailable, err)
 	}
-	if _, err := app.FindCollectionByNameOrId("upstream_endpoints"); err != nil {
+	endpointCollection, err := app.FindCachedCollectionByNameOrId("upstream_endpoints")
+	if err != nil {
 		return nil, fmt.Errorf("%w: upstream_endpoints: %w", gateway.ErrStoreUnavailable, err)
 	}
-	sources, err := app.FindAllRecords("upstream_sources")
+	sources, err := loadUpstreamRecords(ctx, db, sourceCollection)
 	if err != nil {
 		return nil, fmt.Errorf("%w: load upstream sources: %w", gateway.ErrStoreUnavailable, err)
 	}
-	endpointRecords, err := app.FindAllRecords("upstream_endpoints")
+	endpointRecords, err := loadUpstreamRecords(ctx, db, endpointCollection)
 	if err != nil {
 		return nil, fmt.Errorf("%w: load upstream endpoints: %w", gateway.ErrStoreUnavailable, err)
 	}
@@ -207,6 +218,29 @@ func loadDefaultUpstreamRuntime(ctx context.Context, app core.App) (*gateway.Ups
 		return nil, err
 	}
 	return runtime, nil
+}
+
+func loadUpstreamRecords(ctx context.Context, db dbx.Builder, collection *core.Collection) ([]*core.Record, error) {
+	var rows []dbx.NullStringMap
+	if err := db.Select().From(collection.Name).WithContext(ctx).All(&rows); err != nil {
+		return nil, err
+	}
+	records := make([]*core.Record, 0, len(rows))
+	for _, row := range rows {
+		record := core.NewRecord(collection)
+		for _, field := range collection.Fields {
+			name := field.GetName()
+			if column := row[name]; column.Valid {
+				value, err := field.PrepareValue(record, column.String)
+				if err != nil {
+					return nil, err
+				}
+				record.SetRaw(name, value)
+			}
+		}
+		records = append(records, record)
+	}
+	return records, nil
 }
 
 func upstreamSourceFromRecord(record *core.Record) gateway.UpstreamSource {

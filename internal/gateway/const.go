@@ -10,6 +10,7 @@ const (
 	backendTokenRefreshMinInterval  = 2 * time.Minute
 	proxyResponseHeaderTimeout      = 30 * time.Second
 	proxyIdleConnTimeout            = 90 * time.Second
+	upstreamMaxIdleConnsPerHost     = 64
 	loginFailureLimit               = 5
 	loginFailureUserLimit           = 10
 	loginFailureIPLimit             = 20

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pocketbase/pocketbase/apis"
@@ -363,6 +364,78 @@ func TestActivityLogTokenRedactionIntegration(t *testing.T) {
 	}
 	if !foundRequestLog {
 		t.Fatal("did not find request activity log entry")
+	}
+}
+
+func TestGatewayActivityLogSkipsSuccessAndRedactsErrors(t *testing.T) {
+	t.Parallel()
+	const secret = "mounted-activity-log-test-token"
+	app := newTestApp(t)
+	app.Settings().Logs.MaxDays = 1
+	app.Settings().Logs.MinLevel = 0
+	pbRouter := newTestRouter(t, app, false)
+	pbRouter.Bind(activityLogTokenRedactionMiddleware())
+	mountGatewayRoutes(pbRouter, syntheticReadyWebHandler(), http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/emby/Items/denied" {
+			http.Error(writer, "denied", http.StatusUnauthorized)
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
+	}), true)
+	pbRouter.GET("/admin/api/v1/activity-probe", func(event *core.RequestEvent) error {
+		return event.NoContent(http.StatusNoContent)
+	})
+	mux, err := pbRouter.BuildMux()
+	if err != nil {
+		t.Fatalf("build mux: %v", err)
+	}
+
+	requests := []struct {
+		path   string
+		status int
+		logs   int
+	}{
+		{path: "/emby", status: http.StatusNoContent},
+		{path: "/emby/Items", status: http.StatusNoContent},
+		{path: "/emby/web", status: http.StatusPermanentRedirect},
+		{path: "/emby/web/index.html", status: http.StatusOK},
+		{path: "/emby/Items/denied", status: http.StatusUnauthorized, logs: 1},
+		{path: "/emby/web/missing.js", status: http.StatusNotFound, logs: 1},
+		{path: "/admin/api/v1/activity-probe", status: http.StatusNoContent, logs: 1},
+	}
+	synctest.Test(t, func(t *testing.T) {
+		for _, request := range requests {
+			req := httptest.NewRequest(http.MethodGet, request.path+"?api_key="+secret+"&signature="+secret, nil)
+			req.Header.Set("Referer", "https://client.example/?token="+secret)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != request.status {
+				t.Errorf("%s status = %d, want %d", request.path, rec.Code, request.status)
+			}
+		}
+		synctest.Wait()
+	})
+
+	logged := make(map[string]int)
+	for _, entry := range waitFlushActivityLogs(t, app) {
+		dataURL, _ := entry.Data["url"].(string)
+		dataReferer, _ := entry.Data["referer"].(string)
+		path, _, _ := strings.Cut(dataURL, "?")
+		if path == "" {
+			continue
+		}
+		logged[path]++
+		if strings.Contains(activityLogEntryBlob(t, entry), secret) ||
+			!strings.Contains(dataURL, "api_key=REDACTED") ||
+			!strings.Contains(dataURL, "signature=REDACTED") ||
+			!strings.Contains(dataReferer, "token=REDACTED") {
+			t.Errorf("%s activity log did not redact request credentials", path)
+		}
+	}
+	for _, request := range requests {
+		if got := logged[request.path]; got != request.logs {
+			t.Errorf("%s activity log count = %d, want %d", request.path, got, request.logs)
+		}
 	}
 }
 

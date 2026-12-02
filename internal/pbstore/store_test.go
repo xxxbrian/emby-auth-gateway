@@ -468,6 +468,45 @@ func TestUpstreamRuntimeReadIsCoherentDuringTransactionUpdate(t *testing.T) {
 	}
 }
 
+func TestUpstreamRuntimeReadDoesNotWaitForWritePool(t *testing.T) {
+	t.Parallel()
+	app := newTestApp(t)
+	source := createUpstreamSource(t, app)
+	createUpstreamEndpoint(t, app, source.Id, "primary", "https://emby.example", true)
+
+	writer, err := app.NonconcurrentDB().(*dbx.DB).Begin()
+	if err != nil {
+		t.Fatalf("begin writer transaction: %v", err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.NewQuery("UPDATE upstream_sources SET server_name = 'uncommitted'").Execute(); err != nil {
+		t.Fatalf("hold write pool: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var runtime *gateway.UpstreamRuntime
+	var readErr error
+	done := make(chan struct{})
+	go func() {
+		runtime, readErr = New(app).LoadDefaultUpstreamRuntime(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		_ = writer.Rollback()
+		<-done
+		t.Fatalf("runtime read did not finish with the write pool held: %v", ctx.Err())
+	}
+	if readErr != nil {
+		t.Fatalf("load upstream runtime: %v", readErr)
+	}
+	if runtime == nil || runtime.Source.ID != source.Id || runtime.Source.ServerName != "" || defaultBaseURL(runtime) != "https://emby.example" {
+		t.Fatal("runtime read did not return the committed source and endpoint")
+	}
+}
+
 // defaultBaseURL returns the default endpoint base URL of a runtime, or "".
 func defaultBaseURL(runtime *gateway.UpstreamRuntime) string {
 	if runtime == nil {
