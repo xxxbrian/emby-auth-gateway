@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
@@ -301,7 +302,7 @@ func (s *Store) CheckPathPolicy(ctx context.Context, method, relativePath string
 	if err != nil {
 		return gateway.PathPolicyDecision{}, err
 	}
-	return gateway.DecidePathPolicy(policies, method, relativePath), nil
+	return pathpolicy.Decide(policies, method, relativePath), nil
 }
 
 // ListRouteRules returns enabled upstream routing rules.

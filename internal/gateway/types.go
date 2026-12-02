@@ -465,10 +465,6 @@ type DisplayPreference struct {
 	UpdatedAt       time.Time
 }
 
-func DecidePathPolicy(policies []PathPolicy, method, path string) PathPolicyDecision {
-	return pathpolicy.Decide(policies, method, path)
-}
-
 type GatewayUser struct {
 	ID              string
 	Username        string

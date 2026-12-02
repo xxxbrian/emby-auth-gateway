@@ -157,14 +157,32 @@ test('create a user, reject a duplicate, then disable and re-enable it', async (
   await expect(page.getByText('Enabled', { exact: true }).first()).toBeVisible();
 });
 
-test('access policies list and preview without errors', async ({ page }) => {
+test('save and preview a wildcard access policy', async ({ page }) => {
   await login(page);
   await page.goto('/admin/#/system?tab=policies');
   await expect(page.getByRole('tab', { name: 'Access policies' })).toHaveAttribute('aria-selected', 'true');
   await expect(page.locator('table tbody tr').first()).toBeVisible();
-  await page.fill('#preview_path', '/System/Configuration');
+
+  const policyPath = '/Items/e2e-policy';
+  const endpoint = '/admin/api/v1/path-policies';
+  await page.getByRole('button', { name: 'Add policy' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByLabel('Method')).toHaveValue('*');
+  await dialog.getByLabel('Path', { exact: true }).fill(policyPath);
+  const created = page.waitForResponse((res) => res.url().endsWith(endpoint) && res.request().method() === 'POST');
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+  const saved = await created;
+  expect(saved.request().postDataJSON()).toMatchObject({ method: '*' });
+  expect(saved.status()).toBe(200);
+  const { id } = (await saved.json()) as { id: string };
+
+  const list = await page.request.get(endpoint);
+  expect(list.status()).toBe(200);
+  expect((await list.json()).items).toContainEqual(expect.objectContaining({ id, method: '*', path: policyPath.toLowerCase() }));
+
+  await page.fill('#preview_path', `/Emby${policyPath}`);
   await page.getByRole('button', { name: 'Test', exact: true }).click();
-  await expect(page.getByRole('status').filter({ hasText: /Allowed|Denied/ })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Denied' })).toBeVisible();
 });
 
 test('old admin addresses redirect to their new home', async ({ page }) => {

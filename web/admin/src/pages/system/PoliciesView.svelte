@@ -33,7 +33,7 @@
     busy = true;
     error = '';
     try {
-      const body = { method: f.method === '*' ? '' : f.method, path: f.path.trim(), action: f.action, reason: f.reason.trim(), priority: Number(f.priority), enabled: f.enabled, ...(editing ? { updated: editing.updated } : {}) };
+      const body = { method: f.method, path: f.path.trim(), action: f.action, reason: f.reason.trim(), priority: Number(f.priority), enabled: f.enabled, ...(editing ? { updated: editing.updated } : {}) };
       if (editing) await api(`/path-policies/${encodeURIComponent(editing.id)}`, { method: 'PUT', body });
       else await api('/path-policies', { method: 'POST', body });
       toast('success', t('policies.saved'));
