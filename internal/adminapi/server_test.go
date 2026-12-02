@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pocketbase/dbx"
@@ -236,9 +237,23 @@ func TestSessionLookupRetainsSessionOnDatabaseError(t *testing.T) {
 		t.Fatal(err)
 	}
 	decodeEnvelope(t, f.do(t, http.MethodGet, "/admin/api/v1/session", nil, nil), http.StatusServiceUnavailable, "unavailable")
-	if _, err := f.sessions.Get(f.cookie.Value); err != nil {
-		t.Fatalf("session was lost: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*liveRevalidateEvery)
+		defer cancel()
+		response := httptest.NewRecorder()
+		event := &core.RequestEvent{App: f.app}
+		event.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/admin/api/v1/live", nil)
+		event.Request.AddCookie(f.cookie)
+		event.Response = response
+		event.Set(ctxSessionKey, &adminauth.Session{ID: f.cookie.Value})
+		server := &Server{cfg: Config{Sessions: f.sessions}}
+		if err := server.handleLive(event); err == nil || classify(err).Status != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), "event: session") {
+			t.Fatalf("unexpected live revalidation result: %v", err)
+		}
+		if _, err := f.sessions.Get(f.cookie.Value); err != nil {
+			t.Fatalf("session was lost: %v", err)
+		}
+	})
 }
 
 func TestSessionLookupDeletesRevokedSession(t *testing.T) {

@@ -91,22 +91,18 @@ func (s *Server) handleLive(e *core.RequestEvent) error {
 		case <-r.Context().Done():
 			return nil
 		case <-ticker.C:
-			current, err := s.cfg.Sessions.Touch(sess.ID)
+			_, err := s.cfg.Sessions.Touch(sess.ID)
+			if err == nil && time.Since(lastCheck) >= liveRevalidateEvery {
+				lastCheck = time.Now()
+				_, err = s.loadSession(e)
+				if err != nil && !errors.Is(err, errInvalidSuperuserToken) {
+					return err
+				}
+			}
 			if err != nil {
 				_, _ = fmt.Fprint(w, "event: session\ndata: expired\n\n")
 				flusher.Flush()
 				return nil
-			}
-			if time.Since(lastCheck) >= liveRevalidateEvery {
-				lastCheck = time.Now()
-				// Revalidate the token the session holds now: reauth swaps it in place.
-				record, err := e.App.FindAuthRecordByToken(current.Token, core.TokenTypeAuth)
-				if err != nil || record == nil || !record.IsSuperuser() {
-					s.cfg.Sessions.Delete(sess.ID)
-					_, _ = fmt.Fprint(w, "event: session\ndata: expired\n\n")
-					flusher.Flush()
-					return nil
-				}
 			}
 			if !write() {
 				return nil
