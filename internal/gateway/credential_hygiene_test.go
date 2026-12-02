@@ -185,7 +185,7 @@ func TestProxyTextContentTypeAtPlaylistPath(t *testing.T) {
 	}
 }
 
-func TestProxyTextRejectsMalformedXMLContentTypes(t *testing.T) {
+func TestProxyTextRejectsMalformedContentTypes(t *testing.T) {
 	t.Parallel()
 	const gatewayBase = "https://gateway.test/emby"
 	const body = "<notice>Fixture</notice>"
@@ -196,6 +196,11 @@ func TestProxyTextRejectsMalformedXMLContentTypes(t *testing.T) {
 		{"comma", "text/xml,fixture"},
 		{"space", "application/atom+xml fixture"},
 		{"tab", "application/xml\tfixture"},
+		{"bare text", "text"},
+		{"bare text with parameter", "text;fixture"},
+		{"bare text with space", "text fixture"},
+		{"bare text with quote", `text"fixture`},
+		{"uppercase bare text with comma", "TEXT,fixture"},
 	}
 
 	srv := NewServer(Config{}, NewMemoryStore())

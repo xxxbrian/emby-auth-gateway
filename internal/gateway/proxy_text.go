@@ -29,6 +29,10 @@ func proxyScrubsText(resp *http.Response) bool {
 		nonToken := func(char rune) bool {
 			return !strings.ContainsRune("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", char)
 		}
+		const bareText = "text"
+		if len(leading) > len(bareText) && strings.EqualFold(leading[:len(bareText)], bareText) && nonToken(rune(leading[len(bareText)])) {
+			return true
+		}
 		kind, subtype, hasSlash := strings.Cut(leading, "/")
 		if !hasSlash || kind == "" || strings.IndexFunc(kind, nonToken) >= 0 {
 			return false
