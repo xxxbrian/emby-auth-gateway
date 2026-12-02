@@ -29,6 +29,10 @@ func TestChooseAudioCapabilities(t *testing.T) {
 		direct, rejected bool
 	}{
 		{name: "stereo", channels: 2},
+		{name: "known stream bitrates", source: func(source *MediaSource) {
+			source.Bitrate = 0
+			source.MediaStreams[0].BitRate = 3_000_000
+		}, channels: 2},
 		{name: "surround", request: func(r *Request) { r.Profile = testProfile("6") }, channels: 6},
 		{name: "explicit stereo", request: func(r *Request) { r.Profile = testProfile("6"); r.MaxAudioChannels = 2 }, channels: 2},
 		{name: "compatible original", source: func(s *MediaSource) { s.MediaStreams[1].Codec = "aac" }, direct: true},
