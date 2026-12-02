@@ -37,7 +37,7 @@ func TestGatewayAudioPlaybackLifecycle(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"PlaySessionId": "upstream-play", "MediaSources": []any{media}})
 		case strings.HasSuffix(r.URL.Path, "/original.mkv"):
 			if r.Header.Get("X-Emby-Token") != "backend-token" || r.URL.Query().Get("api_key") != "backend-token" {
-				http.Error(w, "auth", 401)
+				http.Error(w, "auth", http.StatusUnauthorized)
 				return
 			}
 			http.ServeFile(w, r, mediaFile)

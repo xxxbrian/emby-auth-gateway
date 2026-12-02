@@ -4,9 +4,9 @@ on:
   push:
     branches:
       - main
+  # Every pull request, whatever it targets: a release branch must still be
+  # gated by the same checks as main.
   pull_request:
-    branches:
-      - main
 
 permissions:
   contents: read
@@ -24,6 +24,29 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      # Read-only formatting gate: gofmt is stable per Go release, so this only
+      # runs the local toolchain (no extra install).
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          unformatted="$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+          if [[ -n "${unformatted}" ]]; then
+            printf '%s\n' "${unformatted}" >&2
+            echo "gofmt: files above need gofmt -w" >&2
+            exit 1
+          fi
+
+      # Pinned deliberately: new Staticcheck releases add checks, so updates
+      # are a conscious change. Installed into a private GOBIN so an older
+      # staticcheck already on the image can never be the one that runs.
+      - name: Staticcheck
+        run: |
+          set -euo pipefail
+          export GOBIN="$RUNNER_TEMP/staticcheck-bin"
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          "$GOBIN/staticcheck" -version
+          "$GOBIN/staticcheck" ./...
 
       # Hermetic Web serve→scripts/smoke.sh path (fixture tree only).
       # -json + assertion ensures the named test actually ran (not a silent

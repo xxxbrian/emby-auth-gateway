@@ -82,7 +82,7 @@ func TestAudioSourceValidatesBindingUnderReconfigureGate(t *testing.T) {
 func TestAudioSourceAllowsCredentialRotation(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Emby-Token") != "rotated-token" || r.URL.Query().Get("api_key") != "rotated-token" {
-			http.Error(w, "wrong credential", 401)
+			http.Error(w, "wrong credential", http.StatusUnauthorized)
 			return
 		}
 		http.ServeContent(w, r, "media", time.Time{}, strings.NewReader("01234567"))

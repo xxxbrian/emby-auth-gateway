@@ -61,16 +61,10 @@ func TestSessionAbsoluteAndIdleExpiry(t *testing.T) {
 	}
 
 	// Absolute expiry (with touches).
-	sess, err = s.Create("jwt2", Claims{SuperuserID: "su1", Email: "a@x"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	now = start.Add(IdleTTL + time.Second) // recreate at "now"
-	// recreate properly
 	s = NewStore(10)
 	now = start
 	s.now = func() time.Time { return now }
-	sess, err = s.Create("jwt3", Claims{SuperuserID: "su1", Email: "a@x"})
+	sess, err = s.Create("jwt2", Claims{SuperuserID: "su1", Email: "a@x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,8 +234,11 @@ func TestRateLimiter(t *testing.T) {
 	r := NewRateLimiter(2, time.Minute)
 	now := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return now }
-	if !r.Allow("ip1") || !r.Allow("ip1") {
-		t.Fatal("first two should allow")
+	if !r.Allow("ip1") {
+		t.Fatal("first should allow")
+	}
+	if !r.Allow("ip1") {
+		t.Fatal("second should allow")
 	}
 	if r.Allow("ip1") {
 		t.Fatal("third should deny")

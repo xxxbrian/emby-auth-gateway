@@ -7,11 +7,11 @@ import (
 
 // RateLimiter is a simple fixed-window counter limiter.
 type RateLimiter struct {
-	mu       sync.Mutex
-	windows  map[string]*rateWindow
-	limit    int
-	window   time.Duration
-	now      func() time.Time
+	mu      sync.Mutex
+	windows map[string]*rateWindow
+	limit   int
+	window  time.Duration
+	now     func() time.Time
 }
 
 type rateWindow struct {
