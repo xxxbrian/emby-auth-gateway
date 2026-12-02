@@ -540,10 +540,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # Keep in sync with mise.toml and web/admin/package.json engines.
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: web/admin/package-lock.json
 
@@ -554,6 +555,13 @@ jobs:
           npm ci
           npm run check
           npm run build
+          # The committed embed must match what the source builds.
+          git diff --exit-code -- ../../internal/adminui/dist
+          if [[ -n "$(git status --porcelain -- ../../internal/adminui/dist)" ]]; then
+            git status --short -- ../../internal/adminui/dist >&2
+            echo "internal/adminui/dist is stale or has untracked files; rebuild and commit" >&2
+            exit 1
+          fi
 
       # Full Playwright e2e via the closure runner (builds SPA + temp gateway).
       # Skip browser reinstall when playwright install chromium is slow on cold runners.
