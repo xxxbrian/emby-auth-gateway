@@ -267,3 +267,51 @@ test('phone layout keeps sheets and charts inside the screen', async ({ page }) 
   expect(box!.x).toBeGreaterThanOrEqual(0);
   expect(box!.width).toBeLessThanOrEqual(390);
 });
+
+test('a refused upstream change retries with the same reauth ticket', async ({ page }) => {
+  await mockAPI(page);
+  let passwordLogins = 0;
+  let reauths = 0;
+  const applies: { force: boolean; ticket: string | undefined }[] = [];
+  const upstream = { configured: true, server_id: 'srv', server_name: 'QA Emby', server_version: '4.9', backend_username: 'svc', password_set: true, token_set: true, auth_generation_set: true, base_url: 'https://emby.example.test', token_updated_at: iso(-60) };
+  const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  // Registered after mockAPI, so these win for the routes they cover.
+  await page.route('**/api/collections/_superusers/auth-with-password', (route) => {
+    passwordLogins++;
+    return json(route, { token: 'fresh-token' });
+  });
+  await page.route(/\/admin\/api\/v1\/(upstream|upstream\/probe|upstream\/reconfigure|session\/reauth)(\?.*)?$/, (route) => {
+    const p = new URL(route.request().url()).pathname.replace('/admin/api/v1', '');
+    if (p === '/upstream') return json(route, upstream);
+    if (p === '/upstream/probe') return json(route, { server_id: 'srv', server_name: 'QA Emby', server_version: '4.9', backend_user_id: 'u', latency_ms: 42 });
+    if (p === '/session/reauth') {
+      reauths++;
+      return json(route, { reauth_ticket: `ticket-${reauths}`, expires_at: iso(300), csrf: 'csrf', superuser_id: 'su', email: 'qa@example.test' });
+    }
+    const body = route.request().postDataJSON() as { force: boolean };
+    applies.push({ force: body.force, ticket: route.request().headers()['x-admin-reauth'] });
+    // Like the server: an active-media refusal leaves the ticket unspent.
+    if (!body.force) return json(route, { error: 'active_media_load', message: 'Active media load' }, 409);
+    return json(route, { cleanup_warning: '', upstream });
+  });
+
+  await open(page, '#/system');
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby.example.test');
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await page.getByRole('button', { name: 'Apply…' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.locator('#reauth-password').fill('admin-password');
+  await dialog.getByRole('button', { name: 'Confirm' }).click();
+  await expect(dialog.getByText(/Media is playing right now/)).toBeVisible();
+  // The ticket is still valid, so the retry does not ask for the password.
+  await expect(dialog.locator('#reauth-password')).toHaveCount(0);
+  await dialog.getByLabel(/Apply even if media is playing/).check();
+  await dialog.getByRole('button', { name: 'Confirm' }).click();
+  await expect(page.getByText('Emby connection updated')).toBeVisible();
+  expect(applies).toEqual([
+    { force: false, ticket: 'ticket-1' },
+    { force: true, ticket: 'ticket-1' },
+  ]);
+  expect(passwordLogins).toBe(1);
+  expect(reauths).toBe(1);
+});
