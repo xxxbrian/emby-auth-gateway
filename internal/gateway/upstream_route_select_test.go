@@ -88,6 +88,48 @@ func TestSelectUpstreamSnapshotDefaultsWhenNoRuleMatches(t *testing.T) {
 	}
 }
 
+func TestGatewayKeepsOrdinaryRequestsOnHTTP(t *testing.T) {
+	t.Parallel()
+	store := testStore("http://backend.test/emby")
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://socket.test/emby", Enabled: true}
+	store.RouteRules = []RouteRule{{ID: "r1", Path: "/*", Transport: "websocket", Target: "cf", Enabled: true}}
+	for _, tt := range []struct{ method, path, upgrade string }{
+		{http.MethodGet, "/fixture", "websocket"},
+		{http.MethodPost, "/socket", "websocket"},
+		{http.MethodGet, "/socket/fixture", "websocket"},
+		{http.MethodGet, "/socket", "fixture"},
+	} {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			hits := 0
+			transport := lifecycleRoundTripper(func(req *http.Request) (*http.Response, error) {
+				hits++
+				if req.Method != tt.method || req.URL.Host != "backend.test" || req.URL.Path != "/emby"+tt.path {
+					t.Errorf("upstream request = %s %s, want %s http://backend.test/emby%s", req.Method, req.URL, tt.method, tt.path)
+				}
+				if req.Header.Get("Connection") != "" || req.Header.Get("Upgrade") != "" || req.Header.Get("X-Emby-Token") != "backend-token" {
+					t.Error("ordinary upstream request must carry mapped auth and omit upgrade headers")
+				}
+				body := newLifecycleCloseBody(`{"Fixture":"backend-token backend-user backend-server"}`, nil)
+				return lifecycleResponse(http.StatusOK, "application/json", body), nil
+			})
+			server := NewServer(Config{HTTPClient: &http.Client{Transport: transport}, GatewayServerID: "gateway-server"}, store)
+			req := httptest.NewRequest(tt.method, "http://gateway.test/emby"+tt.path, nil)
+			req.Header.Set("X-Emby-Token", "gateway-token")
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", tt.upgrade)
+			writer := httptest.NewRecorder()
+			server.ServeHTTP(writer, req)
+			if hits != 1 || writer.Code != http.StatusOK {
+				t.Fatalf("upstream requests = %d, status = %d, want one request and 200", hits, writer.Code)
+			}
+			if got, want := strings.TrimSpace(writer.Body.String()), `{"Fixture":"gateway-token gateway-user gateway-server"}`; got != want {
+				t.Errorf("response payload = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestSelectUpstreamSnapshotRuleTargetMissingFallsBackToDefault(t *testing.T) {
 	store := NewMemoryStore()
 	runtime := testRuntimeWithEndpoints("https://default.example", "https://cf.example")

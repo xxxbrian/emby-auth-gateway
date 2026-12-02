@@ -35,7 +35,7 @@ func (t *upgradeRetryTransport) RoundTrip(req *http.Request) (*http.Response, er
 	if err != nil {
 		return nil, err
 	}
-	// req has already passed through ReverseProxy's Director and hop-header
+	// req has already passed through ReverseProxy's Rewrite and hop-header
 	// handling. Preserve that prepared shape, replacing only target and auth.
 	retry := req.Clone(req.Context())
 	retry.URL = retryURL

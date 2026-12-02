@@ -91,14 +91,26 @@ func closeResponseOnError(resp *http.Response) int {
 
 type upgradeResponseWriter struct {
 	http.ResponseWriter
-	finalResponse atomic.Bool
-	hijacked      atomic.Bool
+	informationalHeader http.Header
+	finalResponse       atomic.Bool
+	hijacked            atomic.Bool
+}
+
+func (w *upgradeResponseWriter) Header() http.Header {
+	if w.hijacked.Load() {
+		return w.ResponseWriter.Header()
+	}
+	if w.informationalHeader == nil {
+		w.informationalHeader = make(http.Header)
+	}
+	return w.informationalHeader
 }
 
 func (w *upgradeResponseWriter) WriteHeader(status int) {
-	if status == http.StatusSwitchingProtocols || status >= http.StatusOK {
-		w.finalResponse.Store(true)
+	if status < http.StatusOK && status != http.StatusSwitchingProtocols {
+		return
 	}
+	w.finalResponse.Store(true)
 	w.ResponseWriter.WriteHeader(status)
 }
 

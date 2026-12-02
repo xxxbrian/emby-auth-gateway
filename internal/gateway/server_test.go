@@ -415,9 +415,9 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 	const (
 		backendToken    = "backend-token-secret"
 		backendUserID   = "backend-user-id"
+		backendAgent    = "fixture-backend/1.0"
 		syntheticUserID = "gateway-user-id"
 	)
-	var sawBackendToken bool
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -433,8 +433,12 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 		case "/emby/System/Info":
 			w.WriteHeader(http.StatusOK)
 		case "/emby/embywebsocket":
-			if r.URL.Query().Get("api_key") == backendToken && r.Header.Get("X-Emby-Token") == backendToken {
-				sawBackendToken = true
+			auth := ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
+			if r.URL.Query().Get("api_key") != backendToken || r.Header.Get("X-Emby-Token") != backendToken || auth.Token != backendToken || auth.UserID != backendUserID {
+				t.Error("backend handshake did not receive mapped credentials")
+			}
+			if r.UserAgent() != backendAgent || r.Header.Get("X-Fixture-Hop") != "" {
+				t.Error("backend handshake must carry the configured User-Agent and omit the fixture hop header")
 			}
 			if r.URL.Query().Get("deviceId") != "web-device" || r.Header.Get("Cookie") != "other=keep" {
 				t.Fatalf("websocket query/cookie = %q/%q", r.URL.RawQuery, r.Header.Get("Cookie"))
@@ -470,6 +474,7 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	source := store.UpstreamSources["source"]
 	source.ServerID, source.BackendUserID, source.BackendToken = "backend-server-id", backendUserID, backendToken
+	source.ClientIdentity.UserAgent = backendAgent
 	store.UpstreamSources["source"] = source
 
 	// The emitter exercises the request-observing writer, which must keep
@@ -501,7 +506,8 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 	defer conn.Close()
 	_, _ = conn.Write([]byte("GET /emby/embywebsocket?api_key=" + gatewayToken + "&deviceId=web-device HTTP/1.1\r\n" +
 		"Host: " + gwURL.Host + "\r\n" +
-		"Connection: Upgrade\r\n" +
+		"Connection: Upgrade, X-Emby-Authorization, X-Emby-Token, User-Agent, X-Fixture-Hop\r\n" +
+		"X-Fixture-Hop: fixture\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Cookie: " + resourceCookieName + "=" + gatewayToken + "; other=keep\r\n" +
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
@@ -514,9 +520,6 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 	}
 	if !strings.Contains(status, "101") {
 		t.Fatalf("expected 101 upgrade, got %q", status)
-	}
-	if !sawBackendToken {
-		t.Fatal("backend did not receive mapped token on websocket upgrade")
 	}
 	_ = conn.Close()
 	// Two client requests: the login and the upgrade (101 counts as 2xx).
