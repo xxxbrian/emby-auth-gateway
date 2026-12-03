@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -215,6 +216,51 @@ func TestGatewayPersonalDataWithPBStore(t *testing.T) {
 		}
 		if got := strings.TrimSpace(string(h.do(t, alice, http.MethodGet, "/emby/DisplayPreferences/usersettings?Client=ios", "", http.StatusOK))); got != "{}" {
 			t.Fatalf("alice ios preference = %s, want {}", got)
+		}
+	})
+
+	t.Run("captured_responses", func(t *testing.T) {
+		t.Parallel()
+		h := newPersonalDataHarness(t, map[string]string{
+			"/emby/Shows/13/Episodes":               "shows_episodes.json",
+			"/emby/Users/backend-user/Items/Latest": "items_latest.json",
+			"/emby/Movies/Recommendations":          "movies_recommendations.json",
+			"/emby/Sessions":                        "sessions.json",
+		})
+		user := h.loginUser(t, "alice", "syn-alice")
+		userPath := "/emby/Users/" + user.syntheticID
+		h.do(t, user, http.MethodPost, userPath+"/PlayedItems/16", "", http.StatusOK)
+		h.do(t, user, http.MethodPost, userPath+"/PlayedItems/9", "", http.StatusOK)
+
+		type item struct{ ID string }
+		type itemList struct{ Items []item }
+		var nextUp itemList
+		payload := h.do(t, user, http.MethodGet, "/emby/Shows/NextUp?SeriesId=13&UserId="+user.syntheticID, "", http.StatusOK)
+		if err := json.Unmarshal(payload, &nextUp); err != nil || len(nextUp.Items) != 1 || nextUp.Items[0].ID != "17" {
+			t.Errorf("Next Up = %s, want episode 17", payload)
+		}
+
+		var latest []item
+		payload = h.do(t, user, http.MethodGet, userPath+"/Items/Latest", "", http.StatusOK)
+		if err := json.Unmarshal(payload, &latest); err != nil || len(latest) != 2 ||
+			!slices.Contains(latest, item{ID: "10"}) || !slices.Contains(latest, item{ID: "13"}) {
+			t.Errorf("Latest = %s, want sequel 10 and series 13", payload)
+		}
+
+		var recommendations []itemList
+		payload = h.do(t, user, http.MethodGet, "/emby/Movies/Recommendations?UserId="+user.syntheticID, "", http.StatusOK)
+		if err := json.Unmarshal(payload, &recommendations); err != nil || len(recommendations) != 1 || !slices.Contains(recommendations[0].Items, item{ID: "10"}) {
+			t.Errorf("Recommendations = %s, want one group including movie 10", payload)
+		}
+
+		var sessions []struct {
+			DeviceID       string
+			NowPlayingItem item
+		}
+		payload = h.do(t, user, http.MethodGet, "/emby/Sessions", "", http.StatusOK)
+		if err := json.Unmarshal(payload, &sessions); err != nil || len(sessions) != 1 ||
+			sessions[0].DeviceID != "device-backend" || sessions[0].NowPlayingItem.ID != "9" {
+			t.Errorf("Sessions = %s, want only device-backend playing movie 9", payload)
 		}
 	})
 }

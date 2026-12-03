@@ -1,0 +1,66 @@
+[
+  {
+    "PlayState": {
+      "CanSeek": false,
+      "IsPaused": false,
+      "IsMuted": false,
+      "RepeatMode": "RepeatNone",
+      "SleepTimerMode": "None",
+      "SubtitleOffset": 0,
+      "Shuffle": false,
+      "PlaybackRate": 1
+    },
+    "AdditionalUsers": [],
+    "PlayableMediaTypes": [],
+    "Id": "session-idle",
+    "ServerId": "server-capture",
+    "UserId": "capture-admin-user",
+    "UserName": "capture-admin",
+    "Client": "Emby",
+    "DeviceName": "Synthetic Capture",
+    "DeviceId": "device-idle",
+    "ApplicationVersion": "1.0",
+    "SupportsRemoteControl": false
+  },
+  {
+    "PlayState": {
+      "PositionTicks": 20000000,
+      "CanSeek": true,
+      "IsPaused": false,
+      "IsMuted": false,
+      "MediaSourceId": "media-source-capture",
+      "PlayMethod": "DirectPlay",
+      "RepeatMode": "RepeatNone",
+      "SleepTimerMode": "None",
+      "SubtitleOffset": 0,
+      "Shuffle": false,
+      "PlaybackRate": 1
+    },
+    "AdditionalUsers": [],
+    "PlayableMediaTypes": [],
+    "Id": "session-playing",
+    "ServerId": "server-capture",
+    "UserId": "backend-user",
+    "UserName": "backend",
+    "Client": "Emby",
+    "DeviceName": "Synthetic Capture",
+    "NowPlayingItem": {
+      "Name": "Synthetic Movie",
+      "ServerId": "server-capture",
+      "Id": "9",
+      "RunTimeTicks": 100000000,
+      "ProviderIds": {
+        "Imdb": "tt0000001"
+      },
+      "IsFolder": false,
+      "ParentId": "5",
+      "Type": "Movie",
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    },
+    "DeviceId": "device-backend",
+    "ApplicationVersion": "1.0",
+    "SupportsRemoteControl": false
+  }
+]
