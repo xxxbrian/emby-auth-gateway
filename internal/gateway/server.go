@@ -221,8 +221,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		writeCredentialQueryError(w, err)
 		return
 	}
+	headers := w.Header()
+	originalCacheControl, hadCacheControl := headers["Cache-Control"]
+	originalVary, hadVary := headers["Vary"]
 	if resourceKind == resourceRouteNone {
-		applyPersonalizedCachePolicy(w.Header(), resourceRouteNone)
+		applyPersonalizedCachePolicy(headers, resourceRouteNone)
 	}
 	playbackItemID, isPlaybackInfo := playbackInfoItemID(r.Method, rel)
 	if (s.cfg.Subtitles != nil || s.cfg.WebSubtitlesEnabled) && s.handleWebSubtitleRoute(w, r, rel, session) {
@@ -285,6 +288,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		http.Error(w, "bad request body", http.StatusBadRequest)
 		return
 	}
+	if resourceKind == resourceRouteNone {
+		headers.Del("Cache-Control")
+		headers.Del("Vary")
+		if hadCacheControl {
+			headers["Cache-Control"] = originalCacheControl
+		}
+		if hadVary {
+			headers["Vary"] = originalVary
+		}
+	}
 	// Only replayable bodies are retried after a token refresh; a denial for
 	// concurrent playback is answered locally instead of refreshing.
 	var denied bool
@@ -341,6 +354,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		kind = classifyProxyResponse(r, rel, resp)
 	}
 	if denied {
+		if resourceKind == resourceRouteNone {
+			applyPersonalizedCachePolicy(headers, resourceRouteNone)
+		}
 		s.writeConcurrentPlaybackDenied(w, r, rel, session, guardKey)
 		return
 	}
@@ -351,6 +367,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			defer resp.Body.Close()
 			kind = classifyProxyResponse(r, rel, resp)
 		}
+	}
+	if resourceKind == resourceRouteNone {
+		applyPersonalizedCachePolicy(headers, resourceRouteNone)
 	}
 	if r.Method != http.MethodHead && resp.StatusCode == http.StatusPartialContent && kind.rewritesBody() && !promoteCompleteRange(resp) {
 		s.writeProxyReadFailure(w, r, rel, session, io.ErrUnexpectedEOF, time.Now(), resp.StatusCode)
@@ -370,6 +389,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 // writeUpstreamCallError answers a proxied request whose upstream call failed
 // before any response.
 func (s *Server) writeUpstreamCallError(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error) {
+	if resourceRouteFromContext(r) == resourceRouteNone {
+		applyPersonalizedCachePolicy(w.Header(), resourceRouteNone)
+	}
 	var attemptErr *upstreamAttemptError
 	switch {
 	case errors.As(err, &attemptErr):
