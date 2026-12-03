@@ -265,14 +265,27 @@ func upstreamSourceFromRecord(record *core.Record) gateway.UpstreamSource {
 }
 
 func (s *Store) AuthenticateGatewayUser(ctx context.Context, username, password string) (*gateway.GatewayUser, error) {
-	record, err := s.app.FindFirstRecordByData("users", "username", username)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	collection, err := s.app.FindCachedCollectionByNameOrId("users")
 	if err != nil {
+		return nil, err
+	}
+	record := &core.Record{}
+	err = s.app.RecordQuery(collection).Where(dbx.HashExp{"username": username}).Limit(1).WithContext(ctx).One(record)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, gateway.ErrInvalidCredentials
+	}
+	if err != nil {
+		return nil, err
 	}
 	if !record.GetBool("enabled") || !record.ValidatePassword(password) {
 		return nil, gateway.ErrInvalidCredentials
 	}
-	return userFromRecord(record), nil
+	user := userFromRecord(record)
+	user.AuthFingerprint = gateway.HashToken(record.TokenKey())
+	return user, nil
 }
 
 func (s *Store) FindGatewayUserByUsername(ctx context.Context, username string) (*gateway.GatewayUser, error) {
@@ -1000,7 +1013,10 @@ func stringSet(values []string) map[string]bool {
 	return set
 }
 
-func (s *Store) SaveSession(ctx context.Context, session *gateway.Session) error {
+func (s *Store) SaveSession(ctx context.Context, session *gateway.Session, authFingerprint string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	collection, err := s.app.FindCollectionByNameOrId("gateway_sessions")
 	if err != nil {
 		return err
@@ -1016,7 +1032,25 @@ func (s *Store) SaveSession(ctx context.Context, session *gateway.Session) error
 	record.Set("version", session.Version)
 	record.Set("remote_ip", session.RemoteIP)
 	record.Set("expires_at", session.ExpiresAt)
-	return s.app.Save(record)
+	return s.app.RunInTransaction(func(txApp core.App) error {
+		var tokenKey string
+		err := txApp.DB().Select("tokenKey").From("users").
+			Where(dbx.HashExp{"id": session.GatewayUserID, "enabled": true}).
+			WithContext(ctx).Row(&tokenKey)
+		if errors.Is(err, sql.ErrNoRows) {
+			return gateway.ErrInvalidCredentials
+		}
+		if err != nil {
+			return err
+		}
+		if tokenKey == "" || gateway.HashToken(tokenKey) != authFingerprint {
+			return gateway.ErrInvalidCredentials
+		}
+		if err := txApp.SaveWithContext(ctx, record); err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
 }
 
 func (s *Store) SessionTokenExists(ctx context.Context, tokenHash string) (bool, error) {
@@ -1036,9 +1070,23 @@ func (s *Store) SessionTokenExists(ctx context.Context, tokenHash string) (bool,
 }
 
 func (s *Store) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*gateway.Session, error) {
-	record, err := s.app.FindFirstRecordByData("gateway_sessions", "gateway_token_hash", tokenHash)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	collection, err := s.app.FindCachedCollectionByNameOrId("gateway_sessions")
 	if err != nil {
+		return nil, err
+	}
+	record := &core.Record{}
+	err = s.app.RecordQuery(collection).
+		InnerJoin("users", dbx.NewExp("users.id = gateway_sessions.gateway_user")).
+		Where(dbx.HashExp{"gateway_sessions.gateway_token_hash": tokenHash, "users.enabled": true}).
+		Limit(1).WithContext(ctx).One(record)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, gateway.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
 	}
 	createdAt := record.GetDateTime("created").Time()
 	expiresAt := record.GetDateTime("expires_at").Time()

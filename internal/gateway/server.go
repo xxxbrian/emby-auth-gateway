@@ -226,8 +226,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	if gatewayToken == "" {
 		gatewayToken, _, cookieAuthenticated = resourceCookieToken(r, rel)
 	}
-	session, ok := s.activeSession(w, r, gatewayToken)
-	if !ok {
+	session, status := s.activeSession(w, r, gatewayToken)
+	if status != http.StatusOK {
 		return
 	}
 	if err := s.guardProxyQueryCredentials(r.Context(), r.URL.RawQuery, gatewayToken); err != nil {

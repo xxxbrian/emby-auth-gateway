@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -52,17 +53,16 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	user, err := s.store.AuthenticateGatewayUser(ctx, form.Username, password)
+	if err != nil && !errors.Is(err, ErrInvalidCredentials) {
+		s.auditLoginFailure(ctx, r, form.Username, "authentication unavailable", http.StatusInternalServerError)
+		s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeError, RouteClass: observe.RouteAuth, Username: form.Username})
+		http.Error(w, "authentication unavailable", http.StatusInternalServerError)
+		return
+	}
 	failed := err != nil || user == nil || !user.Enabled
 	attempt.settle(failed)
 	if failed {
-		s.auditLoginFailure(ctx, r, form.Username, "invalid credentials", http.StatusUnauthorized)
-		s.emit(observe.Event{
-			Kind:       observe.KindAuthLogin,
-			Outcome:    observe.OutcomeDenied,
-			RouteClass: observe.RouteAuth,
-			Username:   form.Username,
-		})
-		http.Error(w, "failed to authenticate", http.StatusUnauthorized)
+		s.rejectInvalidCredentials(w, r, form.Username)
 		return
 	}
 
@@ -87,7 +87,11 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:        now,
 		ExpiresAt:        now.Add(defaultSessionTTL),
 	}
-	if err := s.store.SaveSession(ctx, session); err != nil {
+	if err := s.store.SaveSession(ctx, session, user.AuthFingerprint); err != nil {
+		if errors.Is(err, ErrInvalidCredentials) {
+			s.rejectInvalidCredentials(w, r, form.Username)
+			return
+		}
 		s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "session_save_failure", Message: "session save failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusInternalServerError})
 		s.emit(observe.Event{
 			Kind:       observe.KindAuthLogin,
@@ -114,6 +118,12 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	s.setResourceCookie(w, token, session.ExpiresAt)
 	writeJSON(w, http.StatusOK, authenticationResultDTO(*user, session, token, s.cfg.GatewayServerID))
+}
+
+func (s *Server) rejectInvalidCredentials(w http.ResponseWriter, r *http.Request, username string) {
+	s.auditLoginFailure(r.Context(), r, username, "invalid credentials", http.StatusUnauthorized)
+	s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeDenied, RouteClass: observe.RouteAuth, Username: username})
+	http.Error(w, "failed to authenticate", http.StatusUnauthorized)
 }
 
 type authenticateForm struct {
@@ -144,9 +154,9 @@ func parseAuthenticateBody(w http.ResponseWriter, r *http.Request) (authenticate
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, rel string) {
 	token := ExtractToken(r)
-	session, ok := s.activeSession(w, r, token)
-	if !ok {
-		s.audit(r.Context(), AuditLog{Event: "logout_failure", Message: "session unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusUnauthorized})
+	session, status := s.activeSession(w, r, token)
+	if status != http.StatusOK {
+		s.audit(r.Context(), AuditLog{Event: "logout_failure", Message: "session unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: status})
 		return
 	}
 	if err := s.store.RevokeSession(r.Context(), HashToken(token)); err != nil {
@@ -239,8 +249,8 @@ func (s *Server) handleCurrentUser(w http.ResponseWriter, r *http.Request, rel s
 		return
 	}
 	token := ExtractToken(r)
-	session, ok := s.activeSession(w, r, token)
-	if !ok {
+	session, status := s.activeSession(w, r, token)
+	if status != http.StatusOK {
 		return
 	}
 	if err := s.guardProxyQueryCredentials(r.Context(), r.URL.RawQuery, token); err != nil {
@@ -256,18 +266,22 @@ func (s *Server) handleCurrentUser(w http.ResponseWriter, r *http.Request, rel s
 	writeJSON(w, http.StatusOK, privateUserDTO(session.GatewayUsername, session.SyntheticUserID, s.cfg.GatewayServerID))
 }
 
-func (s *Server) activeSession(w http.ResponseWriter, r *http.Request, token string) (*Session, bool) {
+func (s *Server) activeSession(w http.ResponseWriter, r *http.Request, token string) (*Session, int) {
 	if token == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return nil, false
+		return nil, http.StatusUnauthorized
 	}
 	session, err := s.store.FindSessionByTokenHash(r.Context(), HashToken(token))
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		http.Error(w, "session unavailable", http.StatusInternalServerError)
+		return nil, http.StatusInternalServerError
+	}
 	if err != nil || !session.Active(time.Now().UTC()) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return nil, false
+		return nil, http.StatusUnauthorized
 	}
 	s.noteSession(session)
-	return session, true
+	return session, http.StatusOK
 }
 
 func (s *Server) auditLoginFailure(ctx context.Context, r *http.Request, username, message string, status int) {

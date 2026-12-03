@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 )
 
 // ErrUserExists is returned when CreateUser is called for an existing username.
@@ -120,7 +120,6 @@ func createUserRecord(txApp core.App, username, password, syntheticID string) er
 }
 
 // SetUserEnabled sets the enabled flag for a gateway user.
-// When disabling, all non-revoked sessions for that user are revoked in the same transaction.
 func SetUserEnabled(ctx context.Context, app core.App, userID string, enabled bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -135,19 +134,11 @@ func SetUserEnabled(ctx context.Context, app core.App, userID string, enabled bo
 			return err
 		}
 		record.Set("enabled", enabled)
-		if err := txApp.Save(record); err != nil {
-			return err
-		}
-		if !enabled {
-			if _, err := revokeUserSessionsTx(txApp, userID); err != nil {
-				return err
-			}
-		}
-		return nil
+		return txApp.SaveWithContext(ctx, record)
 	})
 }
 
-// ResetUserPassword sets a new password for a gateway user and revokes all sessions.
+// ResetUserPassword sets a new password for a gateway user.
 func ResetUserPassword(ctx context.Context, app core.App, userID, password string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -165,13 +156,7 @@ func ResetUserPassword(ctx context.Context, app core.App, userID, password strin
 			return err
 		}
 		record.SetPassword(password)
-		if err := txApp.Save(record); err != nil {
-			return err
-		}
-		if _, err := revokeUserSessionsTx(txApp, userID); err != nil {
-			return err
-		}
-		return nil
+		return txApp.SaveWithContext(ctx, record)
 	})
 }
 
@@ -184,13 +169,7 @@ func RevokeUserSessions(ctx context.Context, app core.App, userID string) (int, 
 	if userID == "" {
 		return 0, fmt.Errorf("user id is required")
 	}
-	var n int
-	err := app.RunInTransaction(func(txApp core.App) error {
-		var err error
-		n, err = revokeUserSessionsTx(txApp, userID)
-		return err
-	})
-	return n, err
+	return pbstore.RevokeUserSessions(ctx, app, userID)
 }
 
 // RevokeSessionByID revokes a single gateway session by record id.
@@ -213,44 +192,6 @@ func RevokeSessionByID(ctx context.Context, app core.App, sessionID string) erro
 		record.Set("revoked_at", time.Now().UTC())
 		return txApp.Save(record)
 	})
-}
-
-func revokeUserSessionsTx(txApp core.App, userID string) (int, error) {
-	records, err := txApp.FindRecordsByFilter(
-		"gateway_sessions",
-		"gateway_user = {:user} && revoked_at = ''",
-		"",
-		0,
-		0,
-		dbx.Params{"user": userID},
-	)
-	if err != nil {
-		// Fallback: load by relation and filter in process (PocketBase empty-date filters vary).
-		records, err = txApp.FindRecordsByFilter(
-			"gateway_sessions",
-			"gateway_user = {:user}",
-			"",
-			0,
-			0,
-			dbx.Params{"user": userID},
-		)
-		if err != nil {
-			return 0, err
-		}
-	}
-	now := time.Now().UTC()
-	n := 0
-	for _, record := range records {
-		if !record.GetDateTime("revoked_at").IsZero() {
-			continue
-		}
-		record.Set("revoked_at", now)
-		if err := txApp.Save(record); err != nil {
-			return n, err
-		}
-		n++
-	}
-	return n, nil
 }
 
 func internalEmail(username string) string {

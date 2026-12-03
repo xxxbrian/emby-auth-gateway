@@ -186,6 +186,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 	versionCommand.FParseErrWhitelist.UnknownFlags = false
 	app.RootCmd.AddCommand(versionCommand)
 	registerActivityLogTokenRedaction(app)
+	pbstore.BindGatewayUserSessionRevocation(app)
 
 	app.OnBootstrap().BindFunc(func(e *core.BootstrapEvent) error {
 		if err := e.Next(); err != nil {

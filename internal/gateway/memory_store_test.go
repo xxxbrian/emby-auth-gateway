@@ -486,7 +486,7 @@ func (m *MemoryStore) SaveDisplayPreference(ctx context.Context, preference Disp
 	return nil
 }
 
-func (m *MemoryStore) SaveSession(ctx context.Context, session *Session) error {
+func (m *MemoryStore) SaveSession(ctx context.Context, session *Session, _ string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	copySession := *session
