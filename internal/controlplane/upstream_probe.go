@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
@@ -231,8 +232,8 @@ func probeUpstreamPublic(ctx context.Context, client *http.Client, request upstr
 		effective = alt
 	}
 	publicID := firstNonEmptyTrimmed(public.ID, public.ServerID)
-	if publicID == "" {
-		return public, "", effective, fmt.Errorf("%w: public info response missing server ID", ErrUpstreamProbe)
+	if publicID == "" || utf8.RuneCountInString(publicID) > gateway.UpstreamServerIDMaxLength {
+		return public, "", effective, fmt.Errorf("%w: invalid public info server ID", ErrUpstreamProbe)
 	}
 	if request.expectedServerID != "" && publicID != strings.TrimSpace(request.expectedServerID) {
 		return public, "", effective, fmt.Errorf("%w: public info server ID differs from the stored source", ErrInvalidInput)
@@ -291,6 +292,10 @@ func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, use
 		return result, fmt.Errorf("%w: authentication server ID does not match public info", ErrUpstreamProbe)
 	}
 	result.serverID, result.serverName, result.version = publicID, firstNonEmpty(auth.ServerName, public.Name), firstNonEmpty(auth.Version, public.Version)
+	if utf8.RuneCountInString(result.serverName) > gateway.UpstreamServerNameMaxLength || utf8.RuneCountInString(result.version) > gateway.UpstreamServerVersionMaxLength ||
+		len(result.userID) > gateway.UpstreamBackendUserIDMaxLength || (&core.TextField{}).ValidatePlainValue(result.token) != nil {
+		return result, fmt.Errorf("%w: response exceeds upstream source field limits", ErrUpstreamProbe)
+	}
 	return result, nil
 }
 

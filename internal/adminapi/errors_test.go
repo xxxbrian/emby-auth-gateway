@@ -101,6 +101,51 @@ func TestMutationErrorsDistinguishValidationProbeAndStorage(t *testing.T) {
 	})
 }
 
+type probeTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport probeTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
+func TestProbeTransportErrorsUseAdminEnvelope(t *testing.T) {
+	f := newReauthFixture(t, noMediaGate)
+	original := controlplane.NewUpstreamHTTPClient
+	t.Cleanup(func() { controlplane.NewUpstreamHTTPClient = original })
+	for _, test := range []struct {
+		name         string
+		transportErr error
+		cancelCaller bool
+		status       int
+		code         string
+	}{
+		{"upstream timeout", context.DeadlineExceeded, false, http.StatusBadGateway, "upstream_probe_failed"},
+		{"upstream cancellation", context.Canceled, false, http.StatusBadGateway, "upstream_probe_failed"},
+		{"caller cancellation", context.Canceled, true, http.StatusServiceUnavailable, "request_canceled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			controlplane.NewUpstreamHTTPClient = func() *http.Client {
+				return &http.Client{Transport: probeTestTransport(func(req *http.Request) (*http.Response, error) {
+					if test.cancelCaller {
+						cancel()
+						return nil, req.Context().Err()
+					}
+					return nil, test.transportErr
+				})}
+			}
+			const body = `{"emby_base_url":"http://127.0.0.1:1","backend_username":"backend","backend_password":"fixture-password"}`
+			req := withSameOrigin(httptest.NewRequestWithContext(ctx, http.MethodPost, "/admin/api/v1/upstream/probe", strings.NewReader(body)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(adminauth.CSRFHeader, f.csrf)
+			req.AddCookie(f.cookie)
+			rr := httptest.NewRecorder()
+			f.h.ServeHTTP(rr, req)
+			decodeEnvelope(t, rr, test.status, test.code)
+		})
+	}
+}
+
 func TestClassifyMapsSentinelsAndHidesInternals(t *testing.T) {
 	for _, tc := range []struct {
 		err    error

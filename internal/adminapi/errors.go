@@ -56,7 +56,11 @@ func errorEnvelope(e *core.RequestEvent) error {
 	if err == nil || e.Written() {
 		return err
 	}
-	ae := classify(err)
+	responseErr := err
+	if callerErr := e.Request.Context().Err(); callerErr != nil && errors.Is(err, controlplane.ErrUpstreamProbe) {
+		responseErr = callerErr
+	}
+	ae := classify(responseErr)
 	e.Response.Header().Set("Content-Type", "application/json")
 	e.Response.WriteHeader(ae.Status)
 	if e.Request.Method != http.MethodHead {
@@ -94,12 +98,12 @@ func classify(err error) *apiError {
 // means err carries none of them.
 func sentinelError(err error) *apiError {
 	switch {
+	case errors.Is(err, controlplane.ErrUpstreamProbe):
+		return &apiError{Status: http.StatusBadGateway, Code: "upstream_probe_failed", Message: "Upstream probe failed", cause: err}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &apiError{Status: http.StatusServiceUnavailable, Code: "query_timeout", Message: "Query timed out", cause: err}
 	case errors.Is(err, context.Canceled):
 		return &apiError{Status: http.StatusServiceUnavailable, Code: "request_canceled", Message: "Request canceled", cause: err}
-	case errors.Is(err, controlplane.ErrUpstreamProbe):
-		return &apiError{Status: http.StatusBadGateway, Code: "upstream_probe_failed", Message: "Upstream probe failed", cause: err}
 	case errors.Is(err, adminquery.ErrRecordNotFound), errors.Is(err, history.ErrNotFound), errors.Is(err, sql.ErrNoRows):
 		return &apiError{Status: http.StatusNotFound, Code: "not_found", Message: "Record not found", cause: err}
 	case errors.Is(err, adminquery.ErrInvalidQuery):

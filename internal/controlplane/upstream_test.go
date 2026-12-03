@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 )
 
 func newUpstreamResponder(t *testing.T, password string) *httptest.Server {
@@ -94,20 +95,70 @@ func TestReconfigureUpstreamEmptyPasswordReusesStored(t *testing.T) {
 
 func TestUpstreamPreservesBackendPasswordWhitespace(t *testing.T) {
 	t.Parallel()
-	app := newTestApp(t)
-	const password = " \t synthetic password \t "
-	server := newUpstreamResponder(t, password)
-	defer server.Close()
-	seedUpstream(t, app, server.URL, "backend", password)
+	for name, password := range map[string]string{
+		"surrounding whitespace": " \t synthetic password \t ",
+		"whitespace only":        " \t ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := newTestApp(t)
+			server := newUpstreamResponder(t, password)
+			defer server.Close()
+			seedUpstream(t, app, server.URL, "backend", password)
 
-	source, err := app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
-	if err != nil || source.GetString("backend_password") != password {
-		t.Fatalf("stored password did not round-trip: %v", err)
+			runtime, err := pbstore.New(app).LoadDefaultUpstreamRuntime(t.Context())
+			if err != nil {
+				t.Fatalf("load runtime after setup: %v", err)
+			}
+			if runtime.Source.BackendPassword != password {
+				t.Fatal("password bytes changed between setup and runtime")
+			}
+			if _, _, _, _, _, err := ProbeUpstream(t.Context(), app, UpstreamReconfigureInput{
+				EmbyBaseURL: server.URL, BackendUsername: "backend",
+			}); err != nil {
+				t.Fatalf("probe with the stored password: %v", err)
+			}
+		})
 	}
-	if _, _, _, _, _, err := ProbeUpstream(t.Context(), app, UpstreamReconfigureInput{
-		EmbyBaseURL: server.URL, BackendUsername: "backend",
-	}); err != nil {
-		t.Fatalf("probe with the stored password: %v", err)
+}
+
+func TestProbeChecksPersistedSourceFieldLimits(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, serverID, serverName, userID, token string
+		wantErr                                   error
+	}{
+		{"server ID", strings.Repeat("s", 256), "Fixture", "user", "token", ErrUpstreamProbe},
+		{"server name", "server", strings.Repeat("界", 256), "user", "token", ErrUpstreamProbe},
+		{"backend user ID", "server", "Fixture", strings.Repeat("u", 81), "token", ErrUpstreamProbe},
+		{"backend user ID byte limit", "server", "Fixture", strings.Repeat("界", 27), "token", ErrUpstreamProbe},
+		{"access token", "server", "Fixture", "user", strings.Repeat("t", 5001), ErrUpstreamProbe},
+		{"at limits", strings.Repeat("s", 255), strings.Repeat("界", 255), strings.Repeat("u", 80), strings.Repeat("t", 5000), nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/System/Info/Public":
+					_ = json.NewEncoder(w).Encode(upstreamPublicInfo{ID: test.serverID})
+				case "/Users/AuthenticateByName":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"AccessToken": test.token, "ServerId": test.serverID, "ServerName": test.serverName,
+						"User": map[string]string{"Id": test.userID},
+					})
+				case "/Sessions/Logout":
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected upstream path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			_, _, _, _, _, err := ProbeUpstream(t.Context(), nil, UpstreamReconfigureInput{
+				EmbyBaseURL: server.URL, BackendUsername: "backend", BackendPassword: "fixture-password",
+			})
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("probe returned %v, want %v", err, test.wantErr)
+			}
+		})
 	}
 }
 

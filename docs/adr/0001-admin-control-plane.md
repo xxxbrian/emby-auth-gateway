@@ -53,9 +53,10 @@ from one classifier: `error` is a stable machine code, `message` is safe to
 show an admin, and `data` (field validation errors) appears only when present.
 Statuses: 400 for input the caller can fix, 401/403 for session, CSRF and
 origin failures, 404 when the record does not exist, 409 for conflicts and
-stale optimistic-concurrency tokens, 429 for rate limits, 503 for query
-timeouts and unavailable subsystems, and 500 for everything else, whose
-details stay in the server log.
+stale optimistic-concurrency tokens, 429 for rate limits, 502
+(`upstream_probe_failed`) for upstream transport failures and invalid probe
+responses, 503 for query timeouts and unavailable subsystems, and 500 for
+everything else, whose details stay in the server log.
 
 ### Enablement
 

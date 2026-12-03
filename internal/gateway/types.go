@@ -201,17 +201,17 @@ type UpstreamServerInfoUpdate struct {
 
 const (
 	upstreamSourceIDMaxLength       = 15
-	upstreamServerIDMaxLength       = 255
-	upstreamServerNameMaxLength     = 255
-	upstreamServerVersionMaxLength  = 80
+	UpstreamServerIDMaxLength       = 255
+	UpstreamServerNameMaxLength     = 255
+	UpstreamServerVersionMaxLength  = 80
 	upstreamAuthGenerationMaxLength = 128
 	upstreamDeviceIDMaxLength       = 255
-	upstreamBackendUserIDMaxLength  = 80
+	UpstreamBackendUserIDMaxLength  = 80
 )
 
 func ValidateUpstreamRuntime(runtime UpstreamRuntime) error {
 	source := runtime.Source
-	if strings.TrimSpace(source.ID) == "" || source.Key != "default" || strings.TrimSpace(source.ServerID) == "" || strings.TrimSpace(source.BackendUsername) == "" || strings.TrimSpace(source.BackendPassword) == "" {
+	if strings.TrimSpace(source.ID) == "" || source.Key != "default" || strings.TrimSpace(source.ServerID) == "" || strings.TrimSpace(source.BackendUsername) == "" || source.BackendPassword == "" {
 		return invalidUpstreamTopology("missing required source fields")
 	}
 	identity := source.ClientIdentity
@@ -302,15 +302,15 @@ func validUpstreamSourceID(value string) bool {
 }
 
 func validUpstreamServerID(value string) bool {
-	return isTrimmed(value) && utf8.RuneCountInString(value) <= upstreamServerIDMaxLength
+	return isTrimmed(value) && utf8.RuneCountInString(value) <= UpstreamServerIDMaxLength
 }
 
 func validOptionalUpstreamServerName(value string) bool {
-	return value == "" || (isTrimmed(value) && utf8.RuneCountInString(value) <= upstreamServerNameMaxLength)
+	return value == "" || (isTrimmed(value) && utf8.RuneCountInString(value) <= UpstreamServerNameMaxLength)
 }
 
 func validOptionalUpstreamServerVersion(value string) bool {
-	return value == "" || (isTrimmed(value) && utf8.RuneCountInString(value) <= upstreamServerVersionMaxLength)
+	return value == "" || (isTrimmed(value) && utf8.RuneCountInString(value) <= UpstreamServerVersionMaxLength)
 }
 
 func validUpstreamDeviceID(value string) bool {
@@ -318,7 +318,7 @@ func validUpstreamDeviceID(value string) bool {
 }
 
 func validUpstreamBackendUserID(value string) bool {
-	return isTrimmed(value) && len(value) <= upstreamBackendUserIDMaxLength
+	return isTrimmed(value) && len(value) <= UpstreamBackendUserIDMaxLength
 }
 
 func validUpstreamToken(value string) bool {
