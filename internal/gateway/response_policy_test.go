@@ -309,6 +309,8 @@ func TestProxyScrubbedUnsatisfiedContentRange(t *testing.T) {
 		values, want     []string
 	}{
 		{name: "empty media", values: []string{"bytes */0"}, want: []string{"bytes */0"}},
+		{name: "mixed-case unit", values: []string{"Bytes */10"}, want: []string{"Bytes */10"}},
+		{name: "non-ASCII unit", values: []string{"byteſ */10"}},
 		{name: "satisfied range", values: []string{"bytes 0-3/10"}},
 		{name: "empty length", values: []string{"bytes */"}},
 		{name: "negative length", values: []string{"bytes */-1"}},

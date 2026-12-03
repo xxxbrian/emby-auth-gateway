@@ -96,8 +96,8 @@ func completeContentRange(value string) (int64, bool) {
 }
 
 func validUnsatisfiedContentRange(value string) bool {
-	size, ok := strings.CutPrefix(value, "bytes */")
-	return ok && size != "" && strings.IndexFunc(size, func(digit rune) bool {
+	unit, size, ok := strings.Cut(value, " */")
+	return ok && len(unit) == len("bytes") && strings.EqualFold(unit, "bytes") && size != "" && strings.IndexFunc(size, func(digit rune) bool {
 		return digit < '0' || digit > '9'
 	}) < 0
 }
