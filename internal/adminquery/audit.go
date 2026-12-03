@@ -14,6 +14,7 @@ import (
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/types"
 )
 
 type AuditFilter struct {
@@ -100,8 +101,12 @@ func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, 
 	if f.Direction != "" && f.Direction != "upstream" && f.Direction != "downstream" {
 		return p, invalidQuery("invalid direction")
 	}
-	filter := "created >= {:from} && created <= {:to}"
-	params := dbx.Params{"from": p.From, "to": p.To}
+	fromOperator := ">="
+	if p.From.Nanosecond()%int(time.Millisecond) != 0 {
+		fromOperator = ">"
+	}
+	filter := "created " + fromOperator + " {:from} && created <= {:to}"
+	params := dbx.Params{"from": p.From.Format(types.DefaultDateLayout), "to": p.To.Format(types.DefaultDateLayout)}
 	if f.View == "errors" {
 		parts := []string{"error_kind != ''", "status >= 400"}
 		for i, event := range auditFailureEvents {
@@ -123,8 +128,12 @@ func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, 
 	if raw := strings.TrimSpace(f.Cursor); raw != "" {
 		// Legacy timestamp cursors retain their previous strictly-before behavior.
 		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			filter += " && created < {:cursor_time}"
-			params["cursor_time"] = t.UTC()
+			cursorOperator := "<"
+			if t.Nanosecond()%int(time.Millisecond) != 0 {
+				cursorOperator = "<="
+			}
+			filter += " && created " + cursorOperator + " {:cursor_time}"
+			params["cursor_time"] = t.UTC().Format(types.DefaultDateLayout)
 		} else {
 			c, err := decodeRecordCursor(raw, "audit")
 			if err != nil {

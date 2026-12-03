@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/router"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
@@ -56,6 +58,94 @@ func TestErrorEnvelopeCoversAuthValidationAndNotFound(t *testing.T) {
 	decodeEnvelope(t, f.do(t, http.MethodGet, "/admin/api/v1/history/metrics", nil, nil), http.StatusServiceUnavailable, "history_unavailable")
 }
 
+func TestMutationErrorsDistinguishValidationProbeAndStorage(t *testing.T) {
+	f := newReauthFixture(t, noMediaGate)
+	seedSourceWithEndpoint(t, f.app)
+	for _, test := range []struct {
+		path string
+		code string
+		body map[string]string
+	}{
+		{"path-policies", "invalid_request", map[string]string{"path": "Items/{id}", "action": "deny"}},
+		{"route-rules", "invalid_request", map[string]string{"path": "/Items/{id}", "target": "missing"}},
+		{"upstream/endpoints", "invalid_endpoint", map[string]string{"key": "another", "base_url": "invalid"}},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			rr := f.do(t, http.MethodPost, "/admin/api/v1/"+test.path, test.body, nil)
+			decodeEnvelope(t, rr, http.StatusBadRequest, test.code)
+		})
+	}
+	const privateDetail = "synthetic-internal-detail"
+	t.Run("storage failure", func(t *testing.T) {
+		f.app.OnRecordCreate("route_rules").BindFunc(func(e *core.RecordEvent) error {
+			return fmt.Errorf("sqlite write failed: %s", privateDetail)
+		})
+		rule := map[string]string{"path": "/Items/{id}", "target": "primary"}
+		rr := f.do(t, http.MethodPost, "/admin/api/v1/route-rules", rule, nil)
+		decodeEnvelope(t, rr, http.StatusInternalServerError, "internal_error")
+		if strings.Contains(rr.Body.String(), privateDetail) {
+			t.Fatalf("storage error exposed internal detail: %s", rr.Body.String())
+		}
+	})
+	t.Run("probe failure", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, privateDetail, http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+		probe := map[string]string{"emby_base_url": server.URL, "backend_username": "backend", "backend_password": "fixture-password"}
+		rr := f.do(t, http.MethodPost, "/admin/api/v1/upstream/probe", probe, nil)
+		decodeEnvelope(t, rr, http.StatusBadGateway, "upstream_probe_failed")
+		if strings.Contains(rr.Body.String(), privateDetail) {
+			t.Fatalf("probe error exposed upstream detail: %s", rr.Body.String())
+		}
+	})
+}
+
+type probeTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport probeTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
+func TestProbeTransportErrorsUseAdminEnvelope(t *testing.T) {
+	f := newReauthFixture(t, noMediaGate)
+	original := controlplane.NewUpstreamHTTPClient
+	t.Cleanup(func() { controlplane.NewUpstreamHTTPClient = original })
+	for _, test := range []struct {
+		name         string
+		transportErr error
+		cancelCaller bool
+		status       int
+		code         string
+	}{
+		{"upstream timeout", context.DeadlineExceeded, false, http.StatusBadGateway, "upstream_probe_failed"},
+		{"upstream cancellation", context.Canceled, false, http.StatusBadGateway, "upstream_probe_failed"},
+		{"caller cancellation", context.Canceled, true, http.StatusServiceUnavailable, "request_canceled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			controlplane.NewUpstreamHTTPClient = func() *http.Client {
+				return &http.Client{Transport: probeTestTransport(func(req *http.Request) (*http.Response, error) {
+					if test.cancelCaller {
+						cancel()
+						return nil, req.Context().Err()
+					}
+					return nil, test.transportErr
+				})}
+			}
+			const body = `{"emby_base_url":"http://127.0.0.1:1","backend_username":"backend","backend_password":"fixture-password"}`
+			req := withSameOrigin(httptest.NewRequestWithContext(ctx, http.MethodPost, "/admin/api/v1/upstream/probe", strings.NewReader(body)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(adminauth.CSRFHeader, f.csrf)
+			req.AddCookie(f.cookie)
+			rr := httptest.NewRecorder()
+			f.h.ServeHTTP(rr, req)
+			decodeEnvelope(t, rr, test.status, test.code)
+		})
+	}
+}
+
 func TestClassifyMapsSentinelsAndHidesInternals(t *testing.T) {
 	for _, tc := range []struct {
 		err    error
@@ -69,6 +159,8 @@ func TestClassifyMapsSentinelsAndHidesInternals(t *testing.T) {
 		{fmt.Errorf("lookup: %w", history.ErrInvalidCursor), http.StatusBadRequest, "invalid_cursor"},
 		{controlplane.ErrPolicyConflict, http.StatusConflict, "policy_conflict"},
 		{controlplane.ErrRuleConflict, http.StatusConflict, "rule_conflict"},
+		{controlplane.ErrUpstreamConflict, http.StatusConflict, "upstream_conflict"},
+		{fmt.Errorf("%w: path is required", controlplane.ErrInvalidInput), http.StatusBadRequest, "invalid_request"},
 		{router.NewTooManyRequestsError("slow down", nil), http.StatusTooManyRequests, "rate_limited"},
 		{errors.New("sqlite: disk I/O error"), http.StatusInternalServerError, "internal_error"},
 	} {
@@ -82,7 +174,7 @@ func TestClassifyMapsSentinelsAndHidesInternals(t *testing.T) {
 	}
 }
 
-func TestRejectedKeepsFieldErrorsAndConflicts(t *testing.T) {
+func TestErrorEnvelopeKeepsFieldErrorsAndConflicts(t *testing.T) {
 	f := newReauthFixture(t, noMediaGate)
 	short := map[string]string{"username": "shorty", "password": "x"}
 	body := decodeEnvelope(t, f.do(t, http.MethodPost, "/admin/api/v1/users", short, nil), http.StatusBadRequest, "invalid_request")
@@ -99,12 +191,6 @@ func TestRejectedKeepsFieldErrorsAndConflicts(t *testing.T) {
 		t.Fatalf("create code=%d body=%s", rr.Code, rr.Body.String())
 	}
 	decodeEnvelope(t, f.do(t, http.MethodPost, "/admin/api/v1/users", ok, nil), http.StatusConflict, "user_exists")
-	if ae := classify(rejected(controlplane.ErrUserExists)); ae.Status != http.StatusConflict || ae.Code != "user_exists" {
-		t.Fatalf("user exists=%+v", ae)
-	}
-	if ae := classify(rejected(errors.New("path is required"))); ae.Status != http.StatusBadRequest || ae.Message != "path is required" || ae.Data != nil {
-		t.Fatalf("plain rejection=%+v", ae)
-	}
 }
 
 func TestLogoutRequiresSameOrigin(t *testing.T) {

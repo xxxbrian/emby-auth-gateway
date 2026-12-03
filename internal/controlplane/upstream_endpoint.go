@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -72,9 +73,7 @@ func ListEndpoints(ctx context.Context, app core.App) ([]EndpointDTO, error) {
 }
 
 // UpsertEndpoint creates or updates an endpoint row for the default source.
-// Exactly one endpoint must remain the enabled default afterwards; the caller
-// supplies that intent explicitly (IsDefault + Enabled), and the transaction
-// clears competing defaults when this row becomes the default.
+// It keeps one enabled default and updates route targets in the same transaction.
 func UpsertEndpoint(ctx context.Context, app core.App, in EndpointUpsertInput) (EndpointDTO, error) {
 	if err := ctx.Err(); err != nil {
 		return EndpointDTO{}, err
@@ -82,7 +81,7 @@ func UpsertEndpoint(ctx context.Context, app core.App, in EndpointUpsertInput) (
 	key := strings.TrimSpace(in.Key)
 	baseURL, err := NormalizeUpstreamURL(in.BaseURL)
 	if err != nil {
-		return EndpointDTO{}, err
+		return EndpointDTO{}, fmt.Errorf("%w: %w", ErrEndpointInvalid, err)
 	}
 	if key == "" {
 		return EndpointDTO{}, fmt.Errorf("%w: endpoint key is required", ErrEndpointInvalid)
@@ -141,6 +140,7 @@ func UpsertEndpoint(ctx context.Context, app core.App, in EndpointUpsertInput) (
 			}
 			return fmt.Errorf("%w: another endpoint already uses key %q or URL %q", ErrEndpointInvalid, key, baseURL)
 		}
+		oldKey := record.GetString("key")
 		record.Set("key", key)
 		record.Set("base_url", baseURL)
 		// Disabling an endpoint that enabled route rules still target would
@@ -148,26 +148,22 @@ func UpsertEndpoint(ctx context.Context, app core.App, in EndpointUpsertInput) (
 		// falls back without an operator signal). Refuse the disable so the
 		// operator retargets/disables the rules first — same invariant as the
 		// delete guard.
-		wasEnabled := record.GetBool("enabled")
-		if wasEnabled && !in.Enabled {
-			rules, err := txApp.FindRecordsByFilter("route_rules", "target = {:key} && enabled = true", "", 0, 0, map[string]any{"key": key})
+		var rules []*core.Record
+		if oldKey != "" && (oldKey != key || !in.Enabled) {
+			rules, err = txApp.FindRecordsByFilter("route_rules", "target = {:key}", "", 0, 0, map[string]any{"key": oldKey})
 			if err != nil {
 				return err
 			}
-			if len(rules) > 0 {
-				return fmt.Errorf("%w: endpoint %q is targeted by %d enabled route rule(s); disable or retarget them first", ErrEndpointInvalid, key, len(rules))
+			if !in.Enabled && slices.ContainsFunc(rules, func(rule *core.Record) bool { return rule.GetBool("enabled") }) {
+				return fmt.Errorf("%w: endpoint %q is targeted by an enabled route rule; disable or retarget it first", ErrEndpointInvalid, oldKey)
 			}
 		}
 		record.Set("enabled", in.Enabled)
 		// When this row becomes the default, clear competing defaults BEFORE
 		// saving it (the partial unique index on is_default=1 forbids two rows
 		// being default at the same instant).
-		if in.IsDefault && !record.GetBool("is_default") {
-			all, err := txApp.FindRecordsByFilter(UpstreamEndpoints, "source = {:source}", "", 0, 0, map[string]any{"source": current.Source.Id})
-			if err != nil {
-				return err
-			}
-			for _, other := range all {
+		if in.Enabled && in.IsDefault && !record.GetBool("is_default") {
+			for _, other := range current.Endpoints {
 				if other.Id != record.Id && other.GetBool("is_default") {
 					other.Set("is_default", false)
 					if err := txApp.Save(other); err != nil {
@@ -176,15 +172,23 @@ func UpsertEndpoint(ctx context.Context, app core.App, in EndpointUpsertInput) (
 				}
 			}
 		}
-		record.Set("is_default", in.IsDefault)
+		record.Set("is_default", in.Enabled && in.IsDefault)
 		if err := txApp.Save(record); err != nil {
 			return err
+		}
+		if oldKey != key {
+			for _, rule := range rules {
+				rule.Set("target", key)
+				if err := txApp.Save(rule); err != nil {
+					return err
+				}
+			}
 		}
 		// A disabled default is invalid: when disabling the default, promote the
 		// first enabled endpoint to default (fail-closed otherwise). Boolean
 		// filters are unreliable in PocketBase filter strings, so evaluate the
 		// full source endpoint set in Go.
-		all, err := txApp.FindRecordsByFilter(UpstreamEndpoints, "source = {:source}", "created", 0, 0, map[string]any{"source": current.Source.Id})
+		all, err := txApp.FindRecordsByFilter(UpstreamEndpoints, "source = {:source}", "created,id", 0, 0, map[string]any{"source": current.Source.Id})
 		if err != nil {
 			return err
 		}
@@ -198,25 +202,35 @@ func UpsertEndpoint(ctx context.Context, app core.App, in EndpointUpsertInput) (
 		if !hasEnabledDefault {
 			var promoted *core.Record
 			for _, ep := range all {
-				if ep.GetBool("enabled") {
+				if ep.GetBool("enabled") && promoted == nil {
 					promoted = ep
-					break
+				}
+				if ep.GetBool("is_default") {
+					ep.Set("is_default", false)
+					if err := txApp.Save(ep); err != nil {
+						return err
+					}
 				}
 			}
 			if promoted == nil {
 				return fmt.Errorf("%w: at least one enabled endpoint is required", ErrEndpointInvalid)
 			}
-			if !promoted.GetBool("is_default") {
-				promoted.Set("is_default", true)
-				if err := txApp.Save(promoted); err != nil {
-					return err
-				}
+			promoted.Set("is_default", true)
+			if err := txApp.Save(promoted); err != nil {
+				return err
 			}
 		}
-		out = endpointDTOFromRecord(record)
-		return nil
+		persisted, err := txApp.FindRecordById(UpstreamEndpoints, record.Id)
+		if err != nil {
+			return err
+		}
+		out = endpointDTOFromRecord(persisted)
+		return ctx.Err()
 	})
-	return out, err
+	if err != nil {
+		return EndpointDTO{}, err
+	}
+	return out, nil
 }
 
 // DeleteEndpoint removes an endpoint row. The default endpoint cannot be
@@ -228,7 +242,7 @@ func DeleteEndpoint(ctx context.Context, app core.App, id string) error {
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return fmt.Errorf("endpoint id is required")
+		return fmt.Errorf("%w: endpoint id is required", ErrEndpointInvalid)
 	}
 	state, err := LoadUpstreamState(app)
 	if err != nil {
@@ -274,22 +288,26 @@ func RecordWebSocketProbeResult(ctx context.Context, app core.App, endpointID st
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	record, err := app.FindRecordById(UpstreamEndpoints, strings.TrimSpace(endpointID))
-	if err != nil {
-		return err
-	}
-	record.Set("websocket_capable", capable)
-	record.Set("websocket_probed_at", time.Now().UTC())
+	message := ""
 	if probeErr != nil {
-		message := sanitizeWebSocketProbeError(probeErr).Error()
+		message = sanitizeWebSocketProbeError(probeErr).Error()
 		if len(message) > 512 {
 			message = message[:512]
 		}
-		record.Set("websocket_probe_error", message)
-	} else {
-		record.Set("websocket_probe_error", "")
 	}
-	return app.Save(record)
+	return app.RunInTransaction(func(txApp core.App) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		record, err := txApp.FindRecordById(UpstreamEndpoints, strings.TrimSpace(endpointID))
+		if err != nil {
+			return err
+		}
+		record.Set("websocket_capable", capable)
+		record.Set("websocket_probed_at", time.Now().UTC())
+		record.Set("websocket_probe_error", message)
+		return txApp.Save(record)
+	})
 }
 
 func endpointDTOFromRecord(record *core.Record) EndpointDTO {

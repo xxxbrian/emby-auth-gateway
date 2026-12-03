@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/pocketbase/pocketbase/core"
@@ -72,6 +73,28 @@ func TestCreateUserFailsIfExistsWithoutChangingPassword(t *testing.T) {
 	}
 }
 
+func TestCreateUserEmailDoesNotDependOnUsernameNormalization(t *testing.T) {
+	t.Parallel()
+	app := newTestApp(t)
+	emails := map[string]bool{}
+	for _, name := range []string{"Sample", "sample", "sample/name", `sample\name`, strings.Repeat("界", 255)} {
+		err := CreateUser(t.Context(), app, UpsertUserInput{Username: name, Password: "synthetic-password"})
+		if err != nil {
+			t.Errorf("create %q: %v", name, err)
+			continue
+		}
+		record, err := app.FindFirstRecordByData("users", "username", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if email := record.Email(); email == "" || emails[email] {
+			t.Errorf("internal email for %q = %q, want a distinct address", name, email)
+		} else {
+			emails[email] = true
+		}
+	}
+}
+
 func TestUpsertUserPreservesLegacySyntheticID(t *testing.T) {
 	t.Parallel()
 	app := newTestApp(t)
@@ -81,7 +104,7 @@ func TestUpsertUserPreservesLegacySyntheticID(t *testing.T) {
 	}
 	rec := core.NewRecord(users)
 	rec.Set("username", "bob")
-	rec.SetEmail("bob@gateway.local")
+	rec.SetEmail("legacy-bob@gateway.local")
 	rec.SetPassword("first-password")
 	const legacyID = "synthetic-bob"
 	rec.Set("synthetic_user_id", legacyID)
@@ -104,6 +127,9 @@ func TestUpsertUserPreservesLegacySyntheticID(t *testing.T) {
 		}
 		if !updated.ValidatePassword(step.wantPassword) || updated.GetBool("enabled") || updated.GetString("synthetic_user_id") != legacyID {
 			t.Fatalf("unexpected user state after upsert with ID %q", step.id)
+		}
+		if got := updated.Email(); got != "legacy-bob@gateway.local" {
+			t.Errorf("updated email = %q, want the legacy email", got)
 		}
 	}
 }

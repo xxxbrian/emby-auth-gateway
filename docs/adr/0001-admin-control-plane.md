@@ -53,9 +53,10 @@ from one classifier: `error` is a stable machine code, `message` is safe to
 show an admin, and `data` (field validation errors) appears only when present.
 Statuses: 400 for input the caller can fix, 401/403 for session, CSRF and
 origin failures, 404 when the record does not exist, 409 for conflicts and
-stale optimistic-concurrency tokens, 429 for rate limits, 503 for query
-timeouts and unavailable subsystems, and 500 for everything else, whose
-details stay in the server log.
+stale optimistic-concurrency tokens, 429 for rate limits, 502
+(`upstream_probe_failed`) for upstream transport failures and invalid probe
+responses, 503 for query timeouts and unavailable subsystems, and 500 for
+everything else, whose details stay in the server log.
 
 ### Enablement
 
@@ -100,6 +101,13 @@ media streams, and charts read them from `/history/metrics`. Session liveness
   optimistic concurrency via `updated` (RFC3339) on update → 409 on mismatch.
   Since 0.13.0 policies and previews are served as snake_case controlplane
   DTOs, like route rules and endpoints.
+- Gateway users share one backend identity. An enabled matching path-policy
+  `deny` takes precedence over every matching `allow`, regardless of priority.
+  Priority orders matches within the same action. Requests with no matching
+  policy are allowed.
+- Path patterns use a leading slash or the catch-all `*`. A terminal `*`
+  matches a literal prefix. In patterns without a wildcard, `{name}` matches
+  one path segment.
 - Path policies, route rules and upstream endpoints: POST defaults `enabled` to
   true; PUT replaces the whole row and rejects a body without `enabled` (400
   `enabled_required`); all three accept the optional `updated` token (409
@@ -108,8 +116,10 @@ media streams, and charts read them from `/history/metrics`. Session liveness
   Requires fresh reauth ticket bound to admin session (password + MFA when
   enabled). Reauth accepts only tokens from password or OTP sign-in in the last
   two minutes and swaps the token into the current session (same session id,
-  cookie and CSRF token). Empty backend password reuses the stored secret for
-  probe and reconfigure when a source exists. Order: bind body → validate →
+  cookie and CSRF token). An empty backend password reuses the stored secret
+  for the exact configured base URL after normalization. Retrying at an
+  appended `/emby` base requires an explicit password.
+  Order: bind body → validate →
   probe the new upstream → take the media gate → consume the ticket → swap; a
   refused or failed request leaves the ticket usable for the retry. The media
   gate is held only around the stored-configuration swap, never across the

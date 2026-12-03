@@ -52,7 +52,6 @@ func UpsertUser(ctx context.Context, app core.App, in UpsertUserInput) error {
 		if existing != "" && syntheticID != "" && existing != requested {
 			return fmt.Errorf("synthetic_user_id mismatch for user %q: stored %q, requested %q", username, existing, requested)
 		}
-		record.SetEmail(internalEmail(username))
 		if !record.ValidatePassword(password) {
 			record.SetPassword(password)
 		}
@@ -92,7 +91,7 @@ func normalizeUserInput(in UpsertUserInput) (username, password, syntheticID str
 	password = in.Password
 	syntheticID = in.SyntheticUserID
 	if username == "" || password == "" {
-		return "", "", "", fmt.Errorf("username and password are required")
+		return "", "", "", fmt.Errorf("%w: username and password are required", ErrInvalidInput)
 	}
 	return username, password, syntheticID, nil
 }
@@ -111,7 +110,7 @@ func createUserRecord(txApp core.App, username, password, syntheticID string) er
 	}
 	record := core.NewRecord(collection)
 	record.Set("username", username)
-	record.SetEmail(internalEmail(username))
+	record.SetEmail(syntheticID + "@users.gateway.local")
 	record.SetPassword(password)
 	record.SetVerified(true)
 	record.Set("synthetic_user_id", syntheticID)
@@ -127,7 +126,7 @@ func SetUserEnabled(ctx context.Context, app core.App, userID string, enabled bo
 	}
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
-		return fmt.Errorf("user id is required")
+		return fmt.Errorf("%w: user id is required", ErrInvalidInput)
 	}
 	return app.RunInTransaction(func(txApp core.App) error {
 		record, err := txApp.FindRecordById("users", userID)
@@ -155,10 +154,10 @@ func ResetUserPassword(ctx context.Context, app core.App, userID, password strin
 	}
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
-		return fmt.Errorf("user id is required")
+		return fmt.Errorf("%w: user id is required", ErrInvalidInput)
 	}
 	if password == "" {
-		return fmt.Errorf("password is required")
+		return fmt.Errorf("%w: password is required", ErrInvalidInput)
 	}
 	return app.RunInTransaction(func(txApp core.App) error {
 		record, err := txApp.FindRecordById("users", userID)
@@ -177,7 +176,7 @@ func RevokeUserSessions(ctx context.Context, app core.App, userID string) (int, 
 	}
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
-		return 0, fmt.Errorf("user id is required")
+		return 0, fmt.Errorf("%w: user id is required", ErrInvalidInput)
 	}
 	var count int
 	err := app.RunInTransaction(func(txApp core.App) error {
@@ -198,7 +197,7 @@ func RevokeSessionByID(ctx context.Context, app core.App, sessionID string) erro
 	}
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
-		return fmt.Errorf("session id is required")
+		return fmt.Errorf("%w: session id is required", ErrInvalidInput)
 	}
 	return app.RunInTransaction(func(txApp core.App) error {
 		record, err := txApp.FindRecordById("gateway_sessions", sessionID)
@@ -236,9 +235,4 @@ func revokeUserSessionsTx(ctx context.Context, txApp core.App, userID string) (i
 		}
 	}
 	return len(records), ctx.Err()
-}
-
-func internalEmail(username string) string {
-	replacer := strings.NewReplacer("@", "_at_", " ", "_", "/", "_", "\\", "_")
-	return strings.ToLower(replacer.Replace(username)) + "@gateway.local"
 }

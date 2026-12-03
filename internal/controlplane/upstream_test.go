@@ -3,13 +3,16 @@ package controlplane
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 )
 
 func newUpstreamResponder(t *testing.T, password string) *httptest.Server {
@@ -88,6 +91,169 @@ func TestReconfigureUpstreamEmptyPasswordReusesStored(t *testing.T) {
 	}
 	// Token may be same or new depending on mock; presence is enough. No empty-auth path.
 	_ = oldToken
+}
+
+func TestUpstreamPreservesBackendPasswordWhitespace(t *testing.T) {
+	t.Parallel()
+	for name, password := range map[string]string{
+		"surrounding whitespace": " \t synthetic password \t ",
+		"whitespace only":        " \t ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := newTestApp(t)
+			server := newUpstreamResponder(t, password)
+			defer server.Close()
+			seedUpstream(t, app, server.URL, "backend", password)
+
+			runtime, err := pbstore.New(app).LoadDefaultUpstreamRuntime(t.Context())
+			if err != nil {
+				t.Fatalf("load runtime after setup: %v", err)
+			}
+			if runtime.Source.BackendPassword != password {
+				t.Fatal("password bytes changed between setup and runtime")
+			}
+			if _, _, _, _, _, err := ProbeUpstream(t.Context(), app, UpstreamReconfigureInput{
+				EmbyBaseURL: server.URL, BackendUsername: "backend",
+			}); err != nil {
+				t.Fatalf("probe with the stored password: %v", err)
+			}
+		})
+	}
+}
+
+func TestProbeChecksPersistedSourceFieldLimits(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, serverID, serverName, userID, token string
+		wantErr                                   error
+	}{
+		{"server ID", strings.Repeat("s", 256), "Fixture", "user", "token", ErrUpstreamProbe},
+		{"server name", "server", strings.Repeat("界", 256), "user", "token", ErrUpstreamProbe},
+		{"backend user ID", "server", "Fixture", strings.Repeat("u", 81), "token", ErrUpstreamProbe},
+		{"backend user ID byte limit", "server", "Fixture", strings.Repeat("界", 27), "token", ErrUpstreamProbe},
+		{"access token", "server", "Fixture", "user", strings.Repeat("t", 5001), ErrUpstreamProbe},
+		{"at limits", strings.Repeat("s", 255), strings.Repeat("界", 255), strings.Repeat("u", 80), strings.Repeat("t", 5000), nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/System/Info/Public":
+					_ = json.NewEncoder(w).Encode(upstreamPublicInfo{ID: test.serverID})
+				case "/Users/AuthenticateByName":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"AccessToken": test.token, "ServerId": test.serverID, "ServerName": test.serverName,
+						"User": map[string]string{"Id": test.userID},
+					})
+				case "/Sessions/Logout":
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected upstream path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			_, _, _, _, _, err := ProbeUpstream(t.Context(), nil, UpstreamReconfigureInput{
+				EmbyBaseURL: server.URL, BackendUsername: "backend", BackendPassword: "fixture-password",
+			})
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("probe returned %v, want %v", err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestReconfigureRejectsSameSourceEndpointCollisionBeforeProbe(t *testing.T) {
+	t.Parallel()
+	app := seedEndpointTestApp(t)
+	var bareCalls, otherCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/System/Info/Public" {
+			bareCalls.Add(1)
+			http.Redirect(w, r, "/emby/web/", http.StatusPermanentRedirect)
+			return
+		}
+		otherCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	if _, err := UpsertEndpoint(t.Context(), app, EndpointUpsertInput{
+		Key: "secondary", BaseURL: server.URL + "/emby", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		suffix string
+		want   int32
+	}{
+		{"/emby/", 0},
+		{"", 1},
+	} {
+		_, err := ReconfigureUpstream(t.Context(), app, UpstreamReconfigureInput{
+			EmbyBaseURL: server.URL + test.suffix, BackendUsername: "backend", BackendPassword: "synthetic password",
+		})
+		if !errors.Is(err, ErrEndpointInvalid) || bareCalls.Load() != test.want || otherCalls.Load() != 0 {
+			t.Errorf("reconfigure %q: error = %v, bare calls = %d, other calls = %d, want collision before contacting /emby", test.suffix, err, bareCalls.Load(), otherCalls.Load())
+		}
+	}
+}
+
+func TestProbeSuffixRetryRequiresTypedOutcome(t *testing.T) {
+	t.Parallel()
+	if got := embyBaseRetryURL("http://127.0.0.1:12345", errors.New("transport failure mentions 308 and invalid JSON")); got != "" {
+		t.Fatalf("retry URL = %q for an unrelated error", got)
+	}
+}
+
+func TestProbeSuffixRetryKeepsStoredPasswordAtConfiguredBase(t *testing.T) {
+	t.Parallel()
+	for _, redirect := range []bool{true, false} {
+		name := "html"
+		if redirect {
+			name = "redirect"
+		}
+		t.Run(name, func(t *testing.T) {
+			app := seedEndpointTestApp(t)
+			var logins atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/System/Info/Public":
+					if redirect {
+						http.Redirect(w, r, "/emby/web/", http.StatusPermanentRedirect)
+					} else {
+						_, _ = io.WriteString(w, "<html>local fixture</html>")
+					}
+				case "/emby/System/Info/Public":
+					_, _ = io.WriteString(w, `{"Id":"server"}`)
+				case "/emby/Users/AuthenticateByName":
+					logins.Add(1)
+					_, _ = io.WriteString(w, `{"AccessToken":"fixture-token","ServerId":"server","User":{"Id":"backend-user"}}`)
+				case "/emby/Sessions/Logout":
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			primary := endpointByKey(t, app, "primary")
+			if _, err := UpsertEndpoint(t.Context(), app, EndpointUpsertInput{
+				ID: primary.ID, Key: primary.Key, BaseURL: server.URL, Enabled: true, IsDefault: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			input := UpstreamReconfigureInput{EmbyBaseURL: server.URL, BackendUsername: "backend"}
+			if _, _, _, _, _, err := ProbeUpstream(t.Context(), app, input); err == nil || logins.Load() != 0 {
+				t.Errorf("probe with stored password = %v, logins = %d, want refusal before authentication", err, logins.Load())
+			}
+			if _, err := ReconfigureUpstream(t.Context(), app, input); err == nil || logins.Load() != 0 {
+				t.Errorf("reconfigure with stored password = %v, logins = %d, want refusal before authentication", err, logins.Load())
+			}
+			input.BackendPassword = "explicit fixture password"
+			before := logins.Load()
+			if serverID, _, _, _, _, err := ProbeUpstream(t.Context(), app, input); err != nil || serverID != "server" || logins.Load() != before+1 {
+				t.Fatalf("explicit probe server = %q, err = %v, logins = %d, want one new login", serverID, err, logins.Load()-before)
+			}
+		})
+	}
 }
 
 func TestReconfigureUpstreamEmptyPasswordWithoutSourceFails(t *testing.T) {

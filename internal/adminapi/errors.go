@@ -57,6 +57,9 @@ func errorEnvelope(e *core.RequestEvent) error {
 		return err
 	}
 	ae := classify(err)
+	if callerErr := e.Request.Context().Err(); callerErr != nil && errors.Is(err, controlplane.ErrUpstreamProbe) {
+		ae = classify(callerErr)
+	}
 	e.Response.Header().Set("Content-Type", "application/json")
 	e.Response.WriteHeader(ae.Status)
 	if e.Request.Method != http.MethodHead {
@@ -84,6 +87,9 @@ func classify(err error) *apiError {
 		}
 		return out
 	}
+	if data := router.NewBadRequestError("", err).Data; len(data) > 0 {
+		return &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "Validation failed", Data: data, cause: err}
+	}
 	return &apiError{Status: http.StatusInternalServerError, Code: "internal_error", Message: "Internal error", cause: err}
 }
 
@@ -91,6 +97,8 @@ func classify(err error) *apiError {
 // means err carries none of them.
 func sentinelError(err error) *apiError {
 	switch {
+	case errors.Is(err, controlplane.ErrUpstreamProbe):
+		return &apiError{Status: http.StatusBadGateway, Code: "upstream_probe_failed", Message: "Upstream probe failed", cause: err}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &apiError{Status: http.StatusServiceUnavailable, Code: "query_timeout", Message: "Query timed out", cause: err}
 	case errors.Is(err, context.Canceled):
@@ -113,25 +121,14 @@ func sentinelError(err error) *apiError {
 		return &apiError{Status: http.StatusConflict, Code: "rule_conflict", Message: "Route rule was modified; reload and retry", cause: err}
 	case errors.Is(err, controlplane.ErrEndpointConflict):
 		return &apiError{Status: http.StatusConflict, Code: "endpoint_conflict", Message: "Endpoint was modified; reload and retry", cause: err}
+	case errors.Is(err, controlplane.ErrUpstreamConflict):
+		return &apiError{Status: http.StatusConflict, Code: "upstream_conflict", Message: controlplane.ErrUpstreamConflict.Error(), cause: err}
 	case errors.Is(err, controlplane.ErrEndpointInvalid):
 		return &apiError{Status: http.StatusBadRequest, Code: "invalid_endpoint", Message: err.Error(), cause: err}
+	case errors.Is(err, controlplane.ErrInvalidInput):
+		return &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: err.Error(), cause: err}
 	}
 	return nil
-}
-
-// rejected classifies an error from a control-plane mutation: known sentinels
-// keep their status; anything else is input the control plane refused, and its
-// message (never a secret) is shown to the admin.
-func rejected(err error) error {
-	if ae := sentinelError(err); ae != nil {
-		return ae
-	}
-	out := &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: err.Error(), cause: err}
-	// Keep PocketBase field validation errors (e.g. a short password) as data.
-	if data := router.NewBadRequestError("", err).Data; len(data) > 0 {
-		out.Data = data
-	}
-	return out
 }
 
 func badRequest(code, message string) error {

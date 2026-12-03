@@ -27,6 +27,7 @@ import (
 	"github.com/pocketbase/pocketbase"
 	pbcmd "github.com/pocketbase/pocketbase/cmd"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/types"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -368,15 +369,19 @@ func startGatewayBackground(e *core.ServeEvent, gw *gateway.Server) {
 }
 
 func cleanupPlaybackEvents(app core.App, now time.Time) error {
-	cutoff := now.UTC().Add(-6 * time.Hour)
+	cutoff := cleanupDateCeiling(now.Add(-6 * time.Hour))
 	_, err := app.DB().NewQuery("delete from playback_events where occurred_at < {:cutoff}").Bind(map[string]any{"cutoff": cutoff}).Execute()
 	return err
 }
 
 func cleanupGatewaySessions(app core.App, now time.Time) error {
-	cutoff := now.UTC().Add(-7 * 24 * time.Hour)
+	cutoff := cleanupDateCeiling(now.Add(-7 * 24 * time.Hour))
 	_, err := app.DB().NewQuery("delete from gateway_sessions where expires_at < {:cutoff} or (revoked_at is not null and revoked_at != '' and revoked_at < {:cutoff})").Bind(map[string]any{"cutoff": cutoff}).Execute()
 	return err
+}
+
+func cleanupDateCeiling(at time.Time) string {
+	return at.UTC().Add(time.Millisecond - time.Nanosecond).Format(types.DefaultDateLayout)
 }
 
 func envDefault(name, fallback string) string {

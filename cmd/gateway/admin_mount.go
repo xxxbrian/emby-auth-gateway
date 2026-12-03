@@ -161,7 +161,7 @@ func cleanupAuditLogs(app core.App, now time.Time, retentionDays int) error {
 	if retentionDays <= 0 {
 		retentionDays = 30
 	}
-	cutoff := now.UTC().Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	cutoff := cleanupDateCeiling(now.Add(-time.Duration(retentionDays) * 24 * time.Hour))
 	_, err := app.DB().NewQuery("delete from audit_logs where created < {:cutoff}").Bind(map[string]any{"cutoff": cutoff}).Execute()
 	return err
 }

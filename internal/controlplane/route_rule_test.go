@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
@@ -37,5 +38,35 @@ func TestUpsertRouteRuleKeepsHTTPTransport(t *testing.T) {
 	}
 	if got := routepolicy.Select(rules, routepolicy.Request{Method: "GET", Path: "/Items/1", Transport: routepolicy.TransportHTTP}); got != "primary" {
 		t.Fatalf("HTTP-only rule did not match an HTTP request: target %q", got)
+	}
+}
+
+func TestUpsertRouteRuleRequiresEnabledTarget(t *testing.T) {
+	t.Parallel()
+	app := seedEndpointTestApp(t)
+	ctx := t.Context()
+	if _, err := UpsertEndpoint(ctx, app, EndpointUpsertInput{Key: "inactive", BaseURL: "https://inactive.example"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"missing", "inactive"} {
+		t.Run(target, func(t *testing.T) {
+			rule := routepolicy.Rule{Path: "/Items/{id}", Target: target, Enabled: true}
+			if _, err := UpsertRouteRule(ctx, app, rule); !errors.Is(err, ErrInvalidInput) {
+				t.Errorf("create enabled rule = %v, want ErrInvalidInput", err)
+			}
+			rule.Enabled = false
+			staged, err := UpsertRouteRule(ctx, app, rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rule.ID, rule.Enabled = staged.ID, true
+			if _, err := UpsertRouteRule(ctx, app, rule); !errors.Is(err, ErrInvalidInput) {
+				t.Errorf("enable staged rule = %v, want ErrInvalidInput", err)
+			}
+			saved, err := app.FindRecordById("route_rules", staged.ID)
+			if err != nil || saved.GetBool("enabled") || saved.GetString("target") != target {
+				t.Fatalf("staged rule changed after a rejected enable: %v, %v", saved, err)
+			}
+		})
 	}
 }

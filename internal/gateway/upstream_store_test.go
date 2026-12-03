@@ -238,9 +238,9 @@ func TestMemoryStoreUpdateUpstreamServerInfo(t *testing.T) {
 func TestUpstreamServerInfoUpdateValidationCountsRunes(t *testing.T) {
 	valid := UpstreamServerInfoUpdate{
 		SourceID:      strings.Repeat("界", upstreamSourceIDMaxLength),
-		ServerID:      strings.Repeat("界", upstreamServerIDMaxLength),
-		ServerName:    strings.Repeat("界", upstreamServerNameMaxLength),
-		ServerVersion: strings.Repeat("界", upstreamServerVersionMaxLength),
+		ServerID:      strings.Repeat("界", UpstreamServerIDMaxLength),
+		ServerName:    strings.Repeat("界", UpstreamServerNameMaxLength),
+		ServerVersion: strings.Repeat("界", UpstreamServerVersionMaxLength),
 		CheckedAt:     time.Now(),
 	}
 	if err := ValidateUpstreamServerInfoUpdate(valid); err != nil {

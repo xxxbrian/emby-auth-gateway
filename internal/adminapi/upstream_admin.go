@@ -41,7 +41,7 @@ func (s *Server) handleCreateEndpoint(e *core.RequestEvent) error {
 		Key: body.Key, BaseURL: body.BaseURL, Enabled: enabledOnCreate(body.Enabled), IsDefault: body.IsDefault,
 	})
 	if err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_upstream_endpoint_create", fmt.Sprintf("actor=%s created endpoint key=%s url=%s enabled=%t default=%t", actorSummary(e), dto.Key, dto.BaseURL, dto.Enabled, dto.IsDefault))
 	return e.JSON(http.StatusOK, dto)
@@ -65,7 +65,7 @@ func (s *Server) handleUpdateEndpoint(e *core.RequestEvent) error {
 		ID: id, Key: body.Key, BaseURL: body.BaseURL, Enabled: enabled, IsDefault: body.IsDefault, Updated: updated,
 	})
 	if err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_upstream_endpoint_update", fmt.Sprintf("actor=%s updated endpoint key=%s url=%s enabled=%t default=%t", actorSummary(e), dto.Key, dto.BaseURL, dto.Enabled, dto.IsDefault))
 	return e.JSON(http.StatusOK, dto)
@@ -74,7 +74,7 @@ func (s *Server) handleUpdateEndpoint(e *core.RequestEvent) error {
 func (s *Server) handleDeleteEndpoint(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.DeleteEndpoint(e.Request.Context(), e.App, id); err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_upstream_endpoint_delete", fmt.Sprintf("actor=%s deleted endpoint id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -89,9 +89,13 @@ func (s *Server) handleProbeEndpointWebSocket(e *core.RequestEvent) error {
 	// Probe as a real Emby client would: present the shared backend token.
 	// Anonymous probes can falsely report "not capable" on ingress/CDN layers
 	// that require credentials before the WebSocket upgrade succeeds.
+	state, err := controlplane.LoadUpstreamState(e.App)
+	if err != nil {
+		return err
+	}
 	token := ""
-	if source, err := controlplane.LoadUpstreamState(e.App); err == nil && source.Source != nil {
-		token = source.Source.GetString("backend_token")
+	if state.Source != nil {
+		token = state.Source.GetString("backend_token")
 	}
 	probeErr := controlplane.ProbeEndpointWebSocket(e.Request.Context(), endpoint.BaseURL, "", token)
 	capable := probeErr == nil
@@ -173,7 +177,7 @@ func (s *Server) handleCreateRouteRule(e *core.RequestEvent) error {
 		Priority: body.Priority, Enabled: enabledOnCreate(body.Enabled), Reason: body.Reason,
 	})
 	if err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_route_rule_create", fmt.Sprintf("actor=%s created route rule id=%s method=%s path=%s target=%s transport=%s", actorSummary(e), rule.ID, rule.Method, rule.Path, rule.Target, rule.Transport))
 	return e.JSON(http.StatusOK, rule)
@@ -198,7 +202,7 @@ func (s *Server) handleUpdateRouteRule(e *core.RequestEvent) error {
 		Priority: body.Priority, Enabled: enabled, Reason: body.Reason, Updated: updated,
 	})
 	if err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_route_rule_update", fmt.Sprintf("actor=%s updated route rule id=%s path=%s target=%s", actorSummary(e), rule.ID, rule.Path, rule.Target))
 	return e.JSON(http.StatusOK, rule)
@@ -207,7 +211,7 @@ func (s *Server) handleUpdateRouteRule(e *core.RequestEvent) error {
 func (s *Server) handleDeleteRouteRule(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.DeleteRouteRule(e.Request.Context(), e.App, id); err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_route_rule_delete", fmt.Sprintf("actor=%s deleted route rule id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})

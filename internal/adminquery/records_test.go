@@ -2,6 +2,7 @@ package adminquery
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -90,6 +91,38 @@ func TestAuditDetailsRedactionAndLegacyCursor(t *testing.T) {
 	_, err = q.ListAuditPage(context.Background(), AuditFilter{From: now.Add(-time.Hour), To: now, Cursor: "malformed"})
 	if err == nil {
 		t.Fatal("accepted invalid cursor")
+	}
+}
+
+func TestAuditRangeAndLegacyCursorAtMillisecondBoundaries(t *testing.T) {
+	t.Parallel()
+	app := newTestApp(t)
+	q := New(app, 1)
+	from := time.Date(2026, 7, 16, 12, 0, 0, 123_000_000, time.FixedZone("offset", 3600))
+	to := from.Add(time.Millisecond)
+	seedAuditRecord(t, app, "before", 200, "", from.Add(-time.Millisecond))
+	lower := seedAuditRecord(t, app, "lower", 200, "", from)
+	upper := seedAuditRecord(t, app, "upper", 200, "", to)
+	seedAuditRecord(t, app, "after", 200, "", to.Add(time.Millisecond))
+
+	for _, test := range []struct {
+		from   time.Time
+		cursor string
+		want   []string
+	}{
+		{from, "", []string{upper, lower}},
+		{from.Add(time.Nanosecond), "", []string{upper}},
+		{from, to.Format(time.RFC3339Nano), []string{lower}},
+		{from, to.Add(time.Nanosecond).Format(time.RFC3339Nano), []string{upper, lower}},
+	} {
+		page, err := q.ListAuditPage(t.Context(), AuditFilter{From: test.from, To: to, Cursor: test.cursor})
+		got := make([]string, 0, len(page.Items))
+		for _, row := range page.Items {
+			got = append(got, row.ID)
+		}
+		if err != nil || !slices.Equal(got, test.want) {
+			t.Errorf("audit from %v with cursor %q = %v, %v, want %v", test.from, test.cursor, got, err, test.want)
+		}
 	}
 }
 

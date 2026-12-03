@@ -687,7 +687,7 @@ func (s *Server) handleCreateUser(e *core.RequestEvent) error {
 		Password:        body.Password,
 		SyntheticUserID: body.SyntheticUserID,
 	}); err != nil {
-		return rejected(err)
+		return err
 	}
 	// Always return UserDTO for the created user (never bare {ok:true}).
 	rec, err := e.App.FindFirstRecordByData("users", "username", strings.TrimSpace(body.Username))
@@ -705,7 +705,7 @@ func (s *Server) handleCreateUser(e *core.RequestEvent) error {
 func (s *Server) handleEnableUser(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.SetUserEnabled(e.Request.Context(), e.App, id, true); err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_user_enable", fmt.Sprintf("actor=%s enabled user id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -714,7 +714,7 @@ func (s *Server) handleEnableUser(e *core.RequestEvent) error {
 func (s *Server) handleDisableUser(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.SetUserEnabled(e.Request.Context(), e.App, id, false); err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_user_disable", fmt.Sprintf("actor=%s disabled user id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -731,7 +731,7 @@ func (s *Server) handleResetPassword(e *core.RequestEvent) error {
 		return e.BadRequestError("invalid body", err)
 	}
 	if err := controlplane.ResetUserPassword(e.Request.Context(), e.App, id, body.Password); err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_user_password", fmt.Sprintf("actor=%s reset password for user id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -741,7 +741,7 @@ func (s *Server) handleRevokeUserSessions(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	n, err := controlplane.RevokeUserSessions(e.Request.Context(), e.App, id)
 	if err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_session_revoke", fmt.Sprintf("actor=%s revoked all sessions for user id=%s count=%d", actorSummary(e), id, n))
 	return e.JSON(http.StatusOK, map[string]any{"revoked": n})
@@ -750,7 +750,7 @@ func (s *Server) handleRevokeUserSessions(e *core.RequestEvent) error {
 func (s *Server) handleRevokeSession(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.RevokeSessionByID(e.Request.Context(), e.App, id); err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_session_revoke", fmt.Sprintf("actor=%s revoked session id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -782,7 +782,7 @@ func (s *Server) handleCreatePolicy(e *core.RequestEvent) error {
 		Enabled:  enabledOnCreate(body.Enabled),
 	})
 	if err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_policy_create", fmt.Sprintf("actor=%s created policy id=%s method=%s path=%s action=%s", actorSummary(e), p.ID, p.Method, p.Path, p.Action))
 	return e.JSON(http.StatusOK, controlplane.NewPolicyDTO(p))
@@ -813,7 +813,7 @@ func (s *Server) handleUpdatePolicy(e *core.RequestEvent) error {
 		Updated:  expectedUpdated,
 	})
 	if err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_policy_update", fmt.Sprintf("actor=%s updated policy id=%s method=%s path=%s action=%s", actorSummary(e), p.ID, p.Method, p.Path, p.Action))
 	return e.JSON(http.StatusOK, controlplane.NewPolicyDTO(p))
@@ -822,7 +822,7 @@ func (s *Server) handleUpdatePolicy(e *core.RequestEvent) error {
 func (s *Server) handleDeletePolicy(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
 	if err := controlplane.DeletePolicy(e.Request.Context(), e.App, id); err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_policy_delete", fmt.Sprintf("actor=%s deleted policy id=%s", actorSummary(e), id))
 	return e.JSON(http.StatusOK, map[string]any{"ok": true})
@@ -863,7 +863,7 @@ func (s *Server) handleUpstreamProbe(e *core.RequestEvent) error {
 		BackendAuthorizationVersion: body.BackendAuthorizationVersion,
 	})
 	if err != nil {
-		return rejected(err)
+		return err
 	}
 	_ = s.auditAdmin(e, "admin_upstream_probe", fmt.Sprintf("actor=%s probed upstream server_id=%s latency_ms=%d", actorSummary(e), serverID, latency))
 	return e.JSON(http.StatusOK, map[string]any{
@@ -906,7 +906,7 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 		return e.BadRequestError("invalid body", err)
 	}
 	if _, err := controlplane.NormalizeUpstreamURL(body.EmbyBaseURL); err != nil {
-		return rejected(err)
+		return err
 	}
 	ticket := e.Request.Header.Get(adminauth.ReauthHeader)
 	if err := s.cfg.Sessions.CheckReauth(sess.ID, ticket); err != nil {
@@ -957,7 +957,7 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 		}
 		return activeMediaConflict(body.Force)
 	case err != nil:
-		return rejected(err)
+		return err
 	}
 	if !gated {
 		// An exact no-op changes nothing and never reaches the gate; still
@@ -969,7 +969,7 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 	}
 	if auditErr := s.auditAdmin(e, "admin_upstream_reconfigure", fmt.Sprintf("actor=%s reconfigured upstream force=%t", actorSummary(e), body.Force)); auditErr != nil {
 		// Mutation succeeded; do not fail solely on audit write, but make it visible.
-		resp["audit_warning"] = "audit log write failed: " + auditErr.Error()
+		resp["audit_warning"] = "audit log write failed"
 	}
 	up, _ := s.cfg.Query.GetUpstream(e.Request.Context())
 	resp["upstream"] = up
