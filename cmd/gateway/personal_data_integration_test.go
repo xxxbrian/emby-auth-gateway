@@ -16,7 +16,6 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 
-	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
@@ -35,29 +34,18 @@ func newPersonalDataHarness(t *testing.T, extraFixtures map[string]string) *pers
 	if err := pbschema.Ensure(app); err != nil {
 		t.Fatalf("ensure schema: %v", err)
 	}
-	save := func(col string, fields map[string]any) *core.Record {
-		c, err := app.FindCollectionByNameOrId(col)
-		if err != nil {
-			t.Fatalf("find %s: %v", col, err)
-		}
-		rec := core.NewRecord(c)
-		for k, v := range fields {
-			rec.Set(k, v)
-		}
-		if err := app.Save(rec); err != nil {
-			t.Fatalf("save %s: %v", col, err)
-		}
-		return rec
-	}
 	now := time.Now().UTC()
-	src := save("upstream_sources", map[string]any{
+	src := fixtureRecord(t, app, "upstream_sources", map[string]any{
 		"key": "default", "server_id": "server-capture", "server_name": "Synthetic Emby", "server_version": "4.9.5.0",
 		"backend_username": "backend", "backend_password": "backend-password", "backend_user_id": "backend-user",
 		"backend_token": "backend-token", "token_updated_at": now, "last_login_at": now, "auth_generation_id": "gen-1",
 		"backend_user_agent": "emby-auth-gateway-test", "backend_authorization_client": "EmbyAuthGateway",
 		"backend_authorization_device": "Test", "backend_authorization_device_id": "device-backend", "backend_authorization_version": "1.0",
 	})
-	save("upstream_endpoints", map[string]any{"source": src.Id, "key": "primary", "base_url": upstream.URL + "/emby", "enabled": true, "is_default": true})
+	saveFixtureRecord(t, app, src)
+	saveFixtureRecord(t, app, fixtureRecord(t, app, "upstream_endpoints", map[string]any{
+		"source": src.Id, "key": "primary", "base_url": upstream.URL + "/emby", "enabled": true, "is_default": true,
+	}))
 	gw := gateway.NewServer(gateway.Config{GatewayBasePath: fixedGatewayBasePath, GatewayServerID: "gateway-test", HTTPClient: upstream.Client()}, pbstore.New(app))
 	r := newTestRouter(t, app, false)
 	mountGatewayRoutes(r, http.NotFoundHandler(), gw, false)
@@ -131,7 +119,14 @@ func newFixtureUpstream(t *testing.T, extraFixtures map[string]string) http.Hand
 		}
 		const itemsPrefix = "/emby/Users/backend-user/Items"
 		if r.URL.Path == itemsPrefix {
-			if ids := strings.TrimSpace(r.URL.Query().Get("Ids")); ids != "" {
+			query := r.URL.Query()
+			if parentID := query.Get("ParentId"); parentID != "" && query.Get("Recursive") == "true" &&
+				query.Get("IncludeItemTypes") == "Episode" && query.Get("Limit") == "0" {
+				total, _ := byID[parentID]["RecursiveItemCount"].(float64)
+				_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}, "TotalRecordCount": total})
+				return
+			}
+			if ids := strings.TrimSpace(query.Get("Ids")); ids != "" {
 				filtered := make([]map[string]any, 0)
 				for _, id := range strings.Split(ids, ",") {
 					if item := byID[strings.TrimSpace(id)]; item != nil {
@@ -174,35 +169,43 @@ func TestGatewayPersonalDataWithPBStore(t *testing.T) {
 		t.Parallel()
 		h := newPersonalDataHarness(t, nil)
 		alice, bob := h.loginUser(t, "alice", "syn-alice"), h.loginUser(t, "bob", "syn-bob")
+		store := pbstore.New(h.app)
 
 		// Partial progress lacks metadata; Resume enriches the SQLite row via pbstore.SavePlaybackResolution.
 		h.do(t, alice, http.MethodPost, "/emby/Sessions/Playing/Progress", `{"ItemId":"9","PositionTicks":40000000}`, http.StatusNoContent)
-		if pre, err := h.app.FindRecordsByFilter("user_item_data", "gateway_user = {:u} && item_id = '9'", "", 0, 0, dbx.Params{"u": alice.id}); err != nil || len(pre) != 1 || pre[0].GetString("item_name") != "" {
-			t.Fatalf("pre-resolution row = %d err=%v", len(pre), err)
+		if before, err := store.FindPlaybackState(t.Context(), alice.id, "9"); err != nil || before.ItemName != "" ||
+			before.RunTimeTicks != 0 || before.LastSeenAt != nil {
+			t.Fatalf("state before Resume = %+v, err = %v, want unresolved metadata", before, err)
 		}
-		h.do(t, alice, http.MethodGet, "/emby/Users/"+alice.syntheticID+"/Items/Resume", "", http.StatusOK)
+		resumePath := "/emby/Users/" + alice.syntheticID + "/Items/Resume"
+		h.do(t, alice, http.MethodGet, resumePath, "", http.StatusOK)
+		if after, err := store.FindPlaybackState(t.Context(), alice.id, "9"); err != nil || after.ItemName != "Synthetic Movie" ||
+			after.RunTimeTicks != 100000000 || after.LastSeenAt == nil {
+			t.Fatalf("state after Resume = %+v, err = %v, want Synthetic Movie, runtime 100000000 and last_seen_at", after, err)
+		}
 
 		// Explicit dislike and favorite must survive a subsequent Resume resolution write.
 		h.do(t, alice, http.MethodPost, "/emby/Users/"+alice.syntheticID+"/Items/9/Rating?Likes=false", "", http.StatusOK)
 		h.do(t, alice, http.MethodPost, "/emby/Users/"+alice.syntheticID+"/FavoriteItems/9", "", http.StatusOK)
-		if ud := itemUserData(t, h.do(t, alice, http.MethodGet, "/emby/Users/"+alice.syntheticID+"/Items/Resume", "", http.StatusOK), "9"); ud["Played"] != false || ud["IsFavorite"] != true || ud["Likes"] != false || ud["PlaybackPositionTicks"] != float64(40000000) {
+		if ud := itemUserData(t, h.do(t, alice, http.MethodGet, resumePath, "", http.StatusOK), "9"); ud["Played"] != false || ud["IsFavorite"] != true || ud["Likes"] != false || ud["PlaybackPositionTicks"] != float64(40000000) {
 			t.Fatalf("alice resume UserData = %#v", ud)
 		}
-		if rows, err := h.app.FindRecordsByFilter("user_item_data", "gateway_user = {:u} && item_id = '9'", "", 0, 0, dbx.Params{"u": alice.id}); err != nil || len(rows) != 1 ||
-			rows[0].GetString("item_name") != "Synthetic Movie" || int64(rows[0].GetFloat("run_time_ticks")) != 100000000 ||
-			!rows[0].GetBool("likes_set") || rows[0].GetBool("likes") || rows[0].GetDateTime("last_seen_at").IsZero() {
-			t.Fatalf("persisted row mismatch: rows=%d err=%v", len(rows), err)
+		if saved, err := store.FindPlaybackState(t.Context(), alice.id, "9"); err != nil || saved.Likes == nil || *saved.Likes {
+			t.Fatalf("persisted rating after Resume = %+v, err = %v, want explicit dislike", saved, err)
 		}
 
-		// Clearing Rating drops UserData.Likes; Bob stays isolated from both Alice and backend UserData.
+		bobUD := itemUserData(t, h.do(t, bob, http.MethodGet, "/emby/Users/"+bob.syntheticID+"/Items", "", http.StatusOK), "9")
+		if _, hasLikes := bobUD["Likes"]; hasLikes || bobUD["Played"] != false || bobUD["IsFavorite"] != false || bobUD["PlaybackPositionTicks"] != float64(0) {
+			t.Fatalf("bob UserData leaked backend or alice state: %#v", bobUD)
+		}
+		if counts, err := store.ListItemChildCounts(t.Context(), []string{"13", "14", "15"}); err != nil ||
+			counts["13"].ChildCount != 3 || counts["14"].ChildCount != 2 || counts["15"].ChildCount != 1 {
+			t.Fatalf("cached episode totals = %+v, err = %v, want series 13:3 and seasons 14:2, 15:1", counts, err)
+		}
 		h.do(t, alice, http.MethodDelete, "/emby/Users/"+alice.syntheticID+"/Items/9/Rating", "", http.StatusOK)
 		aliceUD := itemUserData(t, h.do(t, alice, http.MethodGet, "/emby/Users/"+alice.syntheticID+"/Items", "", http.StatusOK), "9")
 		if _, hasLikes := aliceUD["Likes"]; hasLikes {
 			t.Fatalf("cleared rating still exposed Likes: %#v", aliceUD)
-		}
-		bobUD := itemUserData(t, h.do(t, bob, http.MethodGet, "/emby/Users/"+bob.syntheticID+"/Items", "", http.StatusOK), "9")
-		if _, hasLikes := bobUD["Likes"]; hasLikes || bobUD["Played"] != false || bobUD["IsFavorite"] != false || bobUD["PlaybackPositionTicks"] != float64(0) {
-			t.Fatalf("bob UserData leaked backend or alice state: %#v", bobUD)
 		}
 
 		// DisplayPreferences round-trip using the sanitized fixture stays isolated by user and client.
