@@ -489,76 +489,67 @@ func (s *Server) prepareBackendUpgrade(ctx context.Context, r *http.Request, rel
 	return upstream
 }
 
-// refreshAfterUnauthorized confirms that a route-specific 401 reflects shared
-// source credentials before rotating them. Probe failures deliberately leave
-// the original response in place, since they do not establish global expiry.
-//
-// The 401 was observed on the endpoint the request was routed to. When that
-// endpoint is the default endpoint (where the shared token was issued and
-// ordinary REST traffic is served), a literal 401 is global expiry. When the
-// request was routed to a non-default endpoint (e.g. a WS-only CDN that may
-// 401 REST paths such as /System/Info), the default endpoint is probed first:
-// only its 401 justifies rotating the shared token for everyone.
+// refreshAfterUnauthorized confirms expiry with the default endpoint and
+// checks replacement credentials at the endpoint that rejected the request.
 func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstreamRequestSnapshot) (upstreamRequestSnapshot, bool, error) {
-	// Snapshots always carry their endpoint key, so the default endpoint is
-	// reloaded from the store on every confirmation. The routed endpoint's own
-	// probe is authoritative only when it shares the default's base URL.
-	confirm := upstream
-	if upstream.endpointKey != "" {
-		runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
-		if err != nil {
-			return upstream, false, err
-		}
-		defaultSnapshot, err := upstreamRequestSnapshotFromRuntime(runtime)
-		if err != nil {
-			return upstream, false, err
-		}
-		if defaultSnapshot.baseURL != upstream.baseURL {
-			confirm = defaultSnapshot
-		}
-	}
-	unauthorized, err := s.upstreamSnapshotUnauthorized(ctx, confirm)
-	if err != nil || !unauthorized {
-		// The authoritative endpoint is healthy with this token: the routed
-		// endpoint's 401 is endpoint-specific, not global expiry. Keep the
-		// original response and do NOT rotate the shared token.
+	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+	if err != nil {
 		return upstream, false, err
 	}
-	// Authoritative endpoint confirms the shared token is expired. Refresh it.
-	runtime, err := s.upstreamAuth.Refresh(ctx, upstream.token)
-	if err != nil {
-		return upstream, true, err
-	}
-	// Preserve the endpoint this request was routed to: the refreshed token is
-	// shared across endpoints, but the request must continue on its endpoint.
 	refreshed, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
-	if err != nil {
-		return upstream, true, err
+	if err != nil || refreshed.baseURL != upstream.baseURL || refreshed.serverID != upstream.serverID {
+		return upstream, false, err
+	}
+	rotated := refreshed.token == upstream.token
+	if rotated {
+		if err := s.upstreamAuth.backoffError(runtime); err != nil {
+			return upstream, true, err
+		}
+		authority, err := upstreamRequestSnapshotFromRuntime(runtime)
+		if err != nil {
+			return upstream, false, err
+		}
+		status, err := s.probeUpstreamAuth(ctx, authority)
+		if err != nil || status != http.StatusUnauthorized {
+			return upstream, false, err
+		}
+		runtime, err = s.upstreamAuth.Refresh(ctx, upstream.token)
+		if err != nil {
+			return upstream, true, err
+		}
+		refreshed, err = upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
+		if err != nil || refreshed.baseURL != upstream.baseURL || refreshed.serverID != upstream.serverID {
+			return upstream, false, err
+		}
+	}
+	if !rotated || refreshed.baseURL != runtime.Endpoints.Default().BaseURL {
+		status, err := s.probeUpstreamAuth(ctx, refreshed)
+		if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
+			return upstream, false, err
+		}
 	}
 	return refreshed, true, nil
 }
 
-// upstreamSnapshotUnauthorized probes the exact failed source credentials
-// without cookies or redirects. Only a literal 401 confirms global expiry.
-func (s *Server) upstreamSnapshotUnauthorized(ctx context.Context, upstream upstreamRequestSnapshot) (bool, error) {
+func (s *Server) probeUpstreamAuth(ctx context.Context, upstream upstreamRequestSnapshot) (int, error) {
 	u, err := backendURL(upstream.baseURL, "/System/Info")
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, upstreamAuthTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u, nil)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	s.rewriteRequestHeaders(req.Header, upstream)
 	resp, err := s.upstreamAuth.client.Do(req)
 	wrapResponseBodyOnce(resp)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusUnauthorized, nil
+	return resp.StatusCode, nil
 }
 
 type pathPolicyFailure struct {

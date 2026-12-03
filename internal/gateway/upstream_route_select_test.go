@@ -398,3 +398,65 @@ func TestRefreshAfterUnauthorizedRotatesWhenDefaultEndpoint401s(t *testing.T) {
 		t.Fatalf("logins = %d, want 1", logins)
 	}
 }
+
+func TestRefreshAfterUnauthorizedValidatesReplacementOnRoutedEndpoint(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var probes, retries int
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				code := http.StatusUnauthorized
+				switch {
+				case req.URL.Host == "routed.test" && req.URL.Path == "/System/Info" && req.Header.Get("X-Emby-Token") == "replacement":
+					probes++
+					code = status
+				case req.URL.Host == "routed.test" && req.URL.Path == "/Items":
+					if req.Header.Get("X-Emby-Token") == "replacement" {
+						retries++
+						code = http.StatusOK
+					}
+				default:
+					t.Errorf("unexpected upstream request %s %s", req.Method, req.URL)
+				}
+				return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+			})}
+			store := testStore("http://primary.test")
+			store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://routed.test", Enabled: true}
+			runtime, err := store.LoadDefaultUpstreamRuntime(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstream, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, "cf")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CompareAndSwapUpstreamAuth(t.Context(), UpstreamAuthUpdate{
+				SourceID: "source", ExpectedGenerationID: runtime.Source.AuthGenerationID,
+				GenerationID: "replacement-generation", DeviceID: "replacement-device",
+				BackendUserID: "backend-user", BackendToken: "replacement", AuthenticatedAt: time.Now(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			server := NewServer(Config{HTTPClient: client}, store)
+			result, err := server.doUpstreamWithRefresh(t.Context(), upstream, upstreamCall{
+				build: func(up upstreamRequestSnapshot, _ bool) (*http.Request, error) {
+					target, err := url.Parse(up.baseURL + "/Items")
+					if err != nil {
+						return nil, err
+					}
+					return server.newUpstreamRequest(t.Context(), http.MethodGet, target, nil, nil, nil, up)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer result.resp.Body.Close()
+			wantRetries := 0
+			if status == http.StatusOK {
+				wantRetries = 1
+			}
+			if result.resp.StatusCode != status || probes != 1 || retries != wantRetries {
+				t.Fatalf("status=%d routed probes=%d retries=%d, want %d/1/%d", result.resp.StatusCode, probes, retries, status, wantRetries)
+			}
+		})
+	}
+}

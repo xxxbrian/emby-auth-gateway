@@ -42,6 +42,7 @@ type Config struct {
 type Store interface {
 	LoadDefaultUpstreamRuntime(ctx context.Context) (*UpstreamRuntime, error)
 	CompareAndSwapUpstreamAuth(ctx context.Context, update UpstreamAuthUpdate) error
+	RecordUpstreamAuthFailure(ctx context.Context, expected *UpstreamRuntime, attemptedAt time.Time, message string) error
 	UpdateUpstreamServerInfo(ctx context.Context, update UpstreamServerInfoUpdate) error
 	AuthenticateGatewayUser(ctx context.Context, username, password string) (*GatewayUser, error)
 	FindGatewayUserByUsername(ctx context.Context, username string) (*GatewayUser, error)
@@ -177,6 +178,25 @@ func (r *UpstreamRuntime) EndpointForKey(key string) *UpstreamEndpoint {
 		return nil
 	}
 	return r.Endpoints.EnabledByKey(key)
+}
+
+// MatchesAuthConfiguration compares the credentials and endpoint topology used for a login.
+func (r *UpstreamRuntime) MatchesAuthConfiguration(expected *UpstreamRuntime) bool {
+	source, prior := r.Source, expected.Source
+	if source.ID != prior.ID || source.AuthGenerationID != prior.AuthGenerationID || source.ServerID != prior.ServerID ||
+		source.BackendUsername != prior.BackendUsername || source.BackendPassword != prior.BackendPassword ||
+		source.BackendToken != prior.BackendToken || source.BackendUserID != prior.BackendUserID ||
+		source.ClientIdentity != prior.ClientIdentity || len(r.Endpoints) != len(expected.Endpoints) {
+		return false
+	}
+	for _, endpoint := range r.Endpoints {
+		prior := expected.Endpoints.ByKey(endpoint.Key)
+		if prior == nil || endpoint.ID != prior.ID || endpoint.BaseURL != prior.BaseURL ||
+			endpoint.Enabled != prior.Enabled || endpoint.Default != prior.Default {
+			return false
+		}
+	}
+	return true
 }
 
 type UpstreamAuthUpdate struct {

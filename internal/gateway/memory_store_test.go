@@ -145,6 +145,25 @@ func (m *MemoryStore) CompareAndSwapUpstreamAuth(ctx context.Context, update Ups
 	return nil
 }
 
+func (m *MemoryStore) RecordUpstreamAuthFailure(ctx context.Context, expected *UpstreamRuntime, at time.Time, message string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, key, err := loadMemoryDefaultUpstreamRuntime(m.UpstreamSources, m.UpstreamEndpoints)
+	if err != nil {
+		return err
+	}
+	if !current.MatchesAuthConfiguration(expected) {
+		return ErrUpstreamAuthConflict
+	}
+	source := current.Source
+	source.LastLoginAt, source.LastLoginError = &at, message
+	m.UpstreamSources[key] = source
+	return nil
+}
+
 func (m *MemoryStore) UpdateUpstreamServerInfo(ctx context.Context, update UpstreamServerInfoUpdate) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -736,7 +736,8 @@ func TestEmbyWebSocketRetriesOneHandshakeUnauthorized(t *testing.T) {
 func TestProxyRefreshesBackendTokenOnUnauthorized(t *testing.T) {
 	const syntheticUserID = "gateway-user"
 	var refreshCount int
-	var logoutCount int
+	var logoutCount atomic.Int32
+	logoutDone := make(chan struct{})
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/emby/Users/AuthenticateByName":
@@ -759,11 +760,13 @@ func TestProxyRefreshesBackendTokenOnUnauthorized(t *testing.T) {
 			}
 			writeTestJSON(w, map[string]any{"Id": "backend-server", "UserId": "backend-user"})
 		case r.Method == http.MethodPost && r.URL.Path == "/emby/Sessions/Logout":
-			logoutCount++
 			if r.Header.Get("X-Emby-Token") != "backend-token-1" {
-				t.Fatalf("logout token = %q, want old backend token", r.Header.Get("X-Emby-Token"))
+				t.Errorf("logout token = %q, want old backend token", r.Header.Get("X-Emby-Token"))
 			}
 			w.WriteHeader(http.StatusNoContent)
+			if logoutCount.Add(1) == 1 {
+				close(logoutDone)
+			}
 		default:
 			t.Fatalf("unexpected backend request %s %s", r.Method, r.URL.String())
 		}
@@ -796,8 +799,13 @@ func TestProxyRefreshesBackendTokenOnUnauthorized(t *testing.T) {
 	if refreshCount != 1 {
 		t.Fatalf("backend refresh count = %d, want 1", refreshCount)
 	}
-	if logoutCount != 1 {
-		t.Fatalf("backend logout count = %d, want 1", logoutCount)
+	select {
+	case <-logoutDone:
+	case <-time.After(upstreamCleanupTimeout):
+		t.Fatal("old backend identity was not logged out")
+	}
+	if count := logoutCount.Load(); count != 1 {
+		t.Fatalf("backend logout count = %d, want 1", count)
 	}
 	if !hasAuditEvent(store, "backend_token_refresh") {
 		t.Fatalf("missing backend token refresh audit log: %#v", store.AuditLogs)
@@ -972,7 +980,8 @@ func TestProxyRetryRewritesBodyWithRefreshedToken(t *testing.T) {
 		syntheticUserID = "gateway-user"
 	)
 	var refreshCount int
-	var logoutCount int
+	var logoutCount atomic.Int32
+	logoutDone := make(chan struct{})
 	var postCount int
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -1012,11 +1021,13 @@ func TestProxyRetryRewritesBodyWithRefreshedToken(t *testing.T) {
 			}
 			writeTestJSON(w, map[string]any{"Id": "backend-server"})
 		case r.Method == http.MethodPost && r.URL.Path == "/emby/Sessions/Logout":
-			logoutCount++
 			if r.Header.Get("X-Emby-Token") != "backend-token-1" {
-				t.Fatalf("logout token = %q, want old backend token", r.Header.Get("X-Emby-Token"))
+				t.Errorf("logout token = %q, want old backend token", r.Header.Get("X-Emby-Token"))
 			}
 			w.WriteHeader(http.StatusNoContent)
+			if logoutCount.Add(1) == 1 {
+				close(logoutDone)
+			}
 		default:
 			t.Fatalf("unexpected backend request %s %s", r.Method, r.URL.String())
 		}
@@ -1050,8 +1061,13 @@ func TestProxyRetryRewritesBodyWithRefreshedToken(t *testing.T) {
 	if refreshCount != 1 || postCount != 2 {
 		t.Fatalf("refresh/post counts = %d/%d, want 1/2", refreshCount, postCount)
 	}
-	if logoutCount != 1 {
-		t.Fatalf("backend logout count = %d, want 1", logoutCount)
+	select {
+	case <-logoutDone:
+	case <-time.After(upstreamCleanupTimeout):
+		t.Fatal("old backend identity was not logged out")
+	}
+	if count := logoutCount.Load(); count != 1 {
+		t.Fatalf("backend logout count = %d, want 1", count)
 	}
 }
 

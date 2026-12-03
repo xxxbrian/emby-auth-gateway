@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -253,6 +255,98 @@ func TestImageOnlyPassiveRasterAndSeparateBudget(t *testing.T) {
 	if _, _, status := s.Image(context.Background(), "source-b", "../a", "Primary", "small"); status != 400 {
 		t.Fatal("path traversal accepted")
 	}
+}
+
+func TestImageSharesFetchAfterFirstWaiterCancels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := stub()
+		release := make(chan struct{})
+		var calls int
+		reader.image = func(ctx context.Context, _, _, _, _ string) ([]byte, string, int, error) {
+			calls++
+			select {
+			case <-release:
+				return []byte{0xff, 0xd8, 0xff}, "image/jpeg", http.StatusOK, nil
+			case <-ctx.Done():
+				return nil, "", 0, ctx.Err()
+			}
+		}
+		service := New(reader)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		firstDone := make(chan int, 1)
+		go func() {
+			_, _, status := service.Image(ctx, "source-a", "one", "Primary", "small")
+			firstDone <- status
+		}()
+		synctest.Wait()
+		liveDone := make(chan int, 1)
+		go func() {
+			_, _, status := service.Image(t.Context(), "source-a", "one", "Primary", "small")
+			liveDone <- status
+		}()
+		synctest.Wait()
+		cancel()
+		if status := <-firstDone; status != http.StatusServiceUnavailable {
+			t.Errorf("canceled waiter status = %d", status)
+		}
+		synctest.Wait()
+		close(release)
+		if status := <-liveDone; status != http.StatusOK || calls != 1 {
+			t.Fatalf("live waiter status=%d upstream calls=%d", status, calls)
+		}
+		if _, _, status := service.Image(t.Context(), "source-a", "one", "Primary", "small"); status != http.StatusOK || calls != 1 {
+			t.Fatalf("cached image status=%d upstream calls=%d", status, calls)
+		}
+	})
+}
+
+func TestImageAdmissionStaysBoundedAfterWaitersCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := stub()
+		release := make(chan struct{})
+		reader.image = func(ctx context.Context, _, _, _, _ string) ([]byte, string, int, error) {
+			select {
+			case <-release:
+				return []byte{0xff, 0xd8, 0xff}, "image/jpeg", http.StatusOK, nil
+			case <-ctx.Done():
+				return nil, "", 0, ctx.Err()
+			}
+		}
+		service := New(reader)
+		for index := range cap(service.imageAdmissions) {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan int, 1)
+			go func() {
+				_, _, status := service.Image(ctx, "source-a", fmt.Sprintf("item-%d", index), "Primary", "small")
+				done <- status
+			}()
+			synctest.Wait()
+			cancel()
+			if status := <-done; status != http.StatusServiceUnavailable {
+				t.Errorf("canceled image status = %d", status)
+			}
+		}
+		overflow := make(chan int, 1)
+		go func() {
+			_, _, status := service.Image(t.Context(), "source-a", "overflow", "Primary", "small")
+			overflow <- status
+		}()
+		synctest.Wait()
+		select {
+		case status := <-overflow:
+			if status != http.StatusServiceUnavailable {
+				t.Errorf("overflow image status = %d", status)
+			}
+		default:
+			t.Error("overflow image was admitted with all slots occupied")
+		}
+		close(release)
+		synctest.Wait()
+		if _, _, status := service.Image(t.Context(), "source-a", "overflow", "Primary", "small"); status != http.StatusOK {
+			t.Fatalf("image status after work completed = %d", status)
+		}
+	})
 }
 
 func TestMetadataConcurrencyIsBounded(t *testing.T) {
