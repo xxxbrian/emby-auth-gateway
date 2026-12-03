@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,7 +58,7 @@ func UpsertRouteRule(ctx context.Context, app core.App, rule routepolicy.Rule) (
 	// capture WebSocket upgrades on the same path.
 	rule.Transport = strings.ToLower(strings.TrimSpace(rule.Transport))
 	if err := rule.Valid(); err != nil {
-		return RouteRuleDTO{}, err
+		return RouteRuleDTO{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 	rule.Method = strings.TrimSpace(rule.Method)
 	if rule.Method == "*" {
@@ -67,6 +68,9 @@ func UpsertRouteRule(ctx context.Context, app core.App, rule routepolicy.Rule) (
 	rule.Path = strings.TrimSpace(rule.Path)
 	var out RouteRuleDTO
 	err := app.RunInTransaction(func(txApp core.App) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		collection, err := txApp.FindCollectionByNameOrId("route_rules")
 		if err != nil {
 			return err
@@ -85,6 +89,17 @@ func UpsertRouteRule(ctx context.Context, app core.App, rule routepolicy.Rule) (
 			}
 		} else {
 			record = core.NewRecord(collection)
+		}
+		if rule.Enabled {
+			state, err := LoadUpstreamState(txApp)
+			if err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(state.Endpoints, func(endpoint *core.Record) bool {
+				return endpoint.GetString("key") == rule.Target && endpoint.GetBool("enabled")
+			}) {
+				return fmt.Errorf("%w: target endpoint %q must exist and be enabled", ErrInvalidInput, rule.Target)
+			}
 		}
 		record.Set("method", rule.Method)
 		record.Set("path", rule.Path)
@@ -109,7 +124,7 @@ func DeleteRouteRule(ctx context.Context, app core.App, id string) error {
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return fmt.Errorf("route rule id is required")
+		return fmt.Errorf("%w: route rule id is required", ErrInvalidInput)
 	}
 	record, err := app.FindRecordById("route_rules", id)
 	if err != nil {

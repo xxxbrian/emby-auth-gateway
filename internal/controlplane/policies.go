@@ -121,14 +121,14 @@ func UpsertPolicy(ctx context.Context, app core.App, p pathpolicy.Policy) (pathp
 	}
 	action := strings.ToLower(strings.TrimSpace(p.Action))
 	if action != "allow" && action != "deny" {
-		return pathpolicy.Policy{}, fmt.Errorf("action must be allow or deny")
+		return pathpolicy.Policy{}, fmt.Errorf("%w: action must be allow or deny", ErrInvalidInput)
 	}
 	method, path := pathpolicy.NormalizedIdentity(p.Method, p.Path)
 	if method == "" {
 		method = "*"
 	}
-	if path == "" {
-		return pathpolicy.Policy{}, fmt.Errorf("path is required")
+	if err := pathpolicy.ValidatePattern(path); err != nil {
+		return pathpolicy.Policy{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 	var out pathpolicy.Policy
 	err := app.RunInTransaction(func(txApp core.App) error {
@@ -174,7 +174,7 @@ func DeletePolicy(ctx context.Context, app core.App, id string) error {
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return fmt.Errorf("policy id is required")
+		return fmt.Errorf("%w: policy id is required", ErrInvalidInput)
 	}
 	record, err := app.FindRecordById("path_policies", id)
 	if err != nil {

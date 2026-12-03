@@ -118,14 +118,100 @@ func TestUpsertEndpointDisablingDefaultPromotesAnother(t *testing.T) {
 		t.Fatal(err)
 	}
 	primary := endpointByKey(t, app, "primary")
-	if _, err := UpsertEndpoint(context.Background(), app, EndpointUpsertInput{ID: primary.ID, Key: "primary", BaseURL: primary.BaseURL, Enabled: false, IsDefault: false}); err != nil {
+	got, err := UpsertEndpoint(context.Background(), app, EndpointUpsertInput{ID: primary.ID, Key: "primary", BaseURL: primary.BaseURL, Enabled: false, IsDefault: true})
+	if err != nil {
 		t.Fatalf("disable primary: %v", err)
+	}
+	if got.Enabled || got.IsDefault || got != endpointByKey(t, app, primary.Key) {
+		t.Fatalf("disable returned %+v, want the persisted disabled endpoint", got)
 	}
 	if got := endpointByKey(t, app, "cf"); !got.IsDefault || !got.Enabled {
 		t.Fatalf("cf was not promoted: %#v", got)
 	}
 	if err := validateEndpointTopologyAfterMutation(app); err != nil {
 		t.Fatalf("topology invalid: %v", err)
+	}
+}
+
+func TestUpsertEndpointRollsBackRenameWhenRuleUpdateFails(t *testing.T) {
+	t.Parallel()
+	app := seedEndpointTestApp(t)
+	primary := endpointByKey(t, app, "primary")
+	rule, err := UpsertRouteRule(t.Context(), app, routepolicy.Rule{Path: "/Items/*", Target: primary.Key, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeErr := errors.New("synthetic route write failure")
+	app.OnRecordUpdate("route_rules").BindFunc(func(e *core.RecordEvent) error { return writeErr })
+
+	_, err = UpsertEndpoint(t.Context(), app, EndpointUpsertInput{
+		ID: primary.ID, Key: "renamed", BaseURL: primary.BaseURL, Enabled: true, IsDefault: true,
+	})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("rename = %v, want %v", err, writeErr)
+	}
+	if got := endpointByKey(t, app, primary.Key); got != primary {
+		t.Errorf("rollback left endpoint %+v, want %+v", got, primary)
+	}
+	stored, err := app.FindRecordById("route_rules", rule.ID)
+	if err != nil || stored.GetString("target") != primary.Key || !stored.GetBool("enabled") {
+		t.Fatalf("rollback left rule %+v, %v, want the original enabled rule", stored, err)
+	}
+}
+
+func TestUpsertEndpointReturnsAutomaticallyPromotedRecord(t *testing.T) {
+	t.Parallel()
+	app := seedEndpointTestApp(t)
+	primary := endpointByKey(t, app, "primary")
+	got, err := UpsertEndpoint(t.Context(), app, EndpointUpsertInput{
+		ID: primary.ID, Key: primary.Key, BaseURL: primary.BaseURL, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsDefault || got != endpointByKey(t, app, primary.Key) {
+		t.Fatalf("upsert returned %+v, want the persisted default endpoint", got)
+	}
+}
+
+func TestUpsertEndpointRenamesRuleTargetsAndGuardsDisable(t *testing.T) {
+	t.Parallel()
+	app := seedEndpointTestApp(t)
+	ctx := t.Context()
+	ep, err := UpsertEndpoint(ctx, app, EndpointUpsertInput{Key: "cdn", BaseURL: "https://cdn.example", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{true, false} {
+		if _, err := UpsertRouteRule(ctx, app, routepolicy.Rule{Path: "/Items/*", Target: ep.Key, Enabled: enabled}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := EndpointUpsertInput{ID: ep.ID, Key: "edge", BaseURL: ep.BaseURL, Updated: ep.Updated}
+	if _, err := UpsertEndpoint(ctx, app, input); !errors.Is(err, ErrEndpointInvalid) {
+		t.Errorf("rename and disable: got %v, want ErrEndpointInvalid", err)
+	}
+	if got := endpointByKey(t, app, ep.Key); !got.Enabled {
+		t.Fatalf("rejected edit changed the original endpoint: %+v", got)
+	}
+	input.Enabled = true
+	if _, err := UpsertEndpoint(ctx, app, input); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := ListRouteRules(ctx, app)
+	if err != nil || len(rules) != 2 {
+		t.Fatalf("rules = %+v, %v, want two rules", rules, err)
+	}
+	for _, rule := range rules {
+		if rule.Target != input.Key {
+			t.Errorf("rule %s target = %q, want %q", rule.ID, rule.Target, input.Key)
+		}
+	}
+	if rules[0].Enabled == rules[1].Enabled {
+		t.Errorf("rename changed rule activation: %+v", rules)
+	}
+	if err := DeleteEndpoint(ctx, app, ep.ID); !errors.Is(err, ErrEndpointInvalid) {
+		t.Errorf("delete renamed endpoint: got %v, want ErrEndpointInvalid", err)
 	}
 }
 

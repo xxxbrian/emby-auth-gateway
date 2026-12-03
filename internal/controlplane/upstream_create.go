@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +26,9 @@ const (
 	UpstreamSources    = "upstream_sources"
 	UpstreamEndpoints  = "upstream_endpoints"
 )
+
+// ErrUpstreamConflict indicates that the upstream configuration changed during reconfiguration.
+var ErrUpstreamConflict = errors.New("upstream configuration changed during probe; retry setup")
 
 // Test hooks for deterministic cancellation/drift tests.
 var (
@@ -243,19 +247,23 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 	if err != nil {
 		return result, err
 	}
+	if strings.TrimSpace(opts.BackendUsername) == "" {
+		return result, fmt.Errorf("%w: backend username is required", ErrInvalidInput)
+	}
 	state, err := LoadUpstreamStateForCreate(app)
 	if err != nil {
 		return result, err
 	}
 	if state.Source == nil && !opts.AllowCreate {
-		return result, fmt.Errorf("upstream source does not exist; create is not allowed")
+		return result, fmt.Errorf("%w: upstream source does not exist; create is not allowed", ErrInvalidInput)
 	}
-	// Empty password on update reuses the stored secret; create/CLI still need one.
-	resolvedPassword, err := ResolveBackendPassword(app, opts.BackendPassword, opts.EmbyBaseURL)
-	if err != nil {
-		return result, err
+	reusesStoredPassword := opts.BackendPassword == ""
+	if reusesStoredPassword {
+		opts.BackendPassword, err = resolveStoredBackendPassword(state, baseURL)
+		if err != nil {
+			return result, err
+		}
 	}
-	opts.BackendPassword = resolvedPassword
 	identity := opts.identity()
 	var deviceID string
 	var defaultEP *core.Record
@@ -272,22 +280,22 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 		}
 		oldToken, oldURL, oldUserID, oldDeviceID, oldGeneration = state.Source.GetString("backend_token"), defaultEP.GetString("base_url"), state.Source.GetString("backend_user_id"), state.Source.GetString("backend_authorization_device_id"), state.Source.GetString("auth_generation_id")
 		oldIdentity = gateway.BackendClientIdentity{UserAgent: state.Source.GetString("backend_user_agent"), Client: state.Source.GetString("backend_authorization_client"), Device: state.Source.GetString("backend_authorization_device"), Version: state.Source.GetString("backend_authorization_version")}.WithDefaults()
-		if err := rejectEndpointCollision(app, baseURL, state.Source); err != nil {
-			return result, err
-		}
 	}
-	exactNoop := state.Source != nil && completeNoop(state.Source, defaultEP, baseURL, opts, identity)
-	if state.Source == nil {
-		if err := rejectEndpointCollision(app, baseURL, nil); err != nil {
-			return result, err
-		}
+	if err := rejectEndpointCollision(app, baseURL, defaultEP); err != nil {
+		return result, err
 	}
-	expectedID := ""
+	probeRequest := upstreamProbeRequest{
+		baseURL: baseURL, deviceID: deviceID, identity: identity,
+		reusesStoredPassword: reusesStoredPassword,
+		checkRetryURL: func(alt string) error {
+			return rejectEndpointCollision(app, alt, defaultEP)
+		},
+	}
 	if state.Source != nil {
-		expectedID = state.Source.GetString("server_id")
+		probeRequest.expectedServerID = state.Source.GetString("server_id")
 	}
-	if exactNoop {
-		_, _, _, err := probeUpstreamPublic(ctx, NewUpstreamHTTPClient(), baseURL, state.Source.GetString("backend_authorization_device_id"), expectedID, identity)
+	if state.Source != nil && completeNoop(state.Source, defaultEP, baseURL, opts, identity) {
+		_, _, _, err := probeUpstreamPublic(ctx, NewUpstreamHTTPClient(), probeRequest)
 		return result, err
 	}
 	deviceID, err = newBackendDeviceID()
@@ -298,7 +306,8 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 	if err != nil {
 		return result, err
 	}
-	probe, effectiveBase, err := probeUpstream(ctx, baseURL, opts.BackendUsername, opts.BackendPassword, deviceID, expectedID, identity)
+	probeRequest.deviceID = deviceID
+	probe, effectiveBase, err := probeUpstream(ctx, probeRequest, opts.BackendUsername, opts.BackendPassword)
 	if effectiveBase != "" {
 		baseURL = effectiveBase
 	}
@@ -357,9 +366,9 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 			return ownErr
 		}
 		if current.Fingerprint != state.Fingerprint {
-			return fmt.Errorf("upstream configuration changed during probe; retry setup")
+			return ErrUpstreamConflict
 		}
-		if err := rejectEndpointCollision(txApp, baseURL, current.Source); err != nil {
+		if err := rejectEndpointCollision(txApp, baseURL, defaultEP); err != nil {
 			return err
 		}
 		var source *core.Record
@@ -442,7 +451,7 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 		owned, err := ClassifyTokenOwnership(app, oldToken)
 		if err == nil && owned == TokenOwnershipInvocation {
 			if logoutErr := logoutUpstream(ctx, oldURL, oldIdentity, oldDeviceID, oldUserID, oldToken); logoutErr != nil {
-				result.CleanupWarning = fmt.Sprintf("could not log out replaced upstream token: %v", logoutErr)
+				result.CleanupWarning = "could not log out the replaced upstream token"
 			}
 		}
 	}
@@ -454,14 +463,14 @@ func completeNoop(source, endpoint *core.Record, baseURL string, opts UpstreamRe
 	return endpoint.GetString("base_url") == baseURL && source.GetString("backend_username") == opts.BackendUsername && source.GetString("backend_password") == opts.BackendPassword && source.GetString("backend_token") != "" && source.GetString("backend_user_id") != "" && source.GetString("auth_generation_id") != "" && source.GetString("server_id") != "" && source.GetString("backend_user_agent") == identity.UserAgent && source.GetString("backend_authorization_client") == identity.Client && source.GetString("backend_authorization_device") == identity.Device && source.GetString("backend_authorization_version") == identity.Version
 }
 
-func rejectEndpointCollision(app core.App, baseURL string, source *core.Record) error {
+func rejectEndpointCollision(app core.App, baseURL string, replacing *core.Record) error {
 	records, err := app.FindRecordsByFilter(UpstreamEndpoints, "base_url = {:url}", "", 0, 0, dbx.Params{"url": baseURL})
 	if err != nil {
 		return err
 	}
 	for _, record := range records {
-		if source == nil || record.GetString("source") != source.Id || !record.GetBool("enabled") {
-			return fmt.Errorf("refusing setup: target URL is owned by another endpoint")
+		if replacing == nil || record.Id != replacing.Id {
+			return fmt.Errorf("%w: target URL is owned by another endpoint", ErrEndpointInvalid)
 		}
 	}
 	return nil

@@ -92,14 +92,26 @@ func TestUpstreamRuntimeLoadAndAuthCAS(t *testing.T) {
 	if err != nil || runtime.Source.ID != source.Id || depErr != nil || defaultEP.ID != endpoint.Id {
 		t.Fatalf("load runtime = %#v, %v", runtime, err)
 	}
-	at := time.Date(2026, 7, 16, 12, 0, 0, 0, time.UTC)
+	at := time.Date(2026, 7, 16, 12, 0, 0, 123_456_789, time.FixedZone("offset", 3600))
+	previousUpdated := source.GetDateTime("updated")
 	update := gateway.UpstreamAuthUpdate{SourceID: source.Id, GenerationID: "generation-1", DeviceID: "device-2", BackendUserID: "user", BackendToken: "token", AuthenticatedAt: at}
 	if err := store.CompareAndSwapUpstreamAuth(context.Background(), update); err != nil {
 		t.Fatalf("CAS: %v", err)
 	}
 	runtime, err = store.LoadDefaultUpstreamRuntime(context.Background())
-	if err != nil || runtime.Source.AuthGenerationID != "generation-1" || runtime.Source.ClientIdentity.DeviceID != "device-2" || runtime.Source.TokenUpdatedAt == nil || !runtime.Source.TokenUpdatedAt.Equal(at) || runtime.Source.LastLoginError != "" || runtime.Source.ServerName != "immutable server" {
+	if err != nil || runtime.Source.AuthGenerationID != "generation-1" || runtime.Source.ClientIdentity.DeviceID != "device-2" || runtime.Source.TokenUpdatedAt == nil || !runtime.Source.TokenUpdatedAt.Equal(at.Truncate(time.Millisecond)) || runtime.Source.LastLoginError != "" || runtime.Source.ServerName != "immutable server" {
 		t.Fatalf("updated runtime = %#v, %v", runtime, err)
+	}
+	var stored struct {
+		TokenAt string `db:"token_updated_at"`
+		LoginAt string `db:"last_login_at"`
+		Updated string `db:"updated"`
+	}
+	err = app.DB().NewQuery("SELECT token_updated_at, last_login_at, updated FROM upstream_sources WHERE id = {:id}").
+		Bind(dbx.Params{"id": source.Id}).One(&stored)
+	wantAt := at.UTC().Format(types.DefaultDateLayout)
+	if err != nil || stored.TokenAt != wantAt || stored.LoginAt != wantAt || stored.Updated <= previousUpdated.String() {
+		t.Fatalf("stored authentication dates = %+v, %v, want auth dates %q and updated after %q", stored, err, wantAt, previousUpdated.String())
 	}
 	if got, err := app.FindRecordById("upstream_endpoints", inactive.Id); err != nil || got.GetString("base_url") != "https://backup.example" {
 		t.Fatalf("CAS changed inactive endpoint: %#v, %v", got, err)
@@ -240,6 +252,7 @@ func TestUpdateUpstreamServerInfo(t *testing.T) {
 	if err := app.Save(source); err != nil {
 		t.Fatalf("save fixture: %v", err)
 	}
+	previousUpdated := source.GetDateTime("updated")
 	at := time.Date(2026, 7, 16, 12, 0, 0, 123456789, time.FixedZone("offset", 3600))
 	if err := store.UpdateUpstreamServerInfo(context.Background(), gateway.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", ServerName: "new name", CheckedAt: at}); err != nil {
 		t.Fatalf("update name: %v", err)
@@ -253,6 +266,9 @@ func TestUpdateUpstreamServerInfo(t *testing.T) {
 	rawCheckedAt, ok := record.GetRaw("version_checked_at").(types.DateTime)
 	if err != nil || !ok || rawCheckedAt.String() != wantCheckedAt.Format(types.DefaultDateLayout) {
 		t.Fatalf("canonical checked timestamp = %#v, %v", record.GetRaw("version_checked_at"), err)
+	}
+	if got := record.GetDateTime("updated"); got.String() <= previousUpdated.String() {
+		t.Errorf("source updated = %q, want after %q", got.String(), previousUpdated.String())
 	}
 	if err := store.UpdateUpstreamServerInfo(context.Background(), gateway.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", ServerVersion: "new version", CheckedAt: at.Add(time.Hour)}); err != nil {
 		t.Fatalf("update version: %v", err)
@@ -334,7 +350,7 @@ func TestUpdateUpstreamServerInfoErrorsAndConcurrentAuth(t *testing.T) {
 	}
 	runtime, err := store.LoadDefaultUpstreamRuntime(context.Background())
 	metadataCheckedAt := metadataAt.UTC().Truncate(time.Millisecond)
-	authenticatedUTC := authenticatedAt.UTC()
+	authenticatedUTC := authenticatedAt.UTC().Truncate(time.Millisecond)
 	want := before.Source
 	want.ServerName, want.ServerVersion, want.VersionCheckedAt = "new", "1.2", &metadataCheckedAt
 	want.AuthGenerationID, want.ClientIdentity.DeviceID, want.BackendUserID, want.BackendToken = "generation", "new-device", "user", "token"

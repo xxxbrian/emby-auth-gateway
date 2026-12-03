@@ -7,7 +7,36 @@ import (
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
+	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 )
+
+func TestPolicyAndRouteMutationsValidatePathPatterns(t *testing.T) {
+	t.Parallel()
+	app := seedEndpointTestApp(t)
+	for _, test := range []struct {
+		path  string
+		valid bool
+	}{
+		{"Items/{id}", false},
+		{"/Items/{1id}", false},
+		{"/Items/{id}suffix", false},
+		{"/Items/{id", false},
+		{"/Items/*/Details", false},
+		{"*", true},
+		{"/*", true},
+		{"/ItemsPrefix*", true},
+		{"/Items/{section}/*", true},
+		{" /Items/{item_Id2}/ ", true},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			_, policyErr := UpsertPolicy(t.Context(), app, pathpolicy.Policy{Path: test.path, Action: "deny", Enabled: true})
+			_, routeErr := UpsertRouteRule(t.Context(), app, routepolicy.Rule{Path: test.path, Target: "primary", Enabled: true})
+			if (policyErr == nil) != test.valid || (routeErr == nil) != test.valid {
+				t.Fatalf("policy error = %v, route error = %v, want valid = %t", policyErr, routeErr, test.valid)
+			}
+		})
+	}
+}
 
 func TestUpsertPolicyPersistsLegacyWildcardMethod(t *testing.T) {
 	t.Parallel()

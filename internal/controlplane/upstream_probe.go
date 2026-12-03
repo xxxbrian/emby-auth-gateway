@@ -20,6 +20,11 @@ import (
 
 const upstreamResponseLimit = 1 << 20
 
+// ErrUpstreamProbe reports a failed upstream request or an invalid upstream response.
+var ErrUpstreamProbe = errors.New("upstream probe failed")
+
+var errInvalidUpstreamJSON = errors.New("invalid JSON response")
+
 // cleanupGraceTimeout is the maximum time a logout may outlive a cancelled
 // setup operation. It is deliberately shorter than the normal request limit.
 const cleanupGraceTimeout = 2 * time.Second
@@ -45,6 +50,22 @@ type upstreamProbeResult struct {
 	serverID, serverName, version, token, userID string
 }
 
+type upstreamProbeRequest struct {
+	baseURL, deviceID, expectedServerID string
+	identity                            gateway.BackendClientIdentity
+	reusesStoredPassword                bool
+	checkRetryURL                       func(string) error
+}
+
+type upstreamStatusError struct {
+	status   int
+	redirect bool
+}
+
+func (e *upstreamStatusError) Error() string {
+	return fmt.Sprintf("unexpected HTTP status %d", e.status)
+}
+
 // NewUpstreamHTTPClient is a test hook for injecting HTTP clients.
 // Redirects are not followed automatically: a gateway root often 308s to
 // /emby/web/ (HTML), which is not a valid Emby API base. Callers should use
@@ -61,23 +82,22 @@ var NewUpstreamHTTPClient = func() *http.Client {
 // probing attacker URLs with the stored credential. Empty password with no
 // reusable secret returns a clear error.
 func ResolveBackendPassword(app core.App, password, targetBaseURL string) (string, error) {
-	password = strings.TrimSpace(password)
 	if password != "" {
 		return password, nil
 	}
 	if app == nil {
-		return "", fmt.Errorf("backend password is required")
+		return "", fmt.Errorf("%w: backend password is required", ErrInvalidInput)
 	}
 	state, err := LoadUpstreamStateForCreate(app)
 	if err != nil {
 		return "", err
 	}
-	if state.Source == nil {
-		return "", fmt.Errorf("backend password is required (no stored upstream password to reuse)")
-	}
-	stored := strings.TrimSpace(state.Source.GetString("backend_password"))
-	if stored == "" {
-		return "", fmt.Errorf("backend password is required (no stored upstream password to reuse)")
+	return resolveStoredBackendPassword(state, targetBaseURL)
+}
+
+func resolveStoredBackendPassword(state UpstreamState, targetBaseURL string) (string, error) {
+	if state.Source == nil || state.Source.GetString("backend_password") == "" {
+		return "", fmt.Errorf("%w: backend password is required (no stored upstream password to reuse)", ErrInvalidInput)
 	}
 	target, err := NormalizeUpstreamURL(targetBaseURL)
 	if err != nil {
@@ -101,18 +121,18 @@ func ResolveBackendPassword(app core.App, password, targetBaseURL string) (strin
 		}
 	}
 	if configured == "" {
-		return "", fmt.Errorf("backend password is required (no configured upstream URL to match for reuse)")
+		return "", fmt.Errorf("%w: backend password is required (no configured upstream URL to match for reuse)", ErrInvalidInput)
 	}
 	cfgNorm, err := NormalizeUpstreamURL(configured)
 	if err != nil {
-		return "", fmt.Errorf("backend password is required (stored upstream URL invalid)")
+		return "", errors.New("stored upstream base URL is invalid")
 	}
 	// Exact normalized base only. Do not treat /emby as equivalent: different
 	// path roots can route to different services and would leak credentials.
 	if target != cfgNorm {
-		return "", fmt.Errorf("backend password is required when probing a URL other than the configured upstream (%s)", cfgNorm)
+		return "", fmt.Errorf("%w: backend password is required for a different upstream base URL", ErrInvalidInput)
 	}
-	return stored, nil
+	return state.Source.GetString("backend_password"), nil
 }
 
 // ProbeUpstream performs a full upstream check: public system info plus AuthenticateByName.
@@ -121,17 +141,20 @@ func ResolveBackendPassword(app core.App, password, targetBaseURL string) (strin
 // When password is empty, app may be used to reuse the stored upstream password
 // (same as reconfigure); pass nil app to require an explicit password.
 func ProbeUpstream(ctx context.Context, app core.App, in UpstreamReconfigureInput) (serverID, serverName, serverVersion, backendUserID string, latencyMS int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", "", "", 0, err
+	}
 	baseURL, err := NormalizeUpstreamURL(in.EmbyBaseURL)
 	if err != nil {
 		return "", "", "", "", 0, err
 	}
 	username := strings.TrimSpace(in.BackendUsername)
+	if username == "" {
+		return "", "", "", "", 0, fmt.Errorf("%w: backend username is required", ErrInvalidInput)
+	}
 	password, err := ResolveBackendPassword(app, in.BackendPassword, baseURL)
 	if err != nil {
 		return "", "", "", "", 0, err
-	}
-	if username == "" {
-		return "", "", "", "", 0, fmt.Errorf("backend username is required")
 	}
 	identity := in.identity()
 	deviceID, err := newBackendDeviceID()
@@ -139,7 +162,9 @@ func ProbeUpstream(ctx context.Context, app core.App, in UpstreamReconfigureInpu
 		return "", "", "", "", 0, err
 	}
 	start := time.Now()
-	probe, effectiveBase, err := probeUpstream(ctx, baseURL, username, password, deviceID, "", identity)
+	probe, effectiveBase, err := probeUpstream(ctx, upstreamProbeRequest{
+		baseURL: baseURL, deviceID: deviceID, identity: identity, reusesStoredPassword: in.BackendPassword == "",
+	}, username, password)
 	latencyMS = time.Since(start).Milliseconds()
 	if effectiveBase != "" {
 		baseURL = effectiveBase
@@ -157,7 +182,7 @@ func ProbeUpstream(ctx context.Context, app core.App, in UpstreamReconfigureInpu
 func NormalizeUpstreamURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "", fmt.Errorf("--emby-url must be an absolute http(s) URL without userinfo, query, or fragment")
+		return "", fmt.Errorf("%w: upstream URL must be an absolute http(s) URL without userinfo, query, or fragment", ErrInvalidInput)
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	return u.String(), nil
@@ -170,42 +195,47 @@ func embyAuthorization(identity gateway.BackendClientIdentity, deviceID, userID,
 
 func upstreamURL(baseURL, suffix string) string { return strings.TrimRight(baseURL, "/") + suffix }
 
-func probeUpstream(ctx context.Context, baseURL, username, password, deviceID, expectedServerID string, identity gateway.BackendClientIdentity) (upstreamProbeResult, string, error) {
+func probeUpstream(ctx context.Context, request upstreamProbeRequest, username, password string) (upstreamProbeResult, string, error) {
 	client := NewUpstreamHTTPClient()
-	public, publicID, effectiveBase, err := probeUpstreamPublic(ctx, client, baseURL, deviceID, expectedServerID, identity)
+	public, publicID, effectiveBase, err := probeUpstreamPublic(ctx, client, request)
 	if err != nil {
-		return upstreamProbeResult{}, baseURL, err
+		return upstreamProbeResult{}, effectiveBase, err
 	}
-	result, err := authenticateUpstream(ctx, client, effectiveBase, username, password, deviceID, identity, public, publicID)
+	result, err := authenticateUpstream(ctx, client, effectiveBase, username, password, request.deviceID, request.identity, public, publicID)
 	return result, effectiveBase, err
 }
 
 // probeUpstreamPublic returns public info, server ID, and the effective base URL
 // (may append /emby after a redirect-style failure on the bare host).
-func probeUpstreamPublic(ctx context.Context, client *http.Client, baseURL, deviceID, expectedServerID string, identity gateway.BackendClientIdentity) (upstreamPublicInfo, string, string, error) {
+func probeUpstreamPublic(ctx context.Context, client *http.Client, request upstreamProbeRequest) (upstreamPublicInfo, string, string, error) {
 	public := upstreamPublicInfo{}
-	effective := baseURL
-	err := UpstreamRequest(ctx, client, http.MethodGet, upstreamURL(baseURL, "/System/Info/Public"), nil, identity, deviceID, "", "", &public, false)
+	effective := request.baseURL
+	err := UpstreamRequest(ctx, client, http.MethodGet, upstreamURL(effective, "/System/Info/Public"), nil, request.identity, request.deviceID, "", "", &public, false)
 	if err != nil {
-		// Common misconfig: gateway public origin without /emby API base.
-		if alt := embyBaseRetryURL(baseURL, err); alt != "" && alt != baseURL {
-			public = upstreamPublicInfo{}
-			if err2 := UpstreamRequest(ctx, client, http.MethodGet, upstreamURL(alt, "/System/Info/Public"), nil, identity, deviceID, "", "", &public, false); err2 == nil {
-				effective = alt
-				err = nil
-			} else {
-				return public, "", baseURL, fmt.Errorf("public info probe: %w (also tried %s: %v)", err, alt, err2)
-			}
-		} else {
-			return public, "", baseURL, fmt.Errorf("public info probe: %w", err)
+		alt := embyBaseRetryURL(effective, err)
+		if alt == "" {
+			return public, "", effective, fmt.Errorf("%w: public info: %w", ErrUpstreamProbe, err)
 		}
+		if request.reusesStoredPassword {
+			return public, "", effective, fmt.Errorf("%w: supply the backend password to try a different upstream base URL", ErrInvalidInput)
+		}
+		if request.checkRetryURL != nil {
+			if err := request.checkRetryURL(alt); err != nil {
+				return public, "", effective, err
+			}
+		}
+		public = upstreamPublicInfo{}
+		if err := UpstreamRequest(ctx, client, http.MethodGet, upstreamURL(alt, "/System/Info/Public"), nil, request.identity, request.deviceID, "", "", &public, false); err != nil {
+			return public, "", effective, fmt.Errorf("%w: public info after adding /emby: %w", ErrUpstreamProbe, err)
+		}
+		effective = alt
 	}
 	publicID := firstNonEmptyTrimmed(public.ID, public.ServerID)
 	if publicID == "" {
-		return public, "", effective, fmt.Errorf("public info probe: response missing server ID")
+		return public, "", effective, fmt.Errorf("%w: public info response missing server ID", ErrUpstreamProbe)
 	}
-	if expectedServerID != "" && publicID != strings.TrimSpace(expectedServerID) {
-		return public, "", effective, fmt.Errorf("public info probe: server ID differs from the stored source")
+	if request.expectedServerID != "" && publicID != strings.TrimSpace(request.expectedServerID) {
+		return public, "", effective, fmt.Errorf("%w: public info server ID differs from the stored source", ErrInvalidInput)
 	}
 	return public, publicID, effective, nil
 }
@@ -213,28 +243,27 @@ func probeUpstreamPublic(ctx context.Context, client *http.Client, baseURL, devi
 // embyBaseRetryURL suggests an alternate Emby API base when the first probe
 // hits a redirect/HTML gateway root. Returns "" when no retry is warranted.
 func embyBaseRetryURL(baseURL string, probeErr error) string {
-	if probeErr == nil {
-		return ""
-	}
-	msg := probeErr.Error()
-	// Only retry on redirect / non-JSON failures typical of missing /emby.
-	if !strings.Contains(msg, "308") && !strings.Contains(msg, "301") && !strings.Contains(msg, "302") && !strings.Contains(msg, "307") && !strings.Contains(msg, "invalid JSON") && !strings.Contains(msg, "redirect") {
-		return ""
+	if !errors.Is(probeErr, errInvalidUpstreamJSON) {
+		var status *upstreamStatusError
+		if !errors.As(probeErr, &status) {
+			return ""
+		}
+		switch status.status {
+		case http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		default:
+			if !status.redirect {
+				return ""
+			}
+		}
 	}
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	path := strings.TrimRight(u.Path, "/")
-	if path == "" {
-		u.Path = "/emby"
-		return u.String()
+	if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/emby") {
+		return ""
 	}
-	if !strings.HasSuffix(path, "/emby") {
-		u.Path = path + "/emby"
-		return u.String()
-	}
-	return ""
+	return upstreamURL(baseURL, "/emby")
 }
 
 func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, username, password, deviceID string, identity gateway.BackendClientIdentity, public upstreamPublicInfo, publicID string) (upstreamProbeResult, error) {
@@ -244,18 +273,22 @@ func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, use
 	}
 	var rawAuth json.RawMessage
 	if err := UpstreamRequest(ctx, client, http.MethodPost, upstreamURL(baseURL, "/Users/AuthenticateByName"), body, identity, deviceID, "", "", &rawAuth, false); err != nil {
-		return upstreamProbeResult{}, fmt.Errorf("authentication probe: %w", err)
+		var status *upstreamStatusError
+		if errors.As(err, &status) && (status.status == http.StatusUnauthorized || status.status == http.StatusForbidden) {
+			return upstreamProbeResult{}, fmt.Errorf("%w: authentication probe was rejected by the upstream", ErrInvalidInput)
+		}
+		return upstreamProbeResult{}, fmt.Errorf("%w: authentication: %w", ErrUpstreamProbe, err)
 	}
 	result, auth, err := decodeUpstreamAuth(rawAuth)
 	if err != nil {
-		return result, fmt.Errorf("authentication probe: invalid response")
+		return result, fmt.Errorf("%w: invalid authentication response", ErrUpstreamProbe)
 	}
 	if strings.TrimSpace(auth.AccessToken) == "" || auth.AccessToken != strings.TrimSpace(auth.AccessToken) || strings.TrimSpace(auth.User.ID) == "" || auth.User.ID != strings.TrimSpace(auth.User.ID) || strings.TrimSpace(auth.ServerID) == "" {
-		return result, fmt.Errorf("authentication probe: response missing required authentication fields")
+		return result, fmt.Errorf("%w: response missing required authentication fields", ErrUpstreamProbe)
 	}
 	authServerID := strings.TrimSpace(auth.ServerID)
 	if authServerID != publicID {
-		return result, fmt.Errorf("authentication probe: server ID does not match public info")
+		return result, fmt.Errorf("%w: authentication server ID does not match public info", ErrUpstreamProbe)
 	}
 	result.serverID, result.serverName, result.version = publicID, firstNonEmpty(auth.ServerName, public.Name), firstNonEmpty(auth.Version, public.Version)
 	return result, nil
@@ -367,6 +400,13 @@ func UpstreamRequest(ctx context.Context, client *http.Client, method, endpoint 
 		return fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &upstreamStatusError{
+			status: resp.StatusCode,
+			redirect: resp.StatusCode >= 300 && resp.StatusCode < 400 &&
+				strings.TrimSpace(resp.Header.Get("Location")) != "",
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, upstreamResponseLimit+1))
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
@@ -374,17 +414,11 @@ func UpstreamRequest(ctx context.Context, client *http.Client, method, endpoint 
 	if len(data) > upstreamResponseLimit {
 		return fmt.Errorf("response exceeds 1 MiB limit")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" && resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			return fmt.Errorf("unexpected HTTP status %d (redirect to %s); if probing a gateway, use the Emby base path (e.g. https://host/emby)", resp.StatusCode, loc)
-		}
-		return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
-	}
 	if allowEmptySuccess && len(data) == 0 {
 		return nil
 	}
 	if err := json.Unmarshal(data, output); err != nil {
-		return fmt.Errorf("invalid JSON response: %w", err)
+		return fmt.Errorf("%w: %w", errInvalidUpstreamJSON, err)
 	}
 	return nil
 }

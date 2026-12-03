@@ -15,9 +15,11 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/router"
+	"github.com/pocketbase/pocketbase/tools/types"
 )
 
 func TestAdminConfigFromEnv(t *testing.T) {
@@ -380,5 +382,55 @@ func TestCleanupAuditLogs(t *testing.T) {
 	}
 	if err := cleanupAuditLogs(app, time.Now().UTC(), 30); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCleanupKeepsRowsAtTheMillisecondCutoff(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 7, 16, 12, 0, 0, 123_000_000, time.FixedZone("offset", 3600))
+	for _, test := range []struct {
+		table, field string
+		retention    time.Duration
+		cleanup      func(core.App, time.Time) error
+	}{
+		{"playback_events", "occurred_at", 6 * time.Hour, cleanupPlaybackEvents},
+		{"gateway_sessions", "expires_at", 7 * 24 * time.Hour, cleanupGatewaySessions},
+		{"gateway_sessions", "revoked_at", 7 * 24 * time.Hour, cleanupGatewaySessions},
+		{"audit_logs", "created", 30 * 24 * time.Hour, func(app core.App, at time.Time) error {
+			return cleanupAuditLogs(app, at, 30)
+		}},
+	} {
+		t.Run(test.field, func(t *testing.T) {
+			app := newTestApp(t)
+			if err := pbschema.Ensure(app); err != nil {
+				t.Fatal(err)
+			}
+			cutoff := now.Add(-test.retention)
+			for id, at := range map[string]time.Time{"before": cutoff.Add(-time.Millisecond), "equal": cutoff} {
+				fields := dbx.Params{"id": id, test.field: at.UTC().Format(types.DefaultDateLayout)}
+				if test.table == "gateway_sessions" {
+					fields["gateway_token_hash"] = id
+					if test.field == "revoked_at" {
+						fields["expires_at"] = now.UTC().Format(types.DefaultDateLayout)
+					}
+				}
+				if _, err := app.DB().Insert(test.table, fields).Execute(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := test.cleanup(app, now); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := app.FindRecordsByFilter(test.table, "", "id", 0, 0)
+			if err != nil || len(rows) != 1 || rows[0].Id != "equal" {
+				t.Fatalf("cleanup %s retained %v, %v, want only the cutoff row", test.field, rows, err)
+			}
+			if err := test.cleanup(app, now.Add(time.Nanosecond)); err != nil {
+				t.Fatal(err)
+			}
+			if count, err := app.CountRecords(test.table); err != nil || count != 0 {
+				t.Errorf("cleanup %s one nanosecond later retained %d rows, %v, want none", test.field, count, err)
+			}
+		})
 	}
 }

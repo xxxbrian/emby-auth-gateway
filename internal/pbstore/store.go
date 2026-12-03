@@ -23,6 +23,8 @@ type Store struct {
 
 const playbackStateItemIDBatchLimit = 50
 
+const nextUpstreamUpdated = `max(strftime('%Y-%m-%d %H:%M:%fZ', 'now'), coalesce(strftime('%Y-%m-%d %H:%M:%fZ', updated, '+0.001 seconds'), ''))`
+
 func New(app core.App) *Store {
 	return &Store{app: app}
 }
@@ -66,9 +68,9 @@ func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.U
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		at := update.AuthenticatedAt.UTC()
+		at := update.AuthenticatedAt.UTC().Format(types.DefaultDateLayout)
 		result, err := tx.DB().NewQuery(`UPDATE upstream_sources
-			SET auth_generation_id = {:generationID}, backend_authorization_device_id = {:deviceID}, backend_user_id = {:backendUserID}, backend_token = {:backendToken}, token_updated_at = {:authenticatedAt}, last_login_at = {:authenticatedAt}, last_login_error = ''
+			SET auth_generation_id = {:generationID}, backend_authorization_device_id = {:deviceID}, backend_user_id = {:backendUserID}, backend_token = {:backendToken}, token_updated_at = {:authenticatedAt}, last_login_at = {:authenticatedAt}, last_login_error = '', updated = ` + nextUpstreamUpdated + `
 			WHERE id = {:sourceID} AND key = 'default' AND auth_generation_id = {:expectedGenerationID}`).
 			WithContext(ctx).
 			Bind(dbx.Params{
@@ -113,7 +115,8 @@ func (s *Store) UpdateUpstreamServerInfo(ctx context.Context, update gateway.Ups
 		result, err := tx.DB().NewQuery(`UPDATE upstream_sources
 			SET server_name = CASE WHEN {:serverName} <> '' THEN {:serverName} ELSE server_name END,
 				server_version = CASE WHEN {:serverVersion} <> '' THEN {:serverVersion} ELSE server_version END,
-				version_checked_at = {:checkedAt}
+				version_checked_at = {:checkedAt},
+				updated = ` + nextUpstreamUpdated + `
 			WHERE id = {:sourceID} AND key = 'default' AND server_id = {:serverID}`).
 			WithContext(ctx).
 			Bind(dbx.Params{

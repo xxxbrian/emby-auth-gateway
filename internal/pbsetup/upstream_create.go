@@ -99,10 +99,13 @@ func newUpstreamCreateCommand(app core.App) *cobra.Command {
 }
 
 func (o upstreamOptions) validate() error {
-	for name, value := range map[string]string{"--emby-url": o.EmbyBaseURL, "--backend-username": o.BackendUsername, "--backend-password": o.BackendPassword} {
+	for name, value := range map[string]string{"--emby-url": o.EmbyBaseURL, "--backend-username": o.BackendUsername} {
 		if strings.TrimSpace(value) == "" {
 			return fmt.Errorf("%s is required", name)
 		}
+	}
+	if o.BackendPassword == "" {
+		return fmt.Errorf("--backend-password is required")
 	}
 	return nil
 }

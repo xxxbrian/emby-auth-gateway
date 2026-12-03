@@ -50,8 +50,8 @@ func (r Rule) Valid() error {
 	if strings.TrimSpace(r.Target) == "" {
 		return fmt.Errorf("target endpoint key is required")
 	}
-	if strings.TrimSpace(r.Path) == "" {
-		return fmt.Errorf("path is required")
+	if err := pathpolicy.ValidatePattern(r.Path); err != nil {
+		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(r.Transport)) {
 	case TransportAny, TransportHTTP, TransportWebSocket:

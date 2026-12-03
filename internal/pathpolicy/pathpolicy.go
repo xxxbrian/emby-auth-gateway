@@ -2,6 +2,7 @@
 package pathpolicy
 
 import (
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -85,6 +86,27 @@ func canonicalEmbyPath(path string) string {
 		path = path[len(prefix)+1:]
 	}
 	return path
+}
+
+// ValidatePattern checks a stored policy or route path against the matching grammar.
+func ValidatePattern(pattern string) error {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "*" {
+		return nil
+	}
+	if !strings.HasPrefix(pattern, "/") {
+		return errors.New("path must start with / or be *")
+	}
+	prefix := strings.TrimSuffix(pattern, "*")
+	if strings.Contains(prefix, "*") {
+		return errors.New("a wildcard must be the last character in the path")
+	}
+	for segment := range strings.SplitSeq(prefix, "/") {
+		if strings.ContainsAny(segment, "{}") && !parameter(segment) {
+			return errors.New("path parameters must occupy a segment and start with a letter, followed by letters, digits, or underscores")
+		}
+	}
+	return nil
 }
 
 // MatchPath retains legacy exact and terminal-star behavior, while parameters
