@@ -6,6 +6,7 @@ import (
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/dbutils"
 )
 
 // validateTable compares the stored columns and explicit indexes. SQLite
@@ -40,7 +41,7 @@ func validateTable(app core.App, collection *core.Collection) error {
 	}
 	wantIndexes := map[string]string{}
 	for _, index := range collection.Indexes {
-		name := indexName(index)
+		name := dbutils.ParseIndex(index).IndexName
 		wantIndexes[name] = normalizeIndex(index)
 	}
 	if len(indexes) != len(wantIndexes) {
@@ -48,8 +49,9 @@ func validateTable(app core.App, collection *core.Collection) error {
 	}
 	for name, sql := range indexes {
 		want, ok := wantIndexes[name]
-		if !ok || normalizeIndex(sql) != want {
-			return fmt.Errorf("table %q index %q differs: got %q want %q: %w", collection.Name, name, normalizeIndex(sql), want, errPhysicalSchemaMismatch)
+		got := normalizeIndex(sql)
+		if !ok || got != want {
+			return fmt.Errorf("table %q index %q differs: got %q want %q: %w", collection.Name, name, got, want, errPhysicalSchemaMismatch)
 		}
 	}
 	return nil
@@ -92,13 +94,6 @@ func normalizeDefault(value string) string {
 	}
 	return value
 }
-func indexName(sql string) string {
-	parts := strings.Split(sql, "`")
-	if len(parts) >= 2 {
-		return parts[1]
-	}
-	return ""
-}
 func normalizeIndex(sql string) string {
 	sql = strings.ReplaceAll(sql, "`", "\"")
 	sql = strings.ReplaceAll(sql, "[", "\"")
@@ -108,6 +103,5 @@ func normalizeIndex(sql string) string {
 	sql = strings.ReplaceAll(sql, "( ", "(")
 	sql = strings.ReplaceAll(sql, " )", ")")
 	sql = strings.ReplaceAll(sql, " ,", ",")
-	sql = strings.ReplaceAll(sql, "( ", "(")
 	return sql
 }

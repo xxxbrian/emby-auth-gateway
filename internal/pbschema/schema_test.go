@@ -405,42 +405,113 @@ func TestRawMetadataUnknownKeysRejectWithoutRepair(t *testing.T) {
 }
 
 func TestCollectionNameIDCollisionScope(t *testing.T) {
+	t.Parallel()
 	first := core.NewBaseCollection("unrelated_one", "unrelated_id")
 	second := core.NewBaseCollection("unrelated_id", "another_id")
-	snapshot := &collectionSnapshot{byName: map[string]*core.Collection{first.Name: first, second.Name: second}, byID: map[string]*core.Collection{first.Id: first, second.Id: second}}
-	if err := rejectRequiredIDNameCollisions(snapshot); err != nil {
-		t.Fatalf("unrelated collision rejected: %v", err)
-	}
-	required := core.NewBaseCollection("unrelated", "gateway_sessions")
-	snapshot.byName[required.Name], snapshot.byID[required.Id] = required, required
-	if err := rejectRequiredIDNameCollisions(snapshot); !errors.Is(err, ErrUnsupportedSchema) {
-		t.Fatalf("required collision = %v", err)
-	}
-	reverse := core.NewBaseCollection("gateway_sessions", "unrelated_id")
-	snapshot.byName[reverse.Name] = reverse
-	if err := rejectRequiredIDNameCollisions(snapshot); !errors.Is(err, ErrUnsupportedSchema) {
-		t.Fatalf("required reverse collision = %v", err)
+	for _, tc := range []struct {
+		name        string
+		collections []*core.Collection
+		wantErr     error
+	}{
+		{"unrelated_collision", []*core.Collection{first, second}, nil},
+		{"own_name", []*core.Collection{core.NewBaseCollection("gateway_sessions", "gateway_sessions")}, nil},
+		{"reserved_name", []*core.Collection{core.NewBaseCollection("custom_sessions", "gateway_sessions")}, ErrUnsupportedSchema},
+		{"reserved_id", []*core.Collection{second, core.NewBaseCollection("gateway_sessions", second.Name)}, ErrUnsupportedSchema},
+		{"legacy_name", []*core.Collection{core.NewBaseCollection("custom_events", playbackEventsName)}, ErrUnsupportedSchema},
+		{"legacy_id", []*core.Collection{second, core.NewBaseCollection(playbackEventsName, second.Name)}, ErrUnsupportedSchema},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := &collectionSnapshot{byName: map[string]*core.Collection{}, byID: map[string]*core.Collection{}}
+			for _, collection := range tc.collections {
+				snapshot.byName[collection.Name], snapshot.byID[collection.Id] = collection, collection
+			}
+			if err := rejectRequiredIDNameCollisions(snapshot); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("collision check = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 
 func TestFreshIDCollisionRetriesAndRefetchesRelations(t *testing.T) {
+	t.Parallel()
 	app := testApp(t)
 	occupied := core.NewBaseCollection("occupied", "collision_id")
 	lock(occupied)
 	if err := app.Save(occupied); err != nil {
 		t.Fatal(err)
 	}
-	old := generateApplicationID
-	defer func() { generateApplicationID = old }()
-	ids := []string{"occupied", "collision_id", "fresh_id_one", "fresh_id_two", "fresh_id_three", "fresh_id_four", "fresh_id_five", "fresh_id_six", "fresh_id_seven", "fresh_id_eight", "fresh_id_nine", "fresh_id_ten", "fresh_id_eleven", "fresh_id_twelve", "fresh_id_thirteen"}
-	generateApplicationID = func() string { id := ids[0]; ids = ids[1:]; return id }
-	if err := Ensure(app); err != nil {
+	collisions := []string{"occupied", "collision_id", "gateway_sessions", playbackEventsName}
+	allocations := 0
+	generateID := func() string {
+		if len(collisions) > 0 {
+			id := collisions[0]
+			collisions = collisions[1:]
+			return id
+		}
+		allocations++
+		return fmt.Sprintf("fresh_id_%d", allocations)
+	}
+	if err := initializeFreshSchema(app, generateID); err != nil {
 		t.Fatal(err)
 	}
-	source, _ := app.FindCollectionByNameOrId("upstream_sources")
-	endpoint, _ := app.FindCollectionByNameOrId("upstream_endpoints")
-	if source.Id == "occupied" || source.Id == "collision_id" || endpoint.Fields.GetByName("source").(*core.RelationField).CollectionId != source.Id {
-		t.Fatal("fresh ID retry or persisted relation failed")
+	gotIDs := appIDs(t, app)
+	if got := gotIDs["item_child_counts"]; got != "fresh_id_1" {
+		t.Fatalf("first allocated ID = %q, want fresh_id_1", got)
+	}
+	endpoint, err := app.FindCollectionByNameOrId("upstream_endpoints")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := endpoint.Fields.GetByName("source").(*core.RelationField).CollectionId; got != gotIDs["upstream_sources"] {
+		t.Fatalf("source relation ID = %q, want %q", got, gotIDs["upstream_sources"])
+	}
+}
+
+func TestFreshIDExhaustionRollsBackAndRetries(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		collection  string
+		savedBefore int
+	}{
+		{"path_policies", 1},
+		{"gateway_sessions", 4},
+	} {
+		t.Run(tc.collection, func(t *testing.T) {
+			app := testApp(t)
+			before := fullFingerprint(t, app)
+			created := 0
+			app.OnCollectionCreate().BindFunc(func(event *core.CollectionEvent) error {
+				if err := event.Next(); err != nil {
+					return err
+				}
+				created++
+				return nil
+			})
+			calls := 0
+			generateID := func() string {
+				calls++
+				if calls > tc.savedBefore && calls <= tc.savedBefore+maxFreshIDAttempts {
+					if calls%2 == 0 {
+						return "invalid id"
+					}
+					return "fresh_id_1"
+				}
+				return fmt.Sprintf("fresh_id_%d", calls)
+			}
+			err := initializeFreshSchema(app, generateID)
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("allocate collection ID for %q", tc.collection)) {
+				t.Fatalf("initialize fresh schema = %v, want allocation error for %s", err, tc.collection)
+			}
+			if created != tc.savedBefore || calls != tc.savedBefore+maxFreshIDAttempts {
+				t.Fatalf("created %d collections, made %d ID attempts before exhaustion", created, calls)
+			}
+			if fullFingerprint(t, app) != before {
+				t.Fatal("ID allocation failure changed the pristine database")
+			}
+			if err := Ensure(app); err != nil {
+				t.Fatalf("retry after ID allocation failure: %v", err)
+			}
+		})
 	}
 }
 
@@ -630,6 +701,36 @@ func TestD_IndexNormalization(t *testing.T) {
 		if normalizeIndex(canonical) == normalizeIndex(different) {
 			t.Fatalf("semantic difference normalized away: %s", different)
 		}
+	}
+}
+
+func TestValidateTableRecognizesEquivalentIndexIdentifierQuoting(t *testing.T) {
+	t.Parallel()
+	app := testApp(t)
+	collection := base("things")
+	collection.Fields.Add(&core.BoolField{Name: "active"})
+	collection.AddIndex("idx_things_active", true, "active, id", "active = 1")
+	if err := app.Save(collection); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"double_quotes", `CREATE UNIQUE INDEX "idx_things_active" ON "things" ( "active" , "id" ) WHERE "active" = 1`},
+		{"brackets", "CREATE UNIQUE INDEX [idx_things_active] ON [things] ([active], [id]) WHERE [active] = 1"},
+		{"bare", "CREATE UNIQUE INDEX idx_things_active ON things (active, id) WHERE active = 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collection.Indexes = []string{tc.sql}
+			if err := validateTable(app, collection); err != nil {
+				t.Fatalf("validate equivalent index: %v", err)
+			}
+		})
+	}
+	collection.Indexes = []string{`CREATE UNIQUE INDEX "idx_things_active" ON "things" ("active", "id") WHERE "active" = 0`}
+	if err := validateTable(app, collection); !errors.Is(err, errPhysicalSchemaMismatch) {
+		t.Fatalf("validate different partial index = %v, want physical schema mismatch", err)
 	}
 }
 

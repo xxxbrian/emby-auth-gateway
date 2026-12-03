@@ -27,6 +27,8 @@ var requiredNames = []string{
 	"metric_rollups", "playback_sessions", "media_streams",
 }
 
+var reservedCollectionNames = append([]string{"users", playbackEventsName}, requiredNames...)
+
 // historyNames are the admin history collections added in 0.12.6. A database
 // holding every other required collection but none of these was last opened
 // by an older gateway and must pass through v0.12.6 first.
@@ -51,9 +53,13 @@ func Ensure(app core.App) error {
 	case pre0126Schema:
 		return fmt.Errorf("%w: database predates 0.12.6; start v0.12.6 once to upgrade it, then start v0.13.3", ErrUnsupportedSchema)
 	case freshSchema:
+		return initializeFreshSchema(app, core.GenerateDefaultRandomId)
 	default:
 		return fmt.Errorf("%w: required collections are partial or users is not pristine", ErrUnsupportedSchema)
 	}
+}
+
+func initializeFreshSchema(app core.App, generateID func() string) error {
 	return app.RunInTransaction(func(tx core.App) error {
 		snapshot, err := loadCollections(tx)
 		if err != nil {
@@ -80,8 +86,7 @@ func Ensure(app core.App) error {
 			// Save and refetch each collection before using its generated ID in a relation.
 			reserved := freshReservedNames(snapshot)
 			for _, collection := range []*core.Collection{childCounts(), policies(), routeRules(), sources()} {
-				assignFreshID(collection, reserved)
-				if err := tx.Save(collection); err != nil {
+				if err := saveFreshCollection(tx, collection, reserved, generateID); err != nil {
 					return err
 				}
 				persisted, err := collectionByExactName(tx, collection.Name)
@@ -92,8 +97,7 @@ func Ensure(app core.App) error {
 			}
 			dependent := []*core.Collection{sessions(ids["users"]), audit(ids["users"]), userData(ids["users"]), preferences(ids["users"]), endpoints(ids["upstream_sources"])}
 			for _, collection := range append(dependent, historyCollections()...) {
-				assignFreshID(collection, reserved)
-				if err := tx.Save(collection); err != nil {
+				if err := saveFreshCollection(tx, collection, reserved, generateID); err != nil {
 					return err
 				}
 			}
@@ -162,14 +166,6 @@ func loadCollections(app core.App) (*collectionSnapshot, error) {
 		}
 		snapshot.byName[collection.Name], snapshot.byID[collection.Id] = collection, collection
 	}
-	for name, collection := range snapshot.byName {
-		if !requiredCollectionName(name) {
-			continue
-		}
-		if byID := snapshot.byID[name]; byID != nil && byID != collection {
-			return nil, fmt.Errorf("%w: collection name %q collides with collection id", ErrUnsupportedSchema, name)
-		}
-	}
 	if err := rejectRequiredIDNameCollisions(snapshot); err != nil {
 		return nil, err
 	}
@@ -177,13 +173,15 @@ func loadCollections(app core.App) (*collectionSnapshot, error) {
 }
 
 func rejectRequiredIDNameCollisions(snapshot *collectionSnapshot) error {
-	for _, name := range append([]string{"users", playbackEventsName}, requiredNames...) {
-		if byID := snapshot.byID[name]; byID != nil && snapshot.byName[name] != byID {
+	for _, name := range reservedCollectionNames {
+		collection := snapshot.byName[name]
+		if byID := snapshot.byID[name]; byID != nil && byID != collection {
 			return fmt.Errorf("%w: required collection name %q collides with collection id", ErrUnsupportedSchema, name)
 		}
-		collection := snapshot.byName[name]
-		if collection != nil && snapshot.byName[collection.Id] != nil && snapshot.byName[collection.Id] != collection {
-			return fmt.Errorf("%w: required collection id %q collides with collection name", ErrUnsupportedSchema, collection.Id)
+		if collection != nil {
+			if byName := snapshot.byName[collection.Id]; byName != nil && byName != collection {
+				return fmt.Errorf("%w: required collection id %q collides with collection name", ErrUnsupportedSchema, collection.Id)
+			}
 		}
 	}
 	return nil
@@ -348,44 +346,32 @@ func validApplicationID(id string) bool {
 	return len(id) > 0 && len(id) <= 100 && core.DefaultIdRegex.MatchString(id)
 }
 
-var generateApplicationID = core.GenerateDefaultRandomId
+const maxFreshIDAttempts = 32
 
-func assignFreshID(collection *core.Collection, reserved map[string]struct{}) {
-	for {
-		id := generateApplicationID()
-		if validApplicationID(id) {
-			if _, exists := reserved[id]; !exists {
-				collection.Id, reserved[id] = id, struct{}{}
-				return
-			}
+func saveFreshCollection(app core.App, collection *core.Collection, reserved map[string]struct{}, generateID func() string) error {
+	for range maxFreshIDAttempts {
+		id := generateID()
+		if _, exists := reserved[id]; exists || !validApplicationID(id) {
+			continue
 		}
+		collection.Id, reserved[id] = id, struct{}{}
+		return app.Save(collection)
 	}
+	return fmt.Errorf("allocate collection ID for %q: no available ID after %d attempts", collection.Name, maxFreshIDAttempts)
 }
 
 func freshReservedNames(snapshot *collectionSnapshot) map[string]struct{} {
-	result := make(map[string]struct{}, len(snapshot.byID)+len(snapshot.byName)+len(requiredNames)+1)
+	result := make(map[string]struct{}, len(snapshot.byID)+len(snapshot.byName)+len(reservedCollectionNames))
 	for id := range snapshot.byID {
 		result[id] = struct{}{}
 	}
 	for name := range snapshot.byName {
 		result[name] = struct{}{}
 	}
-	for _, name := range append([]string{"users", playbackEventsName}, requiredNames...) {
+	for _, name := range reservedCollectionNames {
 		result[name] = struct{}{}
 	}
 	return result
-}
-
-func requiredCollectionName(name string) bool {
-	if name == "users" {
-		return true
-	}
-	for _, required := range requiredNames {
-		if name == required {
-			return true
-		}
-	}
-	return false
 }
 
 func pristineUsers() *core.Collection {
