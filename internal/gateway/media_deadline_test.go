@@ -134,7 +134,11 @@ func mediaDeadlineResponse(req *http.Request, contentType string, status int) *h
 	if contentType != "" {
 		header.Set("Content-Type", contentType)
 	}
-	return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewBufferString("media")), ContentLength: 5, Request: req}
+	body := []byte("media")
+	if contentType == "image/gif" {
+		body = anonymousGIF()
+	}
+	return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req}
 }
 
 type deadlineRecordingWriter struct {

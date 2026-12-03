@@ -44,7 +44,9 @@ Backend client identity defaults stored with the singleton upstream:
 | `backend_authorization_device_id` | Generated once by `setup` and saved as a UUID |
 | `backend_authorization_version` | `6.1.3` |
 
-Anonymous item-image origin always derives from the configured singleton upstream's active endpoint. The gateway probes only that endpoint tokenlessly, using its persisted client identity, and requires its live `ServerId` to match the singleton source. Only canonical `GET`/`HEAD /emby/Items/{id}/Images/{type}` routes, with an optional decimal image index, are anonymous. `/Users/.../Images/...`, media, metadata, and mutations remain authenticated. Explicit credentials or the resource cookie always use the authenticated path. Anonymous responses currently use `Cache-Control: no-store`; public caching is deferred.
+Anonymous item-image origin always derives from the configured singleton upstream's active endpoint. The gateway probes only that endpoint tokenlessly, using its persisted client identity, and requires its live `ServerId` to match the singleton source. Only canonical `GET`/`HEAD /emby/Items/{id}/Images/{type}` routes, with an optional decimal image index, are anonymous. `/Users/.../Images/...`, media, metadata, and mutations remain authenticated. Explicit credentials or the resource cookie always use the authenticated path.
+
+Fully validated anonymous images with a declared length below 128 KiB can be cached privately for 60 seconds. Streaming bodies, partial responses, HEAD responses, and errors use `Cache-Control: no-store`.
 
 Anonymous image validation is best-effort at startup and during metadata refresh. A missing, malformed, mismatched, or temporarily unavailable singleton endpoint does not block authenticated service; anonymous item images return `503 no-store` until a successful validation publishes the active origin.
 
