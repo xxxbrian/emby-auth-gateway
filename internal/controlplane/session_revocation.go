@@ -1,12 +1,6 @@
-package pbstore
+package controlplane
 
-import (
-	"context"
-	"time"
-
-	"github.com/pocketbase/dbx"
-	"github.com/pocketbase/pocketbase/core"
-)
+import "github.com/pocketbase/pocketbase/core"
 
 const (
 	gatewayUserCredentialBaseline = "@pbInternalGatewayUserCredentials"
@@ -83,7 +77,7 @@ func BindGatewayUserSessionRevocation(app core.App) {
 				return err
 			}
 			if revoke {
-				if _, err := RevokeUserSessions(e.Context, txApp, e.Record.Id); err != nil {
+				if _, err := revokeUserSessionsTx(e.Context, txApp, e.Record.Id); err != nil {
 					return err
 				}
 			}
@@ -91,31 +85,4 @@ func BindGatewayUserSessionRevocation(app core.App) {
 			return nil
 		})
 	})
-}
-
-// RevokeUserSessions marks the user's unrevoked session rows in one transaction.
-func RevokeUserSessions(ctx context.Context, app core.App, userID string) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	var count int
-	err := app.RunInTransaction(func(txApp core.App) error {
-		records, err := txApp.FindAllRecords("gateway_sessions", dbx.HashExp{"gateway_user": userID, "revoked_at": ""})
-		if err != nil {
-			return err
-		}
-		now := time.Now().UTC()
-		for _, record := range records {
-			record.Set("revoked_at", now)
-			if err := txApp.SaveWithContext(ctx, record); err != nil {
-				return err
-			}
-		}
-		count = len(records)
-		return ctx.Err()
-	})
-	if err != nil {
-		return 0, err
-	}
-	return count, nil
 }
