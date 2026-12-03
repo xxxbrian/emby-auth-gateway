@@ -120,7 +120,7 @@ func TestWriteProxyResponseAllowsBodylessImageResponses(t *testing.T) {
 }
 
 func TestWriteProxyResponseValidatesCompleteImage(t *testing.T) {
-	validJPEG := []byte{0xff, 0xd8, 1, 2, 3, 0xff, 0xd9}
+	validJPEG := []byte{0xff, 0xd8, 0xff, 0xfe, 0, 5, 1, 2, 3, 0xff, 0xd9}
 	tests := []struct {
 		name         string
 		status       int
@@ -131,7 +131,7 @@ func TestWriteProxyResponseValidatesCompleteImage(t *testing.T) {
 	}{
 		{name: "valid jpeg", status: http.StatusOK, body: validJPEG},
 		{name: "valid jpeg with trailing padding", status: http.StatusOK, body: append(bytes.Clone(validJPEG), 0, 0)},
-		{name: "clean eof truncated jpeg", status: http.StatusOK, body: []byte{0xff, 0xd8, 1, 2, 3}, wantAbort: true},
+		{name: "clean eof truncated jpeg", status: http.StatusOK, body: validJPEG[:len(validJPEG)-2], wantAbort: true},
 		{name: "partial content", status: http.StatusPartialContent, requestHead: http.Header{"Range": []string{"bytes=0-3"}}, responseHead: http.Header{"Content-Range": []string{"bytes 0-3/100"}}, body: []byte{0xff, 0xd8, 1, 2}},
 	}
 	for _, tt := range tests {

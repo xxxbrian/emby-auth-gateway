@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
@@ -22,6 +24,7 @@ import (
 
 	"golang.org/x/image/webp"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
@@ -351,6 +354,8 @@ func TestAnonymousImageBodylessResponsesDoNotReadUpstream(t *testing.T) {
 
 func TestAnonymousItemImageQueuesBeforeUpstreamAndHonorsCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		emitter := observe.NewEmitter(8)
+		defer emitter.Close()
 		var imageCalls atomic.Int32
 		server := anonymousImageTransportGateway(t, 0, func(r *http.Request) (*http.Response, error) {
 			imageCalls.Add(1)
@@ -361,6 +366,7 @@ func TestAnonymousItemImageQueuesBeforeUpstreamAndHonorsCancellation(t *testing.
 				Body:          io.NopCloser(bytes.NewReader(anonymousGIF())),
 			}, nil
 		})
+		server.emitter = emitter
 		for range cap(server.anonymousImageSlots) {
 			server.anonymousImageSlots <- struct{}{}
 		}
@@ -373,10 +379,10 @@ func TestAnonymousItemImageQueuesBeforeUpstreamAndHonorsCancellation(t *testing.
 		}()
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		canceledDone := make(chan struct{})
+		canceled := httptest.NewRecorder()
+		canceledDone := make(chan any, 1)
 		go func() {
-			defer close(canceledDone)
-			server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodHead, target, nil))
+			canceledDone <- serveAnonymousImageAndRecover(server, canceled, ctx, http.MethodHead)
 		}()
 		synctest.Wait()
 		if got := imageCalls.Load(); got != 0 {
@@ -385,7 +391,8 @@ func TestAnonymousItemImageQueuesBeforeUpstreamAndHonorsCancellation(t *testing.
 		cancel()
 		synctest.Wait()
 		select {
-		case <-canceledDone:
+		case aborted := <-canceledDone:
+			requireCanceledAnonymousImage(t, aborted, canceled, emitter)
 		default:
 			t.Fatal("canceled request is still waiting")
 		}
@@ -397,6 +404,149 @@ func TestAnonymousItemImageQueuesBeforeUpstreamAndHonorsCancellation(t *testing.
 	})
 }
 
+func serveAnonymousImageAndRecover(server *Server, recorder *httptest.ResponseRecorder, ctx context.Context, method string) (aborted any) {
+	defer func() { aborted = recover() }()
+	server.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, method, "/emby/Items/item/Images/Primary", nil))
+	return nil
+}
+
+func requireCanceledAnonymousImage(t *testing.T, aborted any, recorder *httptest.ResponseRecorder, emitter *observe.Emitter) {
+	t.Helper()
+	requests := eventsOf(drainEvents(emitter), observe.KindRequest)
+	if aborted != http.ErrAbortHandler || len(recorder.Header()) != 0 || recorder.Body.Len() != 0 {
+		t.Fatalf("cancel panic/header count/body length = %v/%d/%d", aborted, len(recorder.Header()), recorder.Body.Len())
+	}
+	if len(requests) != 1 || requests[0].StatusClass != observe.Status0 || requests[0].Outcome != observe.OutcomeCanceled {
+		t.Fatalf("canceled request events = %+v", requests)
+	}
+}
+
+type waitingAnonymousImageReader struct {
+	ctx    context.Context
+	prefix []byte
+}
+
+func (reader *waitingAnonymousImageReader) Read(buffer []byte) (int, error) {
+	if len(reader.prefix) != 0 {
+		count := copy(buffer, reader.prefix)
+		reader.prefix = reader.prefix[count:]
+		return count, nil
+	}
+	<-reader.ctx.Done()
+	return 0, reader.ctx.Err()
+}
+
+func TestAnonymousImageReadIdleTimeoutClosesBodyAndReleasesAdmission(t *testing.T) {
+	fixture := anonymousGIF()
+	for _, tc := range []struct {
+		name            string
+		status          int
+		length          int64
+		prefix          []byte
+		wantStatus      int
+		wantAbort       bool
+		wantStatusClass string
+	}{
+		{"buffered probe", http.StatusOK, int64(len(fixture)), fixture[:1], http.StatusGatewayTimeout, false, observe.Status5xx},
+		{"stream copy", http.StatusOK, -1, fixture[:12], http.StatusOK, true, observe.Status0},
+		{"range probe", http.StatusPartialContent, 2, nil, http.StatusGatewayTimeout, false, observe.Status5xx},
+		{"range copy", http.StatusPartialContent, 2, fixture[:1], http.StatusPartialContent, true, observe.Status0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				emitter := observe.NewEmitter(8)
+				defer emitter.Close()
+				body := &lifecycleCloseBody{}
+				server := anonymousImageTransportGateway(t, 0, func(req *http.Request) (*http.Response, error) {
+					body.Reader = &waitingAnonymousImageReader{ctx: req.Context(), prefix: tc.prefix}
+					resp := lifecycleResponse(tc.status, "image/gif", body)
+					resp.ContentLength = tc.length
+					if tc.status == http.StatusPartialContent {
+						resp.Header.Set("Content-Range", "bytes 0-1/14")
+					}
+					return resp, nil
+				})
+				server.emitter = emitter
+				recorder := httptest.NewRecorder()
+				done := make(chan any, 1)
+				go func() { done <- serveAnonymousImageAndRecover(server, recorder, ctx, http.MethodGet) }()
+				synctest.Wait()
+				time.Sleep(proxyResponseHeaderTimeout - time.Nanosecond)
+				synctest.Wait()
+				if len(server.anonymousImageSlots) != 1 || body.closeCount() != 0 {
+					t.Fatal("read ended before the idle deadline")
+				}
+				time.Sleep(2 * time.Nanosecond)
+				synctest.Wait()
+				select {
+				case aborted := <-done:
+					if (tc.wantAbort && aborted != http.ErrAbortHandler) || (!tc.wantAbort && aborted != nil) {
+						t.Fatalf("idle timeout panic = %v", aborted)
+					}
+				default:
+					t.Fatal("idle read did not finish")
+				}
+				if recorder.Code != tc.wantStatus || recorder.Header().Get("Cache-Control") != "no-store" {
+					t.Fatalf("idle timeout status/cache = %d/%q", recorder.Code, recorder.Header().Get("Cache-Control"))
+				}
+				requests := eventsOf(drainEvents(emitter), observe.KindRequest)
+				if len(requests) != 1 || requests[0].StatusClass != tc.wantStatusClass || requests[0].Outcome != observe.OutcomeError {
+					t.Fatalf("idle timeout request events = %+v", requests)
+				}
+				if ctx.Err() != nil || len(server.anonymousImageSlots) != 0 || body.closeCount() != 1 {
+					t.Fatalf("client context error/active slots/body closes = %v/%d/%d", ctx.Err(), len(server.anonymousImageSlots), body.closeCount())
+				}
+			})
+		})
+	}
+}
+
+func TestAnonymousImageClientCancellationBeforeHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantCloses int32
+	}{
+		{"upstream response", 0, 0},
+		{"full image probe", http.StatusOK, 1},
+		{"range probe", http.StatusPartialContent, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				emitter := observe.NewEmitter(8)
+				defer emitter.Close()
+				body := &lifecycleCloseBody{}
+				server := anonymousImageTransportGateway(t, 0, func(req *http.Request) (*http.Response, error) {
+					if tc.status == 0 {
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					}
+					body.Reader = &waitingAnonymousImageReader{ctx: req.Context()}
+					resp := lifecycleResponse(tc.status, "image/gif", body)
+					if tc.status == http.StatusPartialContent {
+						resp.Header.Set("Content-Range", "bytes 0-1/14")
+					}
+					return resp, nil
+				})
+				server.emitter = emitter
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				recorder := httptest.NewRecorder()
+				done := make(chan any, 1)
+				go func() { done <- serveAnonymousImageAndRecover(server, recorder, ctx, http.MethodGet) }()
+				synctest.Wait()
+				cancel()
+				requireCanceledAnonymousImage(t, <-done, recorder, emitter)
+				if len(server.anonymousImageSlots) != 0 || body.closeCount() != tc.wantCloses {
+					t.Fatalf("active slots/body closes after cancel = %d/%d", len(server.anonymousImageSlots), body.closeCount())
+				}
+			})
+		})
+	}
+}
+
 func TestAnonymousItemImageStreamsBeforeEOFWithoutClientTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var data bytes.Buffer
@@ -406,9 +556,9 @@ func TestAnonymousItemImageStreamsBeforeEOFWithoutClientTimeout(t *testing.T) {
 		reader, writer := io.Pipe()
 		defer writer.Close()
 		defer reader.Close()
-		var upstreamHasDeadline bool
+		var upstreamContext context.Context
 		server := anonymousImageTransportGateway(t, time.Second, func(r *http.Request) (*http.Response, error) {
-			_, upstreamHasDeadline = r.Context().Deadline()
+			upstreamContext = r.Context()
 			return &http.Response{
 				StatusCode:    http.StatusOK,
 				Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
@@ -425,15 +575,24 @@ func TestAnonymousItemImageStreamsBeforeEOFWithoutClientTimeout(t *testing.T) {
 			server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/emby/Items/item/Images/Primary", nil))
 		}()
 		imageBody := data.Bytes()
-		if _, err := writer.Write(imageBody[:len(imageBody)-1]); err != nil {
+		trailer := len(imageBody) - 2
+		if _, err := writer.Write(imageBody[:trailer]); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
+		_, upstreamHasDeadline := upstreamContext.Deadline()
 		if recorder.Body.Len() == 0 || upstreamHasDeadline {
 			t.Errorf("before EOF body bytes/whole-request deadline = %d/%v", recorder.Body.Len(), upstreamHasDeadline)
 		}
-		if _, err := writer.Write(imageBody[len(imageBody)-1:]); err != nil {
-			t.Fatal(err)
+		delay := proxyResponseHeaderTimeout/2 + time.Second
+		for offset := trailer; offset < len(imageBody); offset++ {
+			time.Sleep(delay)
+			if err := upstreamContext.Err(); err != nil {
+				t.Fatalf("progressing upstream request ended: %v", err)
+			}
+			if _, err := writer.Write(imageBody[offset : offset+1]); err != nil {
+				t.Fatal(err)
+			}
 		}
 		_ = writer.Close()
 		<-done
@@ -510,6 +669,72 @@ func TestAnonymousFullImagePrivateCacheRequiresValidation(t *testing.T) {
 						t.Errorf("Vary = %q, missing %s", resp.Header.Get("Vary"), name)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestAnonymousJPEGAndPNGRequireCompleteTopLevelFraming(t *testing.T) {
+	imageFixture := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	var jpegBody, pngBody bytes.Buffer
+	if err := jpeg.Encode(&jpegBody, imageFixture, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(&pngBody, imageFixture); err != nil {
+		t.Fatal(err)
+	}
+	jpegPreview := binary.BigEndian.AppendUint16([]byte{0xff, 0xe1}, uint16(jpegBody.Len()+2))
+	jpegPreview = append(jpegPreview, jpegBody.Bytes()...)
+	jpegWithPreview := bytes.Join([][]byte{jpegBody.Bytes()[:2], jpegPreview, jpegBody.Bytes()[2:]}, nil)
+	pngPreviewData := append([]byte("prVw"), pngBody.Bytes()...)
+	pngPreview := binary.BigEndian.AppendUint32(nil, uint32(pngBody.Len()))
+	pngPreview = append(pngPreview, pngPreviewData...)
+	pngPreview = binary.BigEndian.AppendUint32(pngPreview, crc32.ChecksumIEEE(pngPreviewData))
+	pngTrailer := pngBody.Len() - 12
+	pngWithPreview := bytes.Join([][]byte{pngBody.Bytes()[:pngTrailer], pngPreview, pngBody.Bytes()[pngTrailer:]}, nil)
+
+	for _, format := range []struct {
+		contentType string
+		body        []byte
+		trailerSize int
+	}{
+		{"image/jpeg", jpegWithPreview, 2},
+		{"image/png", pngWithPreview, 12},
+	} {
+		t.Run(format.contentType, func(t *testing.T) {
+			complete := append(bytes.Clone(format.body), 0, 0)
+			incomplete := format.body[:len(format.body)-format.trailerSize]
+			for _, tc := range []struct {
+				name       string
+				body       []byte
+				streamed   bool
+				wantStatus int
+				wantCache  string
+			}{
+				{"complete with padding", complete, false, http.StatusOK, "private, max-age=60, must-revalidate"},
+				{"incomplete buffered", incomplete, false, http.StatusBadGateway, "no-store"},
+				{"incomplete streamed", incomplete, true, http.StatusOK, "no-store"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					server := anonymousImageTransportGateway(t, 0, func(*http.Request) (*http.Response, error) {
+						resp := lifecycleResponse(http.StatusOK, format.contentType, io.NopCloser(iotest.OneByteReader(bytes.NewReader(tc.body))))
+						if !tc.streamed {
+							resp.ContentLength = int64(len(tc.body))
+						}
+						return resp, nil
+					})
+					recorder := httptest.NewRecorder()
+					aborted := serveAnonymousImageAndRecover(server, recorder, t.Context(), http.MethodGet)
+					if (tc.streamed && aborted != http.ErrAbortHandler) || (!tc.streamed && aborted != nil) {
+						t.Fatalf("image response panic = %v", aborted)
+					}
+					if recorder.Code != tc.wantStatus || recorder.Header().Get("Cache-Control") != tc.wantCache {
+						t.Fatalf("image status/cache = %d/%q, want %d/%q", recorder.Code, recorder.Header().Get("Cache-Control"), tc.wantStatus, tc.wantCache)
+					}
+					if !tc.streamed && tc.wantStatus == http.StatusOK && !bytes.Equal(recorder.Body.Bytes(), tc.body) {
+						t.Fatal("complete image body changed")
+					}
+				})
 			}
 		})
 	}

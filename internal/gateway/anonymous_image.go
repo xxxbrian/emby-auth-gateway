@@ -14,11 +14,12 @@ import (
 )
 
 const (
-	anonymousImageBodyLimit    = 32 << 20
-	anonymousImageBufferLimit  = 128 << 10
-	anonymousImageBufferBudget = 4 << 20
-	anonymousImageConcurrency  = anonymousImageBufferBudget / anonymousImageBufferLimit
-	anonymousImageQueueTimeout = 250 * time.Millisecond
+	anonymousImageBodyLimit       = 32 << 20
+	anonymousImageBufferLimit     = 128 << 10
+	anonymousImageBufferBudget    = 4 << 20
+	anonymousImageConcurrency     = anonymousImageBufferBudget / anonymousImageBufferLimit
+	anonymousImageQueueTimeout    = 250 * time.Millisecond
+	anonymousImageReadIdleTimeout = proxyResponseHeaderTimeout
 )
 
 func isAnonymousItemImageRoute(r *http.Request, rel string) bool {
@@ -64,16 +65,14 @@ func (s *Server) handleAnonymousItemImage(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
 	if !s.acquireAnonymousImageSlot(ctx) {
-		if ctx.Err() == nil {
-			writeAnonymousImageError(w, http.StatusServiceUnavailable)
-		}
+		abortIfAnonymousImageCanceled(w, ctx)
+		writeAnonymousImageError(w, http.StatusServiceUnavailable)
 		return
 	}
 	defer func() { <-s.anonymousImageSlots }()
-	if ctx.Err() != nil {
-		return
-	}
+	abortIfAnonymousImageCanceled(w, ctx)
 	origin, ok := s.ValidatedAnonymousImageOrigin(ctx)
+	abortIfAnonymousImageCanceled(w, ctx)
 	if !ok {
 		http.Error(w, "anonymous image service unavailable", http.StatusServiceUnavailable)
 		return
@@ -94,7 +93,9 @@ func (s *Server) handleAnonymousItemImage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	upstreamURL.RawQuery = query
-	req, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL.String(), nil)
+	upstreamCtx, cancelUpstream := context.WithCancel(ctx)
+	defer cancelUpstream()
+	req, err := http.NewRequestWithContext(upstreamCtx, r.Method, upstreamURL.String(), nil)
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -105,13 +106,35 @@ func (s *Server) handleAnonymousItemImage(w http.ResponseWriter, r *http.Request
 	req.Header.Set("X-Emby-Authorization", backendAuthHeader(identity, "", "").String())
 	resp, err := s.anonymousImageClient.Do(req)
 	if err != nil {
-		if ctx.Err() == nil {
-			writeAnonymousImageError(w, http.StatusBadGateway)
-		}
+		abortIfAnonymousImageCanceled(w, ctx)
+		writeAnonymousImageError(w, http.StatusBadGateway)
 		return
 	}
+	resp.Body = anonymousImageIdleBody{ReadCloser: resp.Body, cancel: cancelUpstream}
 	defer resp.Body.Close()
 	s.writeAnonymousImageResponse(w, r, rel, resp)
+}
+
+type anonymousImageIdleBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (body anonymousImageIdleBody) Read(buffer []byte) (count int, err error) {
+	timer := time.AfterFunc(anonymousImageReadIdleTimeout, body.cancel)
+	defer func() {
+		if !timer.Stop() {
+			count, err = 0, context.DeadlineExceeded
+		}
+	}()
+	return body.ReadCloser.Read(buffer)
+}
+
+func abortIfAnonymousImageCanceled(w http.ResponseWriter, ctx context.Context) {
+	if ctx.Err() != nil {
+		clear(w.Header())
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func newAnonymousImageClient(proxyClient *http.Client) *http.Client {
@@ -190,6 +213,7 @@ func copyAnonymousImageRequestHeaders(dst, src http.Header) {
 }
 
 func (s *Server) writeAnonymousImageResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response) {
+	abortIfAnonymousImageCanceled(w, r.Context())
 	w.Header().Set("Cache-Control", "no-store")
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest && resp.StatusCode != http.StatusNotModified {
 		writeAnonymousImageError(w, http.StatusBadGateway)
@@ -235,13 +259,18 @@ func (s *Server) writeAnonymousFullImage(w http.ResponseWriter, r *http.Request,
 	}
 	src := bufio.NewReaderSize(newCountedReader(io.LimitReader(resp.Body, anonymousImageBodyLimit+1), s.meter, nil), bufferSize)
 	body, err := src.Peek(probeSize)
+	abortIfAnonymousImageCanceled(w, r.Context())
 	if (err != nil && err != io.EOF) || !imageSignatureMatches(validator.mediaType, body) {
-		writeAnonymousImageError(w, http.StatusBadGateway)
+		writeAnonymousImageReadError(w, err)
 		return
 	}
 	if buffered {
 		_, validationErr := validator.Write(body)
-		if validationErr != nil || validator.Finish() != nil {
+		if validationErr == nil {
+			validationErr = validator.Finish()
+		}
+		abortIfAnonymousImageCanceled(w, r.Context())
+		if validationErr != nil {
 			writeAnonymousImageError(w, http.StatusBadGateway)
 			return
 		}
@@ -289,8 +318,9 @@ func (s *Server) writeAnonymousPartialImage(w http.ResponseWriter, r *http.Reque
 	}
 	var first [1]byte
 	n, err := resp.Body.Read(first[:])
+	abortIfAnonymousImageCanceled(w, r.Context())
 	if (err != nil && err != io.EOF) || n != 1 {
-		writeAnonymousImageError(w, http.StatusBadGateway)
+		writeAnonymousImageReadError(w, err)
 		return
 	}
 	copyAnonymousImageResponseHeaders(w.Header(), resp.Header)
@@ -367,4 +397,12 @@ func writeAnonymousImageError(w http.ResponseWriter, status int) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Del("Content-Length")
 	http.Error(w, http.StatusText(status), status)
+}
+
+func writeAnonymousImageReadError(w http.ResponseWriter, err error) {
+	status := http.StatusBadGateway
+	if isTimeoutError(err) {
+		status = http.StatusGatewayTimeout
+	}
+	writeAnonymousImageError(w, status)
 }

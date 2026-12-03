@@ -64,16 +64,20 @@ func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request,
 	}
 }
 
-const imageValidationTailSize = 12
+const (
+	imageValidationTailSize = 12
+	jpegImageSignature      = "\xff\xd8"
+	pngImageSignature       = "\x89PNG\r\n\x1a\n"
+)
 
 var errInvalidImageBody = errors.New("backend returned an invalid or incomplete image")
 
 func imageSignatureMatches(mediaType string, prefix []byte) bool {
 	switch mediaType {
 	case "image/jpeg":
-		return bytes.HasPrefix(prefix, []byte("\xff\xd8"))
+		return bytes.HasPrefix(prefix, []byte(jpegImageSignature))
 	case "image/png":
-		return bytes.HasPrefix(prefix, []byte("\x89PNG\r\n\x1a\n"))
+		return bytes.HasPrefix(prefix, []byte(pngImageSignature))
 	case "image/webp":
 		return len(prefix) >= 12 && string(prefix[:4]) == "RIFF" && string(prefix[8:12]) == "WEBP"
 	case "image/gif":
@@ -89,8 +93,8 @@ type imageStreamValidator struct {
 	total          int64
 	prefix         [imageValidationTailSize]byte
 	tail           [imageValidationTailSize]byte
-	terminator     string
-	sawTerminator  bool
+	jpeg           jpegImageFraming
+	png            pngImageFraming
 }
 
 func newImageStreamValidator(dst io.Writer, contentType string, expectedLength int64) *imageStreamValidator {
@@ -98,9 +102,9 @@ func newImageStreamValidator(dst io.Writer, contentType string, expectedLength i
 	validator := &imageStreamValidator{dst: dst, mediaType: mediaType, expectedLength: expectedLength}
 	switch mediaType {
 	case "image/jpeg":
-		validator.terminator = "\xff\xd9"
+		validator.jpeg.skip = len(jpegImageSignature)
 	case "image/png":
-		validator.terminator = "\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+		validator.png.skip = int64(len(pngImageSignature))
 	case "image/webp", "image/gif":
 	default:
 		validator.mediaType = ""
@@ -118,8 +122,15 @@ func (v *imageStreamValidator) Write(chunk []byte) (int, error) {
 	if v.expectedLength >= 0 && v.total > v.expectedLength {
 		return 0, errInvalidImageBody
 	}
-	if v.terminator != "" && !v.sawTerminator {
-		v.sawTerminator = containsImageTerminator(v.terminator, v.tail[:buffered], chunk)
+	switch v.mediaType {
+	case "image/jpeg":
+		if !v.jpeg.consume(chunk) {
+			return 0, errInvalidImageBody
+		}
+	case "image/png":
+		if !v.png.consume(chunk) {
+			return 0, errInvalidImageBody
+		}
 	}
 
 	flush := max(0, buffered+len(chunk)-imageValidationTailSize)
@@ -134,14 +145,6 @@ func (v *imageStreamValidator) Write(chunk []byte) (int, error) {
 	remaining := copy(v.tail[:], v.tail[flushTail:buffered])
 	copy(v.tail[remaining:], chunk[flushChunk:])
 	return len(chunk), nil
-}
-
-func containsImageTerminator(terminator string, tail, chunk []byte) bool {
-	var seam [2 * (imageValidationTailSize - 1)]byte
-	overlap := min(len(tail), len(terminator)-1)
-	n := copy(seam[:], tail[len(tail)-overlap:])
-	n += copy(seam[n:], chunk[:min(len(chunk), len(terminator)-1)])
-	return bytes.Contains(chunk, []byte(terminator)) || bytes.Contains(seam[:n], []byte(terminator))
 }
 
 func (v *imageStreamValidator) writeChunk(chunk []byte) (int, error) {
@@ -165,8 +168,10 @@ func (v *imageStreamValidator) Finish() error {
 	buffered := min(v.total, imageValidationTailSize)
 	valid := imageSignatureMatches(v.mediaType, v.prefix[:buffered])
 	switch v.mediaType {
-	case "image/jpeg", "image/png":
-		valid = valid && v.sawTerminator
+	case "image/jpeg":
+		valid = valid && v.jpeg.done
+	case "image/png":
+		valid = valid && v.png.done
 	case "image/webp":
 		valid = valid && int64(binary.LittleEndian.Uint32(v.prefix[4:8]))+8 == v.total
 	case "image/gif":
@@ -177,6 +182,125 @@ func (v *imageStreamValidator) Finish() error {
 	}
 	_, err := v.writeChunk(v.tail[:buffered])
 	return err
+}
+
+type jpegFramingState uint8
+
+const (
+	jpegMarkerStart jpegFramingState = iota
+	jpegMarkerCode
+	jpegLengthHigh
+	jpegLengthLow
+)
+
+type jpegImageFraming struct {
+	skip       int
+	state      jpegFramingState
+	lengthHigh byte
+	scanning   bool
+	done       bool
+}
+
+func (framing *jpegImageFraming) consume(chunk []byte) bool {
+	for len(chunk) > 0 && !framing.done {
+		if framing.skip > 0 {
+			count := min(framing.skip, len(chunk))
+			framing.skip -= count
+			chunk = chunk[count:]
+			continue
+		}
+		switch framing.state {
+		case jpegMarkerStart:
+			marker := 0
+			if framing.scanning {
+				marker = bytes.IndexByte(chunk, 0xff)
+				if marker < 0 {
+					return true
+				}
+			} else if chunk[0] != 0xff {
+				return false
+			}
+			chunk = chunk[marker+1:]
+			framing.state = jpegMarkerCode
+		case jpegMarkerCode:
+			marker := chunk[0]
+			chunk = chunk[1:]
+			switch {
+			case marker == 0xff:
+				continue
+			case marker == 0xd9:
+				framing.done = true
+			case marker == 0xd8 || (marker == 0 && !framing.scanning):
+				return false
+			case marker == 0 || (marker >= 0xd0 && marker <= 0xd7):
+				framing.state = jpegMarkerStart
+			case marker == 0x01:
+				framing.scanning = false
+				framing.state = jpegMarkerStart
+			default:
+				framing.scanning = marker == 0xda
+				framing.state = jpegLengthHigh
+			}
+		case jpegLengthHigh:
+			framing.lengthHigh = chunk[0]
+			chunk = chunk[1:]
+			framing.state = jpegLengthLow
+		case jpegLengthLow:
+			length := int(framing.lengthHigh)<<8 | int(chunk[0])
+			if length < 2 {
+				return false
+			}
+			framing.skip = length - 2
+			chunk = chunk[1:]
+			framing.state = jpegMarkerStart
+		}
+	}
+	return true
+}
+
+type pngImageFraming struct {
+	skip       int64
+	header     [12]byte
+	headerSize int
+	done       bool
+}
+
+func (framing *pngImageFraming) consume(chunk []byte) bool {
+	for len(chunk) > 0 && !framing.done {
+		if framing.skip > 0 {
+			count := min(framing.skip, int64(len(chunk)))
+			framing.skip -= count
+			chunk = chunk[count:]
+			continue
+		}
+		target := 8
+		if framing.headerSize >= target {
+			target = len(framing.header)
+		}
+		count := copy(framing.header[framing.headerSize:target], chunk)
+		framing.headerSize += count
+		chunk = chunk[count:]
+		if framing.headerSize < target {
+			break
+		}
+		if target == len(framing.header) {
+			framing.done = binary.BigEndian.Uint32(framing.header[8:]) == 0xae426082
+			return framing.done
+		}
+		length := binary.BigEndian.Uint32(framing.header[:4])
+		if length > 0x7fffffff {
+			return false
+		}
+		if string(framing.header[4:8]) == "IEND" {
+			if length != 0 {
+				return false
+			}
+			continue
+		}
+		framing.skip = int64(length) + 4
+		framing.headerSize = 0
+	}
+	return true
 }
 
 func (s *Server) rejectInvalidImageResponse(w http.ResponseWriter, r *http.Request, rel string, session *Session, message string) {
