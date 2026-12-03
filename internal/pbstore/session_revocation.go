@@ -8,8 +8,60 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 )
 
+const (
+	gatewayUserCredentialBaseline = "@pbInternalGatewayUserCredentials"
+	gatewayUserPasswordHash       = core.FieldNamePassword + ":hash"
+)
+
+type gatewayUserCredentials struct {
+	passwordHash string
+	email        string
+	enabled      bool
+}
+
+func credentialsFromRecord(record *core.Record) gatewayUserCredentials {
+	return gatewayUserCredentials{
+		passwordHash: record.GetString(gatewayUserPasswordHash),
+		email:        record.Email(),
+		enabled:      record.GetBool("enabled"),
+	}
+}
+
+// preserveUnchangedGatewayCredentials uses a record-local baseline because PocketBase's Original
+// retains the initial read even when the same record is saved again.
+func preserveUnchangedGatewayCredentials(record, stored *core.Record) bool {
+	baseline, ok := record.GetRaw(gatewayUserCredentialBaseline).(gatewayUserCredentials)
+	if !ok {
+		baseline = credentialsFromRecord(record.Original())
+	}
+	current, persisted := credentialsFromRecord(record), credentialsFromRecord(stored)
+	if current.passwordHash == baseline.passwordHash {
+		record.SetRaw(core.FieldNamePassword, stored.GetRaw(core.FieldNamePassword))
+		baseline.passwordHash = persisted.passwordHash
+	}
+	if current.email == baseline.email {
+		record.SetEmail(persisted.email)
+		baseline.email = persisted.email
+	}
+	if current.enabled == baseline.enabled {
+		record.Set("enabled", persisted.enabled)
+		baseline.enabled = persisted.enabled
+	}
+	record.SetRaw(gatewayUserCredentialBaseline, baseline)
+	record.SetTokenKey(stored.TokenKey())
+	return record.GetString(gatewayUserPasswordHash) != persisted.passwordHash || record.GetBool("enabled") != persisted.enabled
+}
+
 // BindGatewayUserSessionRevocation couples gateway-user credential edits and session revocation.
+// PocketBase also rotates the token key on email edits, invalidating pending logins.
 func BindGatewayUserSessionRevocation(app core.App) {
+	app.OnRecordCreateExecute("users").BindFunc(func(e *core.RecordEvent) error {
+		if err := e.Next(); err != nil {
+			return err
+		}
+		e.Record.SetRaw(gatewayUserCredentialBaseline, credentialsFromRecord(e.Record))
+		return nil
+	})
 	app.OnRecordUpdate("users").BindFunc(func(e *core.RecordEvent) error {
 		if err := e.Context.Err(); err != nil {
 			return err
@@ -23,21 +75,20 @@ func BindGatewayUserSessionRevocation(app core.App) {
 			if err != nil {
 				return err
 			}
-			const passwordHash = core.FieldNamePassword + ":hash"
-			passwordChanged := previous.GetString(passwordHash) != e.Record.GetString(passwordHash)
-			disabled := previous.GetBool("enabled") && !e.Record.GetBool("enabled")
-			revoke := passwordChanged || disabled
-			switch {
-			case revoke:
+			revoke := preserveUnchangedGatewayCredentials(e.Record, previous)
+			if revoke {
 				e.Record.RefreshTokenKey()
-			case e.Record.TokenKey() != previous.TokenKey() && e.Record.TokenKey() == e.Record.Original().TokenKey():
-				e.Record.SetTokenKey(previous.TokenKey())
 			}
-			if err := e.Next(); err != nil || !revoke {
+			if err := e.Next(); err != nil {
 				return err
 			}
-			_, err = RevokeUserSessions(e.Context, txApp, e.Record.Id)
-			return err
+			if revoke {
+				if _, err := RevokeUserSessions(e.Context, txApp, e.Record.Id); err != nil {
+					return err
+				}
+			}
+			e.Record.SetRaw(gatewayUserCredentialBaseline, credentialsFromRecord(e.Record))
+			return nil
 		})
 	})
 }

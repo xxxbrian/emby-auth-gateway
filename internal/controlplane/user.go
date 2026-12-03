@@ -133,8 +133,13 @@ func SetUserEnabled(ctx context.Context, app core.App, userID string, enabled bo
 		if err != nil {
 			return err
 		}
+		repeatDisable := !enabled && !record.GetBool("enabled")
 		record.Set("enabled", enabled)
-		return txApp.SaveWithContext(ctx, record)
+		if err := txApp.SaveWithContext(ctx, record); err != nil || !repeatDisable {
+			return err
+		}
+		_, err = pbstore.RevokeUserSessions(ctx, txApp, userID)
+		return err
 	})
 }
 
