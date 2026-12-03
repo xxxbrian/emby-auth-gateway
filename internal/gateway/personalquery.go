@@ -299,6 +299,19 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 			seriesIDs, seasonIDs = aggregateItemIDs(batch)
 		}
 		if len(seriesIDs)+len(seasonIDs) > 0 {
+			containerMembership := func(state PlaybackState) [2]string {
+				var ids [2]string
+				if state.OrphanedAt != nil || (state.ItemType != "" && !strings.EqualFold(state.ItemType, "Episode")) {
+					return ids
+				}
+				if slices.Contains(seriesIDs, state.SeriesID) {
+					ids[0] = state.SeriesID
+				}
+				if slices.Contains(seasonIDs, state.SeasonID) {
+					ids[1] = state.SeasonID
+				}
+				return ids
+			}
 			for _, item := range batch {
 				id, _ := stringField(item, "Id")
 				stored := byID[id]
@@ -313,10 +326,16 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 				seasonID, _ := stringField(item, "SeasonId")
 				if slices.Contains(seriesIDs, stored.SeriesID) || slices.Contains(seriesIDs, seriesID) ||
 					slices.Contains(seasonIDs, stored.SeasonID) || slices.Contains(seasonIDs, seasonID) {
-					if _, err := s.reconcileReadState(ctx, stored, item, true, now); err != nil {
+					resolved := *stored
+					reconcileResolvedItem(&resolved, item, true, now)
+					if containerMembership(resolved) == containerMembership(*stored) {
+						continue
+					}
+					if err := s.store.SavePlaybackResolution(ctx, resolved); err != nil {
 						http.Error(w, "items unavailable", http.StatusInternalServerError)
 						return
 					}
+					*stored = resolved
 				}
 			}
 		}

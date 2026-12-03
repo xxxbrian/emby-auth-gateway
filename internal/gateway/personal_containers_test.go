@@ -508,6 +508,50 @@ func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
 	}
 }
 
+func TestNegativePlayedPageSkipsOffPageTitleWrite(t *testing.T) {
+	t.Parallel()
+	episode := map[string]any{"Id": "episode", "Name": "New title", "Type": "Episode", "SeriesId": "show"}
+	var requests atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		writeTestJSON(w, map[string]any{"Items": []any{
+			map[string]any{"Id": "movie", "Type": "Movie"},
+			map[string]any{"Id": "show", "Type": "Series", "RecursiveItemCount": 1},
+			episode,
+		}, "TotalRecordCount": 3})
+	}))
+	defer backend.Close()
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), resolutionErr: ErrStoreUnavailable}
+	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	if err := store.SavePlaybackState(t.Context(), PlaybackState{
+		GatewayUserID: "u1", ItemID: "episode", ItemName: "Old title", ItemType: "Episode", SeriesID: "show",
+		Played: true, Fingerprint: itemFingerprint(episode),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gateway := NewServer(Config{GatewayBasePath: "/emby"}, store)
+	req := httptest.NewRequest(http.MethodGet, "/emby/Users/gateway-user/Items?api_key=gateway-token&IsPlayed=false&Limit=1", nil)
+	resp := httptest.NewRecorder()
+	gateway.ServeHTTP(resp, req)
+
+	if got := requests.Load(); got != 1 {
+		t.Errorf("upstream requests = %d, want 1", got)
+	}
+	if store.resolutionCalls != 0 {
+		t.Errorf("resolution write attempts = %d, want 0", store.resolutionCalls)
+	}
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %q, want 200", resp.Code, resp.Body.String())
+	}
+	var body map[string]any
+	decodeJSON(t, resp.Body, &body)
+	ids := itemIDsFromResponse(body["Items"].([]any))
+	if !slices.Equal(ids, []string{"movie"}) || body["TotalRecordCount"] != float64(1) {
+		t.Errorf("ids = %v, total = %v, want [movie], 1", ids, body["TotalRecordCount"])
+	}
+}
+
 func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
 	t.Parallel()
 	const total = 12
