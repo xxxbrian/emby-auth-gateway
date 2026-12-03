@@ -252,7 +252,7 @@ func (s *Server) handleCurrentUser(w http.ResponseWriter, r *http.Request, rel s
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
+	applyPersonalizedCachePolicy(w.Header(), resourceRouteNone)
 	writeJSON(w, http.StatusOK, privateUserDTO(session.GatewayUsername, session.SyntheticUserID, s.cfg.GatewayServerID))
 }
 

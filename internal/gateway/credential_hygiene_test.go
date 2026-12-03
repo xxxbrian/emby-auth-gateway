@@ -132,23 +132,24 @@ func TestProxyTextContentTypeAtPlaylistPath(t *testing.T) {
 	}{
 		{
 			name: "playlist", contentType: "text/plain; charset=utf-8",
-			body:     "#EXTM3U\n#EXTINF:1,\nsegment.ts\n",
-			wantBody: "#EXTM3U\n#EXTINF:1,\n" + gatewayBase + "/Videos/fixture/segment.ts\n",
-			status:   http.StatusOK, wantStatus: http.StatusOK,
+			body:      "#EXTM3U\n#EXTINF:1,\nsegment.ts\n",
+			wantBody:  "#EXTM3U\n#EXTINF:1,\n" + gatewayBase + "/Videos/fixture/segment.ts\n",
+			wantCache: "private, no-store",
+			status:    http.StatusOK, wantStatus: http.StatusOK,
 		},
 		{
 			name: "HTML", contentType: "text/html", body: "<p>Fixture notice</p>",
-			wantBody: "<p>Fixture notice</p>", wantCache: "no-store",
+			wantBody: "<p>Fixture notice</p>", wantCache: "private, no-store",
 			status: http.StatusOK, wantStatus: http.StatusOK,
 		},
 		{
 			name: "XML", contentType: "application/xml", body: "<notice>Fixture</notice>",
-			wantBody: "<notice>Fixture</notice>", wantCache: "no-store",
+			wantBody: "<notice>Fixture</notice>", wantCache: "private, no-store",
 			status: http.StatusOK, wantStatus: http.StatusOK,
 		},
 		{
 			name: "text error", contentType: "text/plain", body: "Fixture unavailable",
-			wantBody: "Fixture unavailable", wantCache: "no-store",
+			wantBody: "Fixture unavailable", wantCache: "private, no-store",
 			status: http.StatusNotFound, wantStatus: http.StatusNotFound,
 		},
 		{
@@ -235,6 +236,7 @@ func TestProxyRefetchUsesRefreshedUpstreamSnapshot(t *testing.T) {
 	const upstreamBase = "https://upstream.test"
 	const freshUser, freshToken = "refreshed-fixture-user", "refreshed-fixture-token"
 	const page = "fixture page"
+	const streamPath = "/Videos/fixture/stream"
 	const byteRange, ifRange = "bytes=0-3", `"fixture-tag"`
 	wantAttempts := []struct{ userID, token, rangeValue, ifRangeValue string }{
 		{"backend-user", "backend-token", byteRange, ifRange},
@@ -252,7 +254,7 @@ func TestProxyRefetchUsesRefreshedUpstreamSnapshot(t *testing.T) {
 			body = `{"AccessToken":"` + freshToken + `","ServerId":"backend-server","User":{"Id":"` + freshUser + `"}}`
 		case "/Sessions/Logout":
 			status = http.StatusNoContent
-		case "/Items/fixture":
+		case streamPath:
 			if attempts >= len(wantAttempts) {
 				return nil, errors.New("unexpected extra fixture request")
 			}
@@ -283,7 +285,7 @@ func TestProxyRefetchUsesRefreshedUpstreamSnapshot(t *testing.T) {
 	store := testStore(upstreamBase)
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	srv := NewServer(Config{HTTPClient: client}, store)
-	req := httptest.NewRequest(http.MethodGet, "https://gateway.test/emby/Items/fixture?UserId=gateway-user", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://gateway.test/emby"+streamPath+"?UserId=gateway-user", nil)
 	req.Header.Set("X-Emby-Token", "gateway-token")
 	req.Header.Set("Range", byteRange)
 	req.Header.Set("If-Range", ifRange)

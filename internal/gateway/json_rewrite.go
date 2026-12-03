@@ -98,28 +98,10 @@ func rewriteStringWithSnapshot(s string, session *Session, upstream upstreamRequ
 	return s
 }
 
-func copyResponseHeadersWithSnapshot(dst, src http.Header, rel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) {
-	for k, vals := range src {
-		if isHopHeader(k) || strings.EqualFold(k, "Content-Length") {
-			continue
-		}
-		for _, val := range vals {
-			if strings.EqualFold(k, "Set-Cookie") && strings.HasPrefix(strings.TrimSpace(val), resourceCookieName+"=") {
-				continue
-			}
-			if strings.EqualFold(k, "Location") || strings.EqualFold(k, "Content-Location") {
-				val = rewriteResponseLocation(val, rel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
-			} else {
-				val = rewriteStringWithSnapshot(val, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
-			}
-			dst.Add(k, val)
-		}
-	}
-}
-
 func copyRequestHeaders(dst, src http.Header) {
+	nominated := connectionNominatedHeaders(src)
 	for k, vals := range src {
-		if isHopHeader(k) || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Accept-Encoding") {
+		if _, hop := nominated[http.CanonicalHeaderKey(k)]; hop || isHopHeader(k) || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Accept-Encoding") {
 			continue
 		}
 		for _, val := range vals {
@@ -140,22 +122,16 @@ func isHopHeader(k string) bool {
 
 func isJSONContentType(ct string) bool {
 	mt, _, _ := mime.ParseMediaType(ct)
+	return isJSONMediaType(mt)
+}
+
+func isJSONMediaType(mt string) bool {
 	return mt == "application/json" || strings.HasSuffix(mt, "+json")
 }
 
 func looksLikeJSON(data []byte) bool {
 	data = bytes.TrimSpace(data)
 	return len(data) > 0 && (data[0] == '{' || data[0] == '[')
-}
-
-func isM3U8ContentType(ct string) bool {
-	mt, _, _ := mime.ParseMediaType(ct)
-	return mt == "application/vnd.apple.mpegurl" || mt == "application/x-mpegurl" || mt == "audio/mpegurl"
-}
-
-func isStreamingContentType(ct string) bool {
-	mt, _, _ := mime.ParseMediaType(ct)
-	return strings.HasPrefix(mt, "video/") || strings.HasPrefix(mt, "audio/") || strings.HasPrefix(mt, "image/") || mt == "application/octet-stream"
 }
 
 func isImageContentType(ct string) bool {

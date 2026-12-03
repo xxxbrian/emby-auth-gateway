@@ -54,7 +54,7 @@ func (s *Server) tryWriteProxyJSON(w http.ResponseWriter, r *http.Request, rel s
 		return true
 	}
 	payload = append(payload, '\n')
-	w.Header().Del("Content-Length")
+	commitProxyResponseHeaders(w.Header(), r, resp, proxyResponseJSON, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = countEgressWrite(w, s.meter, nil, payload)

@@ -22,7 +22,7 @@ func TestCurrentUserIsAuthenticatedAndMatchesLoginUser(t *testing.T) {
 	loginUser := authenticated["User"].(map[string]any)
 	for _, path := range []string{"/Users/gateway-user?api_key=" + token, "/Users/Me?api_key=" + token, "/Users/gateway-user?api_key=" + token + "&Reconnect=true"} {
 		resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby"+path, nil))
-		if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-store" {
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "private, no-store" {
 			t.Fatalf("%s status/cache = %d/%q", path, resp.StatusCode, resp.Header.Get("Cache-Control"))
 		}
 		var current map[string]any

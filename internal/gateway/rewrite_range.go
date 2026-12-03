@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,21 +35,20 @@ func withoutRangeHeaders(h http.Header) http.Header {
 	return h
 }
 
-// proxyRewritesBody reports whether writeProxyResponseWithSnapshot rewrites
-// the body of a non-200 response; it mirrors that function's branch order.
-// (A 200 without Content-Type is sniffed later, but a 200 is never partial.)
-func proxyRewritesBody(r *http.Request, rel string, resp *http.Response) bool {
-	if !responseAllowsBody(r.Method, resp.StatusCode) {
+func shouldRefetchRewrittenRange(r *http.Request, rel string, kind proxyResponseKind, resp *http.Response) bool {
+	if r.Method != http.MethodGet || kind == proxyResponseMedia || kind == proxyResponseImage {
 		return false
 	}
-	ct := resp.Header.Get("Content-Type")
-	if isM3U8ContentType(ct) || responseIsM3U8(resp) || proxyScrubsText(resp) {
-		return true
+	if resp.StatusCode == http.StatusPartialContent && kind.rewritesBody() {
+		return !promoteCompleteRange(resp)
 	}
-	if isMediaStreamResponse(r, rel, resp) || isImageContentType(ct) {
-		return false
-	}
-	return isJSONContentType(ct) || strings.TrimSpace(ct) == ""
+	return resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && r.Header.Get("Range") != "" &&
+		shouldIgnoreUnsatisfiedRange(rel, kind, resp)
+}
+
+func shouldIgnoreUnsatisfiedRange(rel string, kind proxyResponseKind, resp *http.Response) bool {
+	return !routeMayServeUnrewrittenValidators(rel) ||
+		(kind.rewritesBody() && (kind != proxyResponseScrubbedText || responseIsM3U8(resp)))
 }
 
 // promoteCompleteRange turns a 206 whose Content-Range spans the whole
@@ -57,6 +57,10 @@ func proxyRewritesBody(r *http.Request, rel string, resp *http.Response) bool {
 func promoteCompleteRange(resp *http.Response) bool {
 	size, ok := completeContentRange(resp.Header.Get("Content-Range"))
 	if !ok || (resp.ContentLength >= 0 && resp.ContentLength != size) {
+		return false
+	}
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType == "multipart/byteranges" {
 		return false
 	}
 	resp.StatusCode = http.StatusOK
@@ -91,9 +95,9 @@ func completeContentRange(value string) (int64, bool) {
 	return size, true
 }
 
-// dropEntityRangeHeaders removes upstream headers that describe byte ranges
-// of the pre-rewrite body.
-func dropEntityRangeHeaders(h http.Header) {
-	h.Del("Content-Range")
-	h.Del("Accept-Ranges")
+func validUnsatisfiedContentRange(value string) bool {
+	unit, size, ok := strings.Cut(value, " */")
+	return ok && len(unit) == len("bytes") && strings.EqualFold(unit, "bytes") && size != "" && strings.IndexFunc(size, func(digit rune) bool {
+		return digit < '0' || digit > '9'
+	}) < 0
 }

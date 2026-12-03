@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -82,13 +83,14 @@ func TestProxyCloseLifecycleInitialSuccess(t *testing.T) {
 	requireLifecycleOwner(t, response)
 }
 
-func TestProxyUnauthorizedRetryCloseLifecycle(t *testing.T) {
+func TestProxyUnauthorizedAndRangeRetryCloseLifecycle(t *testing.T) {
 	initial := newLifecycleCloseBody("stale", nil)
 	probe := newLifecycleCloseBody("stale", nil)
 	auth := newLifecycleCloseBody(`{"AccessToken":"new-token","ServerId":"backend-server","User":{"Id":"backend-user","Name":"shared"}}`, nil)
 	logout := newLifecycleCloseBody("", nil)
+	partial := newLifecycleCloseBody(`{"ok":`, nil)
 	replacement := newLifecycleCloseBody(`{"ok":true}`, nil)
-	var initialResponse, probeResponse, replacementResponse *http.Response
+	var initialResponse, probeResponse, partialResponse, replacementResponse *http.Response
 	itemsCalls := 0
 	transport := lifecycleRoundTripper(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
@@ -97,6 +99,17 @@ func TestProxyUnauthorizedRetryCloseLifecycle(t *testing.T) {
 			if itemsCalls == 1 {
 				initialResponse = lifecycleResponse(http.StatusUnauthorized, "text/plain", initial)
 				return initialResponse, nil
+			}
+			if got := req.URL.Query().Get("api_key"); got != "new-token" {
+				t.Errorf("attempt %d used a stale snapshot", itemsCalls)
+			}
+			if itemsCalls == 2 {
+				partialResponse = lifecycleResponse(http.StatusPartialContent, "application/json", partial)
+				partialResponse.Header.Set("Content-Range", "bytes 0-5/11")
+				return partialResponse, nil
+			}
+			if got := req.Header.Get("Range"); got != "" {
+				t.Errorf("whole fetch forwarded Range %q", got)
 			}
 			replacementResponse = lifecycleResponse(http.StatusOK, "application/json", replacement)
 			return replacementResponse, nil
@@ -114,8 +127,10 @@ func TestProxyUnauthorizedRetryCloseLifecycle(t *testing.T) {
 	})
 	server := newLifecycleTestServer(t, transport)
 	writer := httptest.NewRecorder()
-	server.ServeHTTP(writer, lifecycleGatewayRequest("/emby/Items?api_key=gateway-token"))
-	if writer.Code != http.StatusOK || itemsCalls != 2 {
+	req := lifecycleGatewayRequest("/emby/Items?api_key=gateway-token")
+	req.Header.Set("Range", "bytes=0-5")
+	server.ServeHTTP(writer, req)
+	if writer.Code != http.StatusOK || itemsCalls != 3 {
 		t.Fatalf("status=%d item calls=%d body=%q", writer.Code, itemsCalls, writer.Body.String())
 	}
 	for name, body := range map[string]*lifecycleCloseBody{
@@ -123,18 +138,68 @@ func TestProxyUnauthorizedRetryCloseLifecycle(t *testing.T) {
 		"unauthorized probe": probe,
 		"auth refresh":       auth,
 		"logout":             logout,
+		"discarded partial":  partial,
 		"retry replacement":  replacement,
 	} {
 		if body.closeCount() != 1 {
 			t.Fatalf("%s close count=%d", name, body.closeCount())
 		}
 	}
-	requireDistinctLifecycleOwners(t, initialResponse, probeResponse, replacementResponse)
+	requireDistinctLifecycleOwners(t, initialResponse, probeResponse, partialResponse, replacementResponse)
+}
+
+func TestProxyRewrittenRangeRefetchCloseLifecycle(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusOK, http.StatusPartialContent, http.StatusRequestTimeout} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			first := newLifecycleCloseBody(`{"Items":`, nil)
+			second := newLifecycleCloseBody(`{"Items":[]}`, nil)
+			initial := lifecycleResponse(http.StatusPartialContent, "application/json", first)
+			initial.Header.Set("Content-Range", "bytes 0-8/20")
+			replacement := lifecycleResponse(status, "application/json", second)
+			replacement.Header.Set("ETag", `"upstream"`)
+			want := status
+			if status == http.StatusPartialContent {
+				replacement.Header.Set("Content-Range", "bytes 0-10/20")
+				want = http.StatusBadGateway
+			}
+			if status == http.StatusRequestTimeout {
+				second.Reader = errorMediaReader{err: context.Canceled}
+			}
+			calls := 0
+			server := newLifecycleTestServer(t, lifecycleRoundTripper(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 && req.Header.Get("Range") == "bytes=0-8" {
+					return initial, nil
+				}
+				if calls == 2 && req.Header.Get("Range") == "" && first.closeCount() == 1 {
+					return replacement, nil
+				}
+				t.Fatalf("call %d: Range=%q, first closes=%d", calls, req.Header.Get("Range"), first.closeCount())
+				return nil, nil
+			}))
+			req := lifecycleGatewayRequest("/emby/Items?api_key=gateway-token")
+			req.Header.Set("Range", "bytes=0-8")
+			writer := httptest.NewRecorder()
+			if status == http.StatusRequestTimeout {
+				requireAbortHandler(t, func() { server.ServeHTTP(writer, req) })
+			} else if server.ServeHTTP(writer, req); writer.Code != want {
+				t.Fatalf("status = %d, want %d", writer.Code, want)
+			}
+			if first.closeCount() != 1 || second.closeCount() != 1 {
+				t.Fatalf("close counts = %d, %d", first.closeCount(), second.closeCount())
+			}
+			if writer.Header().Get("Content-Range") != "" || writer.Header().Get("ETag") != "" {
+				t.Fatalf("upstream range or validator retained: %v", writer.Header())
+			}
+			requireDistinctLifecycleOwners(t, initial, replacement)
+		})
+	}
 }
 
 func TestDownloadForbiddenFallbackCloseLifecycle(t *testing.T) {
 	original := newLifecycleCloseBody("forbidden", nil)
-	playback := newLifecycleCloseBody(`{"MediaSources":[{"Id":"source-1","Name":"movie","Container":"mkv","DirectStreamUrl":"/Videos/item-1/original.mkv?MediaSourceId=source-1","SupportsDirectStream":true}]}`, nil)
+	playback := newLifecycleCloseBody(gzipFixture(t, `{"MediaSources":[{"Id":"source-1","Name":"movie","Container":"mkv","DirectStreamUrl":"/Videos/item-1/original.mkv?MediaSourceId=source-1","SupportsDirectStream":true}]}`), nil)
 	replacement := newLifecycleCloseBody("data", nil)
 	var originalResponse, playbackResponse, replacementResponse *http.Response
 	transport := lifecycleRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -144,6 +209,7 @@ func TestDownloadForbiddenFallbackCloseLifecycle(t *testing.T) {
 			return originalResponse, nil
 		case "/emby/Items/item-1/PlaybackInfo":
 			playbackResponse = lifecycleResponse(http.StatusOK, "application/json", playback)
+			playbackResponse.Header.Set("Content-Encoding", "gzip")
 			return playbackResponse, nil
 		case "/emby/Videos/item-1/original.mkv":
 			replacementResponse = lifecycleResponse(http.StatusOK, "application/octet-stream", replacement)

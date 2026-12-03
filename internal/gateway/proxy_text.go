@@ -17,10 +17,8 @@ var (
 	escapedTextByte    = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
 )
 
-func proxyScrubsText(resp *http.Response) bool {
-	contentType := resp.Header.Get("Content-Type")
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
+func isProxyTextContentType(contentType, mediaType string, parseErr error) bool {
+	if parseErr != nil {
 		leading, _, _ := strings.Cut(contentType, ";")
 		leading = strings.TrimSpace(leading)
 		if isProxyTextMediaType(strings.ToLower(leading)) {
@@ -41,9 +39,6 @@ func proxyScrubsText(resp *http.Response) bool {
 			subtype = subtype[:end]
 		}
 		return subtype != "" && isProxyTextMediaType(strings.ToLower(kind+"/"+subtype))
-	}
-	if mediaType == "text/plain" && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && responseIsM3U8(resp) {
-		return false
 	}
 	return isProxyTextMediaType(mediaType)
 }
@@ -88,12 +83,4 @@ func textContainsCredential(text, token string) bool {
 		return value
 	})
 	return strings.Contains(decoded, token) || strings.Contains(html.UnescapeString(decoded), token)
-}
-
-func scrubbedTextHeaders(header http.Header) {
-	dropEntityRangeHeaders(header)
-	for _, name := range []string{"Content-Length", "Content-Encoding", "ETag", "Last-Modified", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest"} {
-		header.Del(name)
-	}
-	header.Set("Cache-Control", "no-store")
 }

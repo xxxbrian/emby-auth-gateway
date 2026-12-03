@@ -754,8 +754,9 @@ func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, escapedR
 			if err != nil {
 				return nil, err
 			}
-			// The whole body is parsed, so a client Range must not reach it.
-			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, withoutRangeHeaders(r.Header), nil, up)
+			// The whole body is parsed and merged locally, so client Range and
+			// conditional validator headers must not reach upstream.
+			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, withoutConditionalHeaders(withoutRangeHeaders(r.Header)), nil, up)
 		},
 		audit: &refreshAudit{r: r, rel: escapedRel, session: session, when: "after unauthorized response"},
 	})
@@ -764,7 +765,7 @@ func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, escapedR
 	}
 	resp, upstream := result.resp, result.upstream
 	defer resp.Body.Close()
-	data, err := readLimited(resp.Body, proxyJSONLimit)
+	data, err := decodeRewritableBody(resp, proxyJSONLimit)
 	if err != nil {
 		return nil, resp.StatusCode, upstream, err
 	}

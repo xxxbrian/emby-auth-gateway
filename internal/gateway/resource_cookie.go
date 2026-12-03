@@ -52,22 +52,7 @@ func resourceRoute(r *http.Request, rel string) resourceRouteKind {
 	if !canonicalResourceRoute(r, rel) {
 		return resourceRouteNone
 	}
-	parts := strings.Split(rel[1:], "/")
-	if resourceImageParts(parts) {
-		return resourceRouteImage
-	}
-	if len(parts) >= 3 && (strings.EqualFold(parts[0], "Videos") || strings.EqualFold(parts[0], "Audio")) && parts[1] != "" {
-		for _, part := range parts[2:] {
-			if part == "" {
-				return resourceRouteNone
-			}
-		}
-		return resourceRouteMedia
-	}
-	if len(parts) == 3 && strings.EqualFold(parts[0], "Items") && parts[1] != "" && strings.EqualFold(parts[2], "Download") {
-		return resourceRouteMedia
-	}
-	return resourceRouteNone
+	return resourcePathKind(rel)
 }
 
 func canonicalResourceRoute(r *http.Request, rel string) bool {
@@ -163,24 +148,31 @@ func resourceRouteFromContext(r *http.Request) resourceRouteKind {
 }
 
 func isResourceRedirectPath(rel string) bool {
+	return resourcePathKind(rel) != resourceRouteNone
+}
+
+func resourcePathKind(rel string) resourceRouteKind {
 	if len(rel) < 2 || rel[0] != '/' || strings.Contains(rel, "\\") || hasURLControls(rel) {
-		return false
+		return resourceRouteNone
 	}
 	parts := strings.Split(rel[1:], "/")
 	if resourceImageParts(parts) {
-		return true
+		return resourceRouteImage
 	}
 	if len(parts) >= 3 && (strings.EqualFold(parts[0], "Videos") || strings.EqualFold(parts[0], "Audio")) && parts[1] != "" {
-		return true
+		return resourceRouteMedia
 	}
-	return len(parts) == 3 && strings.EqualFold(parts[0], "Items") && parts[1] != "" && strings.EqualFold(parts[2], "Download")
+	if len(parts) == 3 && strings.EqualFold(parts[0], "Items") && parts[1] != "" && strings.EqualFold(parts[2], "Download") {
+		return resourceRouteMedia
+	}
+	return resourceRouteNone
 }
 
 func applyResourceCachePolicy(h http.Header, kind resourceRouteKind, status int) {
 	if kind == resourceRouteNone {
 		return
 	}
-	mergeVaryCookie(h)
+	mergeVaryTokens(h, "Cookie")
 	if kind == resourceRouteImage || (status != http.StatusOK && status != http.StatusPartialContent && status != http.StatusNotModified) {
 		h.Set("Cache-Control", "private, no-store")
 		return
@@ -204,18 +196,16 @@ func hasNoStoreDirective(values []string) bool {
 	return false
 }
 
-func mergeVaryCookie(h http.Header) {
-	values := h.Values("Vary")
-	for _, value := range values {
-		if strings.TrimSpace(value) == "*" {
-			return
-		}
-	}
+func mergeVaryTokens(h http.Header, tokens ...string) {
 	seen := map[string]bool{}
 	parts := []string{}
-	for _, value := range values {
-		for _, part := range strings.Split(value, ",") {
+	for _, value := range h.Values("Vary") {
+		for part := range strings.SplitSeq(value, ",") {
 			part = strings.TrimSpace(part)
+			if part == "*" {
+				h.Set("Vary", "*")
+				return
+			}
 			if part == "" || seen[strings.ToLower(part)] {
 				continue
 			}
@@ -223,10 +213,11 @@ func mergeVaryCookie(h http.Header) {
 			parts = append(parts, part)
 		}
 	}
-	if !seen["cookie"] {
-		parts = append(parts, "Cookie")
+	for _, token := range tokens {
+		if !seen[strings.ToLower(token)] {
+			parts = append(parts, token)
+		}
 	}
-	h.Del("Vary")
 	h.Set("Vary", strings.Join(parts, ", "))
 }
 
