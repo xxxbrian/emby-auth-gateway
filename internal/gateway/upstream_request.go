@@ -47,10 +47,10 @@ func (s *Server) newUpstreamRequest(ctx context.Context, method string, target *
 }
 
 // doUpstream sends one upstream attempt with client (nil means the proxy
-// client). Every attempt gets a close-once body and one upstream attempt
-// observation; on a transport error any partial response is closed and the
-// error is an *upstreamAttemptError. Callers own the response body and keep
-// their own cancellation handling (http.ErrAbortHandler and the like).
+// client) and emits one upstream attempt observation. On success, the caller
+// owns the close-once response body. On failure, doUpstream returns no
+// response and an *upstreamAttemptError that preserves any rejected redirect's
+// status. The HTTP client has already closed that redirect's body.
 func (s *Server) doUpstream(client *http.Client, req *http.Request) (*http.Response, error) {
 	if client == nil {
 		client = s.proxyClient

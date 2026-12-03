@@ -2,13 +2,17 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
 
 func TestProxyClientRedirectSameOriginPreservesHeaders(t *testing.T) {
@@ -42,10 +46,25 @@ func TestProxyRedirectPathPolicyStopsDispatch(t *testing.T) {
 	tests := []struct {
 		name, method, rel, redirectFrom, redirectedMethod string
 		redirectStatus                                    int
+		responseHeaders                                   http.Header
 	}{
-		{"proxy", http.MethodPost, "/Fixture/start", "/Fixture/start", http.MethodGet, http.StatusSeeOther},
-		{"download playback info", http.MethodGet, downloadPath, playbackPath, http.MethodPost, http.StatusTemporaryRedirect},
-		{"download media", http.MethodHead, downloadPath, mediaPath, http.MethodHead, http.StatusFound},
+		{
+			name: "proxy", method: http.MethodPost, rel: "/Fixture/start", redirectFrom: "/Fixture/start",
+			redirectedMethod: http.MethodGet, redirectStatus: http.StatusSeeOther,
+		},
+		{
+			name: "download playback info", method: http.MethodGet, rel: downloadPath, redirectFrom: playbackPath,
+			redirectedMethod: http.MethodPost, redirectStatus: http.StatusTemporaryRedirect,
+		},
+		{
+			name: "download media", method: http.MethodHead, rel: downloadPath, redirectFrom: mediaPath,
+			redirectedMethod: http.MethodHead, redirectStatus: http.StatusFound,
+			responseHeaders: http.Header{
+				"Cache-Control": {"private"},
+				"Vary":          {"Accept-Encoding", "Cookie"},
+				"X-Request-Id":  {"fixture"},
+			},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -77,6 +96,7 @@ func TestProxyRedirectPathPolicyStopsDispatch(t *testing.T) {
 			})
 			server := NewServer(Config{HTTPClient: &http.Client{Transport: transport}}, store)
 			direct := httptest.NewRecorder()
+			maps.Copy(direct.Header(), test.responseHeaders.Clone())
 			server.ServeHTTP(direct, httptest.NewRequest(test.redirectedMethod, "https://gateway.test/emby"+nextEscaped, nil))
 			if direct.Code != http.StatusForbidden {
 				t.Fatalf("direct fixture decision status = %d, want %d", direct.Code, http.StatusForbidden)
@@ -85,14 +105,13 @@ func TestProxyRedirectPathPolicyStopsDispatch(t *testing.T) {
 			req.Header.Set("X-Emby-Token", "gateway-token")
 			req.Header.Set("Content-Type", "application/json")
 			actual := httptest.NewRecorder()
+			maps.Copy(actual.Header(), test.responseHeaders.Clone())
 			server.ServeHTTP(actual, req)
 			if actual.Code != direct.Code || actual.Body.String() != direct.Body.String() || actual.Header().Get("Location") != "" {
 				t.Fatalf("response = %d %q, want %d %q without Location", actual.Code, actual.Body.String(), direct.Code, direct.Body.String())
 			}
-			for _, name := range []string{"Cache-Control", "Content-Type", "X-Content-Type-Options"} {
-				if got, want := actual.Header().Get(name), direct.Header().Get(name); got != want {
-					t.Errorf("%s = %q, want %q", name, got, want)
-				}
+			if got, want := actual.Result().Header, direct.Result().Header; !reflect.DeepEqual(got, want) {
+				t.Errorf("response headers = %v, want %v", got, want)
 			}
 			if redirectBody.closeCount() != 1 || (test.rel == downloadPath && nativeBody.closeCount() != 1) {
 				t.Errorf("redirect/native body closes = %d/%d", redirectBody.closeCount(), nativeBody.closeCount())
@@ -105,6 +124,79 @@ func TestProxyRedirectPathPolicyStopsDispatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProxyRedirectPathPolicyUsesDefaultCatalog(t *testing.T) {
+	t.Parallel()
+	const upstreamBase = "https://upstream.test/base"
+	store := NewMemoryStore()
+	store.PathPolicies = pathpolicy.Defaults()
+	server := NewServer(Config{}, store)
+	initial := httptest.NewRequest(http.MethodHead, upstreamBase+"/Fixture/start", nil)
+	initial = initial.WithContext(server.withRedirectPathPolicy(initial.Context(), upstreamBase))
+	for _, test := range []struct{ method, path string }{
+		{http.MethodGet, "/Library/PhysicalPaths"},
+		{http.MethodPost, "/Library/Refresh"},
+	} {
+		t.Run(test.method, func(t *testing.T) {
+			next := httptest.NewRequest(test.method, upstreamBase+test.path, nil)
+			err := server.proxyClient.CheckRedirect(next, []*http.Request{initial})
+			var failure *pathPolicyFailure
+			if !errors.As(err, &failure) || failure.err != nil || failure.decision.Action != "deny" {
+				t.Fatalf("redirect check = %v, want a built-in policy denial", err)
+			}
+		})
+	}
+}
+
+func TestProxyRedirectDownloadFallbackCancellationAborts(t *testing.T) {
+	t.Parallel()
+	const downloadPath = "/emby/Items/fixture/Download"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := testStore("https://upstream.test/emby")
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	nativeBody := newLifecycleCloseBody("native fixture response", nil)
+	redirectBody := newLifecycleCloseBody("redirect fixture", nil)
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		switch req.URL.Path {
+		case downloadPath:
+			return lifecycleResponse(http.StatusForbidden, "text/plain", nativeBody), nil
+		case "/emby/Items/fixture/PlaybackInfo":
+			resp := lifecycleResponse(http.StatusTemporaryRedirect, "text/plain", redirectBody)
+			resp.Header.Set("Location", "/emby/Fixture/next")
+			cancel()
+			return resp, nil
+		default:
+			t.Errorf("unexpected fixture dispatch to %s %s", req.Method, req.URL.EscapedPath())
+			return nil, errors.New("unexpected fixture dispatch")
+		}
+	})}
+	server := NewServer(Config{HTTPClient: client}, store)
+	req := httptest.NewRequestWithContext(ctx, http.MethodHead, "https://gateway.test"+downloadPath, nil)
+	req.Header.Set("X-Emby-Token", "gateway-token")
+	rec := httptest.NewRecorder()
+	rec.Code = 0
+
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler {
+			t.Errorf("recovered %v, want http.ErrAbortHandler", got)
+		}
+		if rec.Code != 0 || len(rec.Header()) != 0 || rec.Body.Len() != 0 {
+			t.Errorf("canceled response committed status %d, %d headers, and %d body bytes", rec.Code, len(rec.Header()), rec.Body.Len())
+		}
+		if got := len(store.AuditLogs); got != 0 {
+			t.Errorf("audit entries = %d, want 0", got)
+		}
+		if nativeBody.closeCount() != 1 || redirectBody.closeCount() != 1 {
+			t.Errorf("native/redirect body closes = %d/%d, want 1/1", nativeBody.closeCount(), redirectBody.closeCount())
+		}
+	}()
+	server.ServeHTTP(rec, req)
 }
 
 func TestProxyRedirectPathPolicyValidatesDestination(t *testing.T) {

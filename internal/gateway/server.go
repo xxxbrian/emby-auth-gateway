@@ -204,9 +204,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string) {
 	resourceKind := resourceRoute(r, rel)
+	var originalCacheHeaders http.Header
 	if resourceKind != resourceRouteNone {
 		r = r.WithContext(context.WithValue(r.Context(), resourceCookieContextKey{}, resourceKind))
-		applyResourceCachePolicy(w.Header(), resourceKind, http.StatusUnauthorized)
+		headers := w.Header()
+		originalCacheHeaders = http.Header{
+			"Cache-Control": headers["Cache-Control"],
+			"Vary":          headers["Vary"],
+		}
+		applyResourceCachePolicy(headers, resourceKind, http.StatusUnauthorized)
 	}
 	gatewayToken := ExtractToken(r)
 	cookieAuthenticated := false
@@ -313,9 +319,25 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		},
 		audit: &refreshAudit{r: r, rel: rel, session: session, when: "after unauthorized response"},
 	}
+	writeCallError := func(err error) {
+		var policyErr *pathPolicyFailure
+		if errors.As(err, &policyErr) && classifyProxyFailure(r.Context(), err) != proxyFailureCanceled {
+			headers := w.Header()
+			for name, values := range originalCacheHeaders {
+				if values == nil {
+					delete(headers, name)
+				} else {
+					headers[name] = values
+				}
+			}
+			s.writePathPolicyFailure(w, r, rel, policyErr)
+			return
+		}
+		s.writeUpstreamCallError(w, r, rel, session, err)
+	}
 	result, err := s.doUpstreamWithRefresh(r.Context(), upstream, call)
 	if err != nil {
-		s.writeUpstreamCallError(w, r, rel, session, err)
+		writeCallError(err)
 		return
 	}
 	resp, upstream := result.resp, result.upstream
@@ -328,7 +350,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		inbound = withoutRangeHeaders(r.Header)
 		result, err = s.doUpstreamWithRefresh(r.Context(), upstream, call)
 		if err != nil {
-			s.writeUpstreamCallError(w, r, rel, session, err)
+			writeCallError(err)
 			return
 		}
 		resp, upstream = result.resp, result.upstream
@@ -340,14 +362,18 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken)
-		var policyErr *pathPolicyFailure
-		switch {
-		case fallbackErr == nil:
+		if fallbackErr == nil {
 			_ = resp.Body.Close()
 			resp, upstream = fallback.resp, fallback.upstream
 			defer resp.Body.Close()
+		}
+		var policyErr *pathPolicyFailure
+		switch {
+		case classifyProxyFailure(r.Context(), fallbackErr) == proxyFailureCanceled:
+			s.handlePreHeaderProxyFailure(w, r, rel, session, fallbackErr, proxyFailureDetails{})
+			return
 		case errors.As(fallbackErr, &policyErr):
-			s.writeUpstreamCallError(w, r, rel, session, fallbackErr)
+			writeCallError(fallbackErr)
 			return
 		}
 	}
@@ -366,10 +392,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 // before any response.
 func (s *Server) writeUpstreamCallError(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error) {
 	var attemptErr *upstreamAttemptError
-	var policyErr *pathPolicyFailure
 	switch {
-	case errors.As(err, &policyErr) && classifyProxyFailure(r.Context(), err) != proxyFailureCanceled:
-		s.writePathPolicyFailure(w, r, rel, policyErr)
 	case errors.As(err, &attemptErr):
 		s.handlePreHeaderProxyFailure(w, r, rel, session, attemptErr.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: attemptErr.elapsed, UpstreamStatus: attemptErr.status})
 	case errors.Is(err, errUpstreamURL):
