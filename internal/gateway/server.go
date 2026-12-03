@@ -290,7 +290,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	var denied bool
 	initialUpstream := upstream
 	inbound := r.Header
-	if !routeMayServeUnrewrittenValidators(rel) {
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !routeMayServeUnrewrittenValidators(rel) {
 		inbound = withoutConditionalHeaders(inbound)
 	}
 	call := upstreamCall{

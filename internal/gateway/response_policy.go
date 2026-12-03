@@ -34,6 +34,7 @@ func classifyProxyResponse(r *http.Request, rel string, resp *http.Response) pro
 	status := resp.StatusCode
 	success := status >= http.StatusOK && status < http.StatusMultipleChoices
 	upstreamPlaylist := responseIsM3U8(resp)
+	playlistRoute := isM3U8Path(rel) || upstreamPlaylist
 	plainTextPlaylist := mediaTypeErr == nil && mediaType == "text/plain" && success && upstreamPlaylist
 	if !plainTextPlaylist && isProxyTextContentType(contentType, mediaType, mediaTypeErr) {
 		return proxyResponseScrubbedText
@@ -42,6 +43,11 @@ func classifyProxyResponse(r *http.Request, rel string, resp *http.Response) pro
 	switch {
 	case isJSONMediaType(mediaType):
 		return proxyResponseJSON
+	case playlistRoute && !success:
+		return proxyResponseRewrittenBytes
+	case status == http.StatusPartialContent && mediaType == "multipart/byteranges" &&
+		(playlistRoute || !routeMayServeUnrewrittenValidators(rel)):
+		return proxyResponseRewrittenBytes
 	case strings.HasPrefix(mediaType, "image/"):
 		return proxyResponseImage
 	}
@@ -52,12 +58,9 @@ func classifyProxyResponse(r *http.Request, rel string, resp *http.Response) pro
 		}
 		return proxyResponseRewrittenBytes
 	}
-	if isM3U8Path(rel) || upstreamPlaylist {
-		if success && (contentType == "" || plainTextPlaylist || streaming) {
+	if playlistRoute {
+		if contentType == "" || plainTextPlaylist || streaming {
 			return proxyResponseM3U8
-		}
-		if status == http.StatusNotModified || contentType == "" {
-			return proxyResponseRewrittenBytes
 		}
 		return proxyResponsePassthrough
 	}
@@ -67,9 +70,8 @@ func classifyProxyResponse(r *http.Request, rel string, resp *http.Response) pro
 	switch resourcePathKind(rel) {
 	case resourceRouteMedia:
 		if status == http.StatusNotModified || status == http.StatusPartialContent ||
-			status == http.StatusRequestedRangeNotSatisfiable || resp.Header.Get("Content-Range") != "" ||
-			(contentType == "" && (status != http.StatusOK || r.Method == http.MethodHead)) ||
-			(contentType != "" && r.Header.Get("Range") != "") {
+			(contentType == "" && !responseAllowsBody(r.Method, status)) ||
+			(success && contentType != "" && (resp.Header.Get("Content-Range") != "" || r.Header.Get("Range") != "")) {
 			return proxyResponseMedia
 		}
 	case resourceRouteImage:
@@ -150,6 +152,13 @@ func commitProxyResponseHeaders(dst http.Header, r *http.Request, resp *http.Res
 				value = rewriteStringWithSnapshot(value, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
 			}
 			dst.Add(key, value)
+		}
+	}
+	if kind == proxyResponseScrubbedText && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable &&
+		!shouldIgnoreUnsatisfiedRange(rel, kind, resp) {
+		values := resp.Header.Values("Content-Range")
+		if _, hop := nominated["Content-Range"]; !hop && len(values) == 1 && validUnsatisfiedContentRange(values[0]) {
+			dst.Set("Content-Range", values[0])
 		}
 	}
 	if !rewritten && cookieRoute != resourceRouteNone {

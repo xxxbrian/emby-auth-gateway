@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -58,6 +59,10 @@ func promoteCompleteRange(resp *http.Response) bool {
 	if !ok || (resp.ContentLength >= 0 && resp.ContentLength != size) {
 		return false
 	}
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType == "multipart/byteranges" {
+		return false
+	}
 	resp.StatusCode = http.StatusOK
 	resp.Status = "200 OK"
 	resp.ContentLength = size
@@ -88,4 +93,11 @@ func completeContentRange(value string) (int64, bool) {
 		return 0, false
 	}
 	return size, true
+}
+
+func validUnsatisfiedContentRange(value string) bool {
+	size, ok := strings.CutPrefix(value, "bytes */")
+	return ok && size != "" && strings.IndexFunc(size, func(digit rune) bool {
+		return digit < '0' || digit > '9'
+	}) < 0
 }
