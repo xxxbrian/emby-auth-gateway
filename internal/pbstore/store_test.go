@@ -1109,6 +1109,10 @@ func TestSessionPersistsGatewayOnlyFieldsAndRevokes(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)
 	userID := createGatewayUser(t, app, "alice", "gateway-user")
+	user, err := store.AuthenticateGatewayUser(t.Context(), "alice", "test-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
 	session := &gateway.Session{
 		GatewayTokenHash: "hash",
@@ -1122,7 +1126,7 @@ func TestSessionPersistsGatewayOnlyFieldsAndRevokes(t *testing.T) {
 		RemoteIP:         "192.0.2.1",
 		ExpiresAt:        now.Add(time.Hour),
 	}
-	if err := store.SaveSession(context.Background(), session); err != nil {
+	if err := store.SaveSession(t.Context(), session, user.AuthFingerprint); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
 	saved, err := app.FindFirstRecordByData("gateway_sessions", "gateway_token_hash", "hash")
@@ -1162,21 +1166,52 @@ func TestSessionTokenExistsExistingMissingAndOperationalError(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)
 	userID := createGatewayUser(t, app, "alice", "gateway-user")
+	authenticated, err := store.AuthenticateGatewayUser(t.Context(), "alice", "test-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	const tokenHash = "exists-hash-value"
-	if err := store.SaveSession(context.Background(), &gateway.Session{
+	if err := store.SaveSession(t.Context(), &gateway.Session{
 		GatewayTokenHash: tokenHash,
 		GatewayUserID:    userID,
 		GatewayUsername:  "alice",
 		SyntheticUserID:  "gateway-user",
-		ExpiresAt:        time.Now().UTC().Add(time.Hour),
-	}); err != nil {
+		ExpiresAt:        time.Now().UTC().Add(-time.Hour),
+	}, authenticated.AuthFingerprint); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
 
 	exists, err := store.SessionTokenExists(context.Background(), tokenHash)
 	if err != nil || !exists {
-		t.Fatalf("existing SessionTokenExists = (%v, %v), want (true, nil)", exists, err)
+		t.Fatalf("expired SessionTokenExists = (%v, %v), want (true, nil)", exists, err)
+	}
+	if session, err := store.FindSessionByTokenHash(t.Context(), tokenHash); err != nil || session == nil || session.Active(time.Now()) {
+		t.Fatalf("expired session lookup = (%v, %v), want an inactive session", session, err)
+	}
+
+	if err := store.RevokeSession(t.Context(), tokenHash); err != nil {
+		t.Fatalf("revoke session: %v", err)
+	}
+	exists, err = store.SessionTokenExists(t.Context(), tokenHash)
+	if err != nil || !exists {
+		t.Fatalf("revoked SessionTokenExists = (%v, %v), want (true, nil)", exists, err)
+	}
+
+	user, err := app.FindRecordById("users", userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user.Set("enabled", false)
+	if err := app.Save(user); err != nil {
+		t.Fatal(err)
+	}
+	if session, err := store.FindSessionByTokenHash(t.Context(), tokenHash); session != nil || !errors.Is(err, gateway.ErrNotFound) {
+		t.Errorf("disabled user session lookup = (%v, %v), want (nil, ErrNotFound)", session, err)
+	}
+	exists, err = store.SessionTokenExists(t.Context(), tokenHash)
+	if err != nil || !exists {
+		t.Fatalf("disabled user's SessionTokenExists = (%v, %v), want (true, nil)", exists, err)
 	}
 
 	exists, err = store.SessionTokenExists(context.Background(), "missing-hash-value")
@@ -1199,6 +1234,9 @@ func TestSessionTokenExistsExistingMissingAndOperationalError(t *testing.T) {
 	}
 	if exists {
 		t.Fatal("operational SessionTokenExists returned exists=true")
+	}
+	if session, err := store.FindSessionByTokenHash(t.Context(), tokenHash); session != nil || err == nil || errors.Is(err, gateway.ErrNotFound) {
+		t.Errorf("broken schema session lookup = (%v, %v), want an operational error", session, err)
 	}
 }
 

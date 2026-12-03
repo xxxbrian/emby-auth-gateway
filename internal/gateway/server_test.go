@@ -4455,7 +4455,7 @@ type failingSaveStore struct {
 	*MemoryStore
 }
 
-func (f *failingSaveStore) SaveSession(ctx context.Context, session *Session) error {
+func (f *failingSaveStore) SaveSession(ctx context.Context, session *Session, _ string) error {
 	return errors.New("save failed")
 }
 

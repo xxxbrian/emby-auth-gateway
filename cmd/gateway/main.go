@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
+	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 	"github.com/xxxbrian/emby-auth-gateway/internal/history"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
@@ -186,6 +187,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 	versionCommand.FParseErrWhitelist.UnknownFlags = false
 	app.RootCmd.AddCommand(versionCommand)
 	registerActivityLogTokenRedaction(app)
+	controlplane.BindGatewayUserSessionRevocation(app)
 
 	app.OnBootstrap().BindFunc(func(e *core.BootstrapEvent) error {
 		if err := e.Next(); err != nil {

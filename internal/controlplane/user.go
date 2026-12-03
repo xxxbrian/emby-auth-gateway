@@ -134,12 +134,13 @@ func SetUserEnabled(ctx context.Context, app core.App, userID string, enabled bo
 		if err != nil {
 			return err
 		}
+		repeatDisable := !enabled && !record.GetBool("enabled")
 		record.Set("enabled", enabled)
-		if err := txApp.Save(record); err != nil {
+		if err := txApp.SaveWithContext(ctx, record); err != nil {
 			return err
 		}
-		if !enabled {
-			if _, err := revokeUserSessionsTx(txApp, userID); err != nil {
+		if repeatDisable {
+			if _, err := revokeUserSessionsTx(ctx, txApp, userID); err != nil {
 				return err
 			}
 		}
@@ -165,13 +166,7 @@ func ResetUserPassword(ctx context.Context, app core.App, userID, password strin
 			return err
 		}
 		record.SetPassword(password)
-		if err := txApp.Save(record); err != nil {
-			return err
-		}
-		if _, err := revokeUserSessionsTx(txApp, userID); err != nil {
-			return err
-		}
-		return nil
+		return txApp.SaveWithContext(ctx, record)
 	})
 }
 
@@ -184,13 +179,16 @@ func RevokeUserSessions(ctx context.Context, app core.App, userID string) (int, 
 	if userID == "" {
 		return 0, fmt.Errorf("user id is required")
 	}
-	var n int
+	var count int
 	err := app.RunInTransaction(func(txApp core.App) error {
 		var err error
-		n, err = revokeUserSessionsTx(txApp, userID)
+		count, err = revokeUserSessionsTx(ctx, txApp, userID)
 		return err
 	})
-	return n, err
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 // RevokeSessionByID revokes a single gateway session by record id.
@@ -215,7 +213,10 @@ func RevokeSessionByID(ctx context.Context, app core.App, sessionID string) erro
 	})
 }
 
-func revokeUserSessionsTx(txApp core.App, userID string) (int, error) {
+func revokeUserSessionsTx(ctx context.Context, txApp core.App, userID string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	records, err := txApp.FindRecordsByFilter(
 		"gateway_sessions",
 		"gateway_user = {:user} && revoked_at = ''",
@@ -225,32 +226,16 @@ func revokeUserSessionsTx(txApp core.App, userID string) (int, error) {
 		dbx.Params{"user": userID},
 	)
 	if err != nil {
-		// Fallback: load by relation and filter in process (PocketBase empty-date filters vary).
-		records, err = txApp.FindRecordsByFilter(
-			"gateway_sessions",
-			"gateway_user = {:user}",
-			"",
-			0,
-			0,
-			dbx.Params{"user": userID},
-		)
-		if err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	for _, record := range records {
+		record.Set("revoked_at", now)
+		if err := txApp.SaveWithContext(ctx, record); err != nil {
 			return 0, err
 		}
 	}
-	now := time.Now().UTC()
-	n := 0
-	for _, record := range records {
-		if !record.GetDateTime("revoked_at").IsZero() {
-			continue
-		}
-		record.Set("revoked_at", now)
-		if err := txApp.Save(record); err != nil {
-			return n, err
-		}
-		n++
-	}
-	return n, nil
+	return len(records), ctx.Err()
 }
 
 func internalEmail(username string) string {
