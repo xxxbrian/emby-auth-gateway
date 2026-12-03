@@ -295,13 +295,38 @@ func (m *MemoryStore) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUs
 		if !ok {
 			continue
 		}
-		if state.OrphanedAt != nil {
-			continue
-		}
 		copyState := *state
 		states[itemID] = &copyState
 	}
 	return states, nil
+}
+
+func (m *MemoryStore) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*PlaybackState) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, id := range itemIDs {
+		key := playbackStateKey(gatewayUserID, id)
+		state := PlaybackState{GatewayUserID: gatewayUserID, ItemID: id}
+		existing := m.PlaybackStates[key]
+		if existing != nil {
+			state = *existing
+		}
+		before := state
+		if err := resolve(&state); err != nil {
+			return err
+		}
+		if state.NeedsEpisodePlayedUpdate(played) {
+			state.UpdatedAt = time.Now().UTC()
+			setPlayedItem(&state, played, state.UpdatedAt)
+		} else if existing != nil && !state.ItemResolutionChangedFrom(before) {
+			continue
+		}
+		m.PlaybackStates[key] = &state
+	}
+	return nil
 }
 
 func (m *MemoryStore) ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (PlaybackAggregates, error) {

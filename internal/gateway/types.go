@@ -55,6 +55,7 @@ type Store interface {
 	RecordPlaybackEvent(ctx context.Context, event PlaybackEvent) error
 	FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error)
 	ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*PlaybackState, error)
+	SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*PlaybackState) error) error
 	ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (PlaybackAggregates, error)
 	ListItemChildCounts(ctx context.Context, itemIDs []string) (map[string]ItemChildCount, error)
 	SaveItemChildCount(ctx context.Context, count ItemChildCount) error
@@ -411,6 +412,10 @@ type PlaybackStateFilter struct {
 
 func (s PlaybackState) IsResumable() bool {
 	return s.PlaybackPositionTicks > 0 && !s.Played && !s.HideFromResume
+}
+
+func (s PlaybackState) NeedsEpisodePlayedUpdate(played bool) bool {
+	return played != s.Played || (!played && (s.PlaybackPositionTicks != 0 || s.PlayedPercentage != nil))
 }
 
 type PlaybackAggregate struct {

@@ -255,14 +255,15 @@ func addPlayedContainerCandidates(states []PlaybackState) []PlaybackState {
 }
 
 func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Request, escapedRel string, session *Session, gatewayToken string, pq personalQuery) {
-	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{})
+	ctx := r.Context()
+	states, err := s.store.ListPlaybackStates(ctx, session.GatewayUserID, PlaybackStateFilter{IncludeOrphaned: true})
 	if err != nil {
 		http.Error(w, "items unavailable", http.StatusInternalServerError)
 		return
 	}
-	byID := make(map[string]PlaybackState, len(states))
-	for _, state := range states {
-		byID[state.ItemID] = state
+	byID := make(map[string]*PlaybackState, len(states))
+	for index := range states {
+		byID[states[index].ItemID] = &states[index]
 	}
 	limit := pq.limit
 	noLimit := limit <= 0
@@ -282,11 +283,12 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 	backendStart := 0
 	status := http.StatusOK
 	upstreamTotal := -1
+	now := time.Now().UTC()
 	for scanned < personalScanItemLimit && len(items) < limit {
 		q := cloneQuery(pq.backend)
 		q.Set("StartIndex", strconv.Itoa(backendStart))
 		q.Set("Limit", strconv.Itoa(batchLimit))
-		value, backendStatus, upstream, err := s.fetchBackendJSON(r.Context(), r, escapedRel, q.Encode(), session, gatewayToken)
+		value, backendStatus, upstream, err := s.fetchBackendJSON(ctx, r, escapedRel, q.Encode(), session, gatewayToken)
 		if err != nil {
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 			return
@@ -299,26 +301,67 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 		if len(batch) == 0 {
 			break
 		}
-		learnChildCountsFromItems(r.Context(), s.store, session, batch)
+		var aggregates PlaybackAggregates
+		aggregatesLoaded := false
+		rewrite := func(item map[string]any) any {
+			return s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+		}
 		for _, item := range batch {
 			if scanned >= personalScanItemLimit {
 				break
 			}
 			scanned++
-			id, _ := stringField(item, "Id")
 			itemType, _ := stringField(item, "Type")
 			container := isPlaybackContainer(itemType)
 			hasContainers = hasContainers || container
-			state := byID[id]
-			if !pq.matchesResolvedPath(item) || (!container && !pq.matchesState(state)) {
+			if !pq.matchesResolvedPath(item) {
 				excluded++
 				continue
 			}
-			var rewritten any
-			if container || (skipped >= pq.start && len(items) < limit) {
-				rewritten = s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+			id, _ := stringField(item, "Id")
+			var state PlaybackState
+			if stored := byID[id]; stored != nil {
+				if len(items) < limit {
+					before := *stored
+					if _, err := s.reconcileReadState(ctx, stored, item, true, now); err != nil {
+						http.Error(w, "items unavailable", http.StatusInternalServerError)
+						return
+					}
+					if before.OrphanedAt != stored.OrphanedAt || before.SeriesID != stored.SeriesID || before.SeasonID != stored.SeasonID ||
+						isPlaybackContainer(before.ItemType) != isPlaybackContainer(stored.ItemType) {
+						aggregatesLoaded = false
+					}
+				} else {
+					reconcileResolvedItem(stored, item, true, now)
+				}
+				if stored.OrphanedAt == nil {
+					state = *stored
+				}
 			}
-			if resolved, ok := rewritten.(map[string]any); container && ok && !pq.matchesResolvedState(state, resolved) {
+			var rewritten any
+			if container && (pq.negative["played"] || (pq.negative["resumable"] && state.PlaybackPositionTicks > 0 && !state.HideFromResume)) {
+				if !aggregatesLoaded {
+					seriesIDs, seasonIDs := aggregateItemIDs(batch)
+					aggregates, err = s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
+					if err != nil {
+						http.Error(w, "items unavailable", http.StatusInternalServerError)
+						return
+					}
+					s.applyChildCountsToAggregates(ctx, nil, session, gatewayToken, batch, &aggregates)
+					aggregatesLoaded = true
+				}
+				if aggregate := aggregateForItem(item, id, aggregates); aggregate != nil && aggregate.KnownItemCount > 0 {
+					total := aggregateEpisodeTotal(item, aggregate)
+					state.Played = total > 0 && aggregate.PlayedCount >= total
+					if total <= 0 && aggregate.PlayedCount > 0 && len(items) < limit {
+						resolved := rewrite(item).(map[string]any)
+						userData, _ := mapField(resolved, "UserData")
+						state.Played, _ = boolField(userData, "Played")
+						rewritten = resolved
+					}
+				}
+			}
+			if !pq.matchesState(state) {
 				excluded++
 				continue
 			}
@@ -327,6 +370,9 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 				continue
 			}
 			if len(items) < limit {
+				if rewritten == nil {
+					rewritten = rewrite(item)
+				}
 				items = append(items, rewritten)
 			}
 		}
@@ -361,7 +407,7 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 			end = len(ids)
 		}
 		batchIDs := ids[start:end]
-		q.Set("Ids", strings.Join(batchIDs, ","))
+		requested := setIDResolutionBatch(q, batchIDs)
 		value, status, upstream, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
 		if err != nil || status < 200 || status >= 300 {
 			if err != nil {
@@ -371,15 +417,11 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 		}
 		items := extractItems(value)
 		learnChildCountsFromItems(ctx, s.store, session, items)
-		byID := map[string]map[string]any{}
-		for _, item := range items {
-			if id, _ := stringField(item, "Id"); id != "" {
-				byID[id] = item
-			}
-		}
+		byID := resolvedItemsByID(items)
+		orphanMissing := !hasLibraryScope(q) && idResolutionResponseComplete(value, requested, items)
 		for _, id := range batchIDs {
 			item, ok := byID[id]
-			if !ok && (q.Has("ParentId") || q.Has("Recursive")) {
+			if !ok && !orphanMissing {
 				continue
 			}
 			state, err := s.store.FindPlaybackState(ctx, session.GatewayUserID, id)
@@ -391,8 +433,8 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 			}
 			if state != nil {
 				state.SyntheticUserID = session.SyntheticUserID
-				outcome := reconcileResolvedItem(state, item, ok, now)
-				if err := s.store.SavePlaybackResolution(ctx, *state); err != nil {
+				outcome, err := s.reconcileReadState(ctx, state, item, ok, now)
+				if err != nil {
 					return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
 				}
 				if outcome != resolutionKeep {
@@ -473,7 +515,7 @@ func (pq personalQuery) hasBackendOnlyFilters() bool {
 }
 
 func (pq personalQuery) canEstimateNegativeTotal() bool {
-	return !pq.raw.Has("ParentId") && !pq.raw.Has("Recursive") && !pq.hasBackendOnlyFilters()
+	return !hasLibraryScope(pq.raw) && !pq.hasBackendOnlyFilters()
 }
 
 func isBackendOnlyPersonalQueryParam(name string) bool {

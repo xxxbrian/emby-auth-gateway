@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -23,7 +26,8 @@ func TestPersonalFiltersUseRecursiveLibraryMembership(t *testing.T) {
 		if query.Get("Filters") != "" || query.Get("IsPlayed") != "" {
 			t.Errorf("personal filters reached upstream: %s", r.URL.RawQuery)
 		}
-		if query.Get("ParentId") != "library-1" || query.Get("Recursive") != "true" {
+		if (query.Get("ParentId") != "library-1" && query.Get("parentId") != "library-1") ||
+			(query.Get("Recursive") != "true" && query.Get("recursive") != "true") {
 			writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
 			return
 		}
@@ -71,7 +75,7 @@ func TestPersonalFiltersUseRecursiveLibraryMembership(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			resp := do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby"+test.path+"?api_key=gateway-token&ParentId=library-1&Recursive=true"+test.filter, nil))
+			resp := do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby"+test.path+"?api_key=gateway-token&parentId=library-1&recursive=true"+test.filter, nil))
 			defer resp.Body.Close()
 			var body map[string]any
 			decodeJSON(t, resp.Body, &body)
@@ -121,7 +125,13 @@ func TestContainerEpisodeTotalsAndPlayedMembership(t *testing.T) {
 				writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": len(items)})
 				return
 			}
-			writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
+			start, err := strconv.Atoi(query.Get("StartIndex"))
+			if err != nil || start < 0 || start >= len(items) {
+				t.Errorf("episode StartIndex = %q, want an index in %d episodes", query.Get("StartIndex"), len(items))
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			writeTestJSON(w, map[string]any{"Items": items[start : start+1], "TotalRecordCount": len(items)})
 			return
 		}
 		if itemID, ok := strings.CutPrefix(r.URL.Path, "/emby/Users/backend-user/Items/"); ok {
@@ -238,4 +248,336 @@ func TestContainerEpisodeTotalsAndPlayedMembership(t *testing.T) {
 			t.Errorf("played series after season unwatch = %v, want none", body["Items"])
 		}
 	})
+}
+
+func TestContainerWatchRejectsUnconfirmedIdentityAndAncestry(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, kind string
+		detail     map[string]any
+		ancestry   map[string]any
+	}{
+		{"replaced container", "Series", map[string]any{"Id": "container", "Type": "Movie"}, nil},
+		{"missing container id", "Series", map[string]any{"Type": "Series"}, nil},
+		{"wrong container id", "Series", map[string]any{"Id": "other", "Type": "Series"}, nil},
+		{"missing container type", "Series", map[string]any{"Id": "container"}, nil},
+		{"foreign series episode", "Series", map[string]any{"Id": "container", "Type": "Series"}, map[string]any{"SeriesId": "other"}},
+		{"foreign season episode", "Season", map[string]any{"Id": "container", "Type": "Season", "SeriesId": "show"}, map[string]any{"SeasonId": "other"}},
+		{"foreign series within season", "Season", map[string]any{"Id": "container", "Type": "Season", "SeriesId": "show"}, map[string]any{"SeriesId": "other", "SeasonId": "container"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			episodes := []map[string]any{{"Id": "ep-1", "Type": "Episode"}, {"Id": "ep-2", "Type": "Episode"}}
+			for key, value := range test.ancestry {
+				episodes[1][key] = value
+			}
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("ParentId") == "container" {
+					if test.ancestry == nil {
+						t.Error("episodes queried for an unconfirmed container")
+					}
+					writeTestJSON(w, map[string]any{"Items": episodes, "TotalRecordCount": len(episodes)})
+					return
+				}
+				writeTestJSON(w, test.detail)
+			}))
+			defer backend.Close()
+			store := NewMemoryStore()
+			configureTestUpstream(store, backend.URL+"/emby")
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+				GatewayUserID: "u1", ItemID: "container", ItemType: test.kind, Fingerprint: "type=" + test.kind,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+			defer gateway.Close()
+			resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Users/gateway-user/PlayedItems/container?api_key=gateway-token", nil))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Errorf("status = %d, want 502", resp.StatusCode)
+			}
+			for _, id := range []string{"ep-1", "ep-2"} {
+				if state, err := store.FindPlaybackState(t.Context(), "u1", id); !errors.Is(err, ErrNotFound) {
+					t.Errorf("failed validation wrote episode %s: %#v, %v", id, state, err)
+				}
+			}
+			state, err := store.FindPlaybackState(t.Context(), "u1", "container")
+			if err != nil || state.Played || state.OrphanedAt != nil {
+				t.Errorf("failed validation changed container: %#v, %v", state, err)
+			}
+		})
+	}
+}
+
+type interleavedEpisodeStore struct {
+	*MemoryStore
+	once sync.Once
+}
+
+func (s *interleavedEpisodeStore) ListPlaybackStatesByItemIDs(ctx context.Context, userID string, itemIDs []string) (map[string]*PlaybackState, error) {
+	states, err := s.MemoryStore.ListPlaybackStatesByItemIDs(ctx, userID, itemIDs)
+	if state := states["episode"]; err == nil && state != nil {
+		s.once.Do(func() {
+			updated := *state
+			updated.IsFavorite = true
+			updated.HideFromResume = true
+			likes := false
+			updated.Likes = &likes
+			updated.PlayCount = 5
+			err = s.MemoryStore.SavePlaybackState(ctx, updated)
+		})
+	}
+	return states, err
+}
+
+func TestContainerWatchKeepsConcurrentEpisodeUpdates(t *testing.T) {
+	t.Parallel()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ParentId") == "show" {
+			episode := map[string]any{"Id": "episode", "Type": "Episode", "SeriesId": "show"}
+			writeTestJSON(w, map[string]any{"Items": []any{episode}, "TotalRecordCount": 1})
+			return
+		}
+		writeTestJSON(w, map[string]any{"Id": "show", "Type": "Series"})
+	}))
+	defer backend.Close()
+	store := &interleavedEpisodeStore{MemoryStore: NewMemoryStore()}
+	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	if err := store.SavePlaybackState(t.Context(), PlaybackState{
+		GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", PlaybackPositionTicks: 1200, PlayCount: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+	defer gateway.Close()
+	for range 2 {
+		resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Users/gateway-user/PlayedItems/show?api_key=gateway-token", nil))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		state, err := store.MemoryStore.FindPlaybackState(t.Context(), "u1", "episode")
+		if err != nil || !state.Played || !state.IsFavorite || !state.HideFromResume || state.Likes == nil || *state.Likes ||
+			state.PlaybackPositionTicks != 0 || state.PlayCount != 6 {
+			t.Fatalf("episode state = %#v, err = %v, want one played transition and concurrent changes preserved", state, err)
+		}
+	}
+}
+
+func TestLegacyContainerWatchSurvivesUntilEpisodeStateExists(t *testing.T) {
+	t.Parallel()
+	show := map[string]any{"Id": "show", "Type": "Series", "RecursiveItemCount": 6}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, map[string]any{"Items": []any{show}, "TotalRecordCount": 1})
+	}))
+	defer backend.Close()
+	store := NewMemoryStore()
+	configureTestUpstream(store, backend.URL+"/emby")
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	if err := store.SavePlaybackState(t.Context(), PlaybackState{
+		GatewayUserID: "u1", ItemID: "show", ItemType: "Series", Played: true, PlayCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+	defer gateway.Close()
+
+	check := func(wantPlayed bool, wantUnplayed int) {
+		t.Helper()
+		for _, filter := range []string{"", "&IsPlayed=true", "&Filters=IsUnplayed"} {
+			resp := do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby/Users/gateway-user/Items?api_key=gateway-token"+filter, nil))
+			var body map[string]any
+			decodeJSON(t, resp.Body, &body)
+			_ = resp.Body.Close()
+			items := extractItems(body)
+			wantItem := filter == "" || (filter == "&IsPlayed=true") == wantPlayed
+			if resp.StatusCode != http.StatusOK || (len(items) == 1) != wantItem {
+				t.Errorf("filter %q status = %d, items = %#v, want present = %v", filter, resp.StatusCode, items, wantItem)
+			}
+			if len(items) == 1 && wantItem {
+				data, _ := mapField(items[0], "UserData")
+				if data["Played"] != wantPlayed || data["UnplayedItemCount"] != float64(wantUnplayed) {
+					t.Errorf("filter %q UserData = %#v, want played = %v with %d unwatched", filter, data, wantPlayed, wantUnplayed)
+				}
+			}
+		}
+	}
+	check(true, 0)
+	if err := store.SavePlaybackState(t.Context(), PlaybackState{GatewayUserID: "u1", ItemID: "ep", ItemType: "Episode", SeriesID: "show"}); err != nil {
+		t.Fatal(err)
+	}
+	check(false, 6)
+}
+
+func TestNegativeContainerMembershipUsesReconciledEpisodeState(t *testing.T) {
+	t.Parallel()
+	episode := map[string]any{"Id": "episode", "Name": "New title", "Type": "Episode", "SeriesId": "show"}
+	show := map[string]any{"Id": "show", "Type": "Series", "RecursiveItemCount": 1}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, map[string]any{"Items": []any{episode, show}, "TotalRecordCount": 2})
+	}))
+	defer backend.Close()
+
+	for _, test := range []struct {
+		filter string
+		want   []string
+	}{
+		{"IsPlayed=false", nil},
+		{"IsResumable=false", []string{"episode", "show"}},
+	} {
+		t.Run(test.filter, func(t *testing.T) {
+			store := NewMemoryStore()
+			configureTestUpstream(store, backend.URL+"/emby")
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+			for _, state := range []PlaybackState{
+				{GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", SeriesID: "show", ItemName: "Old title",
+					Fingerprint: "type=Episode|name=Old title|seriesid=show", Played: true, OrphanedAt: &orphanedAt},
+				{GatewayUserID: "u1", ItemID: "show", ItemType: "Series", PlaybackPositionTicks: 1200},
+			} {
+				if err := store.SavePlaybackState(t.Context(), state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+			defer gateway.Close()
+			resp := do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby/Users/gateway-user/Items?api_key=gateway-token&"+test.filter, nil))
+			defer resp.Body.Close()
+			var body map[string]any
+			decodeJSON(t, resp.Body, &body)
+			ids := itemIDsFromResponse(body["Items"].([]any))
+			if resp.StatusCode != http.StatusOK || !slices.Equal(ids, test.want) || body["TotalRecordCount"] != float64(len(test.want)) {
+				t.Errorf("status = %d, ids = %v, total = %v, want %v", resp.StatusCode, ids, body["TotalRecordCount"], test.want)
+			}
+		})
+	}
+}
+
+func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
+	t.Parallel()
+	const total = 12
+	items := make([]map[string]any, 0, total)
+	for number := range total {
+		items = append(items, map[string]any{"Id": strconv.Itoa(number), "Type": "Series", "ChildCount": 1})
+	}
+	for _, filter := range []string{"IsFavorite=false", "IsPlayed=false"} {
+		t.Run(filter, func(t *testing.T) {
+			var countLookups atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("ParentId") != "" {
+					countLookups.Add(1)
+					writeTestJSON(w, map[string]any{"TotalRecordCount": 2, "Items": []any{}})
+					return
+				}
+				writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": total})
+			}))
+			defer backend.Close()
+			store := NewMemoryStore()
+			configureTestUpstream(store, backend.URL+"/emby")
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			lastID := strconv.Itoa(total - 1)
+			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+				GatewayUserID: "u1", ItemID: lastID, ItemType: "Series", IsFavorite: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+				GatewayUserID: "u1", ItemID: "last-episode", ItemType: "Episode", SeriesID: lastID, Played: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SaveItemChildCount(t.Context(), ItemChildCount{ItemID: episodeCountKey("Series", lastID), ChildCount: 1}); err != nil {
+				t.Fatal(err)
+			}
+			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+			defer gateway.Close()
+			resp := do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby/Users/gateway-user/Items?api_key=gateway-token&StartIndex=2&Limit=3&"+filter, nil))
+			defer resp.Body.Close()
+			var body map[string]any
+			decodeJSON(t, resp.Body, &body)
+			if resp.StatusCode != http.StatusOK || body["TotalRecordCount"] != float64(total-1) ||
+				!slices.Equal(itemIDsFromResponse(body["Items"].([]any)), []string{"2", "3", "4"}) {
+				t.Fatalf("filter %q status = %d, body = %#v, want requested page and full total", filter, resp.StatusCode, body)
+			}
+			if got := countLookups.Load(); got != 3 {
+				t.Fatalf("episode count lookups = %d, want one per visible container", got)
+			}
+		})
+	}
+}
+
+func TestContainerWatchRejectsOverLimitEpisodeList(t *testing.T) {
+	t.Parallel()
+	const total = personalScanItemLimit + 1
+	items := make([]map[string]any, 0, total)
+	for number := range total {
+		items = append(items, map[string]any{"Id": strconv.Itoa(number), "Type": "Episode", "SeriesId": "show"})
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ParentId") == "show" {
+			writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": total})
+			return
+		}
+		writeTestJSON(w, map[string]any{"Id": "show", "Type": "Series"})
+	}))
+	defer backend.Close()
+	store := NewMemoryStore()
+	configureTestUpstream(store, backend.URL+"/emby")
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+	defer gateway.Close()
+	resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Users/gateway-user/PlayedItems/show?api_key=gateway-token", nil))
+	_ = resp.Body.Close()
+	states, err := store.ListPlaybackStates(t.Context(), "u1", PlaybackStateFilter{IncludeOrphaned: true})
+	if resp.StatusCode != http.StatusBadGateway || err != nil || len(states) != 0 {
+		t.Fatalf("status = %d, saved rows = %d, err = %v, want 502 with no writes", resp.StatusCode, len(states), err)
+	}
+}
+
+func TestContainerWatchRejectsInconsistentEpisodePages(t *testing.T) {
+	t.Parallel()
+	first := map[string]any{"Id": "ep-1", "Type": "Episode", "SeriesId": "show"}
+	second := map[string]any{"Id": "ep-2", "Type": "Episode", "SeriesId": "show"}
+	for _, test := range []struct {
+		name  string
+		items []any
+		total int
+	}{
+		{"conflicting duplicate", []any{second, map[string]any{"Id": "ep-1", "Type": "Episode", "SeriesId": "other"}}, 2},
+		{"missing id", []any{second, map[string]any{"Type": "Episode"}}, 2},
+		{"non-item row", []any{second, nil}, 2},
+		{"changed total", []any{second}, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				if query.Get("ParentId") != "show" {
+					writeTestJSON(w, map[string]any{"Id": "show", "Type": "Series"})
+					return
+				}
+				switch query.Get("StartIndex") {
+				case "0":
+					writeTestJSON(w, map[string]any{"Items": []any{first}, "TotalRecordCount": 2})
+				case "1":
+					writeTestJSON(w, map[string]any{"Items": test.items, "TotalRecordCount": test.total})
+				default:
+					t.Errorf("unexpected episode query %s", query.Encode())
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer backend.Close()
+			store := NewMemoryStore()
+			configureTestUpstream(store, backend.URL+"/emby")
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+			defer gateway.Close()
+			resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Users/gateway-user/PlayedItems/show?api_key=gateway-token", nil))
+			_ = resp.Body.Close()
+			states, err := store.ListPlaybackStates(t.Context(), "u1", PlaybackStateFilter{IncludeOrphaned: true})
+			if resp.StatusCode != http.StatusBadGateway || err != nil || len(states) != 0 {
+				t.Fatalf("status = %d, saved rows = %d, err = %v, want 502 with no writes", resp.StatusCode, len(states), err)
+			}
+		})
+	}
 }

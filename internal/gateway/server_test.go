@@ -2246,7 +2246,7 @@ func TestResumeUsesGatewayStateAndResolvesExistingItems(t *testing.T) {
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "item-u1", "Name": "Episode 2", "Type": "Episode", "SeriesId": "show-1", "UserData": map[string]any{"PlaybackPositionTicks": float64(999)}},
 			map[string]any{"Id": "item-u1-older", "Name": "Episode 1", "Type": "Episode", "SeriesId": "show-1", "UserData": map[string]any{"PlaybackPositionTicks": float64(999)}},
-		}})
+		}, "TotalRecordCount": 2})
 	}))
 	defer backend.Close()
 

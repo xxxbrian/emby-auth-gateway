@@ -285,11 +285,21 @@ func TestNextUpEpisodeFetchFailureDoesNotOrphan(t *testing.T) {
 
 func TestNextUpPartialEpisodeListDoesNotRewindOrOrphan(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
-			t.Fatalf("unexpected backend request %s", r.URL.String())
+		query := r.URL.Query()
+		if r.URL.Path != "/emby/Shows/show-1/Episodes" || query.Get("Limit") != strconv.Itoa(personalScanBatchLimit) {
+			t.Errorf("unexpected backend request %s", r.URL.String())
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
-		requireInternalEpisodePage(t, r, 0)
-		writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(8), "TotalRecordCount": 10})
+		switch query.Get("StartIndex") {
+		case "0":
+			writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(8), "TotalRecordCount": 10})
+		case "8":
+			writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 10})
+		default:
+			t.Errorf("unexpected episode StartIndex %q", query.Get("StartIndex"))
+			w.WriteHeader(http.StatusBadRequest)
+		}
 	}))
 	defer backend.Close()
 
@@ -656,8 +666,9 @@ func TestMergeItemMetadataDoesNotWeakenFingerprint(t *testing.T) {
 	if outcome := reconcileResolvedItem(kept, map[string]any{"Id": "ep-9", "Type": "Episode"}, true, now); outcome != resolutionKeep {
 		t.Fatalf("outcome = %v, want keep", outcome)
 	}
-	if kept.Fingerprint != "type=Episode|name=Episode 9|seriesid=show-1" {
-		t.Fatalf("reconcile weakened fingerprint: %q", kept.Fingerprint)
+	wantFingerprint := itemFingerprint(map[string]any{"Type": "Episode", "SeriesId": "show-1"})
+	if kept.Fingerprint != wantFingerprint {
+		t.Fatalf("reconciled fingerprint = %q, want %q", kept.Fingerprint, wantFingerprint)
 	}
 }
 
