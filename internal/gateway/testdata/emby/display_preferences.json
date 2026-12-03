@@ -1,0 +1,9 @@
+{
+  "Id": "usersettings",
+  "CustomPrefs": {
+    "landing": "home",
+    "theme": "dark"
+  },
+  "SortOrder": "Ascending",
+  "Client": "emby"
+}

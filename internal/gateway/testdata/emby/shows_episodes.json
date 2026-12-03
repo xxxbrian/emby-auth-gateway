@@ -1,0 +1,80 @@
+{
+  "Items": [
+    {
+      "Name": "Synthetic Show - S01E01 - Pilot",
+      "ServerId": "server-capture",
+      "Id": "16",
+      "RunTimeTicks": 100000000,
+      "IndexNumber": 1,
+      "ParentIndexNumber": 1,
+      "ProviderIds": {},
+      "IsFolder": false,
+      "ParentId": "14",
+      "Type": "Episode",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "SeriesName": "Synthetic Show",
+      "SeriesId": "13",
+      "SeasonId": "14",
+      "SeasonName": "Season 1",
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    },
+    {
+      "Name": "Synthetic Show - S01E02 - Second",
+      "ServerId": "server-capture",
+      "Id": "17",
+      "RunTimeTicks": 100000000,
+      "IndexNumber": 2,
+      "ParentIndexNumber": 1,
+      "ProviderIds": {},
+      "IsFolder": false,
+      "ParentId": "14",
+      "Type": "Episode",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "SeriesName": "Synthetic Show",
+      "SeriesId": "13",
+      "SeasonId": "14",
+      "SeasonName": "Season 1",
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    },
+    {
+      "Name": "Synthetic Show - S02E01 - Return",
+      "ServerId": "server-capture",
+      "Id": "18",
+      "RunTimeTicks": 100000000,
+      "IndexNumber": 1,
+      "ParentIndexNumber": 2,
+      "ProviderIds": {},
+      "IsFolder": false,
+      "ParentId": "15",
+      "Type": "Episode",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "SeriesName": "Synthetic Show",
+      "SeriesId": "13",
+      "SeasonId": "15",
+      "SeasonName": "Season 2",
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    }
+  ],
+  "TotalRecordCount": 3
+}

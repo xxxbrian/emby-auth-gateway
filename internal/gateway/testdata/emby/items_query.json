@@ -1,0 +1,189 @@
+{
+  "Items": [
+    {
+      "Name": "Synthetic Movie",
+      "ServerId": "server-capture",
+      "Id": "9",
+      "RunTimeTicks": 100000000,
+      "ProviderIds": {
+        "Imdb": "tt0000001"
+      },
+      "IsFolder": false,
+      "ParentId": "5",
+      "Type": "Movie",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": true,
+        "Played": true
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    },
+    {
+      "Name": "Synthetic Sequel",
+      "ServerId": "server-capture",
+      "Id": "10",
+      "RunTimeTicks": 100000000,
+      "ProviderIds": {
+        "Imdb": "tt0000002"
+      },
+      "IsFolder": false,
+      "ParentId": "6",
+      "Type": "Movie",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    },
+    {
+      "Name": "Synthetic Show",
+      "ServerId": "server-capture",
+      "Id": "13",
+      "ProviderIds": {},
+      "IsFolder": true,
+      "ParentId": "8",
+      "Type": "Series",
+      "UserData": {
+        "UnplayedItemCount": 3,
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "RecursiveItemCount": 3,
+      "ChildCount": 2,
+      "AirDays": [],
+      "ImageTags": {},
+      "BackdropImageTags": []
+    },
+    {
+      "Name": "Season 1",
+      "ServerId": "server-capture",
+      "Id": "14",
+      "IndexNumber": 1,
+      "ProviderIds": {},
+      "IsFolder": true,
+      "ParentId": "13",
+      "Type": "Season",
+      "UserData": {
+        "UnplayedItemCount": 2,
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "RecursiveItemCount": 2,
+      "ChildCount": 2,
+      "SeriesName": "Synthetic Show",
+      "SeriesId": "13",
+      "ImageTags": {},
+      "BackdropImageTags": []
+    },
+    {
+      "Name": "Season 2",
+      "ServerId": "server-capture",
+      "Id": "15",
+      "IndexNumber": 2,
+      "ProviderIds": {},
+      "IsFolder": true,
+      "ParentId": "13",
+      "Type": "Season",
+      "UserData": {
+        "UnplayedItemCount": 1,
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "RecursiveItemCount": 1,
+      "ChildCount": 1,
+      "SeriesName": "Synthetic Show",
+      "SeriesId": "13",
+      "ImageTags": {},
+      "BackdropImageTags": []
+    },
+    {
+      "Name": "Synthetic Show - S01E01 - Pilot",
+      "ServerId": "server-capture",
+      "Id": "16",
+      "RunTimeTicks": 100000000,
+      "IndexNumber": 1,
+      "ParentIndexNumber": 1,
+      "ProviderIds": {},
+      "IsFolder": false,
+      "ParentId": "14",
+      "Type": "Episode",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "SeriesName": "Synthetic Show",
+      "SeriesId": "13",
+      "SeasonId": "14",
+      "SeasonName": "Season 1",
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    },
+    {
+      "Name": "Synthetic Show - S01E02 - Second",
+      "ServerId": "server-capture",
+      "Id": "17",
+      "RunTimeTicks": 100000000,
+      "IndexNumber": 2,
+      "ParentIndexNumber": 1,
+      "ProviderIds": {},
+      "IsFolder": false,
+      "ParentId": "14",
+      "Type": "Episode",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "SeriesName": "Synthetic Show",
+      "SeriesId": "13",
+      "SeasonId": "14",
+      "SeasonName": "Season 1",
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    },
+    {
+      "Name": "Synthetic Show - S02E01 - Return",
+      "ServerId": "server-capture",
+      "Id": "18",
+      "RunTimeTicks": 100000000,
+      "IndexNumber": 1,
+      "ParentIndexNumber": 2,
+      "ProviderIds": {},
+      "IsFolder": false,
+      "ParentId": "15",
+      "Type": "Episode",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false
+      },
+      "SeriesName": "Synthetic Show",
+      "SeriesId": "13",
+      "SeasonId": "15",
+      "SeasonName": "Season 2",
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "MediaType": "Video"
+    }
+  ],
+  "TotalRecordCount": 8
+}
