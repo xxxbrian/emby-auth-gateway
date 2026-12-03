@@ -24,8 +24,7 @@ func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bo
 		}
 		return resolutionMissing
 	}
-	fingerprint := itemFingerprint(item)
-	compatible, confirmed := compareFingerprintParts(storedFingerprintParts(state), fingerprintParts(fingerprint))
+	compatible, confirmed := reconcileFingerprint(state, itemFingerprint(item))
 	if !compatible {
 		if state.OrphanedAt == nil {
 			state.OrphanedAt = &now
@@ -37,7 +36,6 @@ func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bo
 	}
 	state.OrphanedAt = nil
 	state.LastSeenAt = &now
-	mergeFingerprint(state, fingerprint)
 	mergeItemMetadata(state, item)
 	return resolutionKeep
 }

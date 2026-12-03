@@ -501,29 +501,41 @@ func TestNameOnlyPlaybackReportPreservesLegacyIdentity(t *testing.T) {
 		writeTestJSON(w, item)
 	}))
 	defer backend.Close()
-	store := NewMemoryStore()
-	configureTestUpstream(store, backend.URL+"/emby")
-	store.Sessions[HashToken("gateway-token")] = testSession()
-	if err := store.SavePlaybackState(t.Context(), PlaybackState{
-		GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", ItemName: "Old title|seriesid=subtitle",
-		Fingerprint: "type=Episode|name=Old title|seriesid=subtitle",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
-	defer gateway.Close()
-	resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Sessions/Playing/Progress?api_key=gateway-token",
-		strings.NewReader(`{"ItemId":"episode","Item":{"Name":"New title"},"PositionTicks":1200}`)))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("progress status = %d, want 204", resp.StatusCode)
-	}
-	resp = do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby/Items/episode?api_key=gateway-token", nil))
-	_ = resp.Body.Close()
-	state, err := store.FindPlaybackState(t.Context(), "u1", "episode")
-	if resp.StatusCode != http.StatusOK || err != nil || state.OrphanedAt != nil || state.SeriesID != "show" ||
-		state.Fingerprint != itemFingerprint(item) || state.PlaybackPositionTicks != 1200 {
-		t.Fatalf("detail status = %d, state = %#v, err = %v, want recovered metadata and position", resp.StatusCode, state, err)
+	orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name       string
+		orphanedAt *time.Time
+	}{{"active", nil}, {"orphaned", &orphanedAt}} {
+		t.Run(test.name, func(t *testing.T) {
+			store := NewMemoryStore()
+			configureTestUpstream(store, backend.URL+"/emby")
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+				GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", ItemName: "Old title|seriesid=subtitle",
+				Fingerprint: "type=Episode|name=Old title|seriesid=subtitle", OrphanedAt: test.orphanedAt,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+			defer gateway.Close()
+			resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Sessions/Playing/Progress?api_key=gateway-token",
+				strings.NewReader(`{"ItemId":"episode","Item":{"Name":"New title"},"PositionTicks":1200}`)))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("progress status = %d, want 204", resp.StatusCode)
+			}
+			before, err := store.FindPlaybackState(t.Context(), "u1", "episode")
+			if err != nil || (before.OrphanedAt == nil) != (test.orphanedAt == nil) {
+				t.Fatalf("state after partial report = %#v, err = %v, want prior orphan status", before, err)
+			}
+			resp = do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby/Items/episode?api_key=gateway-token", nil))
+			_ = resp.Body.Close()
+			state, err := store.FindPlaybackState(t.Context(), "u1", "episode")
+			if resp.StatusCode != http.StatusOK || err != nil || state.OrphanedAt != nil || state.SeriesID != "show" ||
+				state.Fingerprint != itemFingerprint(item) || state.PlaybackPositionTicks != 1200 {
+				t.Fatalf("detail status = %d, state = %#v, err = %v, want recovered metadata and position", resp.StatusCode, state, err)
+			}
+		})
 	}
 }
 

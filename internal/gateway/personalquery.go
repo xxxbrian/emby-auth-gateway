@@ -129,15 +129,6 @@ func (pq personalQuery) matchesState(state PlaybackState) bool {
 	return true
 }
 
-func (pq personalQuery) matchesResolvedState(state PlaybackState, item map[string]any) bool {
-	itemType, _ := stringField(item, "Type")
-	if isPlaybackContainer(itemType) {
-		userData, _ := mapField(item, "UserData")
-		state.Played, _ = boolField(userData, "Played")
-	}
-	return pq.matchesState(state)
-}
-
 func (pq personalQuery) matchesKnownStateStructure(state PlaybackState) bool {
 	if pq.pathSeriesID != "" && state.SeriesID != "" && state.SeriesID != pq.pathSeriesID {
 		return false
@@ -279,7 +270,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 	skipped := 0
 	scanned := 0
 	excluded := 0
-	hasContainers := false
+	estimateFromStates := pq.canEstimateNegativeTotal()
 	backendStart := 0
 	status := http.StatusOK
 	upstreamTotal := -1
@@ -302,7 +293,6 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 			break
 		}
 		var aggregates PlaybackAggregates
-		aggregatesLoaded := false
 		rewrite := func(item map[string]any) any {
 			return s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
 		}
@@ -311,36 +301,35 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 				break
 			}
 			scanned++
-			itemType, _ := stringField(item, "Type")
-			container := isPlaybackContainer(itemType)
-			hasContainers = hasContainers || container
 			if !pq.matchesResolvedPath(item) {
 				excluded++
 				continue
 			}
 			id, _ := stringField(item, "Id")
+			inPage := len(items) < limit
 			var state PlaybackState
 			if stored := byID[id]; stored != nil {
-				if len(items) < limit {
-					before := *stored
-					if _, err := s.reconcileReadState(ctx, stored, item, true, now); err != nil {
+				before := *stored
+				outcome := reconcileResolvedItem(stored, item, true, now)
+				if inPage && stored.ItemResolutionChangedFrom(before) {
+					if err := s.store.SavePlaybackResolution(ctx, *stored); err != nil {
 						http.Error(w, "items unavailable", http.StatusInternalServerError)
 						return
 					}
 					if before.OrphanedAt != stored.OrphanedAt || before.SeriesID != stored.SeriesID || before.SeasonID != stored.SeasonID ||
-						isPlaybackContainer(before.ItemType) != isPlaybackContainer(stored.ItemType) {
-						aggregatesLoaded = false
+						before.ItemType != stored.ItemType {
+						aggregates = PlaybackAggregates{}
 					}
-				} else {
-					reconcileResolvedItem(stored, item, true, now)
 				}
-				if stored.OrphanedAt == nil {
+				if outcome == resolutionKeep {
 					state = *stored
 				}
 			}
-			var rewritten any
-			if container && (pq.negative["played"] || (pq.negative["resumable"] && state.PlaybackPositionTicks > 0 && !state.HideFromResume)) {
-				if !aggregatesLoaded {
+			var rewritten map[string]any
+			itemType, _ := stringField(item, "Type")
+			if isPlaybackContainer(itemType) && (pq.negative["played"] || (pq.negative["resumable"] && state.PlaybackPositionTicks > 0 && !state.HideFromResume)) {
+				estimateFromStates = false
+				if aggregates.Series == nil {
 					seriesIDs, seasonIDs := aggregateItemIDs(batch)
 					aggregates, err = s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
 					if err != nil {
@@ -348,16 +337,14 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 						return
 					}
 					s.applyChildCountsToAggregates(ctx, nil, session, gatewayToken, batch, &aggregates)
-					aggregatesLoaded = true
 				}
 				if aggregate := aggregateForItem(item, id, aggregates); aggregate != nil && aggregate.KnownItemCount > 0 {
 					total := aggregateEpisodeTotal(item, aggregate)
 					state.Played = total > 0 && aggregate.PlayedCount >= total
-					if total <= 0 && aggregate.PlayedCount > 0 && len(items) < limit {
-						resolved := rewrite(item).(map[string]any)
-						userData, _ := mapField(resolved, "UserData")
+					if total <= 0 && aggregate.PlayedCount > 0 && inPage {
+						rewritten = rewrite(item).(map[string]any)
+						userData, _ := mapField(rewritten, "UserData")
 						state.Played, _ = boolField(userData, "Played")
-						rewritten = resolved
 					}
 				}
 			}
@@ -369,9 +356,9 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 				skipped++
 				continue
 			}
-			if len(items) < limit {
+			if inPage {
 				if rewritten == nil {
-					rewritten = rewrite(item)
+					rewritten = rewrite(item).(map[string]any)
 				}
 				items = append(items, rewritten)
 			}
@@ -382,7 +369,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	total := len(items)
-	if upstreamTotal >= 0 && !hasContainers && pq.canEstimateNegativeTotal() {
+	if upstreamTotal >= 0 && estimateFromStates {
 		total = estimateNegativeTotal(upstreamTotal, states, pq)
 		if total < len(items)+pq.start {
 			total = len(items) + pq.start
@@ -447,8 +434,14 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 				continue
 			}
 			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
-			if m, ok := rewritten.(map[string]any); ok && pq.matchesResolvedState(*state, m) {
-				out = append(out, resolvedPersonalItem{item: m, state: *state})
+			if m, ok := rewritten.(map[string]any); ok {
+				if itemType, _ := stringField(item, "Type"); isPlaybackContainer(itemType) {
+					userData, _ := mapField(m, "UserData")
+					state.Played, _ = boolField(userData, "Played")
+				}
+				if pq.matchesState(*state) {
+					out = append(out, resolvedPersonalItem{item: m, state: *state})
+				}
 			}
 		}
 	}
@@ -553,7 +546,7 @@ func (pq personalQuery) matchesResolvedPath(item map[string]any) bool {
 func estimateNegativeTotal(upstreamTotal int, states []PlaybackState, pq personalQuery) int {
 	excluded := 0
 	for _, state := range states {
-		if state.OrphanedAt != nil || isPlaybackContainer(state.ItemType) || !pq.matchesCompleteKnownStateStructure(state) {
+		if state.OrphanedAt != nil || !pq.matchesCompleteKnownStateStructure(state) {
 			continue
 		}
 		if (pq.negative["played"] && state.Played) || (pq.negative["favorite"] && state.IsFavorite) || (pq.negative["resumable"] && state.IsResumable()) {
@@ -754,11 +747,11 @@ func learnChildCountsFromItems(ctx context.Context, store Store, session *Sessio
 		if itemID == "" || count <= 0 {
 			continue
 		}
-		key := episodeCountKey(itemType, itemID)
-		if _, seen := byID[key]; !seen {
-			order = append(order, key)
+		itemID = episodeCountKey(itemType, itemID)
+		if _, seen := byID[itemID]; !seen {
+			order = append(order, itemID)
 		}
-		byID[key] = count
+		byID[itemID] = count
 	}
 	if len(byID) == 0 {
 		return

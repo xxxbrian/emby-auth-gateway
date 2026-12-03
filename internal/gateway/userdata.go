@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -130,10 +131,18 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 		if r.Method != http.MethodPost && r.Method != http.MethodDelete {
 			return false
 		}
-		played := r.Method == http.MethodPost
 		updatesPlayed = true
 		writeState(parts[3], func(state *PlaybackState) {
-			setPlayedItem(state, played, now)
+			state.Played = r.Method == http.MethodPost
+			if state.Played {
+				state.PlayCount++
+				state.PlaybackPositionTicks = 0
+				state.PlayedPercentage = floatPtr(100)
+				state.LastPlayedDate = &now
+			} else {
+				state.PlaybackPositionTicks = 0
+				state.PlayedPercentage = nil
+			}
 		})
 		return true
 	}
@@ -194,21 +203,10 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 	return false
 }
 
-func setPlayedItem(state *PlaybackState, played bool, now time.Time) {
-	state.Played = played
-	state.PlaybackPositionTicks = 0
-	state.PlayedPercentage = nil
-	if played {
-		state.PlayCount++
-		state.PlayedPercentage = floatPtr(100)
-		state.LastPlayedDate = &now
-	}
-}
-
 func (s *Server) setContainerPlayed(r *http.Request, session *Session, gatewayToken string, container PlaybackState) error {
 	ctx := r.Context()
 	query := url.Values{"ParentId": {container.ItemID}, "Recursive": {"true"}, "IncludeItemTypes": {"Episode"}}
-	episodes, complete, _, _ := s.fetchCompleteEpisodes(r, userItemsPath(session.SyntheticUserID), query, session, gatewayToken)
+	episodes, complete, _, _ := s.fetchCompleteEpisodes(ctx, r, userItemsPath(session.SyntheticUserID), query, session, gatewayToken)
 	if !complete {
 		return errors.New("incomplete container episode list")
 	}
@@ -230,12 +228,8 @@ func (s *Server) setContainerPlayed(r *http.Request, session *Session, gatewayTo
 			(seasonID != "" && state.SeasonID != "" && state.SeasonID != seasonID) {
 			return fmt.Errorf("episode %q is outside the container", state.ItemID)
 		}
-		if state.SeriesID == "" {
-			state.SeriesID = seriesID
-		}
-		if state.SeasonID == "" {
-			state.SeasonID = seasonID
-		}
+		state.SeriesID = cmp.Or(state.SeriesID, seriesID)
+		state.SeasonID = cmp.Or(state.SeasonID, seasonID)
 		state.ItemType = "Episode"
 		state.SyntheticUserID = session.SyntheticUserID
 		return nil
@@ -439,7 +433,7 @@ func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, sessio
 	now := time.Now().UTC()
 	explicitSeries := seriesID != ""
 	for _, id := range series {
-		episodes, complete, upstream, ok := s.fetchCompleteEpisodes(r, "/Shows/"+url.PathEscape(id)+"/Episodes", episodeQuery, session, gatewayToken)
+		episodes, complete, upstream, ok := s.fetchCompleteEpisodes(r.Context(), r, "/Shows/"+url.PathEscape(id)+"/Episodes", episodeQuery, session, gatewayToken)
 		if !ok {
 			continue
 		}
@@ -481,29 +475,35 @@ func (s *Server) repairIncompleteNextUpStates(ctx context.Context, r *http.Reque
 		return states
 	}
 	q := queryForIDResolution(r.URL.Query(), false)
-	requested := setIDResolutionBatch(q, ids)
+	q.Set("Ids", strings.Join(ids, ","))
+	q.Set("Limit", strconv.Itoa(len(ids)))
+	q.Set("EnableTotalRecordCount", "true")
 	value, status, _, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
 	if err != nil || status < 200 || status >= 300 {
 		return states
 	}
 	items := extractItems(value)
+	requested := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		requested[id] = true
+	}
 	return s.applyResolvedItemsToStates(ctx, states, items, requested, idResolutionResponseComplete(value, requested, items), time.Now().UTC())
 }
 
-func (s *Server) fetchCompleteEpisodes(r *http.Request, path string, baseQuery url.Values, session *Session, gatewayToken string) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
+func (s *Server) fetchCompleteEpisodes(ctx context.Context, r *http.Request, path string, baseQuery url.Values, session *Session, gatewayToken string) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
 	var (
 		all      []map[string]any
 		seen     = map[string]bool{}
 		upstream upstreamRequestSnapshot
 		total    = -1
+		start    = 0
 	)
-	for len(all) < personalScanItemLimit {
-		start := len(all)
+	for start < personalScanItemLimit {
 		q := cloneQuery(baseQuery)
 		q.Set("StartIndex", strconv.Itoa(start))
-		q.Set("Limit", strconv.Itoa(min(personalScanBatchLimit, personalScanItemLimit-start)))
+		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
 		q.Set("EnableTotalRecordCount", "true")
-		value, status, snap, err := s.fetchBackendJSON(r.Context(), r, path, q.Encode(), session, gatewayToken)
+		value, status, snap, err := s.fetchBackendJSON(ctx, r, path, q.Encode(), session, gatewayToken)
 		if err != nil || status < 200 || status >= 300 {
 			if start == 0 {
 				return nil, false, snap, false
@@ -519,10 +519,10 @@ func (s *Server) fetchCompleteEpisodes(r *http.Request, path string, baseQuery u
 			}
 			total = n
 		}
-		batch, ok := value.([]any)
-		if obj, isObject := value.(map[string]any); isObject {
-			batch, ok = obj["Items"].([]any)
+		if obj, ok := value.(map[string]any); ok {
+			value = obj["Items"]
 		}
+		batch, ok := value.([]any)
 		if !ok || len(batch) > personalScanItemLimit-start || (total >= 0 && start+len(batch) > total) {
 			break
 		}
@@ -535,12 +535,13 @@ func (s *Server) fetchCompleteEpisodes(r *http.Request, path string, baseQuery u
 			seen[id] = true
 			all = append(all, item)
 		}
-		if len(all) == total {
+		if total >= 0 && len(all) == total {
 			return all, true, upstream, true
 		}
 		if len(batch) == 0 || (total < 0 && len(batch) < personalScanBatchLimit) {
 			break
 		}
+		start += len(batch)
 	}
 	return all, false, upstream, true
 }
@@ -565,6 +566,11 @@ func idResolutionResponseComplete(value any, requested map[string]bool, items []
 	if !ok {
 		return false
 	}
+	obj, _ := value.(map[string]any)
+	rows, ok := obj["Items"].([]any)
+	if !ok || len(rows) != total {
+		return false
+	}
 	found := uniqueRequestedItemIDs(items, requested)
 	if len(found) != total || total > len(requested) {
 		return false
@@ -587,18 +593,19 @@ func (s *Server) applyResolvedItemsToStates(ctx context.Context, states []Playba
 	return states
 }
 
-func (s PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {
-	return s.OrphanedAt != before.OrphanedAt ||
-		s.SyntheticUserID != before.SyntheticUserID ||
-		s.ItemName != before.ItemName ||
-		s.ItemType != before.ItemType ||
-		s.SeriesID != before.SeriesID ||
-		s.SeriesName != before.SeriesName ||
-		s.SeasonID != before.SeasonID ||
-		s.IndexNumber != before.IndexNumber ||
-		s.ParentIndexNumber != before.ParentIndexNumber ||
-		s.RunTimeTicks != before.RunTimeTicks ||
-		s.Fingerprint != before.Fingerprint
+func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {
+	if before.OrphanedAt != after.OrphanedAt || before.SyntheticUserID != after.SyntheticUserID {
+		return true
+	}
+	return before.ItemName != after.ItemName ||
+		before.ItemType != after.ItemType ||
+		before.SeriesID != after.SeriesID ||
+		before.SeriesName != after.SeriesName ||
+		before.SeasonID != after.SeasonID ||
+		before.IndexNumber != after.IndexNumber ||
+		before.ParentIndexNumber != after.ParentIndexNumber ||
+		before.RunTimeTicks != after.RunTimeTicks ||
+		before.Fingerprint != after.Fingerprint
 }
 
 func seriesHasEligibleNextUpActivity(states []PlaybackState, seriesID string) bool {
@@ -1033,43 +1040,36 @@ func mergeItemMetadata(state *PlaybackState, item map[string]any) {
 const fingerprintVersion = "v1:"
 const fingerprintMaxLength = 255
 
-func mergeFingerprint(state *PlaybackState, newFP string) {
-	if newFP == state.Fingerprint || (newFP == "" && strings.HasPrefix(state.Fingerprint, fingerprintVersion)) {
-		return
+func reconcileFingerprint(state *PlaybackState, fingerprint string) (compatible, confirmed bool) {
+	stored, incoming := storedFingerprintParts(state), fingerprintParts(fingerprint)
+	compatible, confirmed = compareFingerprintParts(stored, incoming)
+	if !compatible {
+		return false, false
 	}
-	parts, incoming := storedFingerprintParts(state), fingerprintParts(newFP)
-	if newFP != "" && len(newFP) <= fingerprintMaxLength && fingerprintCovers(incoming, parts) {
-		state.Fingerprint = newFP
-		return
+	if state.OrphanedAt != nil && !confirmed {
+		incoming = nil
 	}
+	confirmed = confirmed || (len(stored) == 0 && len(incoming) > 0)
 	keys := append([]string{"type", "seriesid", "path"}, slices.Sorted(maps.Keys(incoming))...)
 	for _, key := range keys {
-		value, previous := incoming.Get(key), parts.Get(key)
+		value, previous := incoming.Get(key), stored.Get(key)
 		if value == "" || value == previous {
 			continue
 		}
-		parts.Set(key, value)
-		if len(fingerprintVersion)+len(parts.Encode()) <= fingerprintMaxLength {
+		stored.Set(key, value)
+		if len(fingerprintVersion)+len(stored.Encode()) <= fingerprintMaxLength {
 			continue
 		}
 		if previous != "" {
-			parts.Set(key, previous)
+			stored.Set(key, previous)
 		} else {
-			parts.Del(key)
+			stored.Del(key)
 		}
 	}
-	if encoded := fingerprintVersion + parts.Encode(); len(parts) > 0 && len(encoded) <= fingerprintMaxLength {
+	if encoded := fingerprintVersion + stored.Encode(); len(stored) > 0 && len(encoded) <= fingerprintMaxLength {
 		state.Fingerprint = encoded
 	}
-}
-
-func fingerprintCovers(incoming, stored url.Values) bool {
-	for key := range stored {
-		if !incoming.Has(key) {
-			return false
-		}
-	}
-	return true
+	return compatible, confirmed
 }
 
 func itemFingerprint(item map[string]any) string {
@@ -1107,9 +1107,11 @@ func fingerprintsCompatible(a, b string) bool {
 
 func compareFingerprintParts(stored, incoming url.Values) (compatible, confirmed bool) {
 	var pathMatch, pathConflict, providerMatch, providerConflict bool
+	complete := len(stored) > 0
 	for key := range stored {
 		current := incoming.Get(key)
 		if current == "" {
+			complete = false
 			continue
 		}
 		match := current == stored.Get(key)
@@ -1126,7 +1128,7 @@ func compareFingerprintParts(stored, incoming url.Values) (compatible, confirmed
 	if (pathConflict && !providerMatch) || (providerConflict && !pathMatch) {
 		return false, false
 	}
-	return true, pathMatch || providerMatch || (len(stored) > 0 && fingerprintCovers(incoming, stored))
+	return true, pathMatch || providerMatch || complete
 }
 
 func storedFingerprintParts(state *PlaybackState) url.Values {

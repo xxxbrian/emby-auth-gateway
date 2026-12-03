@@ -494,7 +494,7 @@ func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, ite
 						return err
 					}
 				}
-				if state.NeedsEpisodePlayedUpdate(played) {
+				if state.Played != played || (!played && (state.PlaybackPositionTicks != 0 || state.PlayedPercentage != nil)) {
 					changed = append(changed, id)
 				}
 			}

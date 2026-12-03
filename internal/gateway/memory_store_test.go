@@ -318,9 +318,16 @@ func (m *MemoryStore) SetEpisodesPlayed(ctx context.Context, gatewayUserID strin
 		if err := resolve(&state); err != nil {
 			return err
 		}
-		if state.NeedsEpisodePlayedUpdate(played) {
+		if state.Played != played || (!played && (state.PlaybackPositionTicks != 0 || state.PlayedPercentage != nil)) {
 			state.UpdatedAt = time.Now().UTC()
-			setPlayedItem(&state, played, state.UpdatedAt)
+			state.Played = played
+			state.PlaybackPositionTicks = 0
+			state.PlayedPercentage = nil
+			if played {
+				state.PlayCount++
+				state.PlayedPercentage = floatPtr(100)
+				state.LastPlayedDate = &state.UpdatedAt
+			}
 		} else if existing != nil && !state.ItemResolutionChangedFrom(before) {
 			continue
 		}

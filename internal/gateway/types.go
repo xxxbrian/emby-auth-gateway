@@ -414,10 +414,6 @@ func (s PlaybackState) IsResumable() bool {
 	return s.PlaybackPositionTicks > 0 && !s.Played && !s.HideFromResume
 }
 
-func (s PlaybackState) NeedsEpisodePlayedUpdate(played bool) bool {
-	return played != s.Played || (!played && (s.PlaybackPositionTicks != 0 || s.PlayedPercentage != nil))
-}
-
 type PlaybackAggregate struct {
 	PlayedCount      int
 	KnownItemCount   int

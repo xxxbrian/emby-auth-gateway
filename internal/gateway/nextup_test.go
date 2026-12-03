@@ -836,6 +836,14 @@ func TestIDResolutionResponseCompleteUsesUniqueRequestedIDs(t *testing.T) {
 	if idResolutionResponseComplete(noisy, requested, extractItems(noisy)) {
 		t.Fatal("duplicate/unrelated items must not certify completeness")
 	}
+	noisy["TotalRecordCount"] = 1
+	if idResolutionResponseComplete(noisy, requested, extractItems(noisy)) {
+		t.Fatal("a total matching only the unique requested IDs must not certify a malformed page")
+	}
+	withoutItems := map[string]any{"TotalRecordCount": 0}
+	if idResolutionResponseComplete(withoutItems, requested, extractItems(withoutItems)) {
+		t.Fatal("a zero total without the Items array must not certify completeness")
+	}
 	complete := map[string]any{"Items": []any{ep9}, "TotalRecordCount": 1}
 	if !idResolutionResponseComplete(complete, requested, extractItems(complete)) {
 		t.Fatal("unique requested id with TRC=1 should be complete")
