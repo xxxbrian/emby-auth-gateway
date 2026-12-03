@@ -69,7 +69,10 @@ func (s *Server) tryDownloadDirectStreamFallback(r *http.Request, rel string, se
 	ctx := r.Context()
 	mediaSourceID := strings.TrimSpace(r.URL.Query().Get("MediaSourceId"))
 	playback, upstream, err := s.fetchDownloadPlaybackInfo(ctx, itemID, mediaSourceID, upstream)
-	if err != nil || playback.ErrorCode != nil {
+	if err != nil {
+		return upstreamResult{}, err
+	}
+	if playback.ErrorCode != nil {
 		return upstreamResult{}, errDownloadFallbackUnavailable
 	}
 	source, ok := selectDownloadMediaSource(playback.MediaSources, mediaSourceID)
@@ -96,12 +99,13 @@ func (s *Server) tryDownloadDirectStreamFallback(r *http.Request, rel string, se
 			if err != nil {
 				return nil, err
 			}
+			ctx := s.withRedirectPathPolicy(ctx, current.baseURL)
 			return s.newUpstreamRequest(withRedirectCredentialTokens(ctx, gatewayToken, upstream.token, current.token), r.Method, target, nil, r.Header, required, current)
 		},
 		audit: &refreshAudit{r: r, rel: rel, session: session, when: "during download fallback"},
 	})
 	if err != nil {
-		return upstreamResult{}, errDownloadFallbackUnavailable
+		return upstreamResult{}, err
 	}
 	response := result.resp
 	if !downloadFallbackResponseAllowed(response.StatusCode) {
@@ -138,6 +142,7 @@ func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, itemID, mediaSou
 			if err != nil {
 				return nil, err
 			}
+			ctx := s.withRedirectPathPolicy(ctx, current.baseURL)
 			return s.newUpstreamRequest(withRedirectCredentialTokens(ctx, current.token), http.MethodPost, target, bytes.NewReader(payload), nil, http.Header{"Content-Type": {"application/json"}}, current)
 		},
 	})

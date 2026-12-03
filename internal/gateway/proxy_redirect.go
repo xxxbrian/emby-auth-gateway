@@ -9,8 +9,35 @@ import (
 )
 
 var errCrossOriginRedirectBody = errors.New("cross-origin redirect with request body rejected")
+var errInvalidRedirectPath = errors.New("invalid upstream redirect path")
 
 type redirectCredentialTokensKey struct{}
+type redirectPathPolicyKey struct{}
+
+func (s *Server) withRedirectPathPolicy(ctx context.Context, baseURL string) context.Context {
+	check := func(req *http.Request) error {
+		ctx := req.Context()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		base, err := url.Parse(baseURL)
+		if err != nil || req.URL.Opaque != "" || !sameOrigin(req.URL, base) || !validRequestPath(req) {
+			return errInvalidRedirectPath
+		}
+		rel, ok := strings.CutPrefix(req.URL.Path, strings.TrimRight(base.Path, "/"))
+		if !ok || (rel != "" && !strings.HasPrefix(rel, "/")) {
+			return errInvalidRedirectPath
+		}
+		if rel == "" {
+			rel = "/"
+		}
+		if failure := s.checkPathPolicy(ctx, req.Method, rel); failure != nil {
+			return failure
+		}
+		return ctx.Err()
+	}
+	return context.WithValue(ctx, redirectPathPolicyKey{}, check)
+}
 
 func withRedirectCredentialTokens(ctx context.Context, tokens ...string) context.Context {
 	existing := credentialTokensFromContext(ctx)
@@ -52,11 +79,16 @@ func newProxyClient(client *http.Client) *http.Client {
 			return errors.New("stopped after 10 redirects")
 		}
 
-		if len(via) > 0 && !sameOrigin(req.URL, via[0].URL) {
+		if len(via) == 0 {
+			return nil
+		}
+		if !sameOrigin(req.URL, via[0].URL) {
 			sanitizeCrossOriginRedirect(req, redirectAuthTokens(via[0]))
 			if req.Body != nil && req.Body != http.NoBody {
 				return errCrossOriginRedirectBody
 			}
+		} else if check, ok := via[0].Context().Value(redirectPathPolicyKey{}).(func(*http.Request) error); ok {
+			return check(req)
 		}
 		return nil
 	}

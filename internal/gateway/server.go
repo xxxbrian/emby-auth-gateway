@@ -206,9 +206,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string) {
 	resourceKind := resourceRoute(r, rel)
+	var originalCacheHeaders http.Header
 	if resourceKind != resourceRouteNone {
 		r = r.WithContext(context.WithValue(r.Context(), resourceCookieContextKey{}, resourceKind))
-		applyResourceCachePolicy(w.Header(), resourceKind, http.StatusUnauthorized)
+		headers := w.Header()
+		originalCacheHeaders = http.Header{
+			"Cache-Control": headers["Cache-Control"],
+			"Vary":          headers["Vary"],
+		}
+		applyResourceCachePolicy(headers, resourceKind, http.StatusUnauthorized)
 	}
 	gatewayToken := ExtractToken(r)
 	cookieAuthenticated := false
@@ -306,7 +312,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 					reqBody = s.rewriteRequestBodyData(rawBody, session, up, gatewayToken)
 				}
 			}
-			return s.newUpstreamRequest(withRedirectCredentialTokens(r.Context(), gatewayToken, up.token), r.Method, target, reqBody, inbound, nil, up)
+			ctx := s.withRedirectPathPolicy(r.Context(), up.baseURL)
+			return s.newUpstreamRequest(withRedirectCredentialTokens(ctx, gatewayToken, up.token), r.Method, target, reqBody, inbound, nil, up)
 		},
 		noRetry: func(resp *http.Response) bool {
 			denied = isPlaybackInfo && isConcurrentPlaybackDenial(resp)
@@ -314,9 +321,25 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		},
 		audit: &refreshAudit{r: r, rel: rel, session: session, when: "after unauthorized response"},
 	}
+	writeCallError := func(err error) {
+		var policyErr *pathPolicyFailure
+		if errors.As(err, &policyErr) && classifyProxyFailure(r.Context(), err) != proxyFailureCanceled {
+			headers := w.Header()
+			for name, values := range originalCacheHeaders {
+				if values == nil {
+					delete(headers, name)
+				} else {
+					headers[name] = values
+				}
+			}
+			s.writePathPolicyFailure(w, r, rel, policyErr)
+			return
+		}
+		s.writeUpstreamCallError(w, r, rel, session, err)
+	}
 	result, err := s.doUpstreamWithRefresh(r.Context(), upstream, call)
 	if err != nil {
-		s.writeUpstreamCallError(w, r, rel, session, err)
+		writeCallError(err)
 		return
 	}
 	resp, upstream := result.resp, result.upstream
@@ -329,7 +352,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		inbound = withoutRangeHeaders(r.Header)
 		result, err = s.doUpstreamWithRefresh(r.Context(), upstream, call)
 		if err != nil {
-			s.writeUpstreamCallError(w, r, rel, session, err)
+			writeCallError(err)
 			return
 		}
 		resp, upstream = result.resp, result.upstream
@@ -340,10 +363,20 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		return
 	}
 	if resp.StatusCode == http.StatusForbidden {
-		if fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken); fallbackErr == nil {
+		fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken)
+		if fallbackErr == nil {
 			_ = resp.Body.Close()
 			resp, upstream = fallback.resp, fallback.upstream
 			defer resp.Body.Close()
+		}
+		var policyErr *pathPolicyFailure
+		switch {
+		case classifyProxyFailure(r.Context(), fallbackErr) == proxyFailureCanceled:
+			s.handlePreHeaderProxyFailure(w, r, rel, session, fallbackErr, proxyFailureDetails{})
+			return
+		case errors.As(fallbackErr, &policyErr):
+			writeCallError(fallbackErr)
+			return
 		}
 	}
 	if isPlaybackInfo && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
@@ -489,24 +522,43 @@ func (s *Server) upstreamSnapshotUnauthorized(ctx context.Context, upstream upst
 	return resp.StatusCode == http.StatusUnauthorized, nil
 }
 
-func (s *Server) pathPolicyAllows(w http.ResponseWriter, r *http.Request, rel string) bool {
-	decision, err := s.store.CheckPathPolicy(r.Context(), r.Method, rel)
-	if err != nil {
-		s.audit(r.Context(), s.auditForRequest(r, rel, "path_policy_error", "path policy check failed", http.StatusInternalServerError))
-		http.Error(w, "path policy unavailable", http.StatusInternalServerError)
-		return false
+type pathPolicyFailure struct {
+	decision PathPolicyDecision
+	err      error
+}
+
+func (e *pathPolicyFailure) Error() string { return "path policy blocked request" }
+func (e *pathPolicyFailure) Unwrap() error { return e.err }
+
+func (s *Server) checkPathPolicy(ctx context.Context, method, rel string) *pathPolicyFailure {
+	decision, err := s.store.CheckPathPolicy(ctx, method, rel)
+	if err != nil || !decision.Allowed {
+		return &pathPolicyFailure{decision: decision, err: err}
 	}
-	if !decision.Allowed {
-		message := "path policy denied request"
-		if decision.PolicyID != "" || decision.Reason != "" {
-			message = fmt.Sprintf("path policy denied request: policy=%s reason=%s", decision.PolicyID, decision.Reason)
-		}
-		s.audit(r.Context(), s.auditForRequest(r, rel, "path_denied", message, http.StatusForbidden))
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "forbidden", http.StatusForbidden)
+	return nil
+}
+
+func (s *Server) pathPolicyAllows(w http.ResponseWriter, r *http.Request, rel string) bool {
+	if failure := s.checkPathPolicy(r.Context(), r.Method, rel); failure != nil {
+		s.writePathPolicyFailure(w, r, rel, failure)
 		return false
 	}
 	return true
+}
+
+func (s *Server) writePathPolicyFailure(w http.ResponseWriter, r *http.Request, rel string, failure *pathPolicyFailure) {
+	if failure.err != nil {
+		s.audit(r.Context(), s.auditForRequest(r, rel, "path_policy_error", "path policy check failed", http.StatusInternalServerError))
+		http.Error(w, "path policy unavailable", http.StatusInternalServerError)
+		return
+	}
+	message := "path policy denied request"
+	if decision := failure.decision; decision.PolicyID != "" || decision.Reason != "" {
+		message = fmt.Sprintf("path policy denied request: policy=%s reason=%s", decision.PolicyID, decision.Reason)
+	}
+	s.audit(r.Context(), s.auditForRequest(r, rel, "path_denied", message, http.StatusForbidden))
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "forbidden", http.StatusForbidden)
 }
 
 func validRequestPath(r *http.Request) bool {
