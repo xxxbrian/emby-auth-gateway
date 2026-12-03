@@ -3,6 +3,7 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -122,7 +123,7 @@ func alignMediaBufferSize(size int64) int64 {
 	return size / mediaBufferChunkSize * mediaBufferChunkSize
 }
 
-func (b *mediaBuffer) register() *mediaBufferRequest {
+func (b *mediaBuffer) register() (registered *mediaBufferRequest) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -135,6 +136,11 @@ func (b *mediaBuffer) register() *mediaBufferRequest {
 	}
 	b.requests = append(b.requests, r)
 	b.addRequestCountersLocked(r)
+	defer func() {
+		if registered == nil {
+			_ = b.unregisterLocked(r)
+		}
+	}()
 	b.recomputeTargetsLocked()
 	b.scheduleLocked()
 	return r
@@ -164,11 +170,12 @@ func (r *mediaBufferRequest) attachLive(state *mediaBufferLiveState) {
 	}
 	b := r.buffer
 	b.mu.Lock()
-	if !r.closed {
-		r.live = state
-		b.projectRequestLocked(r)
+	defer b.mu.Unlock()
+	if r.closed {
+		return
 	}
-	b.mu.Unlock()
+	r.live = state
+	b.projectRequestLocked(r)
 }
 
 func (r *mediaBufferRequest) requestOptional() (<-chan struct{}, error) {
@@ -221,6 +228,7 @@ func (r *mediaBufferRequest) cancelOptionalRequest() error {
 	switch {
 	case r.pending != nil:
 		err = b.reclaimPendingLocked(r)
+		b.projectRequestLocked(r)
 		b.scheduleLocked()
 	case r.waiting:
 		err = b.removeWaiterLocked(r)
@@ -241,6 +249,7 @@ func (r *mediaBufferRequest) releaseOptional(lease mediaBufferLease) error {
 		return errMediaBufferOwnership
 	}
 	b.releaseAcceptedLocked(r, lease.chunk)
+	b.projectRequestLocked(r)
 	b.scheduleLocked()
 	return b.accountingErrorLocked()
 }
@@ -250,7 +259,7 @@ func (r *mediaBufferRequest) close() error {
 	return err
 }
 
-func (r *mediaBufferRequest) closeAndCaptureTerminal(live *mediaBufferLiveState) (telemetry.MediaBufferLiveSnapshot, time.Time, error) {
+func (r *mediaBufferRequest) closeAndCaptureTerminal(live *mediaBufferLiveState) (terminal telemetry.MediaBufferLiveSnapshot, completedAt time.Time, err error) {
 	b := r.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -259,7 +268,9 @@ func (r *mediaBufferRequest) closeAndCaptureTerminal(live *mediaBufferLiveState)
 		return telemetry.MediaBufferLiveSnapshot{}, time.Time{}, nil
 	}
 	r.closed = true
-	var err error
+	defer func() {
+		err = errors.Join(err, b.unregisterLocked(r), b.accountingErrorLocked())
+	}()
 	if r.waiting {
 		err = b.removeWaiterLocked(r)
 	}
@@ -271,25 +282,29 @@ func (r *mediaBufferRequest) closeAndCaptureTerminal(live *mediaBufferLiveState)
 	for chunk := range r.chunks {
 		b.releaseAcceptedLocked(r, chunk)
 	}
-	var terminal telemetry.MediaBufferLiveSnapshot
-	var completedAt time.Time
+	b.projectRequestLocked(r)
 	if live != nil {
 		now := live.clock.nowMS()
 		live.markTerminalAt(now)
 		terminal = live.mediaBufferLiveSnapshotAt(now)
 		completedAt = live.completedAtMS(now)
 	}
+	return terminal, completedAt, err
+}
+
+func (b *mediaBuffer) unregisterLocked(r *mediaBufferRequest) error {
+	var err error
 	index := b.requestIndexLocked(r)
 	if index < 0 {
-		err = errors.Join(err, errMediaBufferCopyState)
+		err = errMediaBufferCopyState
 	} else {
 		b.removeRequestCountersLocked(r)
-		b.requests = append(b.requests[:index], b.requests[index+1:]...)
+		b.requests = slices.Delete(b.requests, index, index+1)
 	}
 	close(r.notify)
 	b.recomputeTargetsLocked()
 	b.scheduleLocked()
-	return terminal, completedAt, errors.Join(err, b.accountingErrorLocked())
+	return err
 }
 
 func (r *mediaBufferRequest) snapshot() mediaBufferRequestSnapshot {
@@ -413,13 +428,13 @@ func (b *mediaBuffer) reclaimPendingLocked(r *mediaBufferRequest) error {
 	r.pending = nil
 	drainMediaBufferNotification(r.notify)
 	_, accepted := r.chunks[lease.chunk]
-	if lease.chunk == nil || lease.chunk.ownerID != r.id || accepted {
+	if lease.chunk == nil || lease.requestID != r.id || lease.chunk.ownerID != r.id ||
+		lease.generation == 0 || lease.chunk.generation != lease.generation || accepted {
+		b.allocated -= mediaBufferChunkSize
+		b.removeOwnedChunkCountersLocked(r)
 		return errMediaBufferOwnership
 	}
 	b.releaseOwnedChunkLocked(r, lease.chunk)
-	if lease.requestID != r.id || lease.chunk.generation != lease.generation {
-		return errMediaBufferOwnership
-	}
 	return nil
 }
 
@@ -430,13 +445,16 @@ func (b *mediaBuffer) releaseAcceptedLocked(r *mediaBufferRequest, chunk *mediaB
 
 func (b *mediaBuffer) releaseOwnedChunkLocked(r *mediaBufferRequest, chunk *mediaBufferChunk) {
 	chunk.ownerID = 0
+	b.free = append(b.free, chunk)
+	b.removeOwnedChunkCountersLocked(r)
+}
+
+func (b *mediaBuffer) removeOwnedChunkCountersLocked(r *mediaBufferRequest) {
 	b.removeRequestCountersLocked(r)
 	r.owned -= mediaBufferChunkSize
 	r.recomputeDebtLocked()
 	b.addRequestCountersLocked(r)
 	b.owned -= mediaBufferChunkSize
-	b.free = append(b.free, chunk)
-	b.projectRequestLocked(r)
 }
 
 func (b *mediaBuffer) addRequestCountersLocked(r *mediaBufferRequest) {
