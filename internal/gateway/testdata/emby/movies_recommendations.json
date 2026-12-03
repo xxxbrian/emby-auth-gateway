@@ -1,0 +1,43 @@
+[
+  {
+    "Items": [
+      {
+        "Name": "Synthetic Movie",
+        "ServerId": "server-capture",
+        "Id": "9",
+        "RunTimeTicks": 100000000,
+        "IsFolder": false,
+        "Type": "Movie",
+        "UserData": {
+          "PlaybackPositionTicks": 0,
+          "PlayCount": 0,
+          "IsFavorite": false,
+          "Played": true
+        },
+        "ImageTags": {},
+        "BackdropImageTags": [],
+        "MediaType": "Video"
+      },
+      {
+        "Name": "Synthetic Sequel",
+        "ServerId": "server-capture",
+        "Id": "10",
+        "RunTimeTicks": 100000000,
+        "IsFolder": false,
+        "Type": "Movie",
+        "UserData": {
+          "PlaybackPositionTicks": 0,
+          "PlayCount": 0,
+          "IsFavorite": false,
+          "Played": false
+        },
+        "ImageTags": {},
+        "BackdropImageTags": [],
+        "MediaType": "Video"
+      }
+    ],
+    "RecommendationType": "HasDirectorFromRecentlyPlayed",
+    "BaselineItemName": "Synthetic Director",
+    "CategoryId": 11
+  }
+]
