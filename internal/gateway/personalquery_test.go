@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -94,6 +95,181 @@ func TestPersonalFiltersUseLocalRatingsAndCaseFoldedQuery(t *testing.T) {
 				t.Error("upstream did not receive the ordinary filters")
 			}
 		})
+	}
+}
+
+func TestPersonalItemsApplyLocalUnplayedFilter(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for key := range r.URL.Query() {
+			if strings.EqualFold(key, "Filters") || strings.EqualFold(key, "IsPlayed") {
+				t.Errorf("upstream received personal key %q", key)
+			}
+		}
+		writeTestJSON(w, map[string]any{
+			"Items": []map[string]any{
+				{"Id": "played", "Type": "Movie", "UserData": map[string]any{"Played": false}},
+				{"Id": "unplayed", "Type": "Movie", "UserData": map[string]any{"Played": true}},
+				{"Id": "unseen", "Type": "Movie", "UserData": map[string]any{"Played": true}},
+			},
+			"TotalRecordCount": 3,
+		})
+	}))
+	defer upstream.Close()
+
+	store := testStore(upstream.URL + "/emby")
+	session := testSession()
+	store.Sessions[session.GatewayTokenHash] = session
+	for _, state := range []PlaybackState{
+		{ItemID: "played", ItemType: "Movie", Played: true},
+		{ItemID: "unplayed", ItemType: "Movie", Played: false},
+	} {
+		state.GatewayUserID = session.GatewayUserID
+		state.SyntheticUserID = session.SyntheticUserID
+		if err := store.SavePlaybackState(t.Context(), state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+
+	for _, filter := range []string{"Filters=IsUnplayed", "filters=iSuNpLaYeD", "IsPlayed=false"} {
+		t.Run(filter, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby/Users/gateway-user/Items?api_key=gateway-token&"+filter, nil))
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", response.Code, response.Body)
+			}
+			var page struct {
+				Items            []any
+				TotalRecordCount int
+			}
+			decodeJSON(t, response.Body, &page)
+			if ids := itemIDsFromResponse(page.Items); !slices.Equal(ids, []string{"unplayed", "unseen"}) || page.TotalRecordCount != 2 {
+				t.Fatalf("item IDs/count = %v/%d, want [unplayed unseen]/2", ids, page.TotalRecordCount)
+			}
+		})
+	}
+}
+
+func TestPersonalContainerFiltersUseCaseFoldedLibraryScope(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if !slices.Equal(query["ParentId"], []string{"library"}) || !slices.Equal(query["Recursive"], []string{"true"}) ||
+			query.Has("parentid") || query.Has("recursive") {
+			t.Errorf("upstream scope = %v, want ParentId=library and Recursive=true", query)
+		}
+		for key := range query {
+			if strings.EqualFold(key, "Filters") || strings.EqualFold(key, "Likes") {
+				t.Errorf("upstream received personal key %q", key)
+			}
+		}
+		var items []any
+		ids := strings.Split(query.Get("Ids"), ",")
+		for _, item := range []map[string]any{
+			{"Id": "watched", "Type": "Series", "RecursiveItemCount": 1, "UserData": map[string]any{"Played": false}},
+			{"Id": "unfinished", "Type": "Season", "ChildCount": 1, "UserData": map[string]any{"Played": true}},
+		} {
+			if query.Get("Ids") == "" || slices.Contains(ids, item["Id"].(string)) {
+				items = append(items, item)
+			}
+		}
+		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
+	}))
+	defer upstream.Close()
+
+	store := testStore(upstream.URL + "/emby")
+	session := testSession()
+	store.Sessions[session.GatewayTokenHash] = session
+	disliked := false
+	for _, state := range []PlaybackState{
+		{ItemID: "watched", ItemType: "Series", Likes: &disliked},
+		{ItemID: "watched-episode", ItemType: "Episode", SeriesID: "watched", Played: true},
+		{ItemID: "unfinished", ItemType: "Season", Played: true},
+		{ItemID: "unfinished-episode", ItemType: "Episode", SeasonID: "unfinished"},
+		{ItemID: "outside", ItemType: "Movie", Played: true, Likes: &disliked},
+	} {
+		state.GatewayUserID = session.GatewayUserID
+		state.SyntheticUserID = session.SyntheticUserID
+		if err := store.SavePlaybackState(t.Context(), state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+	for _, test := range []struct {
+		filter string
+		id     string
+		played bool
+	}{
+		{filter: "filters=IsPLAYED,dIsLiKeS", id: "watched", played: true},
+		{filter: "filters=iSuNpLaYeD&lIKes=false", id: "unfinished", played: false},
+	} {
+		t.Run(test.filter, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby/Users/gateway-user/Items?api_key=gateway-token&parentid=outside&ParentId=library&recursive=true&"+test.filter, nil))
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", response.Code, response.Body)
+			}
+			var page map[string]any
+			decodeJSON(t, response.Body, &page)
+			items := extractItems(page)
+			if len(items) != 1 || items[0]["Id"] != test.id || page["TotalRecordCount"] != float64(1) {
+				t.Fatalf("result = %v, want [%s] with total 1", page, test.id)
+			}
+			userData, _ := mapField(items[0], "UserData")
+			if userData["Played"] != test.played {
+				t.Errorf("Played = %v, want %t", userData["Played"], test.played)
+			}
+		})
+	}
+	outside, err := store.FindPlaybackState(t.Context(), session.GatewayUserID, "outside")
+	if err != nil || outside == nil || outside.OrphanedAt != nil {
+		t.Errorf("scoped ID resolution marked the outside item missing: %#v, %v", outside, err)
+	}
+}
+
+func TestPersonalPlayedTotalDoesNotUseUnscannedContainerState(t *testing.T) {
+	t.Parallel()
+
+	items := make([]map[string]any, 0, personalScanBatchLimit)
+	for index := range personalScanBatchLimit {
+		items = append(items, map[string]any{"Id": strconv.Itoa(index), "Type": "Movie"})
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("StartIndex") != "0" {
+			t.Errorf("upstream received unexpected page query: %s", r.URL.RawQuery)
+		}
+		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items) + 1})
+	}))
+	defer upstream.Close()
+
+	store := testStore(upstream.URL + "/emby")
+	session := testSession()
+	store.Sessions[session.GatewayTokenHash] = session
+	for _, state := range []PlaybackState{
+		{ItemID: "off-page", ItemType: "Series", Played: true},
+		{ItemID: "unplayed-episode", ItemType: "Episode", SeriesID: "off-page"},
+	} {
+		state.GatewayUserID = session.GatewayUserID
+		state.SyntheticUserID = session.SyntheticUserID
+		if err := store.SavePlaybackState(t.Context(), state); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby/Users/gateway-user/Items?api_key=gateway-token&IsPlayed=false&Limit=1", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", response.Code, response.Body)
+	}
+	var page map[string]any
+	decodeJSON(t, response.Body, &page)
+	got := extractItems(page)
+	if len(got) != 1 || got[0]["Id"] != "0" || page["TotalRecordCount"] != float64(len(items)+1) {
+		t.Fatalf("result = %v, want [0] with total %d", page, len(items)+1)
 	}
 }
 

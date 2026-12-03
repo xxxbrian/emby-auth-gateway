@@ -329,7 +329,7 @@ func (s *Server) writePersonalFilteredItems(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if pq.hasPositive() {
+	if !pq.matchesState(PlaybackState{}) {
 		s.writePositivePersonalItems(w, r, rel, session, gatewayToken, pq)
 		return
 	}
@@ -1198,19 +1198,14 @@ func splitFilterValues(values []string) []string {
 }
 
 func queryHasPersonalFilter(q url.Values) bool {
-	for key, values := range q {
+	for key := range q {
 		if canonicalPersonalFilter(key) != "" {
 			return true
 		}
-		if strings.EqualFold(key, "Filters") {
-			for _, filter := range splitFilterValues(values) {
-				if canonicalPersonalFilter(filter) != "" {
-					return true
-				}
-			}
-		}
 	}
-	return false
+	return slices.ContainsFunc(splitFilterValues(queryValuesFold(q, "Filters")), func(filter string) bool {
+		return canonicalPersonalFilter(filter) != ""
+	})
 }
 
 func isResumePath(rel string) bool {

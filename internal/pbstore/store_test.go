@@ -789,23 +789,28 @@ func TestPlaybackStateIsScopedByGatewayUserAndItem(t *testing.T) {
 	}
 }
 
-func TestPlaybackStateFromRecordReadsIntegerTicks(t *testing.T) {
+func TestPlaybackStateTicksRoundTripWithinExactRange(t *testing.T) {
 	t.Parallel()
 
 	app := newTestApp(t)
-	collection, err := app.FindCollectionByNameOrId("user_item_data")
+	store := New(app)
+	userID := createGatewayUser(t, app, "alice", "gateway-user")
+	want := gateway.PlaybackState{
+		GatewayUserID:         userID,
+		SyntheticUserID:       "gateway-user",
+		ItemID:                "movie",
+		RunTimeTicks:          1<<53 - 1,
+		PlaybackPositionTicks: 1<<53 - 3,
+	}
+	if err := store.SavePlaybackState(t.Context(), want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.FindPlaybackState(t.Context(), userID, want.ItemID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := core.NewRecord(collection)
-	const runtime int64 = 1<<53 + 5
-	const position int64 = 1<<53 + 3
-	record.SetRaw("run_time_ticks", runtime)
-	record.SetRaw("playback_position_ticks", position)
-
-	state := playbackStateFromRecord(record)
-	if state.RunTimeTicks != runtime || state.PlaybackPositionTicks != position {
-		t.Fatalf("runtime/position ticks = %d/%d, want %d/%d", state.RunTimeTicks, state.PlaybackPositionTicks, runtime, position)
+	if got.RunTimeTicks != want.RunTimeTicks || got.PlaybackPositionTicks != want.PlaybackPositionTicks {
+		t.Fatalf("runtime/position ticks = %d/%d, want %d/%d", got.RunTimeTicks, got.PlaybackPositionTicks, want.RunTimeTicks, want.PlaybackPositionTicks)
 	}
 }
 

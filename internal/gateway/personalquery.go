@@ -27,8 +27,8 @@ type personalQuery struct {
 }
 
 type personalFilter struct {
-	name  string
-	match bool
+	name string
+	want bool
 }
 
 type resolvedPersonalItem struct {
@@ -137,11 +137,11 @@ func resolutionQueryKeys(q url.Values) url.Values {
 	return local
 }
 
-func (pq *personalQuery) addFilter(name string, match bool) {
+func (pq *personalQuery) addFilter(name string, want bool) {
 	if name == "IsUnplayed" {
-		name, match = "IsPlayed", !match
+		name, want = "IsPlayed", !want
 	}
-	pq.filters = append(pq.filters, personalFilter{name: name, match: match})
+	pq.filters = append(pq.filters, personalFilter{name: name, want: want})
 }
 
 func (pq *personalQuery) applyPathConstraints(rel string) {
@@ -157,15 +157,6 @@ func (pq *personalQuery) applyPathConstraints(rel string) {
 	if pq.pathSeriesID == "" {
 		pq.pathSeriesID = strings.TrimSpace(pq.raw.Get("SeriesId"))
 	}
-}
-
-func (pq personalQuery) hasPositive() bool {
-	for _, filter := range pq.filters {
-		if filter.match {
-			return true
-		}
-	}
-	return false
 }
 
 func (pq personalQuery) matchesState(state PlaybackState) bool {
@@ -186,7 +177,7 @@ func (pq personalQuery) matchesState(state PlaybackState) bool {
 		case "IsFavoriteOrLikes":
 			matches = state.IsFavorite || liked
 		}
-		if matches != filter.match {
+		if matches != filter.want {
 			return false
 		}
 	}
