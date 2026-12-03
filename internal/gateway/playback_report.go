@@ -124,6 +124,13 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	if err != nil {
 		return err
 	}
+	if !fingerprintsCompatible(state.Fingerprint, details.Fingerprint) {
+		return nil
+	}
+	if details.Fingerprint != "" && fingerprintCovers(details.Fingerprint, state.Fingerprint) {
+		state.OrphanedAt = nil
+		state.LastSeenAt = &now
+	}
 	if details.ItemName != "" {
 		state.ItemName = details.ItemName
 	}

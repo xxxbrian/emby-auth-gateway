@@ -424,6 +424,9 @@ type PlaybackAggregate struct {
 // AddPlaybackAggregate folds one playback state into a series or season
 // aggregate. Stores share it so aggregate arithmetic is defined once.
 func AddPlaybackAggregate(aggregate PlaybackAggregate, state PlaybackState) PlaybackAggregate {
+	if state.ItemType != "" && !strings.EqualFold(state.ItemType, "Episode") {
+		return aggregate
+	}
 	aggregate.KnownItemCount++
 	if state.Played {
 		aggregate.PlayedCount++

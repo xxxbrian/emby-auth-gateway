@@ -182,14 +182,14 @@ func TestUserMediaDoesNotAssociateReusedItemID(t *testing.T) {
 	r.Set("gateway_user", u.Id)
 	r.Set("item_id", "a")
 	r.Set("item_name", "Old resource")
-	r.Set("fingerprint", "name=Old resource")
+	r.Set("fingerprint", "type=Movie|name=Old resource")
 	r.Set("playback_position_ticks", 10000000)
 	if err := app.Save(r); err != nil {
 		t.Fatal(err)
 	}
 	for _, compatible := range []bool{false, true} {
 		if compatible {
-			r.Set("fingerprint", "name=Example episode")
+			r.Set("fingerprint", "type=Episode|name=Old resource")
 			if err := app.Save(r); err != nil {
 				t.Fatal(err)
 			}

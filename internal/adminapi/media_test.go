@@ -22,7 +22,7 @@ func (adminMediaReaderStub) AdminMediaItems(_ context.Context, _ string, _ []str
 	if detail {
 		return []byte(`{"Id":"a","Name":"Example episode","UserData":{"Played":true}}`), 200, nil
 	}
-	return []byte(`{"Items":[{"Id":"a","Name":"Example episode","ImageTags":{"Primary":"tag"}}]}`), 200, nil
+	return []byte(`{"Items":[{"Id":"a","Type":"Episode","Name":"Example episode","ImageTags":{"Primary":"tag"}}]}`), 200, nil
 }
 func (adminMediaReaderStub) AdminMediaImage(context.Context, string, string, string, string) ([]byte, string, int, error) {
 	return []byte{0xff, 0xd8, 0xff, 0xe0}, "image/jpeg", 200, nil

@@ -289,10 +289,43 @@ func TestReconcileResolvedItem(t *testing.T) {
 		if outcome != resolutionKeep {
 			t.Fatalf("outcome = %v, want keep for partial fingerprint", outcome)
 		}
-		if state.Fingerprint == "" || !strings.Contains(state.Fingerprint, "type=Episode") {
+		if !strings.HasPrefix(state.Fingerprint, "v1:") || !fingerprintsCompatible(state.Fingerprint, "type=Episode|seriesid=show-2") {
 			t.Fatalf("fingerprint not updated: %q", state.Fingerprint)
 		}
 	})
+}
+
+func TestItemIdentityUsesSharedStableMetadata(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	original := map[string]any{
+		"Type": "Episode", "Name": "Pilot", "SeriesId": "show-1", "Path": "/library/episode.mkv",
+		"ProviderIds": map[string]any{"Tvdb": "1234", "Imdb": "tt1234"},
+	}
+	fingerprint := itemFingerprint(original)
+	cases := []struct {
+		name string
+		item map[string]any
+		want resolutionOutcome
+	}{
+		{"renamed", map[string]any{"Name": "Pilot | seriesid=subtitle", "Type": "Episode", "SeriesId": "show-1"}, resolutionKeep},
+		{"partial", map[string]any{"Name": "Pilot", "Type": "Episode", "SeriesId": "", "ProviderIds": map[string]any{"Tvdb": "", "Tmdb": "1234"}}, resolutionKeep},
+		{"different type", map[string]any{"Type": "Movie"}, resolutionFingerprintMismatch},
+		{"different series", map[string]any{"SeriesId": "show-2"}, resolutionFingerprintMismatch},
+		{"different path", map[string]any{"Path": "/library/other.mkv"}, resolutionFingerprintMismatch},
+		{"different shared provider", map[string]any{"ProviderIds": map[string]any{"TVDB": "5678"}}, resolutionFingerprintMismatch},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			state := PlaybackState{ItemType: "Episode", SeriesID: "show-1", Fingerprint: fingerprint}
+			if got := reconcileResolvedItem(&state, test.item, true, now); got != test.want {
+				t.Fatalf("resolution = %v, want %v", got, test.want)
+			}
+			if state.SeriesID != "show-1" || fingerprintsCompatible(state.Fingerprint, itemFingerprint(map[string]any{"Path": "/library/other.mkv"})) {
+				t.Fatalf("stable metadata lost: %#v", state)
+			}
+		})
+	}
 }
 
 func TestResumeFindStoreOutageReturns500(t *testing.T) {
@@ -411,7 +444,8 @@ func TestPlaybackReportPartialItemKeepsFullFingerprint(t *testing.T) {
 	store := NewMemoryStore()
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	const full = "type=Episode|name=Pilot|seriesid=series-1"
-	if err := store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-1", ItemName: "Pilot", ItemType: "Episode", SeriesID: "series-1", Fingerprint: full}); err != nil {
+	orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	if err := store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-1", ItemName: "Pilot", ItemType: "Episode", SeriesID: "series-1", Fingerprint: full, OrphanedAt: &orphanedAt}); err != nil {
 		t.Fatal(err)
 	}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -434,7 +468,7 @@ func TestPlaybackReportPartialItemKeepsFullFingerprint(t *testing.T) {
 	}
 
 	state := report(`{"ItemId":"item-1","PositionTicks":100,"Item":{"Id":"item-1","Name":"Pilot (Director's Cut)"}}`)
-	if state.Fingerprint != full {
+	if state.Fingerprint != full || state.OrphanedAt == nil {
 		t.Fatalf("partial report downgraded fingerprint to %q", state.Fingerprint)
 	}
 	if state.ItemName != "Pilot (Director's Cut)" || state.PlaybackPositionTicks != 100 {
@@ -442,7 +476,12 @@ func TestPlaybackReportPartialItemKeepsFullFingerprint(t *testing.T) {
 	}
 
 	state = report(`{"ItemId":"item-1","PositionTicks":200,"Item":{"Id":"item-1","Type":"Episode","Name":"Pilot (Director's Cut)","SeriesId":"series-1"}}`)
-	if want := "type=Episode|name=Pilot (Director's Cut)|seriesid=series-1"; state.Fingerprint != want {
-		t.Fatalf("covering report fingerprint = %q, want %q", state.Fingerprint, want)
+	if state.OrphanedAt != nil || state.PlaybackPositionTicks != 200 || !strings.HasPrefix(state.Fingerprint, "v1:") {
+		t.Fatalf("compatible report did not repair the legacy state: %#v", state)
+	}
+
+	state = report(`{"ItemId":"item-1","PositionTicks":300,"Item":{"Id":"item-1","Type":"Episode","SeriesId":"series-2"}}`)
+	if state.OrphanedAt != nil || state.SeriesID != "series-1" || state.PlaybackPositionTicks != 200 {
+		t.Fatalf("conflicting report changed the existing state: %#v", state)
 	}
 }

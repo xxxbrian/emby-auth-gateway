@@ -19,7 +19,6 @@ type personalQuery struct {
 	positive     map[string]bool
 	negative     map[string]bool
 	pathSeriesID string
-	pathParentID string
 	pathItemType string
 	start        int
 	limit        int
@@ -99,11 +98,8 @@ func (pq *personalQuery) applyPathConstraints(rel string) {
 		pq.pathSeriesID = parts[1]
 		pq.pathItemType = "Season"
 	}
-	if seriesID := strings.TrimSpace(pq.raw.Get("SeriesId")); seriesID != "" {
-		pq.pathSeriesID = seriesID
-	}
-	if parentID := strings.TrimSpace(pq.raw.Get("ParentId")); parentID != "" {
-		pq.pathParentID = parentID
+	if pq.pathSeriesID == "" {
+		pq.pathSeriesID = strings.TrimSpace(pq.raw.Get("SeriesId"))
 	}
 }
 
@@ -133,11 +129,17 @@ func (pq personalQuery) matchesState(state PlaybackState) bool {
 	return true
 }
 
+func (pq personalQuery) matchesResolvedState(state PlaybackState, item map[string]any) bool {
+	itemType, _ := stringField(item, "Type")
+	if isPlaybackContainer(itemType) {
+		userData, _ := mapField(item, "UserData")
+		state.Played, _ = boolField(userData, "Played")
+	}
+	return pq.matchesState(state)
+}
+
 func (pq personalQuery) matchesKnownStateStructure(state PlaybackState) bool {
 	if pq.pathSeriesID != "" && state.SeriesID != "" && state.SeriesID != pq.pathSeriesID {
-		return false
-	}
-	if pq.pathParentID != "" && state.SeasonID != "" && state.SeasonID != pq.pathParentID {
 		return false
 	}
 	if pq.pathItemType != "" && state.ItemType != "" && !strings.EqualFold(state.ItemType, pq.pathItemType) {
@@ -186,13 +188,19 @@ func isClearlyNonItemEndpoint(rel string) bool {
 }
 
 func (s *Server) writePositivePersonalItems(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string, pq personalQuery) {
-	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{})
+	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{IncludeOrphaned: true})
 	if err != nil {
 		http.Error(w, "items unavailable", http.StatusInternalServerError)
 		return
 	}
+	if pq.positive["played"] {
+		states = addPlayedContainerCandidates(states)
+	}
 	candidates := make([]PlaybackState, 0, len(states))
 	for _, state := range states {
+		if (state.ItemType == "" || isPlaybackContainer(state.ItemType)) && (pq.positive["played"] || pq.negative["played"]) {
+			state.Played = pq.positive["played"]
+		}
 		if pq.matchesState(state) && pq.matchesKnownStateStructure(state) {
 			candidates = append(candidates, state)
 		}
@@ -227,13 +235,35 @@ func (s *Server) writePositivePersonalItems(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": pq.start})
 }
 
+func addPlayedContainerCandidates(states []PlaybackState) []PlaybackState {
+	seen := playbackStateSet(states)
+	for _, state := range states {
+		if !state.Played || isPlaybackContainer(state.ItemType) {
+			continue
+		}
+		for _, container := range [...]PlaybackState{
+			{ItemID: state.SeriesID, ItemType: "Series", UpdatedAt: stateRecency(state)},
+			{ItemID: state.SeasonID, ItemType: "Season", SeriesID: state.SeriesID, UpdatedAt: stateRecency(state)},
+		} {
+			if container.ItemID != "" && !seen[container.ItemID] {
+				seen[container.ItemID] = true
+				states = append(states, container)
+			}
+		}
+	}
+	return states
+}
+
 func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Request, escapedRel string, session *Session, gatewayToken string, pq personalQuery) {
 	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{})
 	if err != nil {
 		http.Error(w, "items unavailable", http.StatusInternalServerError)
 		return
 	}
-	exclude := excludeSetForNegativeQuery(states, pq)
+	byID := make(map[string]PlaybackState, len(states))
+	for _, state := range states {
+		byID[state.ItemID] = state
+	}
 	limit := pq.limit
 	noLimit := limit <= 0
 	batchLimit := limit * 3
@@ -247,6 +277,8 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 	items := []any{}
 	skipped := 0
 	scanned := 0
+	excluded := 0
+	hasContainers := false
 	backendStart := 0
 	status := http.StatusOK
 	upstreamTotal := -1
@@ -269,19 +301,33 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 		}
 		learnChildCountsFromItems(r.Context(), s.store, session, batch)
 		for _, item := range batch {
+			if scanned >= personalScanItemLimit {
+				break
+			}
 			scanned++
 			id, _ := stringField(item, "Id")
-			if id != "" && exclude[id] {
+			itemType, _ := stringField(item, "Type")
+			container := isPlaybackContainer(itemType)
+			hasContainers = hasContainers || container
+			state := byID[id]
+			if !pq.matchesResolvedPath(item) || (!container && !pq.matchesState(state)) {
+				excluded++
+				continue
+			}
+			var rewritten any
+			if container || (skipped >= pq.start && len(items) < limit) {
+				rewritten = s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+			}
+			if resolved, ok := rewritten.(map[string]any); container && ok && !pq.matchesResolvedState(state, resolved) {
+				excluded++
 				continue
 			}
 			if skipped < pq.start {
 				skipped++
 				continue
 			}
-			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
-			items = append(items, rewritten)
-			if len(items) >= limit || scanned >= personalScanItemLimit {
-				break
+			if len(items) < limit {
+				items = append(items, rewritten)
 			}
 		}
 		backendStart += len(batch)
@@ -290,13 +336,13 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	total := len(items)
-	if upstreamTotal >= 0 && pq.canEstimateNegativeTotal() {
+	if upstreamTotal >= 0 && !hasContainers && pq.canEstimateNegativeTotal() {
 		total = estimateNegativeTotal(upstreamTotal, states, pq)
 		if total < len(items)+pq.start {
 			total = len(items) + pq.start
 		}
 	} else if upstreamTotal >= 0 {
-		total = upstreamTotal
+		total = max(upstreamTotal-excluded, len(items)+skipped)
 	}
 	writeJSON(w, status, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": pq.start})
 }
@@ -305,7 +351,7 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	q := queryForIDResolution(pq.raw)
+	q := queryForIDResolution(pq.raw, true)
 	appendResolutionFields(q, pq.sortBy)
 	out := make([]resolvedPersonalItem, 0, len(ids))
 	now := time.Now().UTC()
@@ -333,29 +379,33 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 		}
 		for _, id := range batchIDs {
 			item, ok := byID[id]
-			state, err := s.stateForItem(ctx, session, id)
-			if err != nil {
+			if !ok && (q.Has("ParentId") || q.Has("Recursive")) {
+				continue
+			}
+			state, err := s.store.FindPlaybackState(ctx, session.GatewayUserID, id)
+			if err != nil && !errors.Is(err, ErrNotFound) {
 				return nil, fmt.Errorf("%w: load playback state: %w", ErrStoreUnavailable, err)
 			}
-			if !ok {
-				_ = reconcileResolvedItem(state, nil, false, now)
+			if ok && (!itemMatchesResolutionQuery(item, pq.raw) || !pq.matchesResolvedPath(item)) {
+				continue
+			}
+			if state != nil {
+				state.SyntheticUserID = session.SyntheticUserID
+				outcome := reconcileResolvedItem(state, item, ok, now)
 				if err := s.store.SavePlaybackResolution(ctx, *state); err != nil {
 					return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
 				}
-				continue
+				if outcome != resolutionKeep {
+					continue
+				}
+			} else {
+				state = &PlaybackState{ItemID: id}
 			}
-			if !itemMatchesResolutionQuery(item, pq.raw) || !pq.matchesResolvedPath(item) {
-				continue
-			}
-			outcome := reconcileResolvedItem(state, item, true, now)
-			if err := s.store.SavePlaybackResolution(ctx, *state); err != nil {
-				return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
-			}
-			if outcome != resolutionKeep {
+			if !ok {
 				continue
 			}
 			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
-			if m, ok := rewritten.(map[string]any); ok {
+			if m, ok := rewritten.(map[string]any); ok && pq.matchesResolvedState(*state, m) {
 				out = append(out, resolvedPersonalItem{item: m, state: *state})
 			}
 		}
@@ -423,12 +473,12 @@ func (pq personalQuery) hasBackendOnlyFilters() bool {
 }
 
 func (pq personalQuery) canEstimateNegativeTotal() bool {
-	return !pq.hasBackendOnlyFilters()
+	return !pq.raw.Has("ParentId") && !pq.raw.Has("Recursive") && !pq.hasBackendOnlyFilters()
 }
 
 func isBackendOnlyPersonalQueryParam(name string) bool {
 	switch strings.ToLower(name) {
-	case "api_key", "userid", "ids", "startindex", "limit", "sortby", "sortorder", "fields", "enableimagetypes", "imagetypelimit", "enableimages", "enableuserdata", "enableuserdatas", "enabletotalrecordcount", "mediatypes", "includeitemtypes", "excludeitemtypes", "parentid", "seriesid":
+	case "api_key", "userid", "ids", "startindex", "limit", "sortby", "sortorder", "fields", "enableimagetypes", "imagetypelimit", "enableimages", "enableuserdata", "enableuserdatas", "enabletotalrecordcount", "mediatypes", "includeitemtypes", "excludeitemtypes", "parentid", "recursive", "seriesid":
 		return false
 	default:
 		return true
@@ -449,13 +499,6 @@ func (pq personalQuery) matchesResolvedPath(item map[string]any) bool {
 			return false
 		}
 	}
-	if pq.pathParentID != "" {
-		parentID, _ := stringField(item, "ParentId")
-		seasonID, _ := stringField(item, "SeasonId")
-		if parentID != pq.pathParentID && seasonID != pq.pathParentID {
-			return false
-		}
-	}
 	if pq.pathItemType != "" {
 		itemType, _ := stringField(item, "Type")
 		if !strings.EqualFold(itemType, pq.pathItemType) {
@@ -465,29 +508,10 @@ func (pq personalQuery) matchesResolvedPath(item map[string]any) bool {
 	return true
 }
 
-func excludeSetForNegativeQuery(states []PlaybackState, pq personalQuery) map[string]bool {
-	exclude := map[string]bool{}
-	for _, state := range states {
-		if state.OrphanedAt != nil || !pq.matchesKnownStateStructure(state) {
-			continue
-		}
-		if pq.negative["played"] && state.Played {
-			exclude[state.ItemID] = true
-		}
-		if pq.negative["favorite"] && state.IsFavorite {
-			exclude[state.ItemID] = true
-		}
-		if pq.negative["resumable"] && state.IsResumable() {
-			exclude[state.ItemID] = true
-		}
-	}
-	return exclude
-}
-
 func estimateNegativeTotal(upstreamTotal int, states []PlaybackState, pq personalQuery) int {
 	excluded := 0
 	for _, state := range states {
-		if state.OrphanedAt != nil || !pq.matchesCompleteKnownStateStructure(state) {
+		if state.OrphanedAt != nil || isPlaybackContainer(state.ItemType) || !pq.matchesCompleteKnownStateStructure(state) {
 			continue
 		}
 		if (pq.negative["played"] && state.Played) || (pq.negative["favorite"] && state.IsFavorite) || (pq.negative["resumable"] && state.IsResumable()) {
@@ -503,9 +527,6 @@ func estimateNegativeTotal(upstreamTotal int, states []PlaybackState, pq persona
 
 func (pq personalQuery) matchesCompleteKnownStateStructure(state PlaybackState) bool {
 	if pq.pathSeriesID != "" && state.SeriesID != pq.pathSeriesID {
-		return false
-	}
-	if pq.pathParentID != "" && state.SeasonID != pq.pathParentID {
 		return false
 	}
 	if pq.pathItemType != "" && !strings.EqualFold(state.ItemType, pq.pathItemType) {
@@ -686,14 +707,16 @@ func learnChildCountsFromItems(ctx context.Context, store Store, session *Sessio
 	order := make([]string, 0, len(items))
 	for _, item := range items {
 		itemID, _ := stringField(item, "Id")
+		itemType, _ := stringField(item, "Type")
 		count := itemChildCount(item)
 		if itemID == "" || count <= 0 {
 			continue
 		}
-		if _, seen := byID[itemID]; !seen {
-			order = append(order, itemID)
+		key := episodeCountKey(itemType, itemID)
+		if _, seen := byID[key]; !seen {
+			order = append(order, key)
 		}
-		byID[itemID] = count
+		byID[key] = count
 	}
 	if len(byID) == 0 {
 		return

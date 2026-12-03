@@ -34,11 +34,11 @@ func TestLearnChildCountsFromItemsBatchesSaves(t *testing.T) {
 	store := &countingChildCountStore{MemoryStore: NewMemoryStore()}
 	session := &Session{SyntheticUserID: "user-1"}
 	items := []map[string]any{
-		{"Id": "a", "ChildCount": 3},
-		{"Id": "b", "RecursiveItemCount": 5},
-		{"Id": "c", "Count": 2},
-		{"Id": "", "ChildCount": 9},
-		{"Id": "d", "ChildCount": 0},
+		{"Id": "a", "Type": "Season", "ChildCount": 3},
+		{"Id": "a", "Type": "Series", "RecursiveItemCount": 5, "ChildCount": 1},
+		{"Id": "c", "Type": "Season", "ChildCount": 2, "RecursiveItemCount": 10},
+		{"Id": "", "Type": "Season", "ChildCount": 9},
+		{"Id": "d", "Type": "Series", "ChildCount": 2},
 	}
 
 	learnChildCountsFromItems(context.Background(), store, session, items)
@@ -53,11 +53,12 @@ func TestLearnChildCountsFromItemsBatchesSaves(t *testing.T) {
 		t.Fatalf("SaveItemChildCount calls = %d, want 0", store.singleCalls)
 	}
 
-	counts, err := store.ListItemChildCounts(context.Background(), []string{"a", "b", "c", "d"})
+	seasonA, seriesA, seasonC := episodeCountKey("Season", "a"), episodeCountKey("Series", "a"), episodeCountKey("Season", "c")
+	counts, err := store.ListItemChildCounts(context.Background(), []string{seasonA, seriesA, seasonC, episodeCountKey("Series", "d")})
 	if err != nil {
 		t.Fatalf("list child counts: %v", err)
 	}
-	if len(counts) != 3 || counts["a"].ChildCount != 3 || counts["b"].ChildCount != 5 || counts["c"].ChildCount != 2 {
+	if len(counts) != 3 || counts[seasonA].ChildCount != 3 || counts[seriesA].ChildCount != 5 || counts[seasonC].ChildCount != 2 {
 		t.Fatalf("unexpected persisted counts: %#v", counts)
 	}
 }
@@ -66,11 +67,11 @@ func TestLearnChildCountsFromItemsDedupesByItemID(t *testing.T) {
 	store := &countingChildCountStore{MemoryStore: NewMemoryStore()}
 	session := &Session{SyntheticUserID: "user-1"}
 	items := []map[string]any{
-		{"Id": "a", "ChildCount": 3},
-		{"Id": "a", "ChildCount": 7}, // last non-zero wins
-		{"Id": "b", "ChildCount": 2},
-		{"Id": "b", "ChildCount": 0}, // zero ignored; prior 2 kept via last non-zero
-		{"Id": "a", "RecursiveItemCount": 9},
+		{"Id": "a", "Type": "Series", "RecursiveItemCount": 3},
+		{"Id": "a", "Type": "Series", "RecursiveItemCount": 7}, // last non-zero wins
+		{"Id": "b", "Type": "Season", "ChildCount": 2},
+		{"Id": "b", "Type": "Season", "ChildCount": 0}, // zero ignored; prior 2 kept via last non-zero
+		{"Id": "a", "Type": "Series", "RecursiveItemCount": 9},
 	}
 
 	learnChildCountsFromItems(context.Background(), store, session, items)
@@ -82,15 +83,16 @@ func TestLearnChildCountsFromItemsDedupesByItemID(t *testing.T) {
 		t.Fatalf("SaveItemChildCounts items = %d, want 2 (deduped)", store.batchItems)
 	}
 
-	counts, err := store.ListItemChildCounts(context.Background(), []string{"a", "b"})
+	seriesA, seasonB := episodeCountKey("Series", "a"), episodeCountKey("Season", "b")
+	counts, err := store.ListItemChildCounts(context.Background(), []string{seriesA, seasonB})
 	if err != nil {
 		t.Fatalf("list child counts: %v", err)
 	}
-	if counts["a"].ChildCount != 9 {
-		t.Fatalf("a ChildCount = %d, want 9 (last non-zero)", counts["a"].ChildCount)
+	if counts[seriesA].ChildCount != 9 {
+		t.Fatalf("a ChildCount = %d, want 9 (last non-zero)", counts[seriesA].ChildCount)
 	}
-	if counts["b"].ChildCount != 2 {
-		t.Fatalf("b ChildCount = %d, want 2", counts["b"].ChildCount)
+	if counts[seasonB].ChildCount != 2 {
+		t.Fatalf("b ChildCount = %d, want 2", counts[seasonB].ChildCount)
 	}
 }
 

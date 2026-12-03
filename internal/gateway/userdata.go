@@ -3,12 +3,16 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,6 +95,7 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 		return true
 	}
 	now := time.Now().UTC()
+	updatesPlayed := false
 	writeState := func(itemID string, update func(*PlaybackState)) {
 		state, err := s.stateForItem(r.Context(), session, itemID)
 		if err != nil {
@@ -101,6 +106,13 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 		update(state)
 		s.enrichPlaybackStateMetadata(r.Context(), r, session, gatewayToken, state)
 		state.UpdatedAt = now
+		if updatesPlayed && isPlaybackContainer(state.ItemType) {
+			if err := s.setContainerPlayed(r, session, gatewayToken, *state); err != nil {
+				s.noteUserDataWriteFailure(r, rel, session, err)
+				http.Error(w, "episode state unavailable", http.StatusBadGateway)
+				return
+			}
+		}
 		if err := s.store.SavePlaybackState(r.Context(), *state); err != nil {
 			s.noteUserDataWriteFailure(r, rel, session, err)
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
@@ -113,17 +125,10 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 		if r.Method != http.MethodPost && r.Method != http.MethodDelete {
 			return false
 		}
+		played := r.Method == http.MethodPost
+		updatesPlayed = true
 		writeState(parts[3], func(state *PlaybackState) {
-			state.Played = r.Method == http.MethodPost
-			if state.Played {
-				state.PlayCount++
-				state.PlaybackPositionTicks = 0
-				state.PlayedPercentage = floatPtr(100)
-				state.LastPlayedDate = &now
-			} else {
-				state.PlaybackPositionTicks = 0
-				state.PlayedPercentage = nil
-			}
+			setPlayedItem(state, played, now)
 		})
 		return true
 	}
@@ -159,6 +164,7 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 			http.Error(w, "bad request body", http.StatusBadRequest)
 			return true
 		}
+		_, updatesPlayed = boolField(body, "Played")
 		writeState(parts[3], func(state *PlaybackState) {
 			applyUserDataBodyToState(body, state, now)
 		})
@@ -181,6 +187,60 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 	}
 
 	return false
+}
+
+func setPlayedItem(state *PlaybackState, played bool, now time.Time) {
+	state.Played = played
+	state.PlaybackPositionTicks = 0
+	state.PlayedPercentage = nil
+	if played {
+		state.PlayCount++
+		state.PlayedPercentage = floatPtr(100)
+		state.LastPlayedDate = &now
+	}
+}
+
+func (s *Server) setContainerPlayed(r *http.Request, session *Session, gatewayToken string, container PlaybackState) error {
+	ctx := r.Context()
+	query := url.Values{"ParentId": {container.ItemID}, "Recursive": {"true"}, "IncludeItemTypes": {"Episode"}}
+	episodes, complete, _, _ := s.fetchCompleteEpisodes(r, userItemsPath(session.SyntheticUserID), query, session, gatewayToken, 0)
+	if !complete {
+		return errors.New("incomplete container episode list")
+	}
+	updates := make([]PlaybackState, 0, len(episodes))
+	for _, item := range episodes {
+		id, _ := stringField(item, "Id")
+		if itemType, _ := stringField(item, "Type"); id == container.ItemID || (itemType != "" && !strings.EqualFold(itemType, "Episode")) {
+			return fmt.Errorf("unexpected item %q in container episode list", id)
+		}
+		state, err := s.stateForItem(ctx, session, id)
+		if err != nil {
+			return err
+		}
+		if reconcileResolvedItem(state, item, true, container.UpdatedAt) != resolutionKeep {
+			return fmt.Errorf("container episode %q identity changed", id)
+		}
+		if state.SeriesID == "" {
+			state.SeriesID = container.SeriesID
+			if strings.EqualFold(container.ItemType, "Series") {
+				state.SeriesID = container.ItemID
+			}
+		}
+		if state.SeasonID == "" && strings.EqualFold(container.ItemType, "Season") {
+			state.SeasonID = container.ItemID
+		}
+		if !container.Played || !state.Played {
+			setPlayedItem(state, container.Played, container.UpdatedAt)
+		}
+		state.UpdatedAt = container.UpdatedAt
+		updates = append(updates, *state)
+	}
+	for _, state := range updates {
+		if err := s.store.SavePlaybackState(ctx, state); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleDisplayPreferences(w http.ResponseWriter, r *http.Request, rel string, session *Session) bool {
@@ -344,7 +404,7 @@ func (s *Server) writeFilteredSessions(w http.ResponseWriter, r *http.Request, s
 }
 
 func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, session *Session, gatewayToken string) {
-	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{})
+	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{IncludeOrphaned: true})
 	if err != nil {
 		http.Error(w, "next up unavailable", http.StatusInternalServerError)
 		return
@@ -362,16 +422,16 @@ func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, sessio
 		series = series[:maxSeries]
 	}
 	items := make([]any, 0, len(series))
-	episodeQuery := queryForIDResolution(r.URL.Query())
+	episodeQuery := queryForIDResolution(r.URL.Query(), false)
 	now := time.Now().UTC()
 	explicitSeries := seriesID != ""
 	for _, id := range series {
-		episodes, complete, upstream, ok := s.fetchCompleteSeriesEpisodes(r.Context(), r, id, episodeQuery, session, gatewayToken)
+		episodes, complete, upstream, ok := s.fetchCompleteEpisodes(r, "/Shows/"+url.PathEscape(id)+"/Episodes", episodeQuery, session, gatewayToken, personalScanItemLimit)
 		if !ok {
 			continue
 		}
 		if complete && len(episodes) > 0 {
-			_ = s.store.SaveItemChildCount(r.Context(), ItemChildCount{ItemID: id, ChildCount: len(episodes)})
+			_ = s.store.SaveItemChildCount(r.Context(), ItemChildCount{ItemID: episodeCountKey("Series", id), ChildCount: len(episodes)})
 		}
 		sort.SliceStable(episodes, func(i, j int) bool {
 			return episodeOrderLess(episodes[i], episodes[j])
@@ -407,7 +467,7 @@ func (s *Server) repairIncompleteNextUpStates(ctx context.Context, r *http.Reque
 	if len(ids) == 0 {
 		return states
 	}
-	q := queryForIDResolution(r.URL.Query())
+	q := queryForIDResolution(r.URL.Query(), false)
 	q.Set("Ids", strings.Join(ids, ","))
 	q.Set("Limit", strconv.Itoa(len(ids)))
 	q.Set("EnableTotalRecordCount", "true")
@@ -423,7 +483,7 @@ func (s *Server) repairIncompleteNextUpStates(ctx context.Context, r *http.Reque
 	return s.applyResolvedItemsToStates(ctx, states, items, requested, idResolutionResponseComplete(value, requested, items), time.Now().UTC())
 }
 
-func (s *Server) fetchCompleteSeriesEpisodes(ctx context.Context, r *http.Request, seriesID string, baseQuery url.Values, session *Session, gatewayToken string) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
+func (s *Server) fetchCompleteEpisodes(r *http.Request, path string, baseQuery url.Values, session *Session, gatewayToken string, scanLimit int) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
 	var (
 		all      []map[string]any
 		seen     = map[string]bool{}
@@ -431,12 +491,12 @@ func (s *Server) fetchCompleteSeriesEpisodes(ctx context.Context, r *http.Reques
 		total    = -1
 		start    = 0
 	)
-	for start < personalScanItemLimit {
+	for start == 0 || start < scanLimit || (scanLimit == 0 && start < total) {
 		q := cloneQuery(baseQuery)
 		q.Set("StartIndex", strconv.Itoa(start))
 		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
 		q.Set("EnableTotalRecordCount", "true")
-		value, status, snap, err := s.fetchBackendJSON(ctx, r, "/Shows/"+url.PathEscape(seriesID)+"/Episodes", q.Encode(), session, gatewayToken)
+		value, status, snap, err := s.fetchBackendJSON(r.Context(), r, path, q.Encode(), session, gatewayToken)
 		if err != nil || status < 200 || status >= 300 {
 			if start == 0 {
 				return nil, false, snap, false
@@ -582,7 +642,7 @@ func newestIncompleteActiveItemIDs(states []PlaybackState, limit int) []string {
 	pairs := make([]pair, 0, len(states))
 	for i := range states {
 		state := &states[i]
-		if state.ItemID == "" || state.OrphanedAt != nil {
+		if state.ItemID == "" {
 			continue
 		}
 		if !state.Played && state.PlaybackPositionTicks == 0 {
@@ -615,7 +675,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session 
 		return []any{}, nil
 	}
 	requestQuery := cloneQuery(r.URL.Query())
-	q := queryForIDResolution(requestQuery)
+	q := queryForIDResolution(requestQuery, true)
 	out := make([]any, 0, len(ids))
 	now := time.Now().UTC()
 	for start := 0; start < len(ids); start += personalIDBatchLimit {
@@ -638,6 +698,9 @@ func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session 
 		}
 		for _, id := range batchIDs {
 			item, ok := byID[id]
+			if !ok && (q.Has("ParentId") || q.Has("Recursive")) {
+				continue
+			}
 			state, err := s.stateForItem(ctx, session, id)
 			if err != nil {
 				return nil, err
@@ -668,10 +731,10 @@ func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session 
 	return out, nil
 }
 
-func queryForIDResolution(q url.Values) url.Values {
+func queryForIDResolution(q url.Values, membership bool) url.Values {
 	copy := cloneQuery(q)
 	for name := range copy {
-		if !isIDResolutionProjectionParam(name) {
+		if !isIDResolutionProjectionParam(name) && !(membership && (name == "ParentId" || name == "Recursive")) {
 			copy.Del(name)
 		}
 	}
@@ -703,12 +766,6 @@ func itemMatchesResolutionQuery(item map[string]any, q url.Values) bool {
 	if excludeTypes := lowerSet(splitFilterValues(q["ExcludeItemTypes"])); len(excludeTypes) > 0 {
 		itemType, _ := stringField(item, "Type")
 		if excludeTypes[strings.ToLower(itemType)] {
-			return false
-		}
-	}
-	if parentID := strings.TrimSpace(q.Get("ParentId")); parentID != "" {
-		itemParentID, _ := stringField(item, "ParentId")
-		if itemParentID != parentID {
 			return false
 		}
 	}
@@ -803,10 +860,7 @@ func (s *Server) enrichPlaybackStateMetadata(ctx context.Context, r *http.Reques
 	if !ok {
 		return
 	}
-	mergeItemMetadata(state, item)
-	now := time.Now().UTC()
-	state.OrphanedAt = nil
-	state.LastSeenAt = &now
+	_ = reconcileResolvedItem(state, item, true, time.Now().UTC())
 }
 
 func applyUserDataBodyToState(body map[string]any, state *PlaybackState, now time.Time) {
@@ -966,16 +1020,29 @@ func mergeItemMetadata(state *PlaybackState, item map[string]any) {
 	mergeFingerprint(state, itemFingerprint(item))
 }
 
-// mergeFingerprint replaces the stored fingerprint only when the new one
-// covers every key of the old one, so partial metadata (for example a
-// progress report whose nested Item carries only Name) never weakens later
-// mismatch detection.
+const fingerprintVersion = "v1:"
+const fingerprintMaxLength = 255
+
 func mergeFingerprint(state *PlaybackState, newFP string) {
-	if newFP == "" {
+	if newFP == "" || newFP == state.Fingerprint {
 		return
 	}
-	if state.Fingerprint == "" || fingerprintCovers(newFP, state.Fingerprint) {
+	if len(newFP) <= fingerprintMaxLength && fingerprintCovers(newFP, state.Fingerprint) {
 		state.Fingerprint = newFP
+		return
+	}
+	parts, incoming := fingerprintParts(state.Fingerprint), fingerprintParts(newFP)
+	keys := append([]string{"type", "seriesid", "path"}, slices.Sorted(maps.Keys(incoming))...)
+	for _, key := range keys {
+		if parts.Has(key) || !incoming.Has(key) {
+			continue
+		}
+		parts.Set(key, incoming.Get(key))
+		if encoded := fingerprintVersion + parts.Encode(); len(encoded) <= fingerprintMaxLength {
+			state.Fingerprint = encoded
+		} else {
+			parts.Del(key)
+		}
 	}
 }
 
@@ -994,13 +1061,31 @@ func fingerprintCovers(newFP, oldFP string) bool {
 }
 
 func itemFingerprint(item map[string]any) string {
-	parts := []string{}
-	for _, key := range []string{"Type", "Name", "SeriesId"} {
-		if v, ok := stringField(item, key); ok {
-			parts = append(parts, strings.ToLower(key)+"="+v)
+	parts := url.Values{}
+	if kind, ok := stringField(item, "Type"); ok {
+		parts.Set("type", strings.ToLower(kind))
+	}
+	if seriesID, ok := stringField(item, "SeriesId"); ok {
+		parts.Set("seriesid", seriesID)
+	}
+	if path, ok := stringField(item, "Path"); ok {
+		parts.Set("path", identityDigest(path))
+	}
+	providers, _ := mapField(item, "ProviderIds")
+	for _, name := range slices.Sorted(maps.Keys(providers)) {
+		if id, ok := providers[name].(string); ok && id != "" && name != "" {
+			parts.Set("provider."+strings.ToLower(name), identityDigest(id))
 		}
 	}
-	return strings.Join(parts, "|")
+	if len(parts) == 0 {
+		return ""
+	}
+	return fingerprintVersion + parts.Encode()
+}
+
+func identityDigest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
 }
 
 func fingerprintsCompatible(a, b string) bool {
@@ -1009,22 +1094,27 @@ func fingerprintsCompatible(a, b string) bool {
 	if len(aParts) == 0 || len(bParts) == 0 {
 		return true
 	}
-	for key, aValue := range aParts {
-		if bValue, ok := bParts[key]; ok && bValue != aValue {
+	for key, aValues := range aParts {
+		if bValue := bParts.Get(key); bValue != "" && bValue != aValues[0] {
 			return false
 		}
 	}
 	return true
 }
 
-func fingerprintParts(fingerprint string) map[string]string {
-	parts := map[string]string{}
-	for _, part := range strings.Split(fingerprint, "|") {
-		name, value, ok := strings.Cut(part, "=")
-		if !ok || name == "" {
-			continue
-		}
-		parts[name] = value
+func fingerprintParts(fingerprint string) url.Values {
+	if encoded, ok := strings.CutPrefix(fingerprint, fingerprintVersion); ok {
+		parts, _ := url.ParseQuery(encoded)
+		return parts
+	}
+	parts := url.Values{}
+	first, _, _ := strings.Cut(fingerprint, "|")
+	if kind, ok := strings.CutPrefix(first, "type="); ok && kind != "" {
+		parts.Set("type", strings.ToLower(kind))
+	}
+	last := fingerprint[strings.LastIndex(fingerprint, "|")+1:]
+	if seriesID, ok := strings.CutPrefix(last, "seriesid="); ok && seriesID != "" {
+		parts.Set("seriesid", seriesID)
 	}
 	return parts
 }
@@ -1152,7 +1242,7 @@ func filterStates(states []PlaybackState, keep func(PlaybackState) bool) []Playb
 func recentlyActiveSeries(states []PlaybackState) []string {
 	latest := map[string]time.Time{}
 	for _, state := range states {
-		if state.SeriesID == "" || state.OrphanedAt != nil {
+		if state.SeriesID == "" {
 			continue
 		}
 		recency := stateRecency(state)

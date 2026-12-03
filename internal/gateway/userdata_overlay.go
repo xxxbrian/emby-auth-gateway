@@ -37,13 +37,28 @@ func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context
 func (s *Server) applyChildCountsToAggregates(ctx context.Context, r *http.Request, session *Session, gatewayToken string, items []map[string]any, aggregates *PlaybackAggregates) {
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	ids := append(seriesIDs, seasonIDs...)
-	counts, err := s.store.ListItemChildCounts(ctx, ids)
+	keys := make(map[string]string, len(ids))
+	cacheIDs := make([]string, 0, len(ids))
+	for _, group := range []struct {
+		itemType string
+		ids      []string
+		byID     map[string]PlaybackAggregate
+	}{{"Series", seriesIDs, aggregates.Series}, {"Season", seasonIDs, aggregates.Seasons}} {
+		for _, id := range group.ids {
+			keys[id] = episodeCountKey(group.itemType, id)
+			cacheIDs = append(cacheIDs, keys[id])
+			if _, ok := group.byID[id]; !ok {
+				group.byID[id] = PlaybackAggregate{}
+			}
+		}
+	}
+	counts, err := s.store.ListItemChildCounts(ctx, cacheIDs)
 	if err != nil {
 		counts = map[string]ItemChildCount{}
 	}
 	missing := []string{}
 	for _, id := range ids {
-		if count, ok := counts[id]; ok && count.ChildCount > 0 {
+		if count, ok := counts[keys[id]]; ok && count.ChildCount > 0 {
 			applyAggregateTotal(aggregates, id, count.ChildCount)
 			continue
 		}
@@ -58,7 +73,7 @@ func (s *Server) applyChildCountsToAggregates(ctx context.Context, r *http.Reque
 			continue
 		}
 		applyAggregateTotal(aggregates, id, count)
-		toSave = append(toSave, ItemChildCount{ItemID: id, ChildCount: count})
+		toSave = append(toSave, ItemChildCount{ItemID: keys[id], ChildCount: count})
 	}
 	if len(toSave) > 0 {
 		_ = s.store.SaveItemChildCounts(ctx, toSave)
@@ -266,6 +281,9 @@ func applyAggregateUserData(userData map[string]any, item map[string]any, aggreg
 		total = aggregate.TotalItemCount
 	}
 	if total <= 0 {
+		userData["Played"] = false
+		delete(userData, "PlayedPercentage")
+		delete(userData, "UnplayedItemCount")
 		return
 	}
 	played := aggregate.PlayedCount
@@ -304,10 +322,28 @@ func playedPercentageForItem(state *PlaybackState, item map[string]any) (float64
 }
 
 func itemChildCount(item map[string]any) int {
-	for _, name := range []string{"RecursiveItemCount", "ChildCount", "Count"} {
-		if value, ok := int64Field(item, name); ok && value > 0 {
-			return int(value)
-		}
+	itemType, _ := stringField(item, "Type")
+	if value, ok := int64Field(item, episodeCountField(itemType)); ok && value > 0 {
+		return int(value)
 	}
 	return 0
+}
+
+func isPlaybackContainer(itemType string) bool {
+	return episodeCountField(itemType) != ""
+}
+
+func episodeCountField(itemType string) string {
+	switch strings.ToLower(itemType) {
+	case "series":
+		return "RecursiveItemCount"
+	case "season":
+		return "ChildCount"
+	default:
+		return ""
+	}
+}
+
+func episodeCountKey(itemType, itemID string) string {
+	return "episodes:" + strings.ToLower(itemType) + ":" + identityDigest(itemID)
 }
