@@ -24,8 +24,6 @@ const upstreamResponseLimit = 1 << 20
 // ErrUpstreamProbe reports a failed upstream request or an invalid upstream response.
 var ErrUpstreamProbe = errors.New("upstream probe failed")
 
-var errInvalidUpstreamJSON = errors.New("invalid JSON response")
-
 // cleanupGraceTimeout is the maximum time a logout may outlive a cancelled
 // setup operation. It is deliberately shorter than the normal request limit.
 const cleanupGraceTimeout = 2 * time.Second
@@ -38,11 +36,10 @@ type upstreamPublicInfo struct {
 }
 
 type upstreamAuthInfo struct {
-	AccessToken string `json:"AccessToken"`
-	ServerID    string `json:"ServerId"`
-	ServerName  string `json:"ServerName"`
-	Version     string `json:"Version"`
-	User        struct {
+	ServerID   string `json:"ServerId"`
+	ServerName string `json:"ServerName"`
+	Version    string `json:"Version"`
+	User       struct {
 		ID string `json:"Id"`
 	} `json:"User"`
 }
@@ -171,7 +168,7 @@ func ProbeUpstream(ctx context.Context, app core.App, in UpstreamReconfigureInpu
 		baseURL = effectiveBase
 	}
 	if probe.token != "" {
-		_ = logoutUpstream(ctx, baseURL, identity, deviceID, probe.userID, probe.token)
+		_ = cleanupInvocationToken(ctx, app, baseURL, identity, deviceID, probe.userID, probe.token)
 	}
 	if err != nil {
 		return "", "", "", "", latencyMS, err
@@ -244,27 +241,23 @@ func probeUpstreamPublic(ctx context.Context, client *http.Client, request upstr
 // embyBaseRetryURL suggests an alternate Emby API base when the first probe
 // hits a redirect/HTML gateway root. Returns "" when no retry is warranted.
 func embyBaseRetryURL(baseURL string, probeErr error) string {
-	if !errors.Is(probeErr, errInvalidUpstreamJSON) {
-		var status *upstreamStatusError
-		if !errors.As(probeErr, &status) {
-			return ""
-		}
-		switch status.status {
-		case http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		default:
-			if !status.redirect {
-				return ""
-			}
-		}
+	var syntax *json.SyntaxError
+	var mismatch *json.UnmarshalTypeError
+	var status *upstreamStatusError
+	switch {
+	case errors.As(probeErr, &syntax), errors.As(probeErr, &mismatch), errors.As(probeErr, &status) && status.redirect:
+	default:
+		return ""
 	}
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/emby") {
-		return ""
+	path := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(path, "/emby") {
+		return upstreamURL(baseURL, "/emby")
 	}
-	return upstreamURL(baseURL, "/emby")
+	return ""
 }
 
 func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, username, password, deviceID string, identity gateway.BackendClientIdentity, public upstreamPublicInfo, publicID string) (upstreamProbeResult, error) {
@@ -284,7 +277,7 @@ func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, use
 	if err != nil {
 		return result, fmt.Errorf("%w: invalid authentication response", ErrUpstreamProbe)
 	}
-	if strings.TrimSpace(auth.AccessToken) == "" || auth.AccessToken != strings.TrimSpace(auth.AccessToken) || strings.TrimSpace(auth.User.ID) == "" || auth.User.ID != strings.TrimSpace(auth.User.ID) || strings.TrimSpace(auth.ServerID) == "" {
+	if strings.TrimSpace(result.token) == "" || result.token != strings.TrimSpace(result.token) || strings.TrimSpace(result.userID) == "" || result.userID != strings.TrimSpace(result.userID) || strings.TrimSpace(auth.ServerID) == "" {
 		return result, fmt.Errorf("%w: response missing required authentication fields", ErrUpstreamProbe)
 	}
 	authServerID := strings.TrimSpace(auth.ServerID)
@@ -302,14 +295,11 @@ func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, use
 // decodeUpstreamAuth extracts AccessToken independently so callers can revoke
 // a valid token even when unrelated response fields have incompatible shapes.
 func decodeUpstreamAuth(raw json.RawMessage) (upstreamProbeResult, upstreamAuthInfo, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	var credential struct{ AccessToken string }
+	if err := json.Unmarshal(raw, &credential); err != nil {
 		return upstreamProbeResult{}, upstreamAuthInfo{}, err
 	}
-	result := upstreamProbeResult{}
-	if token, ok := fields["AccessToken"]; ok {
-		_ = json.Unmarshal(token, &result.token)
-	}
+	result := upstreamProbeResult{token: credential.AccessToken}
 	var auth upstreamAuthInfo
 	if err := json.Unmarshal(raw, &auth); err != nil {
 		return result, auth, err
@@ -406,11 +396,12 @@ func UpstreamRequest(ctx context.Context, client *http.Client, method, endpoint 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &upstreamStatusError{
-			status: resp.StatusCode,
-			redirect: resp.StatusCode >= 300 && resp.StatusCode < 400 &&
-				strings.TrimSpace(resp.Header.Get("Location")) != "",
+		redirect := resp.StatusCode >= 300 && resp.StatusCode < 400 && strings.TrimSpace(resp.Header.Get("Location")) != ""
+		switch resp.StatusCode {
+		case http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+			redirect = true
 		}
+		return &upstreamStatusError{status: resp.StatusCode, redirect: redirect}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, upstreamResponseLimit+1))
 	if err != nil {
@@ -423,7 +414,7 @@ func UpstreamRequest(ctx context.Context, client *http.Client, method, endpoint 
 		return nil
 	}
 	if err := json.Unmarshal(data, output); err != nil {
-		return fmt.Errorf("%w: %w", errInvalidUpstreamJSON, err)
+		return fmt.Errorf("invalid JSON response: %w", err)
 	}
 	return nil
 }

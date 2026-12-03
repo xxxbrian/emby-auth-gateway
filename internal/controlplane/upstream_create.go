@@ -113,6 +113,9 @@ func ClassifyTokenOwnership(app core.App, token string) (TokenOwnership, error) 
 	if token == "" {
 		return TokenOwnershipUnknown, nil
 	}
+	if app == nil {
+		return TokenOwnershipInvocation, nil
+	}
 	set, err := protectedTokens(app)
 	if err != nil {
 		return TokenOwnershipUnknown, &tokenOwnershipError{outcome: TokenOwnershipUnknown, cause: err}
@@ -281,20 +284,20 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 		oldToken, oldURL, oldUserID, oldDeviceID, oldGeneration = state.Source.GetString("backend_token"), defaultEP.GetString("base_url"), state.Source.GetString("backend_user_id"), state.Source.GetString("backend_authorization_device_id"), state.Source.GetString("auth_generation_id")
 		oldIdentity = gateway.BackendClientIdentity{UserAgent: state.Source.GetString("backend_user_agent"), Client: state.Source.GetString("backend_authorization_client"), Device: state.Source.GetString("backend_authorization_device"), Version: state.Source.GetString("backend_authorization_version")}.WithDefaults()
 	}
-	if err := rejectEndpointCollision(app, baseURL, defaultEP); err != nil {
+	exactNoop := state.Source != nil && completeNoop(state.Source, defaultEP, baseURL, opts, identity)
+	checkURL := func(candidate string) error { return rejectEndpointCollision(app, candidate, defaultEP) }
+	if err := checkURL(baseURL); err != nil {
 		return result, err
 	}
-	probeRequest := upstreamProbeRequest{
-		baseURL: baseURL, deviceID: deviceID, identity: identity,
-		reusesStoredPassword: reusesStoredPassword,
-		checkRetryURL: func(alt string) error {
-			return rejectEndpointCollision(app, alt, defaultEP)
-		},
-	}
+	expectedID := ""
 	if state.Source != nil {
-		probeRequest.expectedServerID = state.Source.GetString("server_id")
+		expectedID = state.Source.GetString("server_id")
 	}
-	if state.Source != nil && completeNoop(state.Source, defaultEP, baseURL, opts, identity) {
+	probeRequest := upstreamProbeRequest{
+		baseURL: baseURL, deviceID: deviceID, expectedServerID: expectedID, identity: identity,
+		reusesStoredPassword: reusesStoredPassword, checkRetryURL: checkURL,
+	}
+	if exactNoop {
 		_, _, _, err := probeUpstreamPublic(ctx, NewUpstreamHTTPClient(), probeRequest)
 		return result, err
 	}
@@ -314,7 +317,7 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 	if err != nil {
 		if probe.token != "" {
 			if cleanupErr := cleanupInvocationToken(ctx, app, baseURL, identity, deviceID, probe.userID, probe.token); cleanupErr != nil {
-				return result, cleanupErr
+				return result, errors.Join(err, cleanupErr)
 			}
 		}
 		return result, err

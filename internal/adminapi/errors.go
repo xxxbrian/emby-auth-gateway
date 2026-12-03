@@ -56,11 +56,10 @@ func errorEnvelope(e *core.RequestEvent) error {
 	if err == nil || e.Written() {
 		return err
 	}
-	responseErr := err
+	ae := classify(err)
 	if callerErr := e.Request.Context().Err(); callerErr != nil && errors.Is(err, controlplane.ErrUpstreamProbe) {
-		responseErr = callerErr
+		ae = classify(callerErr)
 	}
-	ae := classify(responseErr)
 	e.Response.Header().Set("Content-Type", "application/json")
 	e.Response.WriteHeader(ae.Status)
 	if e.Request.Method != http.MethodHead {

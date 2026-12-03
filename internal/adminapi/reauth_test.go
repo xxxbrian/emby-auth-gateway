@@ -22,6 +22,7 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
+	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 )
 
 type reauthFixture struct {
@@ -329,56 +330,94 @@ func TestReconfigureKeepsTicketWhenRefusedBeforeTheSwap(t *testing.T) {
 
 func TestInvalidProbeMetadataKeepsReauthTicket(t *testing.T) {
 	t.Parallel()
-	var swaps int
-	f := newReauthFixture(t, func(context.Context, bool) (func(), error) {
-		swaps++
-		return func() {}, nil
-	})
-	upstream := newReconfigureUpstream(t, f.app)
-	before, err := controlplane.LoadUpstreamState(f.app)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var logouts atomic.Int32
-	invalid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/System/Info/Public":
-			_, _ = fmt.Fprintf(w, `{"Id":"server","Version":%q}`, strings.Repeat("v", 81))
-		case "/Users/AuthenticateByName":
-			_, _ = io.WriteString(w, `{"AccessToken":"invalid-probe-token","ServerId":"server","User":{"Id":"backend-user"}}`)
-		case "/Sessions/Logout":
-			if !strings.Contains(r.Header.Get("X-Emby-Authorization"), `Token="invalid-probe-token"`) {
-				t.Error("logout did not use the temporary probe token")
+	const (
+		tempToken = "synthetic-probe-credential"
+		validUser = `{"Id":"backend-user"}`
+	)
+	for _, test := range []struct {
+		name, key, token, user, version string
+		protected                       bool
+	}{
+		{name: "public version", key: "AccessToken", token: tempToken, user: validUser, version: strings.Repeat("v", 81)},
+		{name: "public version with alternate key", key: "accessToken", token: tempToken, user: validUser, version: strings.Repeat("v", 81)},
+		{name: "token limit with alternate key", key: "accessToken", token: strings.Repeat("t", 5001), user: validUser, version: "4.8.0"},
+		{name: "invalid user with alternate key", key: "accessToken", token: tempToken, user: `false`, version: "4.8.0"},
+		{name: "protected token with alternate key", key: "accessToken", user: validUser, version: "4.8.0", protected: true},
+		{name: "protected token with invalid user", key: "accessToken", user: `false`, version: "4.8.0", protected: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var swaps int
+			f := newReauthFixture(t, func(context.Context, bool) (func(), error) {
+				swaps++
+				return func() {}, nil
+			})
+			upstream := newReconfigureUpstream(t, f.app)
+			before, err := controlplane.LoadUpstreamState(f.app)
+			if err != nil {
+				t.Fatal(err)
 			}
-			logouts.Add(1)
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			t.Errorf("unexpected upstream path %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer invalid.Close()
+			storedToken := before.Source.GetString("backend_token")
+			token, wantLogouts := test.token, int32(1)
+			status, code := http.StatusBadGateway, "upstream_probe_failed"
+			if test.protected {
+				token, wantLogouts = storedToken, 0
+			}
+			if test.protected && test.user == validUser {
+				status, code = http.StatusInternalServerError, "internal_error"
+			}
+			var logouts atomic.Int32
+			probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/System/Info/Public":
+					_, _ = fmt.Fprintf(w, `{"Id":"server","Version":%q}`, test.version)
+				case "/Users/AuthenticateByName":
+					_, _ = fmt.Fprintf(w, `{"ServerId":"server","User":%s,%q:%q}`, test.user, test.key, token)
+				case "/Sessions/Logout":
+					got := gateway.ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization")).Token
+					if got != token || got == storedToken {
+						t.Error("logout did not use a temporary probe credential")
+					}
+					logouts.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected upstream path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer probe.Close()
 
-	ticket := f.ticket(t)
-	reauth := map[string]string{adminauth.ReauthHeader: ticket}
-	const path = "/admin/api/v1/upstream/reconfigure"
-	rr := f.do(t, http.MethodPost, path, reconfigureBody(invalid.URL, true), reauth)
-	body := decodeEnvelope(t, rr, http.StatusBadGateway, "upstream_probe_failed")
-	if string(body["message"]) != `"Upstream probe failed"` || len(body["data"]) != 0 {
-		t.Fatalf("probe failure leaked validation details: %s", rr.Body.String())
-	}
-	if swaps != 0 || logouts.Load() != 1 {
-		t.Fatalf("swap gates = %d, probe logouts = %d, want 0 and 1", swaps, logouts.Load())
-	}
-	after, err := controlplane.LoadUpstreamState(f.app)
-	if err != nil || after.Fingerprint != before.Fingerprint {
-		t.Fatalf("rejected probe changed stored configuration: %v", err)
-	}
-	rr = f.do(t, http.MethodPost, path, reconfigureBody(upstream.URL, true), reauth)
-	if rr.Code != http.StatusOK || swaps != 1 {
-		t.Fatalf("retry with same ticket: code = %d, swaps = %d, body = %s", rr.Code, swaps, rr.Body.String())
-	}
-	if err := f.sessions.CheckReauth(f.cookie.Value, ticket); !errors.Is(err, adminauth.ErrReauthInvalid) {
-		t.Fatalf("retry did not consume the ticket: %v", err)
+			config := reconfigureBody(probe.URL, true)
+			if test.protected && test.user == validUser {
+				rr := f.do(t, http.MethodPost, "/admin/api/v1/upstream/probe", config, nil)
+				if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), storedToken) {
+					t.Fatalf("standalone probe code = %d, want a successful response without credentials", rr.Code)
+				}
+			}
+			ticket := f.ticket(t)
+			reauth := map[string]string{adminauth.ReauthHeader: ticket}
+			const path = "/admin/api/v1/upstream/reconfigure"
+			rr := f.do(t, http.MethodPost, path, config, reauth)
+			if strings.Contains(rr.Body.String(), token) || strings.Contains(rr.Body.String(), storedToken) {
+				t.Fatal("probe failure returned an upstream credential")
+			}
+			body := decodeEnvelope(t, rr, status, code)
+			if len(body["data"]) != 0 || (status == http.StatusBadGateway && string(body["message"]) != `"Upstream probe failed"`) {
+				t.Fatal("probe failure exposed internal validation details")
+			}
+			if swaps != 0 || logouts.Load() != wantLogouts {
+				t.Fatalf("swap gates = %d, probe logouts = %d, want 0 and %d", swaps, logouts.Load(), wantLogouts)
+			}
+			after, err := controlplane.LoadUpstreamState(f.app)
+			if err != nil || after.Fingerprint != before.Fingerprint {
+				t.Fatalf("rejected probe changed stored configuration: %v", err)
+			}
+			rr = f.do(t, http.MethodPost, path, reconfigureBody(upstream.URL, true), reauth)
+			if rr.Code != http.StatusOK || swaps != 1 {
+				t.Fatalf("retry with same ticket: code = %d, swaps = %d, want 200 and 1", rr.Code, swaps)
+			}
+			if err := f.sessions.CheckReauth(f.cookie.Value, ticket); !errors.Is(err, adminauth.ErrReauthInvalid) {
+				t.Fatalf("retry did not consume the ticket: %v", err)
+			}
+		})
 	}
 }
