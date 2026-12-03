@@ -107,6 +107,11 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
+		if state.LastPlayedDate == nil {
+			if legacyRecency := stateRecency(*state); !legacyRecency.IsZero() {
+				state.LastPlayedDate = &legacyRecency
+			}
+		}
 		update(state)
 		wasContainer := isPlaybackContainer(state.ItemType)
 		itemType, confirmed := s.enrichPlaybackStateMetadata(r.Context(), r, session, gatewayToken, state)
@@ -911,19 +916,18 @@ func applyUserDataBodyToState(body map[string]any, state *PlaybackState, now tim
 	if played, ok := boolField(body, "Played"); ok {
 		if played && !state.Played {
 			state.PlayCount++
-		}
-		state.Played = played
-		if played {
 			state.LastPlayedDate = &now
 		}
+		state.Played = played
 	}
-	if ticks, ok := int64Field(body, "PlaybackPositionTicks"); ok {
-		state.PlaybackPositionTicks = ticks
+	ticks, hasPosition := int64Field(body, "PositionTicks")
+	if !hasPosition {
+		ticks, hasPosition = int64Field(body, "PlaybackPositionTicks")
 	}
-	if ticks, ok := int64Field(body, "PositionTicks"); ok {
-		state.PlaybackPositionTicks = ticks
-	}
-	if percentage, ok := float64Field(body, "PlayedPercentage"); ok {
+	if hasPosition {
+		state.PlaybackPositionTicks = max(0, ticks)
+		state.recomputePlayedPercentage()
+	} else if percentage, ok := float64Field(body, "PlayedPercentage"); ok {
 		state.PlayedPercentage = &percentage
 	}
 	if count, ok := int64Field(body, "PlayCount"); ok {
@@ -1338,7 +1342,10 @@ func stateRecency(state PlaybackState) time.Time {
 	if state.LastPlayedDate != nil {
 		return *state.LastPlayedDate
 	}
-	return state.UpdatedAt
+	if state.Played || state.PlaybackPositionTicks > 0 {
+		return state.UpdatedAt
+	}
+	return time.Time{}
 }
 
 type episodeIndex struct {

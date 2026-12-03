@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 )
 
 func TestPlaybackGuardScopesAndAllowsDirectPlayedItems(t *testing.T) {
@@ -54,17 +56,22 @@ func TestPlaybackGuardScopesAndAllowsDirectPlayedItems(t *testing.T) {
 
 func TestSuppressedPlaybackReportDoesNotRequireUpstream(t *testing.T) {
 	const token = "gateway-token"
-	store := NewMemoryStore()
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore()}
 	session := testSession()
 	store.Sessions[HashToken(token)] = session
-	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+	emitter := observe.NewEmitter(16)
+	defer emitter.Close()
+	server := NewServer(Config{GatewayBasePath: "/emby", Emitter: emitter}, store)
 	server.playbackGuards.deny(playbackGuardKey{GatewayTokenHash: session.GatewayTokenHash, ItemID: "item-1"})
 	recorder := httptest.NewRecorder()
 	req := mustRequest(t, http.MethodPost, "http://gateway/emby/Sessions/Playing/Stopped?api_key="+token, strings.NewReader(`{"ItemId":"item-1","Played":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	server.ServeHTTP(recorder, req)
-	if recorder.Code != http.StatusNoContent || len(store.PlaybackEvents) != 0 {
-		t.Fatalf("status/events = %d/%d", recorder.Code, len(store.PlaybackEvents))
+	if recorder.Code != http.StatusNoContent || len(store.PlaybackEvents) != 0 || store.findCalls != 0 || store.saveCalls != 0 {
+		t.Errorf("status/events/finds/saves = %d/%d/%d/%d, want 204/0/0/0", recorder.Code, len(store.PlaybackEvents), store.findCalls, store.saveCalls)
+	}
+	if events := eventsOf(drainEvents(emitter), observe.KindPlayback); len(events) != 0 {
+		t.Errorf("suppressed report emitted playback telemetry: %+v", events)
 	}
 }
 

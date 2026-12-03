@@ -1866,13 +1866,13 @@ func TestStoppedPlaybackUsesEmbyTicksForResumeThresholds(t *testing.T) {
 		RunTimeTicks:          30 * 60 * embyTicksPerSecond,
 		PlaybackPositionTicks: 3 * 60 * embyTicksPerSecond,
 	}
-	applyStoppedPlaybackState(state, now, false, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
+	applyStoppedPlaybackState(state, now, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
 	if state.Played || state.PlaybackPositionTicks != 3*60*embyTicksPerSecond || state.PlayCount != 0 || state.LastPlayedDate != nil {
 		t.Fatalf("10%% into a 30 minute video should remain resumable: %#v", state)
 	}
 
 	unknownRuntime := &PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "movie-2", PlaybackPositionTicks: 1000}
-	applyStoppedPlaybackState(unknownRuntime, now, false, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
+	applyStoppedPlaybackState(unknownRuntime, now, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
 	if unknownRuntime.Played || unknownRuntime.PlaybackPositionTicks != 1000 || unknownRuntime.PlayCount != 0 {
 		t.Fatalf("unknown runtime should keep resume position instead of completing: %#v", unknownRuntime)
 	}

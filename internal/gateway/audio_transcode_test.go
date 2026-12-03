@@ -56,7 +56,8 @@ func TestGatewayAudioPlaybackLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer manager.Close()
-	gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", Transcoder: manager, Meter: telemetry.NewByteMeter()}, store))
+	server := NewServer(Config{GatewayBasePath: "/emby", Transcoder: manager, Meter: telemetry.NewByteMeter()}, store)
+	gateway := httptest.NewServer(server)
 	defer gateway.Close()
 	profile := `{"AudioStreamIndex":null,"SubtitleStreamIndex":null,"MaxAudioChannels":2,"StartTimeTicks":null,"MaxStreamingBitrate":null,"DeviceProfile":{"MaxStreamingBitrate":"120000000","DirectPlayProfiles":[{"Type":"Video","Container":"mkv,mp4","VideoCodec":"h264","AudioCodec":"aac"}],"TranscodingProfiles":[{"Type":"Video","Container":"m4s,ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac","MaxAudioChannels":2}]}}`
 	req := mustRequest(t, http.MethodPost, gateway.URL+"/emby/Items/item-1/PlaybackInfo?IsPlayback=true&MaxAudioChannels=02&MediaSourceId=source-1&api_key=gateway-token", strings.NewReader(profile))
@@ -134,7 +135,16 @@ func TestGatewayAudioPlaybackLifecycle(t *testing.T) {
 			t.Fatalf("progress via %s: state %+v, want %d ticks, err %v", report.contentType, state, report.position, err)
 		}
 	}
-	response = do(t, mustRequest(t, http.MethodPost, reportURL+"/Stopped?api_key=gateway-token&ItemId=item-1&PlaySessionId="+id, nil))
+	stopURL := reportURL + "/Stopped?api_key=gateway-token&ItemId=item-1&PlaySessionId=" + id
+	guardKey := playbackGuardKey{GatewayTokenHash: HashToken("gateway-token"), ItemID: "item-1"}
+	server.playbackGuards.deny(guardKey)
+	response = do(t, mustRequest(t, http.MethodPost, stopURL, nil))
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusNoContent || !manager.OwnsItem(guardKey.GatewayTokenHash, id, guardKey.ItemID) {
+		t.Fatalf("suppressed stop changed audio playback ownership: status %d", response.StatusCode)
+	}
+	server.playbackGuards.clearIfGeneration(guardKey, server.playbackGuards.snapshot(guardKey))
+	response = do(t, mustRequest(t, http.MethodPost, stopURL, nil))
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusNoContent || manager.OwnsItem(HashToken("gateway-token"), id, "item-1") {
 		t.Fatalf("query stop did not release audio playback: status %d", response.StatusCode)
