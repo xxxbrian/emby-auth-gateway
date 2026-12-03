@@ -87,6 +87,11 @@ func NewServer(cfg Config, store Store) *Server {
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: backendAuthTimeout}
+		if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = transport.Clone()
+			transport.MaxIdleConnsPerHost = upstreamMaxIdleConnsPerHost
+			client.Transport = transport
+		}
 	}
 	proxyClient := newProxyClient(cfg.HTTPClient)
 	return &Server{cfg: cfg, store: store, client: client, proxyClient: proxyClient, anonymousImageClient: newAnonymousImageClient(proxyClient), emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), reconfigureWait: defaultReconfigureWait, reconfigurePoll: defaultReconfigurePoll, playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageConcurrency), anonymousImageQueue: make(chan struct{}, 2*anonymousImageConcurrency)}
@@ -849,6 +854,7 @@ func defaultProxyTransport() *http.Transport {
 		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   upstreamMaxIdleConnsPerHost,
 		IdleConnTimeout:       proxyIdleConnTimeout,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,

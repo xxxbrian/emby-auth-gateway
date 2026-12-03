@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
@@ -307,6 +308,37 @@ func TestNewServerCopiesProxyClientAndPreservesAuthClient(t *testing.T) {
 	}
 	if reflect.ValueOf(client.CheckRedirect).Pointer() != callbackPointer {
 		t.Fatal("caller redirect callback changed")
+	}
+}
+
+func TestNewServerDefaultClientsPoolIdleConnections(t *testing.T) {
+	t.Parallel()
+	server := NewServer(Config{}, NewMemoryStore())
+	for _, tc := range []struct {
+		name        string
+		client      *http.Client
+		timeout     time.Duration
+		headerWait  time.Duration
+		hasRedirect bool
+	}{
+		{name: "auth", client: server.client, timeout: backendAuthTimeout},
+		{name: "proxy", client: server.proxyClient, headerWait: proxyResponseHeaderTimeout, hasRedirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport, ok := tc.client.Transport.(*http.Transport)
+			if !ok {
+				t.Fatalf("transport = %T, want *http.Transport", tc.client.Transport)
+			}
+			if transport.MaxIdleConnsPerHost < 64 || transport.MaxIdleConns != 0 && transport.MaxIdleConns < 64 {
+				t.Fatalf("idle connection limits = %d per host, %d total", transport.MaxIdleConnsPerHost, transport.MaxIdleConns)
+			}
+			if tc.client.Timeout != tc.timeout || transport.ResponseHeaderTimeout != tc.headerWait {
+				t.Fatalf("timeouts = %v total, %v response header, want %v total, %v response header", tc.client.Timeout, transport.ResponseHeaderTimeout, tc.timeout, tc.headerWait)
+			}
+			if (tc.client.CheckRedirect != nil) != tc.hasRedirect {
+				t.Fatal("unexpected redirect policy")
+			}
+		})
 	}
 }
 

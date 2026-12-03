@@ -510,6 +510,7 @@ Hermetic HTTP canary/CORS smoke is the automated stand-in in CI.
 - On the public reverse proxy, expose `/emby` (and `/emby/web` when enabled). Keep PocketBase `/_/` and `/api` on a private management origin/network — path blocks on the public Emby Web origin alone are insufficient against same-origin JS.
 - Client IPs (gateway login lockout keys, `audit_logs.remote_ip`, admin rate limits) come from PocketBase's `trustedProxy` settings (Dashboard > Settings > Application, or `trustedProxy` in the settings API). With no trusted headers, the gateway uses the TCP peer address and ignores `X-Forwarded-For`. Behind a proxy, list the header your proxy sets, for example `CF-Connecting-IP` behind Cloudflare. Changes apply to the next request.
 - A configured `trustedProxy` header list also enables `X-Forwarded-Host` and `X-Forwarded-Proto` for request origins. Have the proxy closest to the gateway set those headers or append its value last, and restrict gateway access to your trusted proxy. `GATEWAY_PUBLIC_URL` takes precedence for Emby URL rewriting.
+- PocketBase activity logs omit successful responses and redirects from the mounted `/emby` API and `/emby/web` routes. HTTP 4xx and 5xx responses remain logged with tokens redacted from request URLs and referrers.
 - Do not commit `.env` files or real secrets. `.env.example` contains placeholders only.
 
 ## Troubleshooting
