@@ -454,6 +454,60 @@ func TestNegativeContainerMembershipUsesReconciledEpisodeState(t *testing.T) {
 	}
 }
 
+func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		filter       string
+		requestedIDs string
+		want         []string
+	}{
+		{"IsPlayed=true", "show,episode", []string{"show", "episode"}},
+		{"IsPlayed=false", "", nil},
+	} {
+		t.Run(test.filter, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if ids := r.URL.Query().Get("Ids"); ids != test.requestedIDs {
+					t.Errorf("upstream Ids = %q, want %q", ids, test.requestedIDs)
+				}
+				writeTestJSON(w, map[string]any{"Items": []any{
+					map[string]any{"Id": "show", "Type": "Series", "RecursiveItemCount": 1},
+					map[string]any{"Id": "episode", "Name": "New title", "Type": "Episode", "SeriesId": "show"},
+				}, "TotalRecordCount": 2})
+			}))
+			defer backend.Close()
+			store := NewMemoryStore()
+			configureTestUpstream(store, backend.URL+"/emby")
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+			for _, state := range []PlaybackState{
+				{GatewayUserID: "u1", ItemID: "show", ItemType: "Series", UpdatedAt: orphanedAt.Add(time.Hour)},
+				{GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", ItemName: "Old title", SeriesID: "show",
+					Played: true, OrphanedAt: &orphanedAt, UpdatedAt: orphanedAt, Fingerprint: "type=Episode|name=Old title|seriesid=show"},
+			} {
+				if err := store.SavePlaybackState(t.Context(), state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+			defer gateway.Close()
+			resp := do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby/Users/gateway-user/Items?api_key=gateway-token&"+test.filter, nil))
+			defer resp.Body.Close()
+			var body map[string]any
+			decodeJSON(t, resp.Body, &body)
+			ids := itemIDsFromResponse(body["Items"].([]any))
+			if resp.StatusCode != http.StatusOK || !slices.Equal(ids, test.want) || body["TotalRecordCount"] != float64(len(test.want)) {
+				t.Errorf("first response status = %d, ids = %v, total = %v, want 200, %v, %d", resp.StatusCode, ids, body["TotalRecordCount"], test.want, len(test.want))
+			}
+			if got := requests.Load(); got != 1 {
+				t.Errorf("upstream requests = %d, want 1", got)
+			}
+		})
+	}
+}
+
 func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
 	t.Parallel()
 	const total = 12

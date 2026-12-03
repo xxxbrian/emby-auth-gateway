@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,17 +290,41 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 			upstreamTotal = total
 		}
 		batch := extractItems(value)
+		batch = batch[:min(len(batch), personalScanItemLimit-scanned)]
 		if len(batch) == 0 {
 			break
+		}
+		var seriesIDs, seasonIDs []string
+		if pq.negative["played"] || pq.negative["resumable"] {
+			seriesIDs, seasonIDs = aggregateItemIDs(batch)
+		}
+		if len(seriesIDs)+len(seasonIDs) > 0 {
+			for _, item := range batch {
+				id, _ := stringField(item, "Id")
+				stored := byID[id]
+				if stored == nil || !pq.matchesResolvedPath(item) {
+					continue
+				}
+				itemType, _ := stringField(item, "Type")
+				if stored.ItemType != "" && !strings.EqualFold(stored.ItemType, "Episode") && !strings.EqualFold(itemType, "Episode") {
+					continue
+				}
+				seriesID, _ := stringField(item, "SeriesId")
+				seasonID, _ := stringField(item, "SeasonId")
+				if slices.Contains(seriesIDs, stored.SeriesID) || slices.Contains(seriesIDs, seriesID) ||
+					slices.Contains(seasonIDs, stored.SeasonID) || slices.Contains(seasonIDs, seasonID) {
+					if _, err := s.reconcileReadState(ctx, stored, item, true, now); err != nil {
+						http.Error(w, "items unavailable", http.StatusInternalServerError)
+						return
+					}
+				}
+			}
 		}
 		var aggregates PlaybackAggregates
 		rewrite := func(item map[string]any) any {
 			return s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
 		}
 		for _, item := range batch {
-			if scanned >= personalScanItemLimit {
-				break
-			}
 			scanned++
 			if !pq.matchesResolvedPath(item) {
 				excluded++
@@ -316,10 +341,6 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 						http.Error(w, "items unavailable", http.StatusInternalServerError)
 						return
 					}
-					if before.OrphanedAt != stored.OrphanedAt || before.SeriesID != stored.SeriesID || before.SeasonID != stored.SeasonID ||
-						before.ItemType != stored.ItemType {
-						aggregates = PlaybackAggregates{}
-					}
 				}
 				if outcome == resolutionKeep {
 					state = *stored
@@ -330,7 +351,6 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 			if isPlaybackContainer(itemType) && (pq.negative["played"] || (pq.negative["resumable"] && state.PlaybackPositionTicks > 0 && !state.HideFromResume)) {
 				estimateFromStates = false
 				if aggregates.Series == nil {
-					seriesIDs, seasonIDs := aggregateItemIDs(batch)
 					aggregates, err = s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
 					if err != nil {
 						http.Error(w, "items unavailable", http.StatusInternalServerError)
@@ -386,7 +406,11 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 	}
 	q := queryForIDResolution(pq.raw, true)
 	appendResolutionFields(q, pq.sortBy)
-	out := make([]resolvedPersonalItem, 0, len(ids))
+	type reconciledBatch struct {
+		items    []resolvedPersonalItem
+		upstream upstreamRequestSnapshot
+	}
+	var batches []reconciledBatch
 	now := time.Now().UTC()
 	for start := 0; start < len(ids); start += personalIDBatchLimit {
 		end := start + personalIDBatchLimit
@@ -406,6 +430,7 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 		learnChildCountsFromItems(ctx, s.store, session, items)
 		byID := resolvedItemsByID(items)
 		orphanMissing := !hasLibraryScope(q) && idResolutionResponseComplete(value, requested, items)
+		batch := reconciledBatch{upstream: upstream}
 		for _, id := range batchIDs {
 			item, ok := byID[id]
 			if !ok && !orphanMissing {
@@ -433,14 +458,22 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 			if !ok {
 				continue
 			}
-			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+			batch.items = append(batch.items, resolvedPersonalItem{item: item, state: *state})
+		}
+		batches = append(batches, batch)
+	}
+	out := make([]resolvedPersonalItem, 0, len(ids))
+	for _, batch := range batches {
+		for _, resolved := range batch.items {
+			item, state := resolved.item, resolved.state
+			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, batch.upstream, gatewayToken, s.gatewayBaseForRequest(r))
 			if m, ok := rewritten.(map[string]any); ok {
 				if itemType, _ := stringField(item, "Type"); isPlaybackContainer(itemType) {
 					userData, _ := mapField(m, "UserData")
 					state.Played, _ = boolField(userData, "Played")
 				}
-				if pq.matchesState(*state) {
-					out = append(out, resolvedPersonalItem{item: m, state: *state})
+				if pq.matchesState(state) {
+					out = append(out, resolvedPersonalItem{item: m, state: state})
 				}
 			}
 		}
