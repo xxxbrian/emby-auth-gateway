@@ -100,7 +100,12 @@ func (r *indexReader) fetch(offset int64, n int) ([]byte, error) {
 	return b, nil
 }
 
-func ReadTimeline(ctx context.Context, source Source) (Timeline, error) {
+func ReadTimeline(ctx context.Context, source Source) (timeline Timeline, err error) {
+	defer func() {
+		if recover() != nil {
+			timeline, err = Timeline{}, ErrIndex
+		}
+	}()
 	if source.Open == nil || source.Media.Size <= 0 {
 		return Timeline{}, ErrSource
 	}

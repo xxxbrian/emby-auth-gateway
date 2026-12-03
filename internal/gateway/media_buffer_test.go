@@ -203,6 +203,45 @@ func TestMediaBufferCancellationReclaimsQueuedPendingGrant(t *testing.T) {
 	closeMediaBufferRequests(t, request)
 }
 
+func TestMediaBufferInvalidPendingGrantRetiresItsAccounting(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		invalidate func(*mediaBufferLease, mediaBufferLease)
+	}{
+		{name: "request ID", invalidate: func(pending *mediaBufferLease, _ mediaBufferLease) { pending.requestID++ }},
+		{name: "generation", invalidate: func(pending *mediaBufferLease, _ mediaBufferLease) { pending.generation++ }},
+		{name: "owner ID", invalidate: func(pending *mediaBufferLease, _ mediaBufferLease) { pending.chunk.ownerID++ }},
+		{name: "missing chunk", invalidate: func(pending *mediaBufferLease, _ mediaBufferLease) { pending.chunk = nil }},
+		{name: "accepted chunk", invalidate: func(pending *mediaBufferLease, accepted mediaBufferLease) { *pending = accepted }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			buffer := mustMediaBuffer(t, 2*mediaBufferChunkSize)
+			request := buffer.register()
+			accepted := requireAcceptedMediaBufferLease(t, request)
+			notify := requireMediaBufferRequest(t, request)
+			discarded := request.pending.chunk
+			test.invalidate(request.pending, accepted)
+
+			if err := request.cancelOptionalRequest(); !errors.Is(err, errMediaBufferOwnership) || errors.Is(err, errMediaBufferCopyState) {
+				t.Fatalf("cancel invalid pending grant = %v, want ownership error", err)
+			}
+			requireNoMediaBufferNotification(t, notify)
+			assertMediaBufferSnapshot(t, buffer, mediaBufferChunkSize, mediaBufferChunkSize, 0)
+			closeMediaBufferRequests(t, request)
+
+			later := buffer.register()
+			reused := requireAcceptedMediaBufferLease(t, later)
+			replacement := requireAcceptedMediaBufferLease(t, later)
+			if reused.chunk != accepted.chunk || replacement.chunk == discarded {
+				t.Fatal("later request did not reuse the valid chunk and replace the discarded grant")
+			}
+			closeMediaBufferRequests(t, later)
+			assertMediaBufferSnapshot(t, buffer, 2*mediaBufferChunkSize, 0, 2*mediaBufferChunkSize)
+		})
+	}
+}
+
 func TestMediaBufferCancellationRacingGrantIsReclaimed(t *testing.T) {
 	for iteration := 0; iteration < 100; iteration++ {
 		buffer := mustMediaBuffer(t, 2*mediaBufferChunkSize)
@@ -264,6 +303,28 @@ func TestMediaBufferCloseReclaimsPendingAndRejectsNewRequest(t *testing.T) {
 	if err := request.cancelOptionalRequest(); !errors.Is(err, errMediaBufferClosed) {
 		t.Fatalf("cancel after close error=%v", err)
 	}
+}
+
+func TestMediaBufferRegistrationFailureRestoresMembership(t *testing.T) {
+	t.Parallel()
+	buffer := mustMediaBuffer(t, 2*mediaBufferChunkSize)
+	request := buffer.register()
+	buffer.waiters = []*mediaBufferRequest{nil}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("registration did not fail during scheduling")
+			}
+		}()
+		buffer.register()
+	}()
+	if got := buffer.Snapshot(); got.ActiveRequests != 1 || got.BaseOnlyRequests != 1 {
+		t.Fatalf("controller after registration failure = %+v", got)
+	}
+	if got := request.snapshot(); got.Target != 2*mediaBufferChunkSize {
+		t.Fatalf("remaining request after registration failure = %+v", got)
+	}
+	closeMediaBufferRequests(t, request)
 }
 
 func TestMediaBufferRequesterFIFOUsesRequestOrder(t *testing.T) {

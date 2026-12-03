@@ -7,7 +7,9 @@ func (b *mediaBuffer) assertInvariants() {
 }
 
 func (b *mediaBuffer) assertInvariantsLocked() {
-	b.assertAccountingLocked()
+	if err := b.accountingErrorLocked(); err != nil {
+		panic(err)
+	}
 	seenChunks := make(map[*mediaBufferChunk]string, b.allocated/mediaBufferChunkSize)
 	seenGenerations := make(map[uint64]struct{}, b.owned/mediaBufferChunkSize)
 	for _, chunk := range b.free {

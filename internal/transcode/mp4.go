@@ -167,7 +167,7 @@ func mp4Timeline(r *indexReader) (Timeline, error) {
 	}
 	offsets := []sampleRun{{count: math.MaxUint32, value: 0}}
 	if ctts, e := child(stbl, "ctts"); e == nil {
-		offsets, err = sampleRuns(ctts, ctts[0] == 1)
+		offsets, err = sampleRuns(ctts, true)
 		if err != nil {
 			return Timeline{}, err
 		}
@@ -245,7 +245,7 @@ type sampleRun struct {
 	value int64
 }
 
-func sampleRuns(b []byte, signed bool) ([]sampleRun, error) {
+func sampleRuns(b []byte, compositionOffsets bool) ([]sampleRun, error) {
 	if len(b) < 8 {
 		return nil, ErrIndex
 	}
@@ -253,6 +253,7 @@ func sampleRuns(b []byte, signed bool) ([]sampleRun, error) {
 	if n == 0 || n > 2_000_000 || uint64(n)*8 > uint64(len(b)-8) {
 		return nil, ErrIndex
 	}
+	signed := compositionOffsets && b[0] == 1
 	r := make([]sampleRun, n)
 	for i := range r {
 		count := binary.BigEndian.Uint32(b[8+i*8:])

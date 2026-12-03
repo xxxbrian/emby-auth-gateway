@@ -31,9 +31,19 @@ func seconds(ticks int64) string {
 	return strconv.FormatFloat(float64(ticks)/float64(TicksPerSecond), 'f', 7, 64)
 }
 
-func runFFmpeg(ctx context.Context, path string, spec runSpec) error {
-	parent := ctx
-	ctx, cancel := context.WithCancel(ctx)
+func runFFmpeg(parent context.Context, path string, spec runSpec) (err error) {
+	if parent == nil {
+		return ErrWorker
+	}
+	defer func() {
+		if recover() != nil {
+			err = parent.Err()
+			if err == nil {
+				err = ErrWorker
+			}
+		}
+	}()
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	// Seek with preroll so the AAC encoder is established before the requested
 	// interval. The source index and output fragments retain absolute timestamps.
@@ -66,6 +76,13 @@ func runFFmpeg(ctx context.Context, path string, spec runSpec) error {
 	if err = cmd.Start(); err != nil {
 		return ErrWorker
 	}
+	waited := false
+	defer func() {
+		if !waited {
+			cancel()
+			_ = cmd.Wait()
+		}
+	}()
 	if spec.Started != nil {
 		spec.Started(cmd.Process.Pid)
 	}
@@ -78,12 +95,13 @@ func runFFmpeg(ctx context.Context, path string, spec runSpec) error {
 	if parseErr != nil {
 		cancel()
 	}
+	waited = true
 	waitErr := cmd.Wait()
 	if errors.Is(parseErr, errWindowReady) {
 		return nil
 	}
-	if parent.Err() != nil {
-		return parent.Err()
+	if err := parent.Err(); err != nil {
+		return err
 	}
 	if parseErr != nil {
 		return parseErr

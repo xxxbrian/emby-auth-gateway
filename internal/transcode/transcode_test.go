@@ -131,6 +131,24 @@ func ffmpegFixture(t *testing.T, container string) string {
 	}
 	return path
 }
+func TestCompositionSampleRuns(t *testing.T) {
+	t.Parallel()
+	var table [16]byte
+	table[7], table[11], table[12] = 1, 1, 0x80
+	for size := range len(table) {
+		if _, err := sampleRuns(table[:size], true); !errors.Is(err, ErrIndex) {
+			t.Fatalf("size %d: got %v, want %v", size, err, ErrIndex)
+		}
+	}
+	for version, want := range []int64{1 << 31, -1 << 31} {
+		table[0] = byte(version)
+		runs, err := sampleRuns(table[:], true)
+		if err != nil || len(runs) != 1 || runs[0].count != 1 || runs[0].value != want {
+			t.Fatalf("version %d: got %v, %v, want one run with offset %d", version, runs, err, want)
+		}
+	}
+}
+
 func TestIndexedContainers(t *testing.T) {
 	for _, container := range []string{"mkv", "mp4"} {
 		t.Run(container, func(t *testing.T) {

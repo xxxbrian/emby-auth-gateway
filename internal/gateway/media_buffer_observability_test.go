@@ -227,6 +227,7 @@ func TestMediaBufferTerminalCaptureUsesOneClockRead(t *testing.T) {
 	request := buffer.register()
 	live := newMediaBufferLiveState(mediaBufferLiveIdentity{BootID: "boot", StreamID: request.id}, clock)
 	request.attachLive(live)
+	requireAcceptedMediaBufferLease(t, request)
 	before := clock.reads.Load()
 	snapshot, completedAt, err := request.closeAndCaptureTerminal(live)
 	if err != nil {
@@ -237,6 +238,50 @@ func TestMediaBufferTerminalCaptureUsesOneClockRead(t *testing.T) {
 	}
 	if snapshot.AgeMS != 2000 || !completedAt.Equal(origin.Add(2*time.Second)) {
 		t.Fatalf("snapshot age=%d completed=%s", snapshot.AgeMS, completedAt)
+	}
+	if !snapshot.Terminal || snapshot.OwnedBytes != 0 || snapshot.PeakOwnedBytes != mediaBufferChunkSize || buffer.Snapshot().ActiveRequests != 0 {
+		t.Fatalf("terminal snapshot = %+v, controller = %+v", snapshot, buffer.Snapshot())
+	}
+}
+
+func TestMediaBufferTerminalCaptureFailureRetiresMembership(t *testing.T) {
+	t.Parallel()
+	buffer := mustMediaBuffer(t, mediaBufferChunkSize)
+	request := buffer.register()
+	notify := requireMediaBufferRequest(t, request)
+	live := &mediaBufferLiveState{}
+	request.attachLive(live)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("capture did not fail with missing observation clock")
+			}
+		}()
+		_, _, _ = request.closeAndCaptureTerminal(live)
+	}()
+	if got := buffer.Snapshot(); got.ActiveRequests != 0 || got.BaseOnlyRequests != 0 {
+		t.Fatalf("controller after capture failure = %+v", got)
+	}
+	if !live.MediaBufferTerminal() {
+		t.Fatal("observation remained active")
+	}
+	select {
+	case _, open := <-notify:
+		if open {
+			t.Fatal("closed request retained a notification")
+		}
+	default:
+		t.Fatal("request notification channel remained open")
+	}
+	assertMediaBufferSnapshot(t, buffer, mediaBufferChunkSize, 0, mediaBufferChunkSize)
+
+	request.attachLive(nil)
+	if !buffer.mu.TryLock() {
+		t.Fatal("attachLive retained the controller lock on a closed request")
+	}
+	buffer.mu.Unlock()
+	if request.live != live {
+		t.Fatal("attachLive changed the closed request")
 	}
 }
 
