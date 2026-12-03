@@ -789,6 +789,26 @@ func TestPlaybackStateIsScopedByGatewayUserAndItem(t *testing.T) {
 	}
 }
 
+func TestPlaybackStateFromRecordReadsIntegerTicks(t *testing.T) {
+	t.Parallel()
+
+	app := newTestApp(t)
+	collection, err := app.FindCollectionByNameOrId("user_item_data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := core.NewRecord(collection)
+	const runtime int64 = 1<<53 + 5
+	const position int64 = 1<<53 + 3
+	record.SetRaw("run_time_ticks", runtime)
+	record.SetRaw("playback_position_ticks", position)
+
+	state := playbackStateFromRecord(record)
+	if state.RunTimeTicks != runtime || state.PlaybackPositionTicks != position {
+		t.Fatalf("runtime/position ticks = %d/%d, want %d/%d", state.RunTimeTicks, state.PlaybackPositionTicks, runtime, position)
+	}
+}
+
 func TestUserItemDataFieldsAndDisplayPreferencesArePersisted(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)

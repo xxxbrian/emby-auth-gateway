@@ -16,7 +16,11 @@ func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context
 	if filtered, _ := ctx.Value(subtitlesFilteredKey{}).(bool); !filtered && s.isSubtitleWebRequest(r, session) {
 		s.filterWebSubtitles(ctx, r, rewritten, session, upstream, gatewayToken, false)
 	}
-	rawItems := selectBaseItems(v)
+	rel := ""
+	if r != nil {
+		rel, _ = s.relativePath(r.URL.Path)
+	}
+	rawItems := selectResponseBaseItems(v, rel)
 	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDsFromBaseItems(rawItems))
 	if err != nil {
 		s.noteOverlayFailure(ctx, r, session, err)
@@ -32,7 +36,7 @@ func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context
 			}
 		}
 	}
-	items := selectBaseItems(rewritten)
+	items := selectResponseBaseItems(rewritten, rel)
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	var aggregates PlaybackAggregates
 	if len(seriesIDs)+len(seasonIDs) != 0 {
@@ -129,6 +133,30 @@ func applyAggregateTotal(aggregates *PlaybackAggregates, itemID string, count in
 		aggregate.TotalItemCount = count
 		aggregates.Seasons[itemID] = aggregate
 	}
+}
+
+func selectResponseBaseItems(v any, rel string) []map[string]any {
+	var items []map[string]any
+	switch {
+	case isSessionsPath(rel):
+		for _, session := range extractItems(v) {
+			if item, ok := mapField(session, "NowPlayingItem"); ok && isBaseItemJSON(item) {
+				items = append(items, item)
+			}
+		}
+	case equalPath(rel, "/Movies/Recommendations"):
+		for _, group := range extractItems(v) {
+			if value, ok := field(group, "Items"); ok {
+				children, _ := value.([]any)
+				items = append(items, selectBaseItems(children)...)
+			} else if isBaseItemJSON(group) {
+				items = append(items, group)
+			}
+		}
+	default:
+		return selectBaseItems(v)
+	}
+	return items
 }
 
 func selectBaseItems(v any) []map[string]any {

@@ -53,10 +53,11 @@ func (s *Server) handlePersonalDataRequest(w http.ResponseWriter, r *http.Reques
 	case isSessionsPath(rel):
 		s.writeFilteredSessions(w, r, session, gatewayToken)
 		return true
-	case queryHasPersonalFilter(r.URL.Query()) && !isAllowedPersonalItemListPath(rel) && !isClearlyNonItemEndpoint(rel):
-		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
-		return true
-	case shouldLocalizePersonalFilter(rel, r.URL.Query()):
+	case !isClearlyNonItemEndpoint(rel) && queryHasPersonalFilter(r.URL.Query()):
+		if !isAllowedPersonalItemListPath(rel) {
+			http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
+			return true
+		}
 		s.writePersonalFilteredItems(w, r, rel, session, gatewayToken)
 		return true
 	default:
@@ -323,13 +324,17 @@ func (s *Server) writePersonalFilteredItems(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	pq := parsePersonalQuery(rel, r.URL.Query())
+	pq, err := parsePersonalQuery(rel, r.URL.Query())
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
 	if pq.hasPositive() {
 		s.writePositivePersonalItems(w, r, rel, session, gatewayToken, pq)
 		return
 	}
 	escapedRel := s.escapedRelativePath(r.URL)
-	if pq.hasOnlyNegative() {
+	if len(pq.filters) > 0 {
 		s.writeNegativePersonalItems(w, r, escapedRel, session, gatewayToken, pq)
 		return
 	}
@@ -346,7 +351,21 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	q := cloneQuery(r.URL.Query())
+	pq, err := parsePersonalQuery(rel, r.URL.Query())
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	for _, filter := range pq.filters {
+		if filter.name != "IsPlayed" {
+			http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
+			return
+		}
+	}
+	if len(pq.filters) == 0 {
+		pq.addFilter("IsPlayed", false)
+	}
+	q := pq.backend
 	limit := intQuery(q, "Limit", 0)
 	if limit <= 0 {
 		limit = 20
@@ -374,7 +393,7 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 		kept := make([]any, 0, limit)
 		for _, item := range extracted {
 			id, _ := stringField(item, "Id")
-			if id != "" && playedSet[id] {
+			if !pq.matchesState(PlaybackState{Played: playedSet[id]}) {
 				continue
 			}
 			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
@@ -666,7 +685,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session 
 	if len(ids) == 0 {
 		return []any{}, nil
 	}
-	requestQuery := cloneQuery(r.URL.Query())
+	requestQuery := resolutionQueryKeys(r.URL.Query())
 	q := queryForIDResolution(requestQuery, true)
 	out := make([]any, 0, len(ids))
 	now := time.Now().UTC()
@@ -936,7 +955,7 @@ func userDataDTO(state *PlaybackState) map[string]any {
 }
 
 func requestLikes(r *http.Request) (bool, bool) {
-	if raw := r.URL.Query().Get("Likes"); raw != "" {
+	if raw := queryValueFold(r.URL.Query(), "Likes"); raw != "" {
 		v, err := strconv.ParseBool(raw)
 		return v, err == nil
 	}
@@ -948,7 +967,7 @@ func requestLikes(r *http.Request) (bool, bool) {
 }
 
 func requestHide(r *http.Request) (bool, bool) {
-	raw := strings.TrimSpace(r.URL.Query().Get("Hide"))
+	raw := strings.TrimSpace(queryValueFold(r.URL.Query(), "Hide"))
 	if raw == "" {
 		return false, false
 	}
@@ -1179,13 +1198,16 @@ func splitFilterValues(values []string) []string {
 }
 
 func queryHasPersonalFilter(q url.Values) bool {
-	if q.Get("IsPlayed") != "" || q.Get("IsFavorite") != "" || q.Get("IsResumable") != "" {
-		return true
-	}
-	for _, filter := range splitFilterValues(q["Filters"]) {
-		switch strings.ToLower(filter) {
-		case "isplayed", "isunplayed", "isresumable", "isfavorite":
+	for key, values := range q {
+		if canonicalPersonalFilter(key) != "" {
 			return true
+		}
+		if strings.EqualFold(key, "Filters") {
+			for _, filter := range splitFilterValues(values) {
+				if canonicalPersonalFilter(filter) != "" {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1199,10 +1221,6 @@ func isResumePath(rel string) bool {
 func isLatestItemsPath(rel string) bool {
 	parts := strings.Split(strings.Trim(rel, "/"), "/")
 	return len(parts) == 4 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items") && strings.EqualFold(parts[3], "Latest")
-}
-
-func shouldLocalizePersonalFilter(rel string, q url.Values) bool {
-	return queryHasPersonalFilter(q) && isAllowedPersonalItemListPath(rel)
 }
 
 func isNextUpPath(rel string) bool {

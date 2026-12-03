@@ -1,0 +1,202 @@
+package gateway
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestPersonalFiltersUseLocalRatingsAndCaseFoldedQuery(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{name: "favorite key", query: "isfavorite=true", want: []string{"favorite"}},
+		{name: "favorite token", query: "filters=ISfAvOrItE", want: []string{"favorite"}},
+		{name: "liked", query: "FiLtErS=lIkEs", want: []string{"liked"}},
+		{name: "disliked", query: "Filters=dIsLiKeS", want: []string{"disliked"}},
+		{name: "favorite or liked", query: "Filters=isFavoriteOrLikes", want: []string{"favorite", "liked"}},
+		{name: "canonical key wins", query: "ISFAVORITE=false&IsFavorite=true&isfavorite=false", want: []string{"favorite"}},
+		{name: "case variants have stable order", query: "isfavorite=true&ISFAVORITE=false", want: []string{"disliked", "liked", "no-state", "unrated"}},
+		{name: "local item type constraint", query: "IsFavorite=true&includeitemtypes=Episode"},
+		{name: "mixed filters", query: "filters=Dislikes&Filters=IsNotFolder&Tag=one&Tag=two", want: []string{"disliked"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var sawOrdinaryFilters atomic.Bool
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				for key, values := range query {
+					switch strings.ToLower(key) {
+					case "isfavorite":
+						t.Errorf("upstream received personal key %q", key)
+					case "filters":
+						if !slices.Equal(values, []string{"IsNotFolder"}) {
+							t.Errorf("upstream filters = %v, want [IsNotFolder]", values)
+						}
+						if !slices.Equal(query["Tag"], []string{"one", "two"}) {
+							t.Errorf("upstream tags = %v, want [one two]", query["Tag"])
+						}
+						sawOrdinaryFilters.Store(true)
+					}
+				}
+				ids := []string{"favorite", "liked", "disliked", "unrated", "no-state"}
+				if requested := query.Get("Ids"); requested != "" {
+					ids = strings.Split(requested, ",")
+				}
+				items := make([]map[string]any, 0, len(ids))
+				for _, id := range ids {
+					items = append(items, map[string]any{
+						"Id": id, "Type": "Movie",
+						"UserData": map[string]any{"IsFavorite": id != "favorite", "Likes": id != "liked"},
+					})
+				}
+				writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
+			}))
+			defer upstream.Close()
+
+			store := testStore(upstream.URL + "/emby")
+			session := testSession()
+			store.Sessions[session.GatewayTokenHash] = session
+			liked, disliked := true, false
+			for _, state := range []PlaybackState{
+				{ItemID: "favorite", IsFavorite: true},
+				{ItemID: "liked", Likes: &liked},
+				{ItemID: "disliked", Likes: &disliked},
+				{ItemID: "unrated"},
+			} {
+				state.GatewayUserID = session.GatewayUserID
+				state.SyntheticUserID = session.SyntheticUserID
+				if err := store.SavePlaybackState(t.Context(), state); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby/Users/gateway-user/Items?api_key=gateway-token&"+test.query, nil))
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", response.Code, response.Body)
+			}
+			var page struct{ Items []any }
+			decodeJSON(t, response.Body, &page)
+			ids := itemIDsFromResponse(page.Items)
+			slices.Sort(ids)
+			if !slices.Equal(ids, test.want) {
+				t.Errorf("item IDs = %v, want %v", ids, test.want)
+			}
+			if test.name == "mixed filters" && !sawOrdinaryFilters.Load() {
+				t.Error("upstream did not receive the ordinary filters")
+			}
+		})
+	}
+}
+
+func TestPersonalFilterQueryErrors(t *testing.T) {
+	t.Parallel()
+
+	store := NewMemoryStore()
+	session := testSession()
+	store.Sessions[session.GatewayTokenHash] = session
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+
+	for _, test := range []struct {
+		path string
+		body string
+	}{
+		{path: "Artists?filters=dIsLiKeS", body: "unsupported personal filter path\n"},
+		{path: "Users/gateway-user/Items/Latest?Filters=Likes", body: "unsupported personal filter path\n"},
+		{path: "Users/gateway-user/Items?isplayed=maybe", body: "bad request\n"},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby/"+test.path+"&api_key=gateway-token", nil))
+			if response.Code != http.StatusBadRequest || response.Body.String() != test.body {
+				t.Fatalf("response = %d %q, want 400 %q", response.Code, response.Body, test.body)
+			}
+		})
+	}
+}
+
+func TestPersonalStateWriteQueryKeysAreCaseInsensitive(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		query string
+		parse func(*http.Request) (bool, bool)
+		want  bool
+	}{
+		{query: "lIkEs=false", parse: requestLikes, want: false},
+		{query: "hIDE=true", parse: requestHide, want: true},
+		{query: "HIDE=false&Hide=true&hide=false", parse: requestHide, want: true},
+	} {
+		t.Run(test.query, func(t *testing.T) {
+			value, ok := test.parse(httptest.NewRequest(http.MethodPost, "/?"+test.query, nil))
+			if !ok || value != test.want {
+				t.Fatalf("parsed value = %v, %v, want %v, true", value, ok, test.want)
+			}
+		})
+	}
+}
+
+func TestLatestItemsApplyLocalPlayedQueries(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{name: "default", want: "unplayed"},
+		{name: "played key", query: "&iSpLaYeD=true", want: "played"},
+		{name: "unplayed key", query: "&isplayed=false", want: "unplayed"},
+		{name: "played token", query: "&filters=isPLAYED", want: "played"},
+		{name: "unplayed token", query: "&FiLtErS=IsUnplayed", want: "unplayed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				for key := range query {
+					if strings.EqualFold(key, "IsPlayed") || strings.EqualFold(key, "Filters") {
+						t.Errorf("upstream received personal key %q", key)
+					}
+				}
+				if query.Get("ParentId") != "library" {
+					t.Errorf("upstream ParentId = %q, want library", query.Get("ParentId"))
+				}
+				items := []map[string]any{
+					{"Id": "unplayed", "Type": "Movie", "UserData": map[string]any{"Played": true}},
+					{"Id": "played", "Type": "Movie", "UserData": map[string]any{"Played": false}},
+				}
+				writeTestJSON(w, items[:min(len(items), intQuery(query, "Limit", len(items)))])
+			}))
+			defer upstream.Close()
+
+			store := testStore(upstream.URL + "/emby")
+			session := testSession()
+			store.Sessions[session.GatewayTokenHash] = session
+			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+				GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, ItemID: "played", Played: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby/Users/gateway-user/Items/Latest?api_key=gateway-token&Limit=1&ParentId=library"+test.query, nil))
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", response.Code, response.Body)
+			}
+			var items []any
+			decodeJSON(t, response.Body, &items)
+			if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{test.want}) {
+				t.Fatalf("latest item IDs = %v, want [%s]", ids, test.want)
+			}
+		})
+	}
+}
