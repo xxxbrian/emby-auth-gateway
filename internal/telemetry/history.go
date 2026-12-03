@@ -2,20 +2,16 @@ package telemetry
 
 import "time"
 
-// MinuteSample is the complete in-memory record of one closed UTC minute. It is
-// a read-only projection for durable history writers; producing it never
-// changes metrics, buffering, or proxy behavior.
+// MinuteSample is the read-only projection of a closed UTC minute for durable history.
 type MinuteSample struct {
 	Start  time.Time
 	BootID string
 
-	Requests      int64
-	Errors        int64
-	Rejects       int64
-	UserdataFails int64
-	OverlayFails  int64
-	BytesIn       int64
-	BytesOut      int64
+	Requests int64
+	Errors   int64
+	Rejects  int64
+	BytesIn  int64
+	BytesOut int64
 	// Peak one-second rates inside the minute; zero when the 1s ring no
 	// longer retains the minute.
 	PeakMbpsIn  float64
@@ -79,7 +75,6 @@ func (r *Registry) MinuteSample(start time.Time) (MinuteSample, bool) {
 	r.mu.Unlock()
 
 	sample.Requests, sample.Errors, sample.Rejects = c.Requests, c.Errors, c.Rejects
-	sample.UserdataFails, sample.OverlayFails = c.UserdataFails, c.OverlayFails
 	sample.BytesIn, sample.BytesOut = c.BytesIn, c.BytesOut
 	sample.PeakMbpsIn = float64(peakIn) * 8 / 1_000_000
 	sample.PeakMbpsOut = float64(peakOut) * 8 / 1_000_000

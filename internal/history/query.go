@@ -86,7 +86,7 @@ type BootMarker struct {
 var SeriesNames = []string{
 	"rps", "errors_per_min", "error_rate", "rejects_per_min", "mbps_in", "mbps_out", "mbps_in_peak", "mbps_out_peak",
 	"upstream_latency_avg_ms", "upstream_latency_max_ms", "upstream_error_rate",
-	"playbacks", "sessions", "transfers", "transcodes", "userdata_fails_per_min", "overlay_fails_per_min",
+	"playbacks", "sessions", "transfers", "transcodes",
 	"buffer_budget_bytes", "buffer_owned_bytes", "buffer_active", "buffer_warning", "buffer_critical",
 	"buffer_upstream_stalls", "buffer_downstream_stalls", "buffer_contention", "buffer_starvation", "buffer_health",
 }
@@ -260,8 +260,6 @@ func derive(series map[string][]*float64, i int, b rollupRow) {
 	set("rps", float64(b.Requests)/seconds)
 	set("errors_per_min", float64(b.Errors)/minutes)
 	set("rejects_per_min", float64(b.Rejects)/minutes)
-	set("userdata_fails_per_min", float64(b.UserdataFails)/minutes)
-	set("overlay_fails_per_min", float64(b.OverlayFails)/minutes)
 	if b.Requests > 0 {
 		set("error_rate", min(1, float64(b.Errors)/float64(b.Requests)))
 	} else {

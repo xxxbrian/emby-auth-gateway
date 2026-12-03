@@ -190,9 +190,6 @@ export const zh: Record<MessageKey, string> = {
   'chart.error_rate': '错误率',
   'chart.error_rate_series': '全部请求',
   'chart.upstream_error_rate': 'Emby 请求',
-  'chart.reliability': '本地用户数据',
-  'chart.userdata_fails': '保存失败',
-  'chart.overlay_fails': '合并失败',
 
   'summary.title': '观看情况',
   'summary.plays': '播放次数',

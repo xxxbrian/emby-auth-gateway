@@ -424,33 +424,6 @@ func (s *Store) ListRouteRules(ctx context.Context) ([]gateway.RouteRule, error)
 	return out, nil
 }
 
-func (s *Store) RecordPlaybackEvent(ctx context.Context, event gateway.PlaybackEvent) error {
-	collection, err := s.app.FindCollectionByNameOrId("playback_events")
-	if err != nil {
-		return err
-	}
-	record := core.NewRecord(collection)
-	record.Set("gateway_user", event.GatewayUserID)
-	record.Set("synthetic_user_id", event.SyntheticUserID)
-	record.Set("item_id", event.ItemID)
-	record.Set("item_name", event.ItemName)
-	record.Set("event", event.Event)
-	record.Set("playback_position_ticks", event.PositionTicks)
-	if event.Played != nil {
-		record.Set("played", *event.Played)
-	}
-	if event.PlayedPercentage != nil {
-		record.Set("played_percentage", *event.PlayedPercentage)
-	}
-	record.Set("remote_ip", event.RemoteIP)
-	if !event.CreatedAt.IsZero() {
-		record.Set("occurred_at", event.CreatedAt)
-	} else {
-		record.Set("occurred_at", time.Now().UTC())
-	}
-	return s.app.Save(record)
-}
-
 func (s *Store) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*gateway.PlaybackState, error) {
 	records, err := s.app.FindRecordsByFilter(
 		"user_item_data",

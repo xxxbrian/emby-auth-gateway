@@ -125,9 +125,7 @@ func TestPartialHistorySchemaIsUnsupported(t *testing.T) {
 	}
 }
 
-// pre0126App returns an app holding the complete, populated schema of a
-// gateway older than 0.12.6: a fresh canonical schema with rows in every
-// table and the history collections removed.
+// pre0126App builds the collection layout that predates admin history.
 func pre0126App(t *testing.T) core.App {
 	t.Helper()
 	app := testApp(t)
@@ -136,6 +134,9 @@ func pre0126App(t *testing.T) core.App {
 	}
 	seedRequiredRows(t, app)
 	deleteCollections(t, app, historyNames...)
+	if err := app.Save(legacyPlaybackEvents("_pb_users_auth_")); err != nil {
+		t.Fatal(err)
+	}
 	return app
 }
 
@@ -146,7 +147,7 @@ func TestPre0126SchemaPointsAtV0126WithoutWrites(t *testing.T) {
 	if !errors.Is(err, ErrUnsupportedSchema) {
 		t.Fatalf("pre-0.12.6 schema = %v", err)
 	}
-	if msg := err.Error(); !strings.Contains(msg, "predates 0.12.6") || !strings.Contains(msg, "start v0.12.6 once") || !strings.Contains(msg, "then start 0.13.x") {
+	if msg := err.Error(); !strings.Contains(msg, "predates 0.12.6") || !strings.Contains(msg, "start v0.12.6 once") || !strings.Contains(msg, "then start v0.13.3") {
 		t.Fatalf("pre-0.12.6 error does not explain the upgrade path: %v", err)
 	}
 	if fullFingerprint(t, app) != before {

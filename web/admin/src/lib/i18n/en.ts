@@ -189,9 +189,6 @@ export const en = {
   'chart.error_rate': 'Error rate',
   'chart.error_rate_series': 'All requests',
   'chart.upstream_error_rate': 'Emby requests',
-  'chart.reliability': 'Local user data',
-  'chart.userdata_fails': 'Save failures',
-  'chart.overlay_fails': 'Overlay failures',
 
   'summary.title': 'Viewing',
   'summary.plays': 'Plays',

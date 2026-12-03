@@ -15,7 +15,6 @@ type faultInjectPlaybackStore struct {
 	*MemoryStore
 	findErr   error
 	saveErr   error
-	eventErr  error
 	findCalls int
 	saveCalls int
 }
@@ -37,13 +36,6 @@ func (f *faultInjectPlaybackStore) UpdatePlaybackState(ctx context.Context, gate
 		return nil, f.saveErr
 	}
 	return f.MemoryStore.UpdatePlaybackState(ctx, gatewayUserID, itemID, update)
-}
-
-func (f *faultInjectPlaybackStore) RecordPlaybackEvent(ctx context.Context, event PlaybackEvent) error {
-	if f.eventErr != nil {
-		return f.eventErr
-	}
-	return f.MemoryStore.RecordPlaybackEvent(ctx, event)
 }
 
 func TestPersonalStateWriteDoesNotBlankOnFindStoreOutage(t *testing.T) {
@@ -117,31 +109,6 @@ func TestPlaybackReportFindStoreOutageReturns500WithoutBlankState(t *testing.T) 
 	}
 	if store.saveCalls != 0 || len(store.PlaybackStates) != 0 {
 		t.Fatalf("saveCalls=%d states=%d, want no blank state", store.saveCalls, len(store.PlaybackStates))
-	}
-}
-
-func TestPlaybackReportEventFailureStillSucceedsWhenSaveWorks(t *testing.T) {
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), eventErr: errors.New("event write failed")}
-	store.Sessions[HashToken("gateway-token")] = testSession()
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
-	defer gw.Close()
-
-	req := mustRequest(t, http.MethodPost, gw.URL+"/emby/Sessions/Playing/Progress?api_key=gateway-token", strings.NewReader(`{"ItemId":"item-1","PlaybackPositionTicks":420}`))
-	req.Header.Set("Content-Type", "application/json")
-	resp := do(t, req)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("status = %d, want 204", resp.StatusCode)
-	}
-	state, err := store.MemoryStore.FindPlaybackState(context.Background(), "u1", "item-1")
-	if err != nil || state.PlaybackPositionTicks != 420 {
-		t.Fatalf("state = %#v err=%v", state, err)
-	}
-	if !hasAuditEvent(store.MemoryStore, "playback_event_persist_failed") {
-		t.Fatal("expected playback_event_persist_failed audit event")
-	}
-	if len(store.PlaybackEvents) != 0 {
-		t.Fatalf("events = %d, want 0 after event write failure", len(store.PlaybackEvents))
 	}
 }
 

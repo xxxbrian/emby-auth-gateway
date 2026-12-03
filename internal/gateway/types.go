@@ -53,7 +53,6 @@ type Store interface {
 	// ListRouteRules returns enabled upstream routing rules for request-level
 	// endpoint selection (method/path/transport -> endpoint key).
 	ListRouteRules(ctx context.Context) ([]RouteRule, error)
-	RecordPlaybackEvent(ctx context.Context, event PlaybackEvent) error
 	FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error)
 	ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*PlaybackState, error)
 	SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*PlaybackState) error) error
@@ -377,20 +376,6 @@ type PathPolicyDecision = pathpolicy.Decision
 
 // RouteRule maps a method/path/transport request to an upstream endpoint key.
 type RouteRule = routepolicy.Rule
-
-type PlaybackEvent struct {
-	ID               string
-	GatewayUserID    string
-	SyntheticUserID  string
-	ItemID           string
-	ItemName         string
-	Event            string
-	PositionTicks    int64
-	Played           *bool
-	PlayedPercentage *float64
-	RemoteIP         string
-	CreatedAt        time.Time
-}
 
 type PlaybackState struct {
 	ID                    string

@@ -4,15 +4,17 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
-// validateTable compares the complete physical shape PocketBase exposes. SQLite
-// reports only the declared type through table_info, so type spellings are
+// validateTable compares the stored columns and explicit indexes. SQLite
+// reports the declared type through table_xinfo, so type spellings are
 // normalized by upper-casing and collapsing whitespace.
 func validateTable(app core.App, collection *core.Collection) error {
-	actual, err := app.TableInfo(collection.Name)
-	if err != nil {
+	var actual []*core.TableInfoRow
+	if err := app.ConcurrentDB().NewQuery("SELECT cid, name, type, [notnull], dflt_value, pk FROM pragma_table_xinfo({:table})").
+		Bind(dbx.Params{"table": collection.Name}).All(&actual); err != nil {
 		return fmt.Errorf("inspect table %q: %w", collection.Name, err)
 	}
 	expected := map[string]columnSpec{}

@@ -322,10 +322,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 
 		startGatewayBackgroundForServe(e, gw)
 
-		if err := e.App.Cron().Add("gatewayPlaybackEventCleanup", "@hourly", func() {
-			if err := cleanupPlaybackEvents(e.App, time.Now().UTC()); err != nil {
-				e.App.Logger().Warn("Failed to cleanup playback events", "error", err)
-			}
+		if err := e.App.Cron().Add("gatewaySessionCleanup", "@hourly", func() {
 			if err := cleanupGatewaySessions(e.App, time.Now().UTC()); err != nil {
 				e.App.Logger().Warn("Failed to cleanup gateway sessions", "error", err)
 			}
@@ -366,12 +363,6 @@ func startGatewayBackground(e *core.ServeEvent, gw *gateway.Server) {
 			e.App.Logger().Warn("Failed to refresh backend server info", "error", err)
 		}
 	}()
-}
-
-func cleanupPlaybackEvents(app core.App, now time.Time) error {
-	cutoff := cleanupDateCeiling(now.Add(-6 * time.Hour))
-	_, err := app.DB().NewQuery("delete from playback_events where occurred_at < {:cutoff}").Bind(map[string]any{"cutoff": cutoff}).Execute()
-	return err
 }
 
 func cleanupGatewaySessions(app core.App, now time.Time) error {

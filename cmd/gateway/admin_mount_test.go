@@ -393,7 +393,6 @@ func TestCleanupKeepsRowsAtTheMillisecondCutoff(t *testing.T) {
 		retention    time.Duration
 		cleanup      func(core.App, time.Time) error
 	}{
-		{"playback_events", "occurred_at", 6 * time.Hour, cleanupPlaybackEvents},
 		{"gateway_sessions", "expires_at", 7 * 24 * time.Hour, cleanupGatewaySessions},
 		{"gateway_sessions", "revoked_at", 7 * 24 * time.Hour, cleanupGatewaySessions},
 		{"audit_logs", "created", 30 * 24 * time.Hour, func(app core.App, at time.Time) error {

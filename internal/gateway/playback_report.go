@@ -99,27 +99,6 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 		RunTimeTicks:  max(0, details.RunTimeTicks),
 	})
 	now := time.Now().UTC()
-	if err := s.store.RecordPlaybackEvent(r.Context(), PlaybackEvent{
-		GatewayUserID:    session.GatewayUserID,
-		SyntheticUserID:  session.SyntheticUserID,
-		ItemID:           details.ItemID,
-		Event:            eventName,
-		PositionTicks:    details.PositionTicks,
-		Played:           details.Played,
-		PlayedPercentage: details.PlayedPercentage,
-		RemoteIP:         s.clientIP(r),
-		CreatedAt:        now,
-	}); err != nil {
-		s.audit(r.Context(), AuditLog{
-			GatewayUserID:   session.GatewayUserID,
-			SyntheticUserID: session.SyntheticUserID,
-			Event:           "playback_event_persist_failed",
-			Message:         "playback event persist failed",
-			RemoteIP:        s.clientIP(r),
-			Method:          r.Method,
-			Path:            rel,
-		})
-	}
 	var metadata map[string]any
 	if eventName == "stopped" {
 		preview, err := s.stateForItem(r.Context(), session, details.ItemID)

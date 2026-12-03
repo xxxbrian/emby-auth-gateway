@@ -329,7 +329,7 @@ func (r *Recorder) commit(now time.Time, c *cycle) {
 func rowFromSample(s telemetry.MinuteSample, g *gaugePeaks) rollupRow {
 	row := rollupRow{
 		BootID: s.BootID, Samples: 1,
-		Requests: s.Requests, Errors: s.Errors, Rejects: s.Rejects, UserdataFails: s.UserdataFails, OverlayFails: s.OverlayFails,
+		Requests: s.Requests, Errors: s.Errors, Rejects: s.Rejects,
 		BytesIn: s.BytesIn, BytesOut: s.BytesOut, MbpsInPeak: s.PeakMbpsIn, MbpsOutPeak: s.PeakMbpsOut,
 		UpstreamRequests: s.UpstreamRequests, UpstreamErrors: s.UpstreamErrors, UpstreamLatencySumMS: s.UpstreamLatencySumMS, UpstreamLatencyMaxMS: s.UpstreamLatencyMaxMS,
 		PlaybacksPeak: s.PlaybacksPeak,
