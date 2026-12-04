@@ -27,6 +27,12 @@ func TestProductionBootstrapV0126RefusesViewsOverRetiredData(t *testing.T) {
 			query: "SELECT counter FROM fixture_dependency WHERE id = 'fixturerollup01'", want: "2", pocketBase: true,
 		},
 		{
+			name:       "indirect_quoted_cast",
+			setup:      "CREATE VIEW fixture_source AS SELECT * FROM metric_rollups",
+			definition: `SELECT id, CAST("overlay_fails" AS INTEGER) AS counter FROM fixture_source`,
+			query:      "SELECT counter FROM fixture_dependency WHERE id = 'fixturerollup01'", want: "2",
+		},
+		{
 			name: "wildcard", definition: "SELECT * FROM metric_rollups",
 			query: "SELECT overlay_fails FROM fixture_dependency WHERE id = 'fixturerollup01'", want: "2",
 		},
@@ -42,12 +48,34 @@ func TestProductionBootstrapV0126RefusesViewsOverRetiredData(t *testing.T) {
 			query:      "SELECT total FROM fixture_dependency", want: "1",
 		},
 		{
+			name: "natural_wildcard_subquery",
+			setup: `INSERT INTO metric_rollups (id, bucket, resolution, boot_id, samples, requests, overlay_fails, userdata_fails)
+				SELECT 'fixtureother001', 'other', resolution, boot_id, samples, requests, 5, userdata_fails
+				FROM metric_rollups WHERE id = 'fixturerollup01'`,
+			definition: `SELECT rollup.requests
+				FROM metric_rollups AS rollup
+				NATURAL JOIN (
+					SELECT 'fixturerollup01' AS id,
+						(SELECT bucket FROM metric_rollups WHERE id = 'fixturerollup01') AS bucket,
+						other.*
+					FROM metric_rollups AS other WHERE other.id = 'fixtureother001'
+				)
+				WHERE rollup.id = 'fixturerollup01'`,
+			query: "SELECT count(*) FROM fixture_dependency", want: "0",
+		},
+		{
 			name: "playback_table", definition: "SELECT id, item_id FROM playback_events",
 			query: "SELECT item_id FROM fixture_dependency WHERE id = 'fixtureplayback'", want: "fixture-item", pocketBase: true,
 		},
 		{
 			name: "playback_count", definition: "SELECT count(*) AS total FROM [playback_events]",
 			query: "SELECT total FROM fixture_dependency", want: "1",
+		},
+		{
+			name:       "playback_indirect",
+			setup:      "CREATE VIEW fixture_source AS SELECT [item_id] FROM [playback_events]",
+			definition: "SELECT count(*) AS total FROM fixture_source",
+			query:      "SELECT total FROM fixture_dependency", want: "1",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -121,6 +149,68 @@ func TestProductionBootstrapV0126AcceptsEquivalentQuotingAndCompatibleViews(t *t
 	}
 	assertCompatibleView(app)
 	fixtureBackups(t, app.DataDir(), 1)
+}
+
+func TestProductionBootstrapV0126AcceptsCompatibleViewQueries(t *testing.T) {
+	for _, test := range []struct{ name, setup, definition string }{
+		{
+			name:  "sqlite_stat1",
+			setup: "ANALYZE metric_rollups",
+			definition: `SELECT requests FROM metric_rollups WHERE id = 'fixturerollup01'
+				AND EXISTS (SELECT 1 FROM sqlite_stat1 WHERE tbl = 'metric_rollups')`,
+		},
+		{
+			name:  "sqlite_stat4",
+			setup: "ANALYZE metric_rollups",
+			definition: `SELECT requests FROM metric_rollups WHERE id = 'fixturerollup01'
+				AND (SELECT count(*) FROM sqlite_stat4) >= 0`,
+		},
+		{
+			name:  "sqlite_sequence",
+			setup: "CREATE TABLE fixture_sequence (id INTEGER PRIMARY KEY AUTOINCREMENT); DROP TABLE fixture_sequence",
+			definition: `SELECT requests FROM metric_rollups WHERE id = 'fixturerollup01'
+				AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'fixture_sequence')`,
+		},
+		{
+			name:       "natural_retained_keys",
+			setup:      "CREATE TABLE fixture_keys (id TEXT PRIMARY KEY COLLATE RTRIM); INSERT INTO fixture_keys VALUES ('fixturerollup01')",
+			definition: "SELECT requests FROM fixture_keys NATURAL JOIN metric_rollups",
+		},
+		{
+			name: "retained_wildcard_subquery",
+			definition: `WITH sample AS MATERIALIZED (SELECT * FROM metric_rollups WHERE id = 'fixturerollup01')
+				SELECT requests FROM sample`,
+		},
+		{
+			name: "natural_retained_wildcard_subquery",
+			definition: `SELECT rollup.requests FROM metric_rollups AS rollup
+				NATURAL JOIN (SELECT id, requests FROM (SELECT * FROM metric_rollups WHERE id = 'fixturerollup01' LIMIT 1))`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			seed := seededV0126App(t)
+			if test.setup != "" {
+				if _, err := seed.DB().NewQuery(test.setup).Execute(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := seed.DB().NewQuery("CREATE VIEW fixture_compatible AS " + test.definition).Execute(); err != nil {
+				t.Fatal(err)
+			}
+			const query = "SELECT requests FROM fixture_compatible"
+			assertViewResult(t, seed, query, "42")
+			if err := seed.ClearBootstrap(); err != nil {
+				t.Fatal(err)
+			}
+			app := newGatewayApp()
+			t.Cleanup(func() { _ = app.ClearBootstrap() })
+			if err := app.Bootstrap(); err != nil {
+				t.Fatalf("bootstrap compatible v0126 = %v", err)
+			}
+			assertViewResult(t, app, query, "42")
+			fixtureBackups(t, app.DataDir(), 1)
+		})
+	}
 }
 
 func assertViewResult(t *testing.T, app core.App, query, want string) {
