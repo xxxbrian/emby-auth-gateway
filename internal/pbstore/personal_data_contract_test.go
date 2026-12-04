@@ -22,9 +22,13 @@ func TestPersonalDataStoreContract(t *testing.T) {
 
 	t.Run("nullable_state_round_trip", func(t *testing.T) {
 		seenAt := playedAt.Add(time.Minute)
-		if err := store.SavePlaybackState(ctx, gateway.PlaybackState{
-			GatewayUserID: alice, SyntheticUserID: "syn-alice", ItemID: "null-1", PlaybackPositionTicks: 40000000,
-			PlayedPercentage: &zeroPct, LastPlayedDate: &playedAt, Likes: &dislike, LastSeenAt: &seenAt,
+		if _, err := store.UpdatePlaybackState(ctx, alice, "null-1", func(state *gateway.PlaybackState) {
+			state.SyntheticUserID = "syn-alice"
+			state.PlaybackPositionTicks = 40000000
+			state.PlayedPercentage = &zeroPct
+			state.LastPlayedDate = &playedAt
+			state.Likes = &dislike
+			state.LastSeenAt = &seenAt
 		}); err != nil {
 			t.Fatalf("save nullable state: %v", err)
 		}
@@ -37,7 +41,10 @@ func TestPersonalDataStoreContract(t *testing.T) {
 			t.Fatalf("companion flags wrong: rows=%d err=%v", len(raw), err)
 		}
 		// Clearing to nil must unset PocketBase companion flags rather than reading back false/0.
-		if err := store.SavePlaybackState(ctx, gateway.PlaybackState{GatewayUserID: alice, SyntheticUserID: "syn-alice", ItemID: "null-1"}); err != nil {
+		if _, err := store.UpdatePlaybackState(ctx, alice, "null-1", func(state *gateway.PlaybackState) {
+			state.PlaybackPositionTicks = 0
+			state.PlayedPercentage, state.LastPlayedDate, state.Likes, state.LastSeenAt = nil, nil, nil, nil
+		}); err != nil {
 			t.Fatalf("clear nullable state: %v", err)
 		}
 		if got, err := store.FindPlaybackState(ctx, alice, "null-1"); err != nil || got.Likes != nil || got.PlayedPercentage != nil || got.LastPlayedDate != nil || got.LastSeenAt != nil {
@@ -54,7 +61,10 @@ func TestPersonalDataStoreContract(t *testing.T) {
 			{GatewayUserID: alice, SyntheticUserID: "syn-alice", ItemID: "res-1", ItemName: "Old", PlaybackPositionTicks: 500, PlayedPercentage: &zeroPct, LastPlayedDate: &playedAt, PlayCount: 2, IsFavorite: true, Likes: &dislike, HideFromResume: true},
 			{GatewayUserID: bob, SyntheticUserID: "syn-bob", ItemID: "res-1", ItemName: "Bob Title"},
 		} {
-			if err := store.SavePlaybackState(ctx, state); err != nil {
+			if _, err := store.UpdatePlaybackState(ctx, state.GatewayUserID, state.ItemID, func(current *gateway.PlaybackState) {
+				*current = state
+				current.UpdatedAt = playedAt
+			}); err != nil {
 				t.Fatalf("seed state: %v", err)
 			}
 		}
@@ -66,8 +76,16 @@ func TestPersonalDataStoreContract(t *testing.T) {
 			{GatewayUserID: alice, SyntheticUserID: "syn-alice", ItemID: "res-1", ItemName: "Resolved", ItemType: "Movie", RunTimeTicks: 100000000, Fingerprint: "type=Movie|name=Resolved", OrphanedAt: &orphanedAt},
 			{GatewayUserID: alice, SyntheticUserID: "syn-alice", ItemID: "res-1", ItemName: "Resolved", ItemType: "Movie", RunTimeTicks: 100000000, Fingerprint: "type=Movie|name=Resolved", LastSeenAt: &seenAt},
 		} {
-			if err := store.SavePlaybackResolution(ctx, res); err != nil {
-				t.Fatalf("SavePlaybackResolution: %v", err)
+			if _, err := store.UpdatePlaybackState(ctx, res.GatewayUserID, res.ItemID, func(current *gateway.PlaybackState) {
+				current.SyntheticUserID = res.SyntheticUserID
+				current.ItemName = res.ItemName
+				current.ItemType = res.ItemType
+				current.RunTimeTicks = res.RunTimeTicks
+				current.Fingerprint = res.Fingerprint
+				current.OrphanedAt = res.OrphanedAt
+				current.LastSeenAt = res.LastSeenAt
+			}); err != nil {
+				t.Fatalf("resolution update: %v", err)
 			}
 		}
 		if got, err := store.FindPlaybackState(ctx, alice, "res-1"); err != nil || got.ItemName != "Resolved" || got.RunTimeTicks != 100000000 ||
@@ -83,7 +101,13 @@ func TestPersonalDataStoreContract(t *testing.T) {
 	})
 
 	t.Run("per_user_isolation", func(t *testing.T) {
-		if err := store.SavePlaybackState(ctx, gateway.PlaybackState{GatewayUserID: alice, SyntheticUserID: "syn-alice", ItemID: "iso-ep-1", SeriesID: "iso-series", SeasonID: "iso-season", Played: true, IsFavorite: true}); err != nil {
+		if _, err := store.UpdatePlaybackState(ctx, alice, "iso-ep-1", func(state *gateway.PlaybackState) {
+			state.SyntheticUserID = "syn-alice"
+			state.SeriesID = "iso-series"
+			state.SeasonID = "iso-season"
+			state.Played = true
+			state.IsFavorite = true
+		}); err != nil {
 			t.Fatalf("save alice state: %v", err)
 		}
 		if _, err := store.FindPlaybackState(ctx, bob, "iso-ep-1"); !errors.Is(err, gateway.ErrNotFound) {
@@ -95,8 +119,10 @@ func TestPersonalDataStoreContract(t *testing.T) {
 		if agg, err := store.ListPlaybackAggregates(ctx, bob, []string{"iso-series"}, []string{"iso-season"}); err != nil || len(agg.Series) != 0 || len(agg.Seasons) != 0 {
 			t.Fatalf("bob ListPlaybackAggregates = %+v, %v", agg, err)
 		}
-		if err := store.SavePlaybackState(ctx, gateway.PlaybackState{GatewayUserID: "missing-user", SyntheticUserID: "syn-missing", ItemID: "iso-ep-1"}); err == nil {
-			t.Fatal("SavePlaybackState accepted nonexistent gateway_user relation")
+		if _, err := store.UpdatePlaybackState(ctx, "missing-user", "iso-ep-1", func(state *gateway.PlaybackState) {
+			state.SyntheticUserID = "syn-missing"
+		}); err == nil {
+			t.Fatal("UpdatePlaybackState accepted nonexistent gateway_user relation")
 		}
 	})
 

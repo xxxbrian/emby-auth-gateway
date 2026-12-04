@@ -502,11 +502,15 @@ func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, ite
 					return err
 				}
 				if state.ID == "" {
-					if err := store.createPlaybackResolution(ctx, *state); err != nil {
+					record, err := newPlaybackRecord(tx, gatewayUserID, id)
+					if err != nil {
+						return err
+					}
+					if err := savePlaybackRecord(ctx, tx, record, state); err != nil {
 						return err
 					}
 				} else if state.ItemResolutionChangedFrom(before) {
-					if err := store.SavePlaybackResolution(ctx, *state); err != nil {
+					if err := store.updatePlaybackResolution(ctx, playbackResolutionParams(*state)); err != nil {
 						return err
 					}
 				}
@@ -818,30 +822,31 @@ func (s *Store) ListPlaybackStates(ctx context.Context, gatewayUserID string, fi
 	return states, nil
 }
 
-func (s *Store) SavePlaybackState(ctx context.Context, state gateway.PlaybackState) error {
-	records, err := s.app.FindRecordsByFilter(
-		"user_item_data",
-		"gateway_user = {:gatewayUserID} && item_id = {:itemID}",
-		"",
-		1,
-		0,
-		dbx.Params{"gatewayUserID": state.GatewayUserID, "itemID": state.ItemID},
-	)
-	if err != nil {
-		return err
+func (s *Store) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*gateway.PlaybackState)) (*gateway.PlaybackState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	var record *core.Record
-	if len(records) > 0 {
-		record = records[0]
-	} else {
-		collection, err := s.app.FindCollectionByNameOrId("user_item_data")
+	err := s.app.RunInTransaction(func(tx core.App) error {
+		var err error
+		record, err = tx.FindFirstRecordByFilter("user_item_data", "gateway_user = {:u} && item_id = {:id}", dbx.Params{"u": gatewayUserID, "id": itemID})
+		if errors.Is(err, sql.ErrNoRows) {
+			record, err = newPlaybackRecord(tx, gatewayUserID, itemID)
+		}
 		if err != nil {
 			return err
 		}
-		record = core.NewRecord(collection)
-		record.Set("gateway_user", state.GatewayUserID)
-		record.Set("item_id", state.ItemID)
+		state := playbackStateFromRecord(record)
+		update(state)
+		return savePlaybackRecord(ctx, tx, record, state)
+	})
+	if err != nil {
+		return nil, err
 	}
+	return playbackStateFromRecord(record), nil
+}
+
+func savePlaybackRecord(ctx context.Context, app core.App, record *core.Record, state *gateway.PlaybackState) error {
 	record.Set("synthetic_user_id", state.SyntheticUserID)
 	record.Set("item_name", state.ItemName)
 	record.Set("item_type", state.ItemType)
@@ -856,7 +861,7 @@ func (s *Store) SavePlaybackState(ctx context.Context, state gateway.PlaybackSta
 	if state.PlayedPercentage != nil {
 		record.Set("played_percentage", *state.PlayedPercentage)
 		record.Set("played_percentage_set", true)
-	} else {
+	} else if record.GetBool("played_percentage_set") {
 		record.Set("played_percentage", nil)
 		record.Set("played_percentage_set", false)
 	}
@@ -870,7 +875,7 @@ func (s *Store) SavePlaybackState(ctx context.Context, state gateway.PlaybackSta
 	if state.Likes != nil {
 		record.Set("likes", *state.Likes)
 		record.Set("likes_set", true)
-	} else {
+	} else if record.GetBool("likes_set") {
 		record.Set("likes", false)
 		record.Set("likes_set", false)
 	}
@@ -886,35 +891,8 @@ func (s *Store) SavePlaybackState(ctx context.Context, state gateway.PlaybackSta
 	} else {
 		record.Set("last_seen_at", nil)
 	}
-	return s.app.Save(record)
-}
-
-func (s *Store) SavePlaybackResolution(ctx context.Context, state gateway.PlaybackState) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	params := playbackResolutionParams(state)
-	updated, err := s.updatePlaybackResolution(ctx, params)
-	if err != nil {
-		return err
-	}
-	if updated {
-		return nil
-	}
-	if err := s.createPlaybackResolution(ctx, state); err != nil {
-		if !isUniqueConstraintError(err) {
-			return err
-		}
-		updated, retryErr := s.updatePlaybackResolution(ctx, params)
-		if retryErr != nil {
-			return retryErr
-		}
-		if updated {
-			return nil
-		}
-		return err
-	}
-	return nil
+	record.Set("updated", state.UpdatedAt.Truncate(time.Millisecond))
+	return upsertPersonalRecord(ctx, app, record, "gateway_user", "item_id")
 }
 
 func playbackResolutionParams(state gateway.PlaybackState) dbx.Params {
@@ -931,10 +909,10 @@ func playbackResolutionParams(state gateway.PlaybackState) dbx.Params {
 		"gatewayUserID":     state.GatewayUserID,
 		"itemID":            state.ItemID,
 		"syntheticUserID":   state.SyntheticUserID,
-		"itemName":          state.ItemName,
+		"itemName":          playbackDisplayName(state.ItemName),
 		"itemType":          state.ItemType,
 		"seriesID":          state.SeriesID,
-		"seriesName":        state.SeriesName,
+		"seriesName":        playbackDisplayName(state.SeriesName),
 		"seasonID":          state.SeasonID,
 		"indexNumber":       state.IndexNumber,
 		"parentIndexNumber": state.ParentIndexNumber,
@@ -945,8 +923,8 @@ func playbackResolutionParams(state gateway.PlaybackState) dbx.Params {
 	}
 }
 
-func (s *Store) updatePlaybackResolution(ctx context.Context, params dbx.Params) (bool, error) {
-	result, err := s.app.DB().NewQuery(`UPDATE user_item_data
+func (s *Store) updatePlaybackResolution(ctx context.Context, params dbx.Params) error {
+	_, err := s.app.DB().NewQuery(`UPDATE user_item_data
 		SET synthetic_user_id = {:syntheticUserID},
 			item_name = {:itemName},
 			item_type = {:itemType},
@@ -963,44 +941,73 @@ func (s *Store) updatePlaybackResolution(ctx context.Context, params dbx.Params)
 		WithContext(ctx).
 		Bind(params).
 		Execute()
-	if err != nil {
-		return false, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return affected >= 1, nil
+	return err
 }
 
-func (s *Store) createPlaybackResolution(ctx context.Context, state gateway.PlaybackState) error {
+func newPlaybackRecord(app core.App, gatewayUserID, itemID string) (*core.Record, error) {
+	collection, err := app.FindCollectionByNameOrId("user_item_data")
+	if err != nil {
+		return nil, err
+	}
+	record := core.NewRecord(collection)
+	record.Set("gateway_user", gatewayUserID)
+	record.Set("item_id", itemID)
+	return record, nil
+}
+
+func upsertPersonalRecord(ctx context.Context, app core.App, record *core.Record, keys ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	collection, err := s.app.FindCollectionByNameOrId("user_item_data")
+	if record.IsNew() {
+		now := time.Now().UTC().Format(types.DefaultDateLayout)
+		record.Id = core.GenerateDefaultRandomId()
+		record.Set("created", now)
+		if record.GetDateTime("updated").IsZero() {
+			record.Set("updated", now)
+		}
+	}
+	params, err := record.IgnoreUnchangedFields(true).DBExport(app)
 	if err != nil {
 		return err
 	}
-	record := core.NewRecord(collection)
-	record.Set("gateway_user", state.GatewayUserID)
-	record.Set("item_id", state.ItemID)
-	record.Set("synthetic_user_id", state.SyntheticUserID)
-	record.Set("item_name", state.ItemName)
-	record.Set("item_type", state.ItemType)
-	record.Set("series_id", state.SeriesID)
-	record.Set("series_name", state.SeriesName)
-	record.Set("season_id", state.SeasonID)
-	record.Set("index_number", state.IndexNumber)
-	record.Set("parent_index_number", state.ParentIndexNumber)
-	record.Set("run_time_ticks", state.RunTimeTicks)
-	record.Set("fingerprint", state.Fingerprint)
-	if state.OrphanedAt != nil {
-		record.Set("orphaned_at", *state.OrphanedAt)
+	for _, key := range keys {
+		params[key] = record.GetString(key)
 	}
-	if state.LastSeenAt != nil {
-		record.Set("last_seen_at", *state.LastSeenAt)
+	db := app.NonconcurrentDB()
+	var assignments []string
+	for _, field := range record.Collection().Fields {
+		column := field.GetName()
+		if _, changed := params[column]; !changed || column == "id" || column == "gateway_user" {
+			continue
+		}
+		if column == "item_name" || column == "series_name" {
+			params[column] = playbackDisplayName(record.GetString(column))
+			record.Set(column, params[column])
+		}
+		if err := field.ValidateValue(ctx, app, record); err != nil {
+			return fmt.Errorf("%s.%s: %w", record.TableName(), column, err)
+		}
+		if column != "created" && !slices.Contains(keys, column) {
+			quoted := db.QuoteSimpleColumnName(column)
+			assignments = append(assignments, quoted+" = excluded."+quoted)
+		}
 	}
-	return s.app.Save(record)
+	if len(assignments) == 0 {
+		return ctx.Err()
+	}
+	params["gateway_user"] = dbx.NewExp("(SELECT id FROM users WHERE id = {:userID})", dbx.Params{"userID": record.GetString("gateway_user")})
+	insert := db.Insert(record.TableName(), params)
+	query := insert.SQL() + " ON CONFLICT (" + strings.Join(keys, ", ") + ") DO UPDATE SET " + strings.Join(assignments, ", ") + " RETURNING id"
+	return db.NewQuery(query).WithContext(ctx).Bind(insert.Params()).Row(&record.Id)
+}
+
+func playbackDisplayName(value string) string {
+	if len(value) > 255 {
+		runes := []rune(value)
+		return string(runes[:min(255, len(runes))])
+	}
+	return value
 }
 
 func isUniqueConstraintError(err error) bool {
@@ -1032,33 +1039,17 @@ func (s *Store) FindDisplayPreference(ctx context.Context, gatewayUserID, prefer
 }
 
 func (s *Store) SaveDisplayPreference(ctx context.Context, preference gateway.DisplayPreference) error {
-	records, err := s.app.FindRecordsByFilter(
-		"display_preferences",
-		"gateway_user = {:gatewayUserID} && preference_id = {:preferenceID} && client = {:client}",
-		"",
-		1,
-		0,
-		dbx.Params{"gatewayUserID": preference.GatewayUserID, "preferenceID": preference.PreferenceID, "client": preference.Client},
-	)
+	collection, err := s.app.FindCollectionByNameOrId("display_preferences")
 	if err != nil {
 		return err
 	}
-	var record *core.Record
-	if len(records) > 0 {
-		record = records[0]
-	} else {
-		collection, err := s.app.FindCollectionByNameOrId("display_preferences")
-		if err != nil {
-			return err
-		}
-		record = core.NewRecord(collection)
-		record.Set("gateway_user", preference.GatewayUserID)
-		record.Set("preference_id", preference.PreferenceID)
-		record.Set("client", preference.Client)
-	}
+	record := core.NewRecord(collection)
+	record.Set("gateway_user", preference.GatewayUserID)
+	record.Set("preference_id", preference.PreferenceID)
+	record.Set("client", preference.Client)
 	record.Set("synthetic_user_id", preference.SyntheticUserID)
 	record.Set("payload_json", preference.PayloadJSON)
-	return s.app.Save(record)
+	return upsertPersonalRecord(ctx, s.app, record, "gateway_user", "preference_id", "client")
 }
 
 func stringSet(values []string) map[string]bool {

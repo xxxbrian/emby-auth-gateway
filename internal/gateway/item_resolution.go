@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"time"
 )
@@ -41,10 +42,26 @@ func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bo
 }
 
 func (s *Server) reconcileReadState(ctx context.Context, state *PlaybackState, item map[string]any, present bool, now time.Time) (resolutionOutcome, error) {
-	before := *state
-	outcome := reconcileResolvedItem(state, item, present, now)
-	if state.ItemResolutionChangedFrom(before) {
-		return outcome, s.store.SavePlaybackResolution(ctx, *state)
+	return s.reconcileReadStateIf(ctx, state, item, present, now, PlaybackState.ItemResolutionChangedFrom)
+}
+
+func (s *Server) reconcileReadStateIf(ctx context.Context, state *PlaybackState, item map[string]any, present bool, now time.Time, changed func(PlaybackState, PlaybackState) bool) (resolutionOutcome, error) {
+	preview := *state
+	outcome := reconcileResolvedItem(&preview, item, present, now)
+	if changed(preview, *state) {
+		*state = preview
+		current, err := s.store.UpdatePlaybackState(ctx, state.GatewayUserID, state.ItemID, func(current *PlaybackState) {
+			resolved := *current
+			outcome = reconcileResolvedItem(&resolved, item, present, now)
+			if changed(resolved, *current) {
+				resolved.SyntheticUserID = cmp.Or(resolved.SyntheticUserID, state.SyntheticUserID)
+				*current = resolved
+			}
+		})
+		if err == nil {
+			*state = *current
+		}
+		return outcome, err
 	}
 	return outcome, nil
 }

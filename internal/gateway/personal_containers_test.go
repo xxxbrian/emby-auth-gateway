@@ -521,7 +521,7 @@ func TestNegativePlayedPageSkipsOffPageTitleWrite(t *testing.T) {
 		}, "TotalRecordCount": 3})
 	}))
 	defer backend.Close()
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), resolutionErr: ErrStoreUnavailable}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: ErrStoreUnavailable}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	if err := store.SavePlaybackState(t.Context(), PlaybackState{
@@ -538,8 +538,8 @@ func TestNegativePlayedPageSkipsOffPageTitleWrite(t *testing.T) {
 	if got := requests.Load(); got != 1 {
 		t.Errorf("upstream requests = %d, want 1", got)
 	}
-	if store.resolutionCalls != 0 {
-		t.Errorf("resolution write attempts = %d, want 0", store.resolutionCalls)
+	if store.saveCalls != 0 {
+		t.Errorf("resolution write attempts = %d, want 0", store.saveCalls)
 	}
 	if resp.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %q, want 200", resp.Code, resp.Body.String())

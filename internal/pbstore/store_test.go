@@ -19,6 +19,16 @@ import (
 	"github.com/pocketbase/pocketbase/tools/types"
 )
 
+func (s *Store) SavePlaybackState(ctx context.Context, state gateway.PlaybackState) error {
+	_, err := s.UpdatePlaybackState(ctx, state.GatewayUserID, state.ItemID, func(current *gateway.PlaybackState) {
+		*current = state
+		if current.UpdatedAt.IsZero() {
+			current.UpdatedAt = time.Now().UTC()
+		}
+	})
+	return err
+}
+
 func TestRevokeSessionMissingReturnsErrNotFound(t *testing.T) {
 	app, err := tests.NewTestAppWithConfig(core.BaseAppConfig{
 		DataDir:       t.TempDir(),
@@ -589,7 +599,7 @@ func TestUpstreamRuntimeMissingSchemaIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestSavePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
+func TestUpdatePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)
 	userID := createGatewayUser(t, app, "alice", "gateway-user")
@@ -616,26 +626,19 @@ func TestSavePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 	}
 	time.Sleep(25 * time.Millisecond)
 
-	if err := store.SavePlaybackResolution(context.Background(), gateway.PlaybackState{
-		GatewayUserID:         userID,
-		SyntheticUserID:       "gateway-user",
-		ItemID:                "item-1",
-		ItemName:              "New Name",
-		ItemType:              "Movie",
-		SeriesID:              "series-1",
-		SeriesName:            "Show",
-		SeasonID:              "season-1",
-		IndexNumber:           2,
-		ParentIndexNumber:     1,
-		RunTimeTicks:          5000,
-		Fingerprint:           "type=Movie|name=New Name",
-		OrphanedAt:            &orphanedAt,
-		PlaybackPositionTicks: 0,
-		Played:                false,
-		IsFavorite:            false,
-		PlayCount:             0,
+	if _, err := store.UpdatePlaybackState(context.Background(), userID, "item-1", func(state *gateway.PlaybackState) {
+		state.ItemName = "New Name"
+		state.ItemType = "Movie"
+		state.SeriesID = "series-1"
+		state.SeriesName = "Show"
+		state.SeasonID = "season-1"
+		state.IndexNumber = 2
+		state.ParentIndexNumber = 1
+		state.RunTimeTicks = 5000
+		state.Fingerprint = "type=Movie|name=New Name"
+		state.OrphanedAt = &orphanedAt
 	}); err != nil {
-		t.Fatalf("SavePlaybackResolution: %v", err)
+		t.Fatalf("resolution update: %v", err)
 	}
 
 	state, err := store.FindPlaybackState(context.Background(), userID, "item-1")
@@ -656,19 +659,17 @@ func TestSavePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 	}
 }
 
-func TestSavePlaybackResolutionCreatesMissingRow(t *testing.T) {
+func TestUpdatePlaybackResolutionCreatesMissingRow(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)
 	userID := createGatewayUser(t, app, "alice", "gateway-user")
-	if err := store.SavePlaybackResolution(context.Background(), gateway.PlaybackState{
-		GatewayUserID:   userID,
-		SyntheticUserID: "gateway-user",
-		ItemID:          "item-new",
-		ItemName:        "Fresh",
-		ItemType:        "Movie",
-		Fingerprint:     "type=Movie|name=Fresh",
+	if _, err := store.UpdatePlaybackState(context.Background(), userID, "item-new", func(state *gateway.PlaybackState) {
+		state.SyntheticUserID = "gateway-user"
+		state.ItemName = "Fresh"
+		state.ItemType = "Movie"
+		state.Fingerprint = "type=Movie|name=Fresh"
 	}); err != nil {
-		t.Fatalf("SavePlaybackResolution: %v", err)
+		t.Fatalf("resolution update: %v", err)
 	}
 	state, err := store.FindPlaybackState(context.Background(), userID, "item-new")
 	if err != nil || state.ItemName != "Fresh" || state.IsFavorite || state.Played || state.PlaybackPositionTicks != 0 {

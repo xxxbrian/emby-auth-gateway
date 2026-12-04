@@ -13,13 +13,11 @@ import (
 
 type faultInjectPlaybackStore struct {
 	*MemoryStore
-	findErr         error
-	saveErr         error
-	eventErr        error
-	resolutionErr   error
-	findCalls       int
-	saveCalls       int
-	resolutionCalls int
+	findErr   error
+	saveErr   error
+	eventErr  error
+	findCalls int
+	saveCalls int
 }
 
 func (f *faultInjectPlaybackStore) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error) {
@@ -30,12 +28,15 @@ func (f *faultInjectPlaybackStore) FindPlaybackState(ctx context.Context, gatewa
 	return f.MemoryStore.FindPlaybackState(ctx, gatewayUserID, itemID)
 }
 
-func (f *faultInjectPlaybackStore) SavePlaybackState(ctx context.Context, state PlaybackState) error {
+func (f *faultInjectPlaybackStore) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*PlaybackState)) (*PlaybackState, error) {
+	if f.findErr != nil && !errors.Is(f.findErr, ErrNotFound) {
+		return nil, f.findErr
+	}
 	f.saveCalls++
 	if f.saveErr != nil {
-		return f.saveErr
+		return nil, f.saveErr
 	}
-	return f.MemoryStore.SavePlaybackState(ctx, state)
+	return f.MemoryStore.UpdatePlaybackState(ctx, gatewayUserID, itemID, update)
 }
 
 func (f *faultInjectPlaybackStore) RecordPlaybackEvent(ctx context.Context, event PlaybackEvent) error {
@@ -43,14 +44,6 @@ func (f *faultInjectPlaybackStore) RecordPlaybackEvent(ctx context.Context, even
 		return f.eventErr
 	}
 	return f.MemoryStore.RecordPlaybackEvent(ctx, event)
-}
-
-func (f *faultInjectPlaybackStore) SavePlaybackResolution(ctx context.Context, state PlaybackState) error {
-	f.resolutionCalls++
-	if f.resolutionErr != nil {
-		return f.resolutionErr
-	}
-	return f.MemoryStore.SavePlaybackResolution(ctx, state)
 }
 
 func TestPersonalStateWriteDoesNotBlankOnFindStoreOutage(t *testing.T) {
@@ -152,7 +145,7 @@ func TestPlaybackReportEventFailureStillSucceedsWhenSaveWorks(t *testing.T) {
 	}
 }
 
-func TestSavePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
+func TestUpdatePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 	store := NewMemoryStore()
 	orphanedAt := time.Date(2026, 7, 17, 1, 0, 0, 0, time.UTC)
 	if err := store.SavePlaybackState(context.Background(), PlaybackState{
@@ -171,26 +164,18 @@ func TestSavePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 		t.Fatalf("seed state: %v", err)
 	}
 
-	if err := store.SavePlaybackResolution(context.Background(), PlaybackState{
-		GatewayUserID:         "u1",
-		SyntheticUserID:       "gateway-user",
-		ItemID:                "item-1",
-		ItemName:              "New Name",
-		ItemType:              "Movie",
-		SeriesID:              "series-1",
-		SeriesName:            "Show",
-		SeasonID:              "season-1",
-		IndexNumber:           2,
-		ParentIndexNumber:     1,
-		RunTimeTicks:          5000,
-		Fingerprint:           "type=Movie|name=New Name",
-		OrphanedAt:            &orphanedAt,
-		PlaybackPositionTicks: 0,
-		Played:                false,
-		IsFavorite:            false,
-		PlayCount:             0,
+	if _, err := store.UpdatePlaybackState(context.Background(), "u1", "item-1", func(state *PlaybackState) {
+		state.ItemName = "New Name"
+		state.SeriesID = "series-1"
+		state.SeriesName = "Show"
+		state.SeasonID = "season-1"
+		state.IndexNumber = 2
+		state.ParentIndexNumber = 1
+		state.RunTimeTicks = 5000
+		state.Fingerprint = "type=Movie|name=New Name"
+		state.OrphanedAt = &orphanedAt
 	}); err != nil {
-		t.Fatalf("SavePlaybackResolution: %v", err)
+		t.Fatalf("resolution update: %v", err)
 	}
 
 	state, err := store.FindPlaybackState(context.Background(), "u1", "item-1")
@@ -208,15 +193,13 @@ func TestSavePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 	}
 }
 
-func TestSavePlaybackResolutionCreatesMissingRow(t *testing.T) {
+func TestUpdatePlaybackResolutionCreatesMissingRow(t *testing.T) {
 	store := NewMemoryStore()
-	if err := store.SavePlaybackResolution(context.Background(), PlaybackState{
-		GatewayUserID:   "u1",
-		SyntheticUserID: "gateway-user",
-		ItemID:          "item-new",
-		ItemName:        "Fresh",
-		ItemType:        "Movie",
-		Fingerprint:     "type=Movie|name=Fresh",
+	if _, err := store.UpdatePlaybackState(context.Background(), "u1", "item-new", func(state *PlaybackState) {
+		state.SyntheticUserID = "gateway-user"
+		state.ItemName = "Fresh"
+		state.ItemType = "Movie"
+		state.Fingerprint = "type=Movie|name=Fresh"
 	}); err != nil {
 		t.Fatalf("SavePlaybackResolution: %v", err)
 	}
@@ -592,7 +575,7 @@ func TestPersonalFilterFindStoreOutageReturns500(t *testing.T) {
 	}
 }
 
-func TestSavePlaybackResolutionFailureFailsClosedOnResume(t *testing.T) {
+func TestPlaybackResolutionFailureFailsClosedOnResume(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "item-1", "Name": "Movie", "Type": "Movie", "UserData": map[string]any{}},
@@ -600,7 +583,7 @@ func TestSavePlaybackResolutionFailureFailsClosedOnResume(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), resolutionErr: errors.New("resolution write failed")}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: errors.New("resolution write failed")}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	_ = store.MemoryStore.SavePlaybackState(context.Background(), PlaybackState{
@@ -615,12 +598,12 @@ func TestSavePlaybackResolutionFailureFailsClosedOnResume(t *testing.T) {
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("resume status = %d body=%s, want 500 (fail closed, not partial success)", resp.StatusCode, body)
 	}
-	if store.resolutionCalls == 0 {
-		t.Fatal("expected SavePlaybackResolution to be attempted")
+	if store.saveCalls == 0 {
+		t.Fatal("expected resolution write to be attempted")
 	}
 }
 
-func TestSavePlaybackResolutionFailureFailsClosedOnPersonalFavorite(t *testing.T) {
+func TestPlaybackResolutionFailureFailsClosedOnPersonalFavorite(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "fav-1", "Name": "Favorite", "Type": "Movie", "UserData": map[string]any{}},
@@ -628,7 +611,7 @@ func TestSavePlaybackResolutionFailureFailsClosedOnPersonalFavorite(t *testing.T
 	}))
 	defer backend.Close()
 
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), resolutionErr: errors.New("resolution write failed")}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: errors.New("resolution write failed")}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	_ = store.MemoryStore.SavePlaybackState(context.Background(), PlaybackState{
@@ -643,8 +626,8 @@ func TestSavePlaybackResolutionFailureFailsClosedOnPersonalFavorite(t *testing.T
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("personal favorite status = %d body=%s, want 500 (fail closed, not partial success)", resp.StatusCode, body)
 	}
-	if store.resolutionCalls == 0 {
-		t.Fatal("expected SavePlaybackResolution to be attempted")
+	if store.saveCalls == 0 {
+		t.Fatal("expected resolution write to be attempted")
 	}
 	if strings.Contains(string(body), "backend unavailable") {
 		t.Fatalf("store resolution failure should not report backend unavailable: %s", body)

@@ -63,11 +63,8 @@ type Store interface {
 	// Implementations should minimize store round-trips (batch load existing, then save).
 	SaveItemChildCounts(ctx context.Context, counts []ItemChildCount) error
 	ListPlaybackStates(ctx context.Context, gatewayUserID string, filter PlaybackStateFilter) ([]PlaybackState, error)
-	SavePlaybackState(ctx context.Context, state PlaybackState) error
-	// SavePlaybackResolution persists metadata/orphan/last-seen fields for an item
-	// without overwriting user-data fields (played, position, favorite, likes, hide_from_resume, etc.).
-	// Creates a row if missing. Used by item resolution/repair paths.
-	SavePlaybackResolution(ctx context.Context, state PlaybackState) error
+	// UpdatePlaybackState writes only the changes from an I/O-free mutation of current state.
+	UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*PlaybackState)) (*PlaybackState, error)
 	FindDisplayPreference(ctx context.Context, gatewayUserID, preferenceID, client string) (*DisplayPreference, error)
 	SaveDisplayPreference(ctx context.Context, preference DisplayPreference) error
 	SaveSession(ctx context.Context, session *Session, authFingerprint string) error
