@@ -107,29 +107,46 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
-		if state.LastPlayedDate == nil {
-			if legacyRecency := stateRecency(*state); !legacyRecency.IsZero() {
-				state.LastPlayedDate = &legacyRecency
+		metadata := s.fetchPlaybackStateMetadata(r, session, gatewayToken, itemID)
+		apply := func(state *PlaybackState) bool {
+			wasContainer := isPlaybackContainer(state.ItemType)
+			itemType, confirmed := applyPlaybackStateEnrichment(state, metadata)
+			if updatesPlayed && (wasContainer || isPlaybackContainer(itemType)) && (!confirmed || !isPlaybackContainer(itemType)) {
+				return false
 			}
+			if state.LastPlayedDate == nil {
+				if legacyRecency := stateRecency(*state); !legacyRecency.IsZero() {
+					state.LastPlayedDate = &legacyRecency
+				}
+			}
+			update(state)
+			state.SyntheticUserID = session.SyntheticUserID
+			state.UpdatedAt = time.Now().UTC()
+			return true
 		}
-		update(state)
-		wasContainer := isPlaybackContainer(state.ItemType)
-		itemType, confirmed := s.enrichPlaybackStateMetadata(r.Context(), r, session, gatewayToken, state)
-		state.UpdatedAt = now
-		if updatesPlayed && (wasContainer || isPlaybackContainer(itemType)) {
-			if !confirmed || !isPlaybackContainer(itemType) {
-				http.Error(w, "container identity unavailable", http.StatusBadGateway)
-				return
-			}
+		valid := !updatesPlayed || apply(state)
+		if valid && updatesPlayed && isPlaybackContainer(state.ItemType) {
 			if err := s.setContainerPlayed(r, session, gatewayToken, *state); err != nil {
 				s.noteUserDataWriteFailure(r, rel, session, err)
 				http.Error(w, "episode state unavailable", http.StatusBadGateway)
 				return
 			}
 		}
-		if err := s.store.SavePlaybackState(r.Context(), *state); err != nil {
+		if valid {
+			state, err = s.store.UpdatePlaybackState(r.Context(), session.GatewayUserID, itemID, func(current *PlaybackState) {
+				next := *current
+				if valid = apply(&next); valid {
+					*current = next
+				}
+			})
+		}
+		if err != nil {
 			s.noteUserDataWriteFailure(r, rel, session, err)
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
+			return
+		}
+		if !valid {
+			http.Error(w, "container identity unavailable", http.StatusBadGateway)
 			return
 		}
 		writeJSON(w, http.StatusOK, userDataDTO(state))
@@ -279,8 +296,12 @@ func (s *Server) handleDisplayPreferences(w http.ResponseWriter, r *http.Request
 		writeRawJSON(w, http.StatusOK, []byte(preference.PayloadJSON))
 		return true
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			http.Error(w, "display preferences too large", http.StatusRequestEntityTooLarge)
+			return true
+		}
 		http.Error(w, "bad request body", http.StatusBadRequest)
 		return true
 	}
@@ -628,6 +649,7 @@ func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool 
 	if before.OrphanedAt != after.OrphanedAt || before.SyntheticUserID != after.SyntheticUserID {
 		return true
 	}
+	after.BoundDisplayNames(before)
 	return before.ItemName != after.ItemName ||
 		before.ItemType != after.ItemType ||
 		before.SeriesID != after.SeriesID ||
@@ -637,6 +659,19 @@ func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool 
 		before.ParentIndexNumber != after.ParentIndexNumber ||
 		before.RunTimeTicks != after.RunTimeTicks ||
 		before.Fingerprint != after.Fingerprint
+}
+
+// BoundDisplayNames limits changed names to the stored display length without rewriting existing values.
+func (state *PlaybackState) BoundDisplayNames(before PlaybackState) {
+	bound := func(name, previous string) string {
+		if len(name) > 255 && name != previous {
+			runes := []rune(name)
+			return string(runes[:min(255, len(runes))])
+		}
+		return name
+	}
+	state.ItemName = bound(state.ItemName, before.ItemName)
+	state.SeriesName = bound(state.SeriesName, before.SeriesName)
 }
 
 func seriesHasEligibleNextUpActivity(states []PlaybackState, seriesID string) bool {
@@ -891,16 +926,17 @@ func (s *Server) stateForItem(ctx context.Context, session *Session, itemID stri
 	return nil, err
 }
 
-func (s *Server) enrichPlaybackStateMetadata(ctx context.Context, r *http.Request, session *Session, gatewayToken string, state *PlaybackState) (string, bool) {
-	if state == nil || state.ItemID == "" {
-		return "", false
-	}
-	value, status, _, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID)+"/"+url.PathEscape(state.ItemID), "", session, gatewayToken)
+func (s *Server) fetchPlaybackStateMetadata(r *http.Request, session *Session, gatewayToken, itemID string) map[string]any {
+	value, status, _, err := s.fetchBackendJSON(r.Context(), r, userItemsPath(session.SyntheticUserID)+"/"+url.PathEscape(itemID), "", session, gatewayToken)
 	if err != nil || status < 200 || status >= 300 {
-		return "", false
+		return nil
 	}
-	item, ok := value.(map[string]any)
-	if !ok {
+	item, _ := value.(map[string]any)
+	return item
+}
+
+func applyPlaybackStateEnrichment(state *PlaybackState, item map[string]any) (string, bool) {
+	if item == nil {
 		return "", false
 	}
 	id, _ := stringField(item, "Id")

@@ -374,16 +374,13 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 				seasonID, _ := stringField(item, "SeasonId")
 				if slices.Contains(seriesIDs, stored.SeriesID) || slices.Contains(seriesIDs, seriesID) ||
 					slices.Contains(seasonIDs, stored.SeasonID) || slices.Contains(seasonIDs, seasonID) {
-					resolved := *stored
-					reconcileResolvedItem(&resolved, item, true, now)
-					if containerMembership(resolved) == containerMembership(*stored) {
-						continue
-					}
-					if err := s.store.SavePlaybackResolution(ctx, resolved); err != nil {
+					_, err := s.reconcileReadStateIf(ctx, stored, item, true, now, func(after, before PlaybackState) bool {
+						return containerMembership(after) != containerMembership(before)
+					})
+					if err != nil {
 						http.Error(w, "items unavailable", http.StatusInternalServerError)
 						return
 					}
-					*stored = resolved
 				}
 			}
 		}
@@ -401,13 +398,15 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 			inPage := len(items) < limit
 			var state PlaybackState
 			if stored := byID[id]; stored != nil {
-				before := *stored
-				outcome := reconcileResolvedItem(stored, item, true, now)
-				if inPage && stored.ItemResolutionChangedFrom(before) {
-					if err := s.store.SavePlaybackResolution(ctx, *stored); err != nil {
+				var outcome resolutionOutcome
+				if inPage {
+					outcome, err = s.reconcileReadState(ctx, stored, item, true, now)
+					if err != nil {
 						http.Error(w, "items unavailable", http.StatusInternalServerError)
 						return
 					}
+				} else {
+					outcome = reconcileResolvedItem(stored, item, true, now)
 				}
 				if outcome == resolutionKeep {
 					state = *stored

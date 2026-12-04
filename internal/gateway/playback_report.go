@@ -120,13 +120,29 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 			Path:            rel,
 		})
 	}
-	state, err := s.stateForItem(r.Context(), session, details.ItemID)
-	if err != nil {
-		return err
+	var metadata map[string]any
+	if eventName == "stopped" {
+		preview, err := s.stateForItem(r.Context(), session, details.ItemID)
+		if err != nil {
+			return err
+		}
+		if applyPlaybackReportMetadata(preview, details, now) && (preview.RunTimeTicks <= 0 || playbackStateNeedsMetadata(preview)) {
+			metadata = s.fetchPlaybackStateMetadata(r, session, gatewayToken, details.ItemID)
+		}
 	}
+	_, err := s.store.UpdatePlaybackState(r.Context(), session.GatewayUserID, details.ItemID, func(state *PlaybackState) {
+		if applyPlaybackReportMetadata(state, details, now) {
+			state.SyntheticUserID = session.SyntheticUserID
+			s.applyPlaybackReportState(state, details, eventName, metadata, time.Now().UTC())
+		}
+	})
+	return err
+}
+
+func applyPlaybackReportMetadata(state *PlaybackState, details playbackDetails, now time.Time) bool {
 	compatible, confirmed := reconcileFingerprint(state, details.Fingerprint)
 	if !compatible {
-		return nil
+		return false
 	}
 	if confirmed {
 		state.OrphanedAt = nil
@@ -156,12 +172,16 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	if details.HasRunTimeTicks {
 		state.RunTimeTicks = details.RunTimeTicks
 	}
+	return true
+}
+
+func (s *Server) applyPlaybackReportState(state *PlaybackState, details playbackDetails, eventName string, metadata map[string]any, now time.Time) {
 	if details.HasPositionTicks {
 		state.PlaybackPositionTicks = max(0, details.PositionTicks)
 	}
 	if eventName == "stopped" {
 		if state.RunTimeTicks <= 0 || playbackStateNeedsMetadata(state) {
-			s.enrichPlaybackStateMetadata(r.Context(), r, session, gatewayToken, state)
+			applyPlaybackStateEnrichment(state, metadata)
 		}
 		applyStoppedPlaybackState(state, now, s.resumePolicyForState(state))
 	} else {
@@ -174,10 +194,6 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 		}
 	}
 	state.UpdatedAt = now
-	if err := s.store.SavePlaybackState(r.Context(), *state); err != nil {
-		return err
-	}
-	return nil
 }
 
 func playbackStateNeedsMetadata(state *PlaybackState) bool {

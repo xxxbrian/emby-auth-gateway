@@ -439,44 +439,27 @@ func (m *MemoryStore) SavePlaybackState(ctx context.Context, state PlaybackState
 	return nil
 }
 
-func (m *MemoryStore) SavePlaybackResolution(ctx context.Context, state PlaybackState) error {
+func (m *MemoryStore) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*PlaybackState)) (*PlaybackState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.PlaybackStates == nil {
-		m.PlaybackStates = map[string]*PlaybackState{}
+	id := playbackStateKey(gatewayUserID, itemID)
+	state := PlaybackState{GatewayUserID: gatewayUserID, ItemID: itemID}
+	if current := m.PlaybackStates[id]; current != nil {
+		state = *current
 	}
-	key := playbackStateKey(state.GatewayUserID, state.ItemID)
-	if existing, ok := m.PlaybackStates[key]; ok {
-		existing.SyntheticUserID = state.SyntheticUserID
-		existing.ItemName = state.ItemName
-		existing.ItemType = state.ItemType
-		existing.SeriesID = state.SeriesID
-		existing.SeriesName = state.SeriesName
-		existing.SeasonID = state.SeasonID
-		existing.IndexNumber = state.IndexNumber
-		existing.ParentIndexNumber = state.ParentIndexNumber
-		existing.RunTimeTicks = state.RunTimeTicks
-		existing.Fingerprint = state.Fingerprint
-		if state.OrphanedAt != nil {
-			t := *state.OrphanedAt
-			existing.OrphanedAt = &t
-		} else {
-			existing.OrphanedAt = nil
-		}
-		if state.LastSeenAt != nil {
-			t := *state.LastSeenAt
-			existing.LastSeenAt = &t
-		} else {
-			existing.LastSeenAt = nil
-		}
-		return nil
-	}
+	update(&state)
 	if state.UpdatedAt.IsZero() {
 		state.UpdatedAt = time.Now().UTC()
 	}
-	copyState := state
-	m.PlaybackStates[key] = &copyState
-	return nil
+	if m.PlaybackStates == nil {
+		m.PlaybackStates = map[string]*PlaybackState{}
+	}
+	stored := state
+	m.PlaybackStates[id] = &stored
+	return &state, nil
 }
 
 func (m *MemoryStore) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter PlaybackStateFilter) ([]PlaybackState, error) {

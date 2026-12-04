@@ -147,7 +147,7 @@ func TestNextUpUsesRepairedStateWhenResolutionSaveFails(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), resolutionErr: errors.New("save failed")}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: errors.New("save failed")}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	for _, n := range []int{1, 2, 3} {
@@ -592,15 +592,15 @@ func TestNextUpSecondRequestDoesNotPersistCompatibleResolutions(t *testing.T) {
 	if ids := nextUpItemIDs(t, gw, "SeriesId=show-1&Limit=1"); strings.Join(ids, ",") != "ep-10" {
 		t.Fatalf("first next up ids = %v, want ep-10", ids)
 	}
-	if store.resolutionCalls == 0 {
+	if store.saveCalls == 0 {
 		t.Fatal("first next up should persist incomplete metadata repair")
 	}
-	afterFirst := store.resolutionCalls
+	afterFirst := store.saveCalls
 	if ids := nextUpItemIDs(t, gw, "SeriesId=show-1&Limit=1"); strings.Join(ids, ",") != "ep-10" {
 		t.Fatalf("second next up ids = %v, want ep-10", ids)
 	}
-	if store.resolutionCalls != afterFirst {
-		t.Fatalf("second next up resolution writes = %d, want 0 additional (had %d)", store.resolutionCalls-afterFirst, afterFirst)
+	if store.saveCalls != afterFirst {
+		t.Fatalf("second next up resolution writes = %d, want 0 additional (had %d)", store.saveCalls-afterFirst, afterFirst)
 	}
 }
 
