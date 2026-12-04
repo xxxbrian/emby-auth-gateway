@@ -3,7 +3,9 @@ package pbschema
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/pocketbase/dbx"
@@ -13,6 +15,8 @@ import (
 const upgradeBackupPrefix = "pre-0-13-3-schema-"
 
 var v0126Names = append([]string{playbackEventsName}, requiredNames...)
+
+var v0126RemovedCounters = [...]string{"userdata_fails", "overlay_fails"}
 
 func upgradeV0126(app core.App, snapshot *collectionSnapshot) error {
 	if err := validateV0126Snapshot(app, snapshot); err != nil {
@@ -52,8 +56,9 @@ func applyV0126Upgrade(tx core.App) error {
 			continue
 		}
 		if current.Name == "metric_rollups" {
-			current.Fields.RemoveByName("userdata_fails")
-			current.Fields.RemoveByName("overlay_fails")
+			for _, name := range v0126RemovedCounters {
+				current.Fields.RemoveByName(name)
+			}
 		}
 		current.Indexes = want.Indexes
 		if err := tx.Save(current); err != nil {
@@ -76,6 +81,9 @@ func validateV0126Snapshot(app core.App, snapshot *collectionSnapshot) error {
 	if err := validateSchema(app, snapshot, v0126Names, v0126Collections); err != nil {
 		return err
 	}
+	if err := validateV0126TableDeclarations(app, snapshot); err != nil {
+		return err
+	}
 	var dependent string
 	query := `SELECT coalesce((
 		SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = {:table} COLLATE NOCASE
@@ -90,7 +98,187 @@ func validateV0126Snapshot(app core.App, snapshot *collectionSnapshot) error {
 	if dependent != "" {
 		return fmt.Errorf("%w: custom database object %q depends on %s", ErrUnsupportedSchema, dependent, playbackEventsName)
 	}
+	return validateV0126Views(app)
+}
+
+var v0126DDLToken = regexp.MustCompile("(?s)--[^\\n]*|/\\*.*?\\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`|\\[[^\\]]*\\]|[[:alnum:]_]+|\\|\\||[^[:space:]]")
+
+func validateV0126TableDeclarations(app core.App, snapshot *collectionSnapshot) error {
+	for _, name := range append([]string{"users"}, v0126Names...) {
+		var ddl, orderedColumns string
+		err := app.DB().NewQuery(`SELECT sql, (SELECT group_concat(name, ',' ORDER BY cid) FROM pragma_table_xinfo({:name}))
+			FROM sqlite_schema WHERE type = 'table' AND name = {:name}`).Bind(dbx.Params{"name": name}).Row(&ddl, &orderedColumns)
+		if err != nil {
+			return fmt.Errorf("read legacy table %q declaration: %w", name, err)
+		}
+		schema := snapshot.byName[name]
+		columns := strings.Split(orderedColumns, ",")
+		for i, column := range columns {
+			field := schema.Fields.GetByName(column)
+			if field == nil {
+				return fmt.Errorf("%w: table %q has unexpected column %q", ErrUnsupportedSchema, name, column)
+			}
+			columns[i] = "`" + column + "` " + field.ColumnType(app)
+		}
+		canonical := "CREATE TABLE `" + name + "` (" + strings.Join(columns, ", ") + ")"
+		if !equalV0126TableDDL(ddl, canonical) {
+			return fmt.Errorf("%w: table %q differs from the canonical SQL declaration", ErrUnsupportedSchema, name)
+		}
+	}
 	return nil
+}
+
+func equalV0126TableDDL(ddl, canonical string) bool {
+	actual := v0126DDLToken.FindAllString(ddl, -1)
+	actual = slices.DeleteFunc(actual, func(token string) bool {
+		return strings.HasPrefix(token, "--") || strings.HasPrefix(token, "/*")
+	})
+	expected := v0126DDLToken.FindAllString(canonical, -1)
+	if len(actual) != len(expected) {
+		return false
+	}
+	for i, want := range expected {
+		got := actual[i]
+		switch want[0] {
+		case '`':
+			got = strings.Trim(got, "`\"[]'")
+			want = strings.Trim(want, "`")
+		case '\'':
+			if got != want {
+				return false
+			}
+		}
+		if !strings.EqualFold(got, want) {
+			return false
+		}
+	}
+	return true
+}
+
+// Renaming the counters in a schema-only copy makes SQLite resolve quoted
+// references before a drop could reinterpret them as string literals.
+func validateV0126Views(app core.App) error {
+	var views []string
+	if err := app.DB().NewQuery("SELECT name FROM sqlite_schema WHERE type = 'view' ORDER BY name").Column(&views); err != nil {
+		return fmt.Errorf("list legacy views: %w", err)
+	}
+	if len(views) == 0 {
+		return nil
+	}
+	probe, err := dbx.Open("sqlite", "file::memory:?_defensive=1")
+	if err != nil {
+		return fmt.Errorf("open legacy schema probe: %w", err)
+	}
+	defer probe.Close()
+	probe.DB().SetMaxOpenConns(1)
+	var definitions []struct{ Name, SQL string }
+	if err := app.DB().NewQuery(`SELECT s.name, s.sql FROM sqlite_schema AS s
+		LEFT JOIN pragma_table_list AS t ON t.schema = 'main' AND t.name = s.name
+		WHERE s.type IN ('table', 'view', 'index') AND s.sql IS NOT NULL
+		  AND substr(s.name, 1, 7) <> 'sqlite_' AND coalesce(t.type, '') <> 'shadow'
+		ORDER BY s.type <> 'table', s.type, s.rowid`).All(&definitions); err != nil {
+		return fmt.Errorf("read legacy SQL schema: %w", err)
+	}
+	for _, definition := range definitions {
+		if _, err := probe.DB().Exec(definition.SQL); err != nil {
+			return fmt.Errorf("copy legacy database object %q into schema probe: %w", definition.Name, err)
+		}
+	}
+	const columnsQuery = "SELECT name FROM pragma_table_xinfo({:name}) ORDER BY cid"
+	type viewSnapshot struct {
+		columns []string
+		program []v0126ViewInstruction
+	}
+	original := make(map[string]viewSnapshot, len(views))
+	for _, name := range views {
+		var snapshot viewSnapshot
+		if err := probe.NewQuery(columnsQuery).Bind(dbx.Params{"name": name}).Column(&snapshot.columns); err != nil {
+			return fmt.Errorf("%w: inspect legacy view %q: %w", ErrUnsupportedSchema, name, err)
+		}
+		snapshot.program, err = explainV0126View(probe, name)
+		if err != nil {
+			return err
+		}
+		original[name] = snapshot
+	}
+
+	marker := "_v0126_" + core.GenerateDefaultRandomId() + "_"
+	for _, column := range v0126RemovedCounters {
+		if _, err := probe.NewQuery("ALTER TABLE metric_rollups RENAME COLUMN " + column + " TO " + marker + column).Execute(); err != nil {
+			return fmt.Errorf("%w: resolve legacy view dependencies for metric_rollups.%s: %w", ErrUnsupportedSchema, column, err)
+		}
+	}
+	var dependent string
+	if err := probe.NewQuery(`SELECT coalesce((SELECT name FROM sqlite_schema
+		WHERE type = 'view' AND instr(sql, {:marker}) > 0 ORDER BY name LIMIT 1), '')`).
+		Bind(dbx.Params{"marker": marker}).Row(&dependent); err != nil {
+		return fmt.Errorf("read renamed legacy view definitions: %w", err)
+	}
+	if dependent != "" {
+		return fmt.Errorf("%w: custom view %q depends on a retired metric_rollups column", ErrUnsupportedSchema, dependent)
+	}
+	for _, name := range views {
+		program, err := explainV0126View(probe, name)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(program, original[name].program) {
+			return fmt.Errorf("%w: renaming a retired metric_rollups column changes how custom view %q reads data", ErrUnsupportedSchema, name)
+		}
+	}
+
+	for _, column := range v0126RemovedCounters {
+		if _, err := probe.NewQuery("ALTER TABLE metric_rollups DROP COLUMN " + marker + column).Execute(); err != nil {
+			return fmt.Errorf("%w: check legacy views after removing metric_rollups.%s: %w", ErrUnsupportedSchema, column, err)
+		}
+	}
+	if _, err := probe.NewQuery("DROP TABLE playback_events").Execute(); err != nil {
+		return fmt.Errorf("remove playback_events in legacy schema probe: %w", err)
+	}
+	for _, name := range views {
+		var columns []string
+		if err := probe.NewQuery(columnsQuery).Bind(dbx.Params{"name": name}).Column(&columns); err != nil {
+			return fmt.Errorf("%w: custom view %q would become invalid: %w", ErrUnsupportedSchema, name, err)
+		}
+		if !slices.Equal(columns, original[name].columns) {
+			return fmt.Errorf("%w: schema upgrade would change custom view %q projection", ErrUnsupportedSchema, name)
+		}
+	}
+	return nil
+}
+
+type v0126ViewInstruction struct {
+	opcode         string
+	p1, p2, p3, p5 int
+}
+
+// Column renames keep root pages and column positions stable. Comparing
+// compiled instructions across those renames exposes implicit join changes,
+// even when SQLite omitted a join from the original program. The schema
+// cookie is excluded because it increments on every rename.
+func explainV0126View(probe *dbx.DB, name string) ([]v0126ViewInstruction, error) {
+	query := `EXPLAIN SELECT * FROM main."` + strings.ReplaceAll(name, `"`, `""`) + `"`
+	rows, err := probe.DB().Query(query)
+	if err != nil {
+		return nil, fmt.Errorf("%w: compile legacy view %q: %w", ErrUnsupportedSchema, name, err)
+	}
+	defer rows.Close()
+	var program []v0126ViewInstruction
+	for rows.Next() {
+		var step v0126ViewInstruction
+		var ignored any
+		if err := rows.Scan(&ignored, &step.opcode, &step.p1, &step.p2, &step.p3, &ignored, &step.p5, &ignored); err != nil {
+			return nil, fmt.Errorf("inspect compiled legacy view %q: %w", name, err)
+		}
+		if step.opcode == "Transaction" {
+			step.p3 = 0
+		}
+		program = append(program, step)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read compiled legacy view %q: %w", name, err)
+	}
+	return program, nil
 }
 
 func v0126Collections(ids map[string]string) []*core.Collection {
