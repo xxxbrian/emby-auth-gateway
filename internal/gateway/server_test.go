@@ -2246,7 +2246,7 @@ func TestResumeUsesGatewayStateAndResolvesExistingItems(t *testing.T) {
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "item-u1", "Name": "Episode 2", "Type": "Episode", "SeriesId": "show-1", "UserData": map[string]any{"PlaybackPositionTicks": float64(999)}},
 			map[string]any{"Id": "item-u1-older", "Name": "Episode 1", "Type": "Episode", "SeriesId": "show-1", "UserData": map[string]any{"PlaybackPositionTicks": float64(999)}},
-		}})
+		}, "TotalRecordCount": 2})
 	}))
 	defer backend.Close()
 
@@ -2329,7 +2329,7 @@ func TestResumeRepairsPreviouslyOrphanedState(t *testing.T) {
 			t.Fatalf("unexpected backend request %s", r.URL.String())
 		}
 		writeTestJSON(w, map[string]any{"Items": []any{
-			map[string]any{"Id": "episode-1", "Name": "Episode 1", "Type": "Episode", "MediaType": "Video", "UserData": map[string]any{}},
+			map[string]any{"Id": "episode-1", "Name": "Episode 1", "Type": "Episode", "SeriesId": "show-1", "MediaType": "Video", "UserData": map[string]any{}},
 		}})
 	}))
 	defer backend.Close()
@@ -2338,7 +2338,12 @@ func TestResumeRepairsPreviouslyOrphanedState(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	orphanedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", PlaybackPositionTicks: 1200, OrphanedAt: &orphanedAt})
+	if err := store.SavePlaybackState(context.Background(), PlaybackState{
+		GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", ItemName: "Episode 1 | cut=old",
+		Fingerprint: "type=Episode|name=Episode 1 | cut=old|seriesid=show-1", PlaybackPositionTicks: 1200, IsFavorite: true, OrphanedAt: &orphanedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2351,15 +2356,19 @@ func TestResumeRepairsPreviouslyOrphanedState(t *testing.T) {
 		t.Fatalf("resume items = %#v, want repaired episode-1", items)
 	}
 	state, err := store.FindPlaybackState(context.Background(), "u1", "episode-1")
-	if err != nil || state.OrphanedAt != nil || state.LastSeenAt == nil {
+	if err != nil || state.OrphanedAt != nil || state.LastSeenAt == nil || state.ItemName != "Episode 1" || !state.IsFavorite || state.PlaybackPositionTicks != 1200 || !strings.HasPrefix(state.Fingerprint, "v1:") {
 		t.Fatalf("orphaned state was not repaired: %#v err=%v", state, err)
 	}
 }
 
 func TestResumeResolutionIgnoresCollectionFiltersForOrphanDecision(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("ParentId") != "" || r.URL.Query().Get("IsPlayed") != "" {
-			t.Fatalf("resolution request should not forward collection filters: %s", r.URL.RawQuery)
+		if r.URL.Query().Get("IsPlayed") != "" {
+			t.Errorf("resolution request forwarded a personal filter: %s", r.URL.RawQuery)
+		}
+		if r.URL.Query().Get("ParentId") == "wrong-parent" {
+			writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
+			return
 		}
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "movie-1", "Name": "Movie", "Type": "Movie", "MediaType": "Video", "UserData": map[string]any{}},
@@ -3154,12 +3163,13 @@ func TestFetchItemChildCountDoesNotPoisonCacheFromPartialItems(t *testing.T) {
 		t.Fatalf("untrusted UnplayedItemCount should be omitted: %#v", userData)
 	}
 
-	counts, err := store.ListItemChildCounts(context.Background(), []string{"show-1"})
+	key := episodeCountKey("Series", "show-1")
+	counts, err := store.ListItemChildCounts(context.Background(), []string{key})
 	if err != nil {
 		t.Fatalf("list child counts: %v", err)
 	}
-	if _, ok := counts["show-1"]; ok {
-		t.Fatalf("must not SaveItemChildCount from partial page: %#v", counts["show-1"])
+	if _, ok := counts[key]; ok {
+		t.Fatalf("must not SaveItemChildCount from partial page: %#v", counts[key])
 	}
 	if store.batchCalls != 0 && store.batchItems > 0 {
 		// applyChildCountsToAggregates only saves when count > 0

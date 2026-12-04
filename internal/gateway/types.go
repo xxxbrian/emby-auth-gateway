@@ -55,6 +55,7 @@ type Store interface {
 	RecordPlaybackEvent(ctx context.Context, event PlaybackEvent) error
 	FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error)
 	ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*PlaybackState, error)
+	SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*PlaybackState) error) error
 	ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (PlaybackAggregates, error)
 	ListItemChildCounts(ctx context.Context, itemIDs []string) (map[string]ItemChildCount, error)
 	SaveItemChildCount(ctx context.Context, count ItemChildCount) error
@@ -424,6 +425,9 @@ type PlaybackAggregate struct {
 // AddPlaybackAggregate folds one playback state into a series or season
 // aggregate. Stores share it so aggregate arithmetic is defined once.
 func AddPlaybackAggregate(aggregate PlaybackAggregate, state PlaybackState) PlaybackAggregate {
+	if state.ItemType != "" && !strings.EqualFold(state.ItemType, "Episode") {
+		return aggregate
+	}
 	aggregate.KnownItemCount++
 	if state.Played {
 		aggregate.PlayedCount++

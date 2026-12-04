@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -122,7 +123,12 @@ func newFixtureUpstream(t *testing.T, extraFixtures map[string]string) http.Hand
 			query := r.URL.Query()
 			if parentID := query.Get("ParentId"); parentID != "" && query.Get("Recursive") == "true" &&
 				query.Get("IncludeItemTypes") == "Episode" && query.Get("Limit") == "0" {
-				total, _ := byID[parentID]["RecursiveItemCount"].(float64)
+				total := 0
+				for _, item := range doc.Items {
+					if item["Type"] == "Episode" && (item["SeriesId"] == parentID || item["SeasonId"] == parentID) {
+						total++
+					}
+				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}, "TotalRecordCount": total})
 				return
 			}
@@ -140,7 +146,13 @@ func newFixtureUpstream(t *testing.T, extraFixtures map[string]string) http.Hand
 			return
 		}
 		if id, ok := strings.CutPrefix(r.URL.Path, itemsPrefix+"/"); ok && !strings.Contains(id, "/") && byID[id] != nil {
-			_ = json.NewEncoder(w).Encode(byID[id])
+			item := byID[id]
+			if item["Type"] == "Series" || item["Type"] == "Season" {
+				item = maps.Clone(item)
+				delete(item, "RecursiveItemCount")
+				delete(item, "ChildCount")
+			}
+			_ = json.NewEncoder(w).Encode(item)
 			return
 		}
 		http.NotFound(w, r)
@@ -198,10 +210,6 @@ func TestGatewayPersonalDataWithPBStore(t *testing.T) {
 		if _, hasLikes := bobUD["Likes"]; hasLikes || bobUD["Played"] != false || bobUD["IsFavorite"] != false || bobUD["PlaybackPositionTicks"] != float64(0) {
 			t.Fatalf("bob UserData leaked backend or alice state: %#v", bobUD)
 		}
-		if counts, err := store.ListItemChildCounts(t.Context(), []string{"13", "14", "15"}); err != nil ||
-			counts["13"].ChildCount != 3 || counts["14"].ChildCount != 2 || counts["15"].ChildCount != 1 {
-			t.Fatalf("cached episode totals = %+v, err = %v, want series 13:3 and seasons 14:2, 15:1", counts, err)
-		}
 		h.do(t, alice, http.MethodDelete, "/emby/Users/"+alice.syntheticID+"/Items/9/Rating", "", http.StatusOK)
 		aliceUD := itemUserData(t, h.do(t, alice, http.MethodGet, "/emby/Users/"+alice.syntheticID+"/Items", "", http.StatusOK), "9")
 		if _, hasLikes := aliceUD["Likes"]; hasLikes {
@@ -219,6 +227,35 @@ func TestGatewayPersonalDataWithPBStore(t *testing.T) {
 		}
 		if got := strings.TrimSpace(string(h.do(t, alice, http.MethodGet, "/emby/DisplayPreferences/usersettings?Client=ios", "", http.StatusOK))); got != "{}" {
 			t.Fatalf("alice ios preference = %s, want {}", got)
+		}
+	})
+
+	t.Run("series_and_season_episode_totals", func(t *testing.T) {
+		t.Parallel()
+		h := newPersonalDataHarness(t, nil)
+		user := h.loginUser(t, "alice", "syn-alice")
+		userPath := "/emby/Users/" + user.syntheticID
+		for _, id := range []string{"16", "18"} {
+			h.do(t, user, http.MethodDelete, userPath+"/PlayedItems/"+id, "", http.StatusOK)
+		}
+		totals := []struct {
+			id   string
+			want int
+		}{{"13", 3}, {"14", 2}, {"15", 1}}
+		for _, total := range totals {
+			var detail struct {
+				UserData struct{ UnplayedItemCount int }
+			}
+			payload := h.do(t, user, http.MethodGet, userPath+"/Items/"+total.id, "", http.StatusOK)
+			if err := json.Unmarshal(payload, &detail); err != nil || detail.UserData.UnplayedItemCount != total.want {
+				t.Errorf("fallback episode total for %s = %d, err = %v, want %d", total.id, detail.UserData.UnplayedItemCount, err, total.want)
+			}
+		}
+		payload := h.do(t, user, http.MethodGet, userPath+"/Items", "", http.StatusOK)
+		for _, total := range totals {
+			if got := itemUserData(t, payload, total.id)["UnplayedItemCount"]; got != float64(total.want) {
+				t.Errorf("list episode total for %s = %v, want %d", total.id, got, total.want)
+			}
 		}
 	})
 

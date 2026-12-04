@@ -676,6 +676,61 @@ func TestSavePlaybackResolutionCreatesMissingRow(t *testing.T) {
 	}
 }
 
+func TestSetEpisodesPlayedPreservesIndependentState(t *testing.T) {
+	app := newTestApp(t)
+	store := New(app)
+	ctx := t.Context()
+	userID := createGatewayUser(t, app, "alice", "gateway-user")
+	likes := false
+	if err := store.SavePlaybackState(ctx, gateway.PlaybackState{
+		GatewayUserID: userID, SyntheticUserID: "gateway-user", ItemID: "episode", ItemType: "Episode",
+		PlayCount: 5, PlaybackPositionTicks: 1200, IsFavorite: true, Likes: &likes, HideFromResume: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(state *gateway.PlaybackState) error {
+		state.SyntheticUserID = "gateway-user"
+		state.ItemType = "Episode"
+		state.SeriesID = "show"
+		return nil
+	}
+	ids := []string{"episode", "new-episode"}
+	check := func(played bool) *gateway.PlaybackState {
+		t.Helper()
+		if err := store.SetEpisodesPlayed(ctx, userID, ids, played, resolve); err != nil {
+			t.Fatal(err)
+		}
+		state, err := store.FindPlaybackState(ctx, userID, "episode")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !state.IsFavorite || state.Likes == nil || *state.Likes || !state.HideFromResume ||
+			state.Played != played || state.PlayCount != 6 || state.PlaybackPositionTicks != 0 || state.SeriesID != "show" || state.LastPlayedDate == nil {
+			t.Fatalf("played = %v, unexpected episode state %#v", played, state)
+		}
+		if (played && (state.PlayedPercentage == nil || *state.PlayedPercentage != 100)) || (!played && state.PlayedPercentage != nil) {
+			t.Fatalf("played = %v, played percentage = %v", played, state.PlayedPercentage)
+		}
+		return state
+	}
+	watched := check(true)
+	unchanged := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	if _, err := app.DB().Update("user_item_data", dbx.Params{"updated": unchanged.Format(types.DefaultDateLayout)},
+		dbx.HashExp{"gateway_user": userID, "item_id": "episode"}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if retry := check(true); !retry.UpdatedAt.Equal(unchanged) || !retry.LastPlayedDate.Equal(*watched.LastPlayedDate) {
+		t.Fatalf("repeated watch changed update or watch time: %#v", retry)
+	}
+	if unwatched := check(false); !unwatched.LastPlayedDate.Equal(*watched.LastPlayedDate) {
+		t.Fatalf("unwatch changed last played date: %#v", unwatched)
+	}
+	cold, err := store.FindPlaybackState(ctx, userID, "new-episode")
+	if err != nil || cold.Played || cold.PlayCount != 1 || cold.PlayedPercentage != nil || cold.SeriesID != "show" {
+		t.Fatalf("new episode state = %#v, err = %v", cold, err)
+	}
+}
+
 func TestClassifyUpstreamStoreErrorWrapsRootCause(t *testing.T) {
 	root := errors.New("sql: connection refused")
 	err := classifyUpstreamStoreError(context.Background(), root)
@@ -868,7 +923,7 @@ func TestPlaybackAggregatesBatchLargeIDListsAndSkipOrphans(t *testing.T) {
 	}
 }
 
-func TestPlaybackStateBatchLookupSkipsOrphanedRecords(t *testing.T) {
+func TestPlaybackStateBatchLookupIncludesOrphanedRecordsForResolution(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)
 	userID := createGatewayUser(t, app, "alice", "gateway-user")
@@ -880,8 +935,9 @@ func TestPlaybackStateBatchLookupSkipsOrphanedRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("batch lookup playback state: %v", err)
 	}
-	if len(states) != 0 {
-		t.Fatalf("orphaned state should be skipped: %#v", states)
+	state := states["episode-1"]
+	if state == nil || state.OrphanedAt == nil || !state.OrphanedAt.Equal(orphanedAt) {
+		t.Fatalf("orphaned playback state was not returned for reconciliation: %#v", state)
 	}
 }
 

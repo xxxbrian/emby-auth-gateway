@@ -8,7 +8,7 @@ func TestMediaFingerprintMatchesPreservesPartialMetadataContract(t *testing.T) {
 		want                                    bool
 	}{
 		{"full match", "type=Episode|name=Episode One|seriesid=series-a", "Episode", "Episode One", "series-a", true},
-		{"reused ID different name", "type=Episode|name=Episode One|seriesid=series-a", "Episode", "Another Video", "series-a", false},
+		{"renamed item", "type=Episode|name=Episode One|seriesid=series-a", "Episode", "Another Video", "series-a", true},
 		{"reused ID different type", "type=Episode|name=Episode One", "Movie", "Episode One", "", false},
 		{"reused ID different series", "type=Episode|name=Episode One|seriesid=series-a", "Episode", "Episode One", "series-b", false},
 		{"partial old report", "name=Episode One", "Episode", "Episode One", "series-a", true},

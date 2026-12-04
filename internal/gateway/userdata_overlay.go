@@ -16,34 +16,71 @@ func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context
 	if filtered, _ := ctx.Value(subtitlesFilteredKey{}).(bool); !filtered && s.isSubtitleWebRequest(r, session) {
 		s.filterWebSubtitles(ctx, r, rewritten, session, upstream, gatewayToken, false)
 	}
+	rawItems := selectBaseItems(v)
+	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDsFromBaseItems(rawItems))
+	if err != nil {
+		s.noteOverlayFailure(ctx, r, session, err)
+		states = nil
+	}
+	now := time.Now().UTC()
+	for _, item := range rawItems {
+		id, _ := stringField(item, "Id")
+		if state := states[id]; state != nil {
+			if _, err := s.reconcileReadState(ctx, state, item, true, now); err != nil {
+				s.noteOverlayFailure(ctx, r, session, err)
+				delete(states, id)
+			}
+		}
+	}
 	items := selectBaseItems(rewritten)
-	itemIDs := itemIDsFromBaseItems(items)
-	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDs)
-	if err != nil {
-		s.noteOverlayFailure(ctx, r, session, err)
-		states = map[string]*PlaybackState{}
-	}
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
-	aggregates, err := s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
-	if err != nil {
-		s.noteOverlayFailure(ctx, r, session, err)
-		aggregates = PlaybackAggregates{Series: map[string]PlaybackAggregate{}, Seasons: map[string]PlaybackAggregate{}}
+	var aggregates PlaybackAggregates
+	if len(seriesIDs)+len(seasonIDs) != 0 {
+		aggregates, err = s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
+		if err != nil {
+			s.noteOverlayFailure(ctx, r, session, err)
+			aggregates = PlaybackAggregates{Series: map[string]PlaybackAggregate{}, Seasons: map[string]PlaybackAggregate{}}
+		}
+		s.applyChildCountsToAggregates(ctx, r, session, gatewayToken, items, &aggregates)
 	}
-	s.applyChildCountsToAggregates(ctx, r, session, gatewayToken, items, &aggregates)
 	s.overlayUserData(items, session, states, aggregates)
 	return rewritten
 }
 
 func (s *Server) applyChildCountsToAggregates(ctx context.Context, r *http.Request, session *Session, gatewayToken string, items []map[string]any, aggregates *PlaybackAggregates) {
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
-	ids := append(seriesIDs, seasonIDs...)
-	counts, err := s.store.ListItemChildCounts(ctx, ids)
+	var ids, cacheIDs []string
+	keys, explicit := map[string]string{}, map[string]bool{}
+	for _, item := range items {
+		if id, ok := stringField(item, "Id"); ok && itemChildCount(item) > 0 {
+			explicit[id] = true
+		}
+	}
+	for _, group := range []struct {
+		itemType string
+		ids      []string
+		byID     map[string]PlaybackAggregate
+	}{{"Series", seriesIDs, aggregates.Series}, {"Season", seasonIDs, aggregates.Seasons}} {
+		for _, id := range group.ids {
+			aggregate := group.byID[id]
+			group.byID[id] = aggregate
+			if !explicit[id] && (r != nil || aggregate.PlayedCount > 0) {
+				keys[id] = episodeCountKey(group.itemType, id)
+				cacheIDs = append(cacheIDs, keys[id])
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(cacheIDs) == 0 {
+		return
+	}
+	counts, err := s.store.ListItemChildCounts(ctx, cacheIDs)
 	if err != nil {
 		counts = map[string]ItemChildCount{}
 	}
 	missing := []string{}
 	for _, id := range ids {
-		if count, ok := counts[id]; ok && count.ChildCount > 0 {
+		if count, ok := counts[keys[id]]; ok && count.ChildCount > 0 {
 			applyAggregateTotal(aggregates, id, count.ChildCount)
 			continue
 		}
@@ -58,7 +95,7 @@ func (s *Server) applyChildCountsToAggregates(ctx context.Context, r *http.Reque
 			continue
 		}
 		applyAggregateTotal(aggregates, id, count)
-		toSave = append(toSave, ItemChildCount{ItemID: id, ChildCount: count})
+		toSave = append(toSave, ItemChildCount{ItemID: keys[id], ChildCount: count})
 	}
 	if len(toSave) > 0 {
 		_ = s.store.SaveItemChildCounts(ctx, toSave)
@@ -173,7 +210,7 @@ func (s *Server) overlayUserData(items []map[string]any, session *Session, state
 			item["UserData"] = userData
 		}
 		state := states[itemID]
-		if state == nil {
+		if state == nil || state.OrphanedAt != nil {
 			state = &PlaybackState{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, ItemID: itemID}
 		}
 		applyPlaybackStateToUserData(userData, state, item, aggregateForItem(item, itemID, aggregates))
@@ -258,14 +295,14 @@ func aggregateForItem(item map[string]any, itemID string, aggregates PlaybackAgg
 }
 
 func applyAggregateUserData(userData map[string]any, item map[string]any, aggregate *PlaybackAggregate) {
-	if aggregate == nil {
+	if aggregate == nil || (aggregate.KnownItemCount == 0 && userData["Played"] == true) {
 		return
 	}
-	total := itemChildCount(item)
+	total := aggregateEpisodeTotal(item, aggregate)
 	if total <= 0 {
-		total = aggregate.TotalItemCount
-	}
-	if total <= 0 {
+		userData["Played"] = false
+		delete(userData, "PlayedPercentage")
+		delete(userData, "UnplayedItemCount")
 		return
 	}
 	played := aggregate.PlayedCount
@@ -283,6 +320,13 @@ func applyAggregateUserData(userData map[string]any, item map[string]any, aggreg
 	if aggregate.LastPlayedDate != nil {
 		userData["LastPlayedDate"] = aggregate.LastPlayedDate.UTC().Format(time.RFC3339)
 	}
+}
+
+func aggregateEpisodeTotal(item map[string]any, aggregate *PlaybackAggregate) int {
+	if total := itemChildCount(item); total > 0 {
+		return total
+	}
+	return aggregate.TotalItemCount
 }
 
 func playedPercentageForItem(state *PlaybackState, item map[string]any) (float64, bool) {
@@ -304,10 +348,28 @@ func playedPercentageForItem(state *PlaybackState, item map[string]any) (float64
 }
 
 func itemChildCount(item map[string]any) int {
-	for _, name := range []string{"RecursiveItemCount", "ChildCount", "Count"} {
-		if value, ok := int64Field(item, name); ok && value > 0 {
-			return int(value)
-		}
+	itemType, _ := stringField(item, "Type")
+	if value, ok := int64Field(item, episodeCountField(itemType)); ok && value > 0 {
+		return int(value)
 	}
 	return 0
+}
+
+func isPlaybackContainer(itemType string) bool {
+	return episodeCountField(itemType) != ""
+}
+
+func episodeCountField(itemType string) string {
+	switch strings.ToLower(itemType) {
+	case "series":
+		return "RecursiveItemCount"
+	case "season":
+		return "ChildCount"
+	default:
+		return ""
+	}
+}
+
+func episodeCountKey(itemType, itemID string) string {
+	return "episodes:" + strings.ToLower(itemType) + ":" + identityDigest(itemID)
 }

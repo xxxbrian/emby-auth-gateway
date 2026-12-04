@@ -289,10 +289,254 @@ func TestReconcileResolvedItem(t *testing.T) {
 		if outcome != resolutionKeep {
 			t.Fatalf("outcome = %v, want keep for partial fingerprint", outcome)
 		}
-		if state.Fingerprint == "" || !strings.Contains(state.Fingerprint, "type=Episode") {
+		if !strings.HasPrefix(state.Fingerprint, "v1:") || !fingerprintsCompatible(state.Fingerprint, "type=Episode|seriesid=show-2") {
 			t.Fatalf("fingerprint not updated: %q", state.Fingerprint)
 		}
 	})
+
+	t.Run("series marker belongs to legacy title", func(t *testing.T) {
+		state := &PlaybackState{
+			ItemID: "episode", ItemType: "Episode", ItemName: "Pilot|seriesid=restored",
+			Fingerprint: "type=Episode|name=Pilot|seriesid=restored", OrphanedAt: &now,
+		}
+		item := map[string]any{"Id": "episode", "Type": "Episode", "Name": "Pilot", "SeriesId": "show-1"}
+		if outcome := reconcileResolvedItem(state, item, true, now); outcome != resolutionKeep || state.OrphanedAt != nil {
+			t.Fatalf("legacy rename resolution = %v, state = %#v, want recovered episode", outcome, state)
+		}
+	})
+
+	t.Run("an omitted path cannot clear a conflict", func(t *testing.T) {
+		original := map[string]any{"Id": "movie", "Type": "Movie", "Path": "/library/original.mkv"}
+		state := &PlaybackState{ItemID: "movie", Fingerprint: itemFingerprint(original)}
+		replacement := map[string]any{"Id": "movie", "Type": "Movie", "Path": "/library/replacement.mkv"}
+		if outcome := reconcileResolvedItem(state, replacement, true, now); outcome != resolutionFingerprintMismatch {
+			t.Fatalf("replacement resolution = %v, want mismatch", outcome)
+		}
+		partial := map[string]any{"Id": "movie", "Type": "Movie", "Name": "Renamed"}
+		if outcome := reconcileResolvedItem(state, partial, true, now.Add(time.Hour)); outcome == resolutionKeep ||
+			state.OrphanedAt == nil || !state.OrphanedAt.Equal(now) || state.Fingerprint != itemFingerprint(original) {
+			t.Fatalf("partial resolution = %v, state = %#v, want original conflict preserved", outcome, state)
+		}
+		if outcome := reconcileResolvedItem(state, original, true, now.Add(time.Hour)); outcome != resolutionKeep || state.OrphanedAt != nil {
+			t.Fatalf("original resolution = %v, state = %#v, want recovered movie", outcome, state)
+		}
+	})
+}
+
+func TestItemIdentityUsesSharedStableMetadata(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	original := map[string]any{
+		"Type": "Episode", "Name": "Pilot", "SeriesId": "show-1", "Path": "/library/episode.mkv",
+		"ProviderIds": map[string]any{"Tvdb": "1234", "Imdb": "tt1234"},
+	}
+	fingerprint := itemFingerprint(original)
+	cases := []struct {
+		name string
+		item map[string]any
+		want resolutionOutcome
+	}{
+		{"renamed", map[string]any{"Name": "Pilot | seriesid=subtitle", "Type": "Episode", "SeriesId": "show-1"}, resolutionKeep},
+		{"partial", map[string]any{"Name": "Pilot", "Type": "Episode", "SeriesId": "", "ProviderIds": map[string]any{"Tvdb": "", "Tmdb": "1234"}}, resolutionKeep},
+		{"different type", map[string]any{"Type": "Movie"}, resolutionFingerprintMismatch},
+		{"different series", map[string]any{"SeriesId": "show-2"}, resolutionFingerprintMismatch},
+		{"different path", map[string]any{"Path": "/library/other.mkv"}, resolutionFingerprintMismatch},
+		{"different shared provider", map[string]any{"ProviderIds": map[string]any{"TVDB": "5678"}}, resolutionFingerprintMismatch},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			state := PlaybackState{ItemType: "Episode", SeriesID: "show-1", Fingerprint: fingerprint}
+			if got := reconcileResolvedItem(&state, test.item, true, now); got != test.want {
+				t.Fatalf("resolution = %v, want %v", got, test.want)
+			}
+			if state.SeriesID != "show-1" || fingerprintsCompatible(state.Fingerprint, itemFingerprint(map[string]any{"Path": "/library/other.mkv"})) {
+				t.Fatalf("stable metadata lost: %#v", state)
+			}
+		})
+	}
+}
+
+func TestItemIdentityRecoversCorroboratedMetadataChanges(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	original := map[string]any{
+		"Type": "Episode", "SeriesId": "show", "Path": "/library/old.mkv", "ProviderIds": map[string]any{"Tvdb": "23"},
+	}
+	for _, test := range []struct {
+		name, path, provider, wantPath, wantProvider string
+	}{
+		{"moved with same provider", "/library/new.mkv", "23", "/library/new.mkv", "23"},
+		{"rescraped with same path", "/library/old.mkv", "42", "/library/old.mkv", "42"},
+		{"partial with same provider", "", "23", "/library/old.mkv", "23"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := &PlaybackState{ItemID: "episode", Fingerprint: itemFingerprint(original), OrphanedAt: &now}
+			item := map[string]any{
+				"Type": "Episode", "SeriesId": "show", "Path": test.path, "ProviderIds": map[string]any{"Tvdb": test.provider},
+			}
+			want := itemFingerprint(map[string]any{
+				"Type": "Episode", "SeriesId": "show", "Path": test.wantPath, "ProviderIds": map[string]any{"Tvdb": test.wantProvider},
+			})
+			if outcome := reconcileResolvedItem(state, item, true, now); outcome != resolutionKeep ||
+				state.OrphanedAt != nil || state.Fingerprint != want {
+				t.Fatalf("resolution = %v, fingerprint = %q, orphaned = %v, want %q and active", outcome, state.Fingerprint, state.OrphanedAt, want)
+			}
+		})
+	}
+}
+
+func TestPersonalIDResolutionRequiresCompleteResultToOrphan(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{
+		"/Users/gateway-user/Items/Resume?api_key=gateway-token",
+		"/Users/gateway-user/Items?api_key=gateway-token&IsFavorite=true",
+	} {
+		for _, test := range []struct {
+			name  string
+			total int
+		}{{"incomplete", 2}, {"unknown total", -1}, {"complete", 1}} {
+			t.Run(path+"/"+test.name, func(t *testing.T) {
+				backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body := map[string]any{"Items": []any{map[string]any{"Id": "found", "Type": "Movie"}}}
+					if test.total >= 0 {
+						body["TotalRecordCount"] = test.total
+					}
+					writeTestJSON(w, body)
+				}))
+				defer backend.Close()
+				store := NewMemoryStore()
+				configureTestUpstream(store, backend.URL+"/emby")
+				store.Sessions[HashToken("gateway-token")] = testSession()
+				seenAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+				for _, id := range []string{"found", "absent"} {
+					if err := store.SavePlaybackState(t.Context(), PlaybackState{
+						GatewayUserID: "u1", ItemID: id, ItemType: "Movie", IsFavorite: true,
+						PlaybackPositionTicks: 1200, LastSeenAt: &seenAt,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+				defer gateway.Close()
+				resp := do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby"+path, nil))
+				defer resp.Body.Close()
+				var body struct{ Items []struct{ ID string } }
+				decodeJSON(t, resp.Body, &body)
+				if resp.StatusCode != http.StatusOK || len(body.Items) != 1 || body.Items[0].ID != "found" {
+					t.Fatalf("response = %d %#v, want only the returned item", resp.StatusCode, body)
+				}
+				absent, err := store.FindPlaybackState(t.Context(), "u1", "absent")
+				if err != nil || (absent.OrphanedAt != nil) != (test.total == 1) ||
+					absent.LastSeenAt == nil || !absent.LastSeenAt.Equal(seenAt) {
+					t.Fatalf("absent state = %#v, err = %v, want orphaned = %v", absent, err, test.total == 1)
+				}
+			})
+		}
+	}
+}
+
+func TestCatalogReadsRestoreRenamedPlaybackState(t *testing.T) {
+	t.Parallel()
+	movie := map[string]any{"Id": "movie", "Type": "Movie", "Name": "New title", "Path": "/library/backend-user/movie.mkv"}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/movie") {
+			writeTestJSON(w, movie)
+			return
+		}
+		writeTestJSON(w, map[string]any{"TotalRecordCount": 1, "Items": []any{movie}})
+	}))
+	defer backend.Close()
+
+	for _, test := range []struct{ name, path string }{
+		{"detail", "/Items/movie?api_key=gateway-token"},
+		{"list", "/Users/gateway-user/Items?api_key=gateway-token"},
+		{"unplayed", "/Users/gateway-user/Items?api_key=gateway-token&Filters=IsUnplayed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := NewMemoryStore()
+			configureTestUpstream(store, backend.URL+"/emby")
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+				GatewayUserID: "u1", ItemID: "movie", ItemType: "Movie", ItemName: "Old title", Played: true,
+				PlayCount: 2, Fingerprint: "type=Movie|name=Old title", OrphanedAt: &orphanedAt,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+			defer gateway.Close()
+			resp := do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby"+test.path, nil))
+			defer resp.Body.Close()
+			var body map[string]any
+			decodeJSON(t, resp.Body, &body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if test.name == "unplayed" {
+				if len(extractItems(body)) != 0 || body["TotalRecordCount"] != float64(0) {
+					t.Errorf("unplayed list includes a recovered watched movie: %#v", body)
+				}
+			} else {
+				items := selectBaseItems(body)
+				if len(items) != 1 {
+					t.Fatalf("items = %#v, want one movie", items)
+				}
+				data, _ := mapField(items[0], "UserData")
+				if data["Played"] != true || data["PlayCount"] != float64(2) {
+					t.Errorf("UserData = %#v, want recovered watched state", data)
+				}
+			}
+			state, err := store.FindPlaybackState(t.Context(), "u1", "movie")
+			if err != nil || state.OrphanedAt != nil || state.ItemName != "New title" || state.Fingerprint != itemFingerprint(movie) {
+				t.Errorf("persisted rename = %#v, err = %v", state, err)
+			}
+		})
+	}
+}
+
+func TestNameOnlyPlaybackReportPreservesLegacyIdentity(t *testing.T) {
+	t.Parallel()
+	item := map[string]any{"Id": "episode", "Name": "New title", "Type": "Episode", "SeriesId": "show"}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, item)
+	}))
+	defer backend.Close()
+	orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name       string
+		orphanedAt *time.Time
+	}{{"active", nil}, {"orphaned", &orphanedAt}} {
+		t.Run(test.name, func(t *testing.T) {
+			store := NewMemoryStore()
+			configureTestUpstream(store, backend.URL+"/emby")
+			store.Sessions[HashToken("gateway-token")] = testSession()
+			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+				GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", ItemName: "Old title|seriesid=subtitle",
+				Fingerprint: "type=Episode|name=Old title|seriesid=subtitle", OrphanedAt: test.orphanedAt,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
+			defer gateway.Close()
+			resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Sessions/Playing/Progress?api_key=gateway-token",
+				strings.NewReader(`{"ItemId":"episode","Item":{"Name":"New title"},"PositionTicks":1200}`)))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("progress status = %d, want 204", resp.StatusCode)
+			}
+			before, err := store.FindPlaybackState(t.Context(), "u1", "episode")
+			if err != nil || (before.OrphanedAt == nil) != (test.orphanedAt == nil) {
+				t.Fatalf("state after partial report = %#v, err = %v, want prior orphan status", before, err)
+			}
+			resp = do(t, mustRequest(t, http.MethodGet, gateway.URL+"/emby/Items/episode?api_key=gateway-token", nil))
+			_ = resp.Body.Close()
+			state, err := store.FindPlaybackState(t.Context(), "u1", "episode")
+			if resp.StatusCode != http.StatusOK || err != nil || state.OrphanedAt != nil || state.SeriesID != "show" ||
+				state.Fingerprint != itemFingerprint(item) || state.PlaybackPositionTicks != 1200 {
+				t.Fatalf("detail status = %d, state = %#v, err = %v, want recovered metadata and position", resp.StatusCode, state, err)
+			}
+		})
+	}
 }
 
 func TestResumeFindStoreOutageReturns500(t *testing.T) {
@@ -411,7 +655,8 @@ func TestPlaybackReportPartialItemKeepsFullFingerprint(t *testing.T) {
 	store := NewMemoryStore()
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	const full = "type=Episode|name=Pilot|seriesid=series-1"
-	if err := store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-1", ItemName: "Pilot", ItemType: "Episode", SeriesID: "series-1", Fingerprint: full}); err != nil {
+	orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	if err := store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-1", ItemName: "Pilot", ItemType: "Episode", SeriesID: "series-1", Fingerprint: full, OrphanedAt: &orphanedAt}); err != nil {
 		t.Fatal(err)
 	}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -434,7 +679,8 @@ func TestPlaybackReportPartialItemKeepsFullFingerprint(t *testing.T) {
 	}
 
 	state := report(`{"ItemId":"item-1","PositionTicks":100,"Item":{"Id":"item-1","Name":"Pilot (Director's Cut)"}}`)
-	if state.Fingerprint != full {
+	wantFingerprint := itemFingerprint(map[string]any{"Type": "Episode", "SeriesId": "series-1"})
+	if state.Fingerprint != wantFingerprint || state.OrphanedAt == nil {
 		t.Fatalf("partial report downgraded fingerprint to %q", state.Fingerprint)
 	}
 	if state.ItemName != "Pilot (Director's Cut)" || state.PlaybackPositionTicks != 100 {
@@ -442,7 +688,12 @@ func TestPlaybackReportPartialItemKeepsFullFingerprint(t *testing.T) {
 	}
 
 	state = report(`{"ItemId":"item-1","PositionTicks":200,"Item":{"Id":"item-1","Type":"Episode","Name":"Pilot (Director's Cut)","SeriesId":"series-1"}}`)
-	if want := "type=Episode|name=Pilot (Director's Cut)|seriesid=series-1"; state.Fingerprint != want {
-		t.Fatalf("covering report fingerprint = %q, want %q", state.Fingerprint, want)
+	if state.OrphanedAt != nil || state.PlaybackPositionTicks != 200 || !strings.HasPrefix(state.Fingerprint, "v1:") {
+		t.Fatalf("compatible report did not repair the legacy state: %#v", state)
+	}
+
+	state = report(`{"ItemId":"item-1","PositionTicks":300,"Item":{"Id":"item-1","Type":"Episode","SeriesId":"series-2"}}`)
+	if state.OrphanedAt != nil || state.SeriesID != "series-1" || state.PlaybackPositionTicks != 200 {
+		t.Fatalf("conflicting report changed the existing state: %#v", state)
 	}
 }

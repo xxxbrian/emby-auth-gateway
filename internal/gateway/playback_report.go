@@ -124,13 +124,21 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	if err != nil {
 		return err
 	}
+	compatible, confirmed := reconcileFingerprint(state, details.Fingerprint)
+	if !compatible {
+		return nil
+	}
+	if confirmed {
+		state.OrphanedAt = nil
+		state.LastSeenAt = &now
+	}
 	if details.ItemName != "" {
 		state.ItemName = details.ItemName
 	}
-	if details.ItemType != "" {
+	if state.OrphanedAt == nil && details.ItemType != "" {
 		state.ItemType = details.ItemType
 	}
-	if details.SeriesID != "" {
+	if state.OrphanedAt == nil && details.SeriesID != "" {
 		state.SeriesID = details.SeriesID
 	}
 	if details.SeriesName != "" {
@@ -148,7 +156,6 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	if details.HasRunTimeTicks {
 		state.RunTimeTicks = details.RunTimeTicks
 	}
-	mergeFingerprint(state, details.Fingerprint)
 	if details.HasPositionTicks {
 		state.PlaybackPositionTicks = details.PositionTicks
 	}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -474,12 +475,66 @@ func (s *Store) listPlaybackStatesByItemIDBatch(ctx context.Context, gatewayUser
 	states := make(map[string]*gateway.PlaybackState, len(records))
 	for _, record := range records {
 		state := playbackStateFromRecord(record)
-		if state.OrphanedAt != nil {
-			continue
-		}
 		states[state.ItemID] = state
 	}
 	return states, nil
+}
+
+func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*gateway.PlaybackState) error) error {
+	for batch := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.app.RunInTransaction(func(tx core.App) error {
+			store := New(tx)
+			states, err := store.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, batch)
+			if err != nil {
+				return err
+			}
+			changed := make([]any, 0, len(batch))
+			for _, id := range batch {
+				state := states[id]
+				if state == nil {
+					state = &gateway.PlaybackState{GatewayUserID: gatewayUserID, ItemID: id}
+				}
+				before := *state
+				if err := resolve(state); err != nil {
+					return err
+				}
+				if state.ID == "" {
+					if err := store.createPlaybackResolution(ctx, *state); err != nil {
+						return err
+					}
+				} else if state.ItemResolutionChangedFrom(before) {
+					if err := store.SavePlaybackResolution(ctx, *state); err != nil {
+						return err
+					}
+				}
+				if state.Played != played || (!played && (state.PlaybackPositionTicks != 0 || state.PlayedPercentage != nil)) {
+					changed = append(changed, id)
+				}
+			}
+			if len(changed) == 0 {
+				return nil
+			}
+			at := time.Now().UTC().Format(types.DefaultDateLayout)
+			fields := dbx.Params{
+				"played": played, "playback_position_ticks": 0,
+				"played_percentage": 0, "played_percentage_set": played, "updated": at,
+			}
+			if played {
+				fields["played_percentage"] = 100
+				fields["last_played_date"] = at
+				fields["play_count"] = dbx.NewExp("play_count + 1")
+			}
+			where := dbx.And(dbx.HashExp{"gateway_user": gatewayUserID}, dbx.In("item_id", changed...))
+			_, err = tx.DB().Update("user_item_data", fields, where).WithContext(ctx).Execute()
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (gateway.PlaybackAggregates, error) {
