@@ -61,7 +61,7 @@ func TestAdminMediaReadUsesSharedIdentityAndReadOnlyEndpoints(t *testing.T) {
 	if calls.Load() != 3 || len(store.Sessions) != 0 {
 		t.Fatalf("calls=%d sessions=%d", calls.Load(), len(store.Sessions))
 	}
-	if len(store.PlaybackStates) != 0 || len(store.PlaybackEvents) != 0 || len(store.DisplayPreferences) != 0 {
+	if len(store.PlaybackStates) != 0 || len(store.DisplayPreferences) != 0 {
 		t.Fatal("read-only Admin metadata mutated personal state")
 	}
 	store.mu.Lock()

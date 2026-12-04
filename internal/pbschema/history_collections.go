@@ -29,7 +29,7 @@ func metricRollups() *core.Collection {
 	c.Fields.Add(&core.SelectField{Name: "resolution", Required: true, MaxSelect: 1, Values: []string{"1m", "1h"}})
 	c.Fields.Add(&core.DateField{Name: "bucket", Required: true})
 	c.Fields.Add(&core.TextField{Name: "boot_id", Max: 64})
-	ints(c, "samples", "requests", "errors", "rejects", "userdata_fails", "overlay_fails", "bytes_in", "bytes_out")
+	ints(c, "samples", "requests", "errors", "rejects", "bytes_in", "bytes_out")
 	c.Fields.Add(&core.NumberField{Name: "mbps_in_peak"})
 	c.Fields.Add(&core.NumberField{Name: "mbps_out_peak"})
 	ints(c, "upstream_requests", "upstream_errors", "upstream_latency_sum_ms", "upstream_latency_max_ms",
@@ -60,9 +60,9 @@ func playbackSessions() *core.Collection {
 	ints(c, "start_position_ticks", "position_ticks", "runtime_ticks", "bytes_out")
 	c.Fields.Add(&core.BoolField{Name: "paused"})
 	c.AddIndex("idx_playback_sessions_key", true, "key", "")
-	c.AddIndex("idx_playback_sessions_started", false, "started_at", "")
-	c.AddIndex("idx_playback_sessions_user", false, "user_id, started_at", "")
-	c.AddIndex("idx_playback_sessions_item", false, "item_id", "")
+	c.AddIndex("idx_playback_sessions_started", false, "started_at, id", "")
+	c.AddIndex("idx_playback_sessions_user", false, "user_id, started_at, id", "")
+	c.AddIndex("idx_playback_sessions_item", false, "item_id, started_at, id", "")
 	return c
 }
 
@@ -83,8 +83,8 @@ func mediaStreams() *core.Collection {
 	c.Fields.Add(&core.JSONField{Name: "waits", MaxSize: 4096})
 	c.Fields.Add(&core.BoolField{Name: "invariant_observed"})
 	c.AddIndex("idx_media_streams_identity", true, "boot_id, stream_id", "")
-	c.AddIndex("idx_media_streams_completed", false, "completed_at", "")
-	c.AddIndex("idx_media_streams_user", false, "user_id, completed_at", "")
-	c.AddIndex("idx_media_streams_item", false, "item_id", "")
+	c.AddIndex("idx_media_streams_completed", false, "completed_at, id", "")
+	c.AddIndex("idx_media_streams_user", false, "user_id, completed_at, id", "")
+	c.AddIndex("idx_media_streams_item", false, "item_id, completed_at, id", "")
 	return c
 }

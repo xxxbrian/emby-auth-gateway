@@ -36,10 +36,13 @@ func TestPlaybackGuardScopesAndAllowsDirectPlayedItems(t *testing.T) {
 
 	mustPlaybackInfoStatus(t, gw.URL, tokenOne, "item-1", http.StatusForbidden)
 	mustPlaybackReportStatus(t, gw.URL, tokenOne, "item-1", http.StatusNoContent)
+	if len(store.PlaybackStates) != 0 {
+		t.Fatal("suppressed report persisted playback state")
+	}
 	mustPlaybackReportStatus(t, gw.URL, tokenOne, "item-2", http.StatusNoContent)
 	mustPlaybackReportStatus(t, gw.URL, tokenTwo, "item-1", http.StatusNoContent)
-	if len(store.PlaybackEvents) != 2 {
-		t.Fatalf("playback events = %d, want reports for other item and session", len(store.PlaybackEvents))
+	if len(store.PlaybackStates) != 2 {
+		t.Fatalf("playback states = %d, want reports for other item and session", len(store.PlaybackStates))
 	}
 
 	direct := mustRequest(t, http.MethodPost, gw.URL+"/emby/Users/gateway-user/PlayedItems/item-1?api_key="+tokenOne, nil)
@@ -67,8 +70,8 @@ func TestSuppressedPlaybackReportDoesNotRequireUpstream(t *testing.T) {
 	req := mustRequest(t, http.MethodPost, "http://gateway/emby/Sessions/Playing/Stopped?api_key="+token, strings.NewReader(`{"ItemId":"item-1","Played":true}`))
 	req.Header.Set("Content-Type", "application/json")
 	server.ServeHTTP(recorder, req)
-	if recorder.Code != http.StatusNoContent || len(store.PlaybackEvents) != 0 || store.findCalls != 0 || store.saveCalls != 0 {
-		t.Errorf("status/events/finds/saves = %d/%d/%d/%d, want 204/0/0/0", recorder.Code, len(store.PlaybackEvents), store.findCalls, store.saveCalls)
+	if recorder.Code != http.StatusNoContent || len(store.PlaybackStates) != 0 || store.findCalls != 0 || store.saveCalls != 0 {
+		t.Errorf("status/states/finds/saves = %d/%d/%d/%d, want 204/0/0/0", recorder.Code, len(store.PlaybackStates), store.findCalls, store.saveCalls)
 	}
 	if events := eventsOf(drainEvents(emitter), observe.KindPlayback); len(events) != 0 {
 		t.Errorf("suppressed report emitted playback telemetry: %+v", events)
@@ -98,8 +101,8 @@ func TestPlaybackInfoSuccessClearsGuard(t *testing.T) {
 	deny.Store(false)
 	mustPlaybackInfoStatus(t, gw.URL, token, "item-1", http.StatusOK)
 	mustPlaybackReportStatus(t, gw.URL, token, "item-1", http.StatusNoContent)
-	if len(store.PlaybackEvents) != 1 {
-		t.Fatalf("cleared guard still suppressed lifecycle report: %#v", store.PlaybackEvents)
+	if len(store.PlaybackStates) != 1 {
+		t.Fatalf("cleared guard still suppressed lifecycle report: %#v", store.PlaybackStates)
 	}
 }
 
@@ -146,7 +149,7 @@ func TestOldPlaybackInfoSuccessCannotClearNewDenial(t *testing.T) {
 		t.Fatalf("old PlaybackInfo status = %d, want %d", status, http.StatusOK)
 	}
 	mustPlaybackReportStatus(t, gw.URL, token, "item-1", http.StatusNoContent)
-	if len(store.PlaybackEvents) != 0 {
+	if len(store.PlaybackStates) != 0 {
 		t.Fatal("old success cleared newer denial guard")
 	}
 }

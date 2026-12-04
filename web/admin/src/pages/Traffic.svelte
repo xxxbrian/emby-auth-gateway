@@ -71,7 +71,6 @@
       <ChartCard title={t('chart.errors')} t={m?.t} series={pick(m, [{ key: 'errors_per_min', label: 'chart.errors_per_min', color: '--series-8', kind: 'area' }, { key: 'rejects_per_min', label: 'chart.rejects_per_min', color: '--series-4', kind: 'line' }])} format={count} stepSeconds={step} {markers} onzoom={zoom} {loading} error={metrics.error} />
       <ChartCard title={t('chart.error_rate')} t={m?.t} series={pick(m, [{ key: 'error_rate', label: 'chart.error_rate_series', color: '--series-8', kind: 'area' }, { key: 'upstream_error_rate', label: 'chart.upstream_error_rate', color: '--series-2', kind: 'line' }])} format={(v) => pct(v)} summary="avg" stepSeconds={step} {markers} onzoom={zoom} {loading} error={metrics.error} />
       <ChartCard title={t('chart.upstream_latency')} t={m?.t} series={pick(m, [{ key: 'upstream_latency_avg_ms', label: 'chart.avg', color: '--series-1', kind: 'area' }, { key: 'upstream_latency_max_ms', label: 'chart.slowest', color: '--series-2', kind: 'dashed' }])} format={ms} summary="avg" stepSeconds={step} {markers} onzoom={zoom} {loading} error={metrics.error} />
-      <ChartCard title={t('chart.reliability')} t={m?.t} series={pick(m, [{ key: 'userdata_fails_per_min', label: 'chart.userdata_fails', color: '--series-7', kind: 'line' }, { key: 'overlay_fails_per_min', label: 'chart.overlay_fails', color: '--series-5', kind: 'line' }])} format={count} stepSeconds={step} {markers} onzoom={zoom} {loading} error={metrics.error} />
     </div>
   {/if}
 </TabPanel>

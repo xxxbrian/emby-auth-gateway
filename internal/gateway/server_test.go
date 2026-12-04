@@ -1741,7 +1741,7 @@ func TestBrandingNonGETAndOtherPathsRemainAuthenticated(t *testing.T) {
 	}
 }
 
-func TestPlaybackEventsAndStateAreRecordedWithoutForwarding(t *testing.T) {
+func TestPlaybackStateIsRecordedWithoutForwarding(t *testing.T) {
 	const gatewayToken = "gateway-token"
 	var forwarded []string
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1773,8 +1773,8 @@ func TestPlaybackEventsAndStateAreRecordedWithoutForwarding(t *testing.T) {
 			t.Fatalf("%s status = %d, want 204", req.path, resp.StatusCode)
 		}
 	}
-	if len(forwarded) != 0 || len(store.PlaybackEvents) != 3 {
-		t.Fatalf("forwarded=%d events=%d, want 0/3", len(forwarded), len(store.PlaybackEvents))
+	if len(forwarded) != 0 {
+		t.Fatalf("forwarded = %v, want no playback reports", forwarded)
 	}
 	state, err := store.FindPlaybackState(context.Background(), "u1", "item-1")
 	if err != nil {
@@ -1786,9 +1786,9 @@ func TestPlaybackEventsAndStateAreRecordedWithoutForwarding(t *testing.T) {
 	if _, err := store.FindSessionByTokenHash(context.Background(), HashToken(gatewayToken)); err != nil {
 		t.Fatalf("session missing after playback: %v", err)
 	}
-	playbackJSON := mustJSON(t, store.PlaybackEvents)
+	playbackJSON := mustJSON(t, state)
 	if strings.Contains(playbackJSON, gatewayToken) || strings.Contains(playbackJSON, "backend-token") || strings.Contains(playbackJSON, "alice-pass") {
-		t.Fatalf("playback event leaked secret: %s", playbackJSON)
+		t.Fatalf("playback state leaked secret: %s", playbackJSON)
 	}
 }
 
@@ -1844,8 +1844,8 @@ func TestPlaybackPingAndCapabilitiesAreLocalOnly(t *testing.T) {
 			t.Fatalf("%s status = %d, want 204", path, resp.StatusCode)
 		}
 	}
-	if len(forwarded) != 0 || len(store.PlaybackEvents) != 0 || len(store.PlaybackStates) != 0 {
-		t.Fatalf("forwarded=%v events=%d states=%d, want no local/proxy side effects", forwarded, len(store.PlaybackEvents), len(store.PlaybackStates))
+	if len(forwarded) != 0 || len(store.PlaybackStates) != 0 {
+		t.Fatalf("forwarded=%v states=%d, want no local/proxy side effects", forwarded, len(store.PlaybackStates))
 	}
 }
 

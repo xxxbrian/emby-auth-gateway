@@ -266,11 +266,11 @@ Use `--backend-user-agent`, `--backend-authorization-client`, `--backend-authori
 
 ### Database contract and upgrades
 
-A fresh database initializes the canonical schema. An existing database must already match the exact schema of this release; startup validates it read-only and performs no migration or repair. Partial or modified schemas fail closed. Back up the complete PocketBase data directory before changing binaries.
+A fresh database initializes the canonical schema. Startup validates the current schema read-only and refuses partial or modified schemas.
 
-- From 0.12.5 or older: start v0.12.6 once. It validates the old schema, writes a full PocketBase backup named `pre-0-12-6-schema-*.zip` to `pb_data/backups`, and adds the admin history collections in one transaction. Then start 0.13.x.
-- 0.13.x refuses a database from 0.12.5 or older with an error that says to start v0.12.6 first; nothing is written.
-- From 0.12.6: start 0.13.x directly; the schema is unchanged.
+- For an existing database from v0.12.6 through v0.13.2, stop the old gateway and start **v0.13.3 once** with the same data directory before starting v0.13.4. v0.13.3 validates the previous schema, saves `pre-0-13-3-schema-*.zip` to the configured PocketBase backup destination (by default `pb_data/backups`), and applies the schema change in one transaction. Confirm startup succeeds before moving on. v0.13.4 removes this upgrade step.
+- For a database from v0.12.5 or earlier, start v0.12.6 once first. Then follow the v0.13.3 upgrade above.
+- To roll back, stop the gateway, extract the pre-upgrade backup into an empty data directory, and start the previous binary with `--dir` pointing to that directory.
 
 ## Start Commands
 
@@ -431,7 +431,7 @@ PocketBase gateway collections should not be anonymously readable:
 curl -i http://localhost:8090/api/collections/users/records
 curl -i http://localhost:8090/api/collections/gateway_sessions/records
 curl -i http://localhost:8090/api/collections/audit_logs/records
-curl -i http://localhost:8090/api/collections/playback_events/records
+curl -i http://localhost:8090/api/collections/playback_sessions/records
 curl -i http://localhost:8090/api/collections/user_item_data/records
 curl -i http://localhost:8090/api/collections/item_child_counts/records
 curl -i http://localhost:8090/api/collections/display_preferences/records
@@ -502,7 +502,7 @@ Hermetic HTTP canary/CORS smoke is the automated stand-in in CI.
 
 ## Security Notes
 
-- Keep the canonical PocketBase collections locked down. `users`, `gateway_sessions`, `audit_logs`, `playback_events`, `user_item_data`, `item_child_counts`, `display_preferences`, `path_policies`, `upstream_sources`, and `upstream_endpoints` should not be anonymously readable or writable. PocketBase superusers bypass collection rules and are the intended administrators.
+- Keep the canonical PocketBase collections locked down. `users`, `gateway_sessions`, `audit_logs`, `playback_sessions`, `user_item_data`, `item_child_counts`, `display_preferences`, `path_policies`, `upstream_sources`, and `upstream_endpoints` should not be anonymously readable or writable. PocketBase superusers bypass collection rules and are the intended administrators.
 - Gateway users are client identities only. Ordinary `users` records cannot access the PocketBase API and must not be used as an administrator boundary.
 - Gateway tokens are stored only as SHA-256 hashes.
 - Backend Emby passwords and backend Emby session tokens are stored as plaintext fields in PocketBase so administrators can configure and inspect backend records in the Admin UI. PocketBase superuser access or direct database file access is secret access.

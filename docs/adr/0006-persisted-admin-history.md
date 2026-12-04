@@ -3,6 +3,7 @@
 ## Status
 
 Accepted (0.12.6). The schema transition closed in 0.13.0.
+The next transition opens in 0.13.3 and closes in 0.13.4.
 
 ## Context
 
@@ -99,6 +100,19 @@ pinned fixture for the next transition.
 This process is the rule for any future schema change: one transitional
 release with a single upgrade step from the previous pinned fixture, then a
 release that removes it. There is never a migration chain.
+
+### Schema transition (0.13.3 → 0.13.4)
+
+0.13.3 accepts the exact v0.12.6 application schema from the frozen fixture.
+It requires a successful `pre-0-13-3-schema-*.zip` PocketBase backup before
+changing any application table. One transaction adds indexes for retention
+and admin paging, drops the write-only `playback_events` collection, and
+removes `userdata_fails` and `overlay_fails` from `metric_rollups`. The
+transaction validates the new schema before committing. UserData failures and
+overlay failures remain visible in live reliability counters and audit logs.
+
+Start 0.13.3 once on the existing data directory before starting 0.13.4.
+Keep the pre-upgrade archive to restore the database for an earlier binary.
 
 ## Consequences
 

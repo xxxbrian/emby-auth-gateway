@@ -4,7 +4,7 @@ import "github.com/pocketbase/pocketbase/core"
 
 // collections is the complete canonical application schema.
 func collections(ids map[string]string) []*core.Collection {
-	return append([]*core.Collection{sessions(ids["users"]), audit(ids["users"]), playback(ids["users"]), userData(ids["users"]), childCounts(), preferences(ids["users"]), policies(), routeRules(), sources(), endpoints(ids["upstream_sources"])}, historyCollections()...)
+	return append([]*core.Collection{sessions(ids["users"]), audit(ids["users"]), userData(ids["users"]), childCounts(), preferences(ids["users"]), policies(), routeRules(), sources(), endpoints(ids["upstream_sources"])}, historyCollections()...)
 }
 func base(name string) *core.Collection { c := core.NewBaseCollection(name); lock(c); return c }
 func dates(c *core.Collection) {
@@ -31,6 +31,10 @@ func sessions(uid string) *core.Collection {
 	c.Fields.Add(&core.DateField{Name: "revoked_at"})
 	dates(c)
 	c.AddIndex("idx_gateway_sessions_token_hash", true, "gateway_token_hash", "")
+	c.AddIndex("idx_gateway_sessions_expires", false, "expires_at", "")
+	c.AddIndex("idx_gateway_sessions_revoked", false, "revoked_at", "revoked_at != ''")
+	c.AddIndex("idx_gateway_sessions_created", false, "created", "")
+	c.AddIndex("idx_gateway_sessions_user_created", false, "gateway_user, created", "")
 	return c
 }
 func audit(uid string) *core.Collection {
@@ -53,22 +57,7 @@ func audit(uid string) *core.Collection {
 		c.Fields.Add(&core.NumberField{Name: n, OnlyInt: true})
 	}
 	c.Fields.Add(&core.BoolField{Name: "response_committed"})
-	return c
-}
-func playback(uid string) *core.Collection {
-	c := base("playback_events")
-	c.Fields.Add(rel("gateway_user", uid, true))
-	c.Fields.Add(&core.TextField{Name: "synthetic_user_id", Max: 80})
-	c.Fields.Add(&core.TextField{Name: "item_id", Required: true, Max: 80})
-	c.Fields.Add(&core.TextField{Name: "item_name", Max: 255})
-	c.Fields.Add(&core.SelectField{Name: "event", Required: true, Values: []string{"playing", "progress", "stopped"}})
-	c.Fields.Add(&core.NumberField{Name: "playback_position_ticks", OnlyInt: true})
-	c.Fields.Add(&core.BoolField{Name: "played"})
-	c.Fields.Add(&core.NumberField{Name: "played_percentage"})
-	c.Fields.Add(&core.TextField{Name: "remote_ip", Max: 80})
-	c.Fields.Add(&core.DateField{Name: "occurred_at", Required: true})
-	c.Fields.Add(&core.AutodateField{Name: "created", OnCreate: true})
-	c.AddIndex("idx_playback_events_gateway_item", false, "gateway_user, item_id", "")
+	c.AddIndex("idx_audit_logs_created", false, "created, id", "")
 	return c
 }
 func userData(uid string) *core.Collection {
@@ -101,6 +90,7 @@ func userData(uid string) *core.Collection {
 	c.AddIndex("idx_user_item_data_gateway_item", true, "gateway_user, item_id", "")
 	c.AddIndex("idx_user_item_data_gateway_series", false, "gateway_user, series_id", "")
 	c.AddIndex("idx_user_item_data_gateway_season", false, "gateway_user, season_id", "")
+	c.AddIndex("idx_user_item_data_gateway_updated", false, "gateway_user, updated, id", "")
 	return c
 }
 func childCounts() *core.Collection {

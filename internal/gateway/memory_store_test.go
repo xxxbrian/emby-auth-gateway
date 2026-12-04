@@ -14,7 +14,6 @@ type MemoryStore struct {
 	Sessions           map[string]*Session
 	AuditLogs          []AuditLog
 	PathPolicies       []PathPolicy
-	PlaybackEvents     []PlaybackEvent
 	PlaybackStates     map[string]*PlaybackState
 	ItemChildCounts    map[string]ItemChildCount
 	DisplayPreferences map[string]*DisplayPreference
@@ -278,16 +277,6 @@ func (m *MemoryStore) ListRouteRules(ctx context.Context) ([]RouteRule, error) {
 		}
 	}
 	return out, nil
-}
-
-func (m *MemoryStore) RecordPlaybackEvent(ctx context.Context, event PlaybackEvent) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if event.CreatedAt.IsZero() {
-		event.CreatedAt = time.Now().UTC()
-	}
-	m.PlaybackEvents = append(m.PlaybackEvents, event)
-	return nil
 }
 
 func (m *MemoryStore) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error) {

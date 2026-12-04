@@ -151,6 +151,27 @@ func TestHistoryRoutesRequireSessionAndConfiguredHistory(t *testing.T) {
 	}
 }
 
+func TestHistoryMetricsSeriesContract(t *testing.T) {
+	reader := history.NewReader(newTestApp(t), history.DefaultRetention())
+	handler, cookie, _ := historyHandler(t, reader, nil)
+	rec := get(t, handler, cookie, "/admin/api/v1/history/metrics")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var result history.MetricsResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.T) == 0 || len(result.Series["rps"]) != len(result.T) {
+		t.Fatalf("metrics response missing request series: %s", rec.Body.String())
+	}
+	for _, name := range []string{"userdata_fails_per_min", "overlay_fails_per_min"} {
+		if _, present := result.Series[name]; present {
+			t.Errorf("metrics response contains retired series %q", name)
+		}
+	}
+}
+
 func TestLiveStreamFramesCarryPlaybacksWithoutSeries(t *testing.T) {
 	reg := telemetry.New(nil)
 	h, cookie, sessions := historyHandler(t, nil, reg)
@@ -173,6 +194,15 @@ func TestLiveStreamFramesCarryPlaybacksWithoutSeries(t *testing.T) {
 	}
 	if live.Playbacks == nil || live.Transfers == nil || live.Overview["capacity"] == nil {
 		t.Fatalf("frame = %s", frame)
+	}
+	var reliability map[string]int64
+	if err := json.Unmarshal(live.Overview["reliability"], &reliability); err != nil {
+		t.Fatalf("decode live reliability: %v", err)
+	}
+	for _, name := range []string{"userdata_write_fail_5m", "overlay_fail_5m"} {
+		if _, present := reliability[name]; !present {
+			t.Errorf("live response missing reliability counter %q", name)
+		}
 	}
 	var series struct {
 		RPS []any `json:"rps"`
