@@ -202,6 +202,7 @@ func (r *UpstreamRuntime) MatchesAuthConfiguration(expected *UpstreamRuntime) bo
 type UpstreamAuthUpdate struct {
 	SourceID             string
 	ExpectedGenerationID string
+	ExpectedRuntime      *UpstreamRuntime
 	GenerationID         string
 	DeviceID             string
 	BackendUserID        string

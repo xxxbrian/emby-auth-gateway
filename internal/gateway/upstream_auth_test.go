@@ -612,7 +612,8 @@ func (s *fakeUpstreamAuthStore) CompareAndSwapUpstreamAuth(ctx context.Context, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.casCalls++
-	if s.runtime.Source.AuthGenerationID != update.ExpectedGenerationID {
+	if s.runtime.Source.AuthGenerationID != update.ExpectedGenerationID ||
+		(update.ExpectedRuntime != nil && !s.runtime.MatchesAuthConfiguration(update.ExpectedRuntime)) {
 		return ErrUpstreamAuthConflict
 	}
 	if s.casErr != nil && !s.persistOnCASErr {

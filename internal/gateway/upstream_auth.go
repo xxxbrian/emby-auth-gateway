@@ -85,18 +85,12 @@ func (a *upstreamAuthenticator) Refresh(ctx context.Context, failedToken string)
 
 func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, refresh bool) (*UpstreamRuntime, error) {
 	for range 2 {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		runtime, err := a.store.LoadDefaultUpstreamRuntime(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if upstreamAuthSatisfied(runtime, failedToken, refresh) {
 			return runtime, nil
-		}
-		if err := a.backoffError(runtime); err != nil {
-			return nil, err
 		}
 		flight := a.startFlight(ctx, failedToken, refresh)
 		select {
@@ -179,6 +173,7 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, runtime *UpstreamRunti
 		return nil, err
 	}
 	update := UpstreamAuthUpdate{SourceID: runtime.Source.ID, ExpectedGenerationID: runtime.Source.AuthGenerationID, GenerationID: generation, DeviceID: deviceID, BackendUserID: result.UserID, BackendToken: result.Token, AuthenticatedAt: a.clock().UTC()}
+	update.ExpectedRuntime = runtime
 	if err := a.store.CompareAndSwapUpstreamAuth(ctx, update); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), a.cleanupTimeout)
 		defer cancel()
@@ -186,7 +181,8 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, runtime *UpstreamRunti
 		if reloadErr == nil && upstreamAuthOwnershipMatches(current, update) {
 			return current, nil
 		}
-		if errors.Is(err, ErrUpstreamAuthConflict) && reloadErr == nil {
+		if errors.Is(err, ErrUpstreamAuthConflict) && reloadErr == nil &&
+			(upstreamAuthSatisfied(current, failedToken, refresh) || current.MatchesAuthConfiguration(runtime)) {
 			a.cleanupInvocationWithCurrent(cleanupCtx, result, runtime, deviceID, current)
 			return current, nil
 		}
@@ -271,10 +267,7 @@ func (a *upstreamAuthenticator) login(ctx context.Context, runtime *UpstreamRunt
 	if err != nil {
 		return result, errors.New("upstream authentication URL invalid")
 	}
-	body, err := json.Marshal(map[string]string{"Username": runtime.Source.BackendUsername, "Pw": runtime.Source.BackendPassword})
-	if err != nil {
-		return result, errors.New("upstream authentication request invalid")
-	}
+	body, _ := json.Marshal(map[string]string{"Username": runtime.Source.BackendUsername, "Pw": runtime.Source.BackendPassword})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return result, errors.New("upstream authentication request invalid")

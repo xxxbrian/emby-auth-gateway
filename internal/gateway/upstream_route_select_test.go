@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -329,7 +330,7 @@ func TestRefreshAfterUnauthorizedDoesNotRotateWhenOnlyRoutedEndpoint401s(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	refreshed, confirmed, err := server.refreshAfterUnauthorized(context.Background(), cfSnapshot)
+	refreshed, confirmed, err := server.refreshAfterUnauthorized(context.Background(), cfSnapshot, true)
 	if err != nil {
 		t.Fatalf("refreshAfterUnauthorized: %v", err)
 	}
@@ -384,7 +385,7 @@ func TestRefreshAfterUnauthorizedRotatesWhenDefaultEndpoint401s(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refreshed, confirmed, err := server.refreshAfterUnauthorized(context.Background(), snapshot)
+	refreshed, confirmed, err := server.refreshAfterUnauthorized(context.Background(), snapshot, false)
 	if err != nil {
 		t.Fatalf("refreshAfterUnauthorized: %v", err)
 	}
@@ -396,6 +397,71 @@ func TestRefreshAfterUnauthorizedRotatesWhenDefaultEndpoint401s(t *testing.T) {
 	}
 	if logins != 1 {
 		t.Fatalf("logins = %d, want 1", logins)
+	}
+}
+
+func TestRoutedWebSocketRetriesWithRefreshedToken(t *testing.T) {
+	t.Parallel()
+
+	var handshakes, routedProbes, logins int
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		status, body := http.StatusUnauthorized, ""
+		token := req.Header.Get("X-Emby-Token")
+		route := req.URL.Host + req.URL.Path
+		switch route {
+		case "primary.test/System/Info":
+			if token != "backend-token" {
+				t.Errorf("default probe used token %q", token)
+			}
+		case "primary.test/Users/AuthenticateByName":
+			logins++
+			status, body = http.StatusOK, `{"AccessToken":"replacement","ServerId":"backend-server","User":{"Id":"backend-user"}}`
+		case "primary.test/Sessions/Logout":
+			status = http.StatusNoContent
+		case "routed.test/System/Info":
+			routedProbes++
+			status = http.StatusNotFound
+		case "routed.test/embywebsocket":
+			handshakes++
+			if req.URL.Query().Get("api_key") != token || req.Header.Get("Upgrade") != "websocket" {
+				t.Error("routed handshake lost its upgrade headers or token")
+			}
+			if token == "replacement" {
+				status = http.StatusSwitchingProtocols
+			}
+		default:
+			t.Errorf("unexpected upstream route %s", route)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	store := testStore("http://primary.test")
+	store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://routed.test", Enabled: true}
+	server := NewServer(Config{HTTPClient: client}, store)
+	runtime, err := store.LoadDefaultUpstreamRuntime(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, "cf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/embywebsocket?api_key=gateway-token", nil)
+	original.Header.Set("Connection", "Upgrade")
+	original.Header.Set("Upgrade", "websocket")
+	request := httptest.NewRequest(http.MethodGet, "http://routed.test/embywebsocket?api_key=backend-token", nil)
+	request.Header = original.Header.Clone()
+	server.rewriteRequestHeaders(request.Header, upstream)
+	transport := upgradeRetryTransport{
+		base: client.Transport, server: server, original: original, session: testSession(),
+		upstream: upstream, gatewayToken: "gateway-token", rel: "/embywebsocket",
+	}
+	response, err := transport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusSwitchingProtocols || handshakes != 2 || logins != 1 || routedProbes != 0 {
+		t.Fatalf("status=%d handshakes=%d logins=%d routed probes=%d, want 101/2/1/0", response.StatusCode, handshakes, logins, routedProbes)
 	}
 }
 

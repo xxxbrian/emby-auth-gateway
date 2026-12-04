@@ -19,19 +19,17 @@ func (s *Store) RecordUpstreamAuthFailure(ctx context.Context, expected *gateway
 		return gateway.ErrBadRequest
 	}
 	err := s.app.RunInTransaction(func(tx core.App) error {
-		current, err := loadDefaultUpstreamRuntime(ctx, tx, tx.ConcurrentDB())
+		current, err := matchUpstreamAuthConfiguration(ctx, tx, expected)
 		if err != nil {
 			return err
 		}
-		if current.Source.ID != expected.Source.ID {
-			return gateway.ErrUpstreamNotFound
-		}
 		at := attemptedAt.UTC().Truncate(time.Millisecond)
-		if !current.MatchesAuthConfiguration(expected) || (current.Source.LastLoginAt != nil && current.Source.LastLoginAt.After(at)) {
+		if current.Source.LastLoginAt != nil && current.Source.LastLoginAt.After(at) {
 			return gateway.ErrUpstreamAuthConflict
 		}
 		_, err = tx.DB().Update("upstream_sources", dbx.Params{
 			"last_login_at": at.Format(types.DefaultDateLayout), "last_login_error": message,
+			"updated": dbx.NewExp(nextUpstreamUpdated),
 		}, dbx.HashExp{"id": expected.Source.ID, "key": "default", "auth_generation_id": expected.Source.AuthGenerationID}).WithContext(ctx).Execute()
 		if err != nil {
 			return err
@@ -39,4 +37,18 @@ func (s *Store) RecordUpstreamAuthFailure(ctx context.Context, expected *gateway
 		return ctx.Err()
 	})
 	return classifyUpstreamStoreError(ctx, err)
+}
+
+func matchUpstreamAuthConfiguration(ctx context.Context, tx core.App, expected *gateway.UpstreamRuntime) (*gateway.UpstreamRuntime, error) {
+	current, err := loadDefaultUpstreamRuntime(ctx, tx, tx.ConcurrentDB())
+	if err != nil {
+		return nil, err
+	}
+	if current.Source.ID != expected.Source.ID {
+		return nil, gateway.ErrUpstreamNotFound
+	}
+	if !current.MatchesAuthConfiguration(expected) {
+		return nil, gateway.ErrUpstreamAuthConflict
+	}
+	return current, nil
 }

@@ -23,6 +23,8 @@ type Store struct {
 
 const playbackStateItemIDBatchLimit = 50
 
+const nextUpstreamUpdated = `max(strftime('%Y-%m-%d %H:%M:%fZ', 'now'), coalesce(strftime('%Y-%m-%d %H:%M:%fZ', updated, '+0.001 seconds'), ''))`
+
 func New(app core.App) *Store {
 	return &Store{app: app}
 }
@@ -63,6 +65,11 @@ func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.U
 		return err
 	}
 	err := s.app.RunInTransaction(func(tx core.App) error {
+		if expected := update.ExpectedRuntime; expected != nil {
+			if _, err := matchUpstreamAuthConfiguration(ctx, tx, expected); err != nil {
+				return err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

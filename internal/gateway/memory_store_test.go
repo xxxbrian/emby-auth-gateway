@@ -123,7 +123,7 @@ func (m *MemoryStore) CompareAndSwapUpstreamAuth(ctx context.Context, update Ups
 	}
 	source, matched := m.UpstreamSources[update.SourceID]
 	matched = matched && source.ID == update.SourceID && source.Key == "default" && source.AuthGenerationID == update.ExpectedGenerationID
-	if !matched {
+	if !matched || update.ExpectedRuntime != nil {
 		runtime, _, err := loadMemoryDefaultUpstreamRuntime(m.UpstreamSources, m.UpstreamEndpoints)
 		if err != nil {
 			return err
@@ -131,7 +131,9 @@ func (m *MemoryStore) CompareAndSwapUpstreamAuth(ctx context.Context, update Ups
 		if runtime.Source.ID != update.SourceID {
 			return ErrUpstreamNotFound
 		}
-		return ErrUpstreamAuthConflict
+		if !matched || !runtime.MatchesAuthConfiguration(update.ExpectedRuntime) {
+			return ErrUpstreamAuthConflict
+		}
 	}
 	authenticatedAt := update.AuthenticatedAt.UTC()
 	source.AuthGenerationID = update.GenerationID

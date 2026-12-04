@@ -489,9 +489,13 @@ func (s *Server) prepareBackendUpgrade(ctx context.Context, r *http.Request, rel
 	return upstream
 }
 
-// refreshAfterUnauthorized confirms expiry with the default endpoint and
-// checks replacement credentials at the endpoint that rejected the request.
-func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstreamRequestSnapshot) (upstreamRequestSnapshot, bool, error) {
+// refreshAfterUnauthorized confirms that a route-specific 401 reflects shared
+// source credentials before rotating them. Probe failures deliberately leave
+// the original response in place, since they do not establish global expiry.
+//
+// The gateway can route an upgrade to a non-default endpoint that has no REST
+// interface. Its handshake validates the replacement; regular retries use a probe.
+func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstreamRequestSnapshot, validateViaHandshake bool) (upstreamRequestSnapshot, bool, error) {
 	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return upstream, false, err
@@ -500,8 +504,8 @@ func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstream
 	if err != nil || refreshed.baseURL != upstream.baseURL || refreshed.serverID != upstream.serverID {
 		return upstream, false, err
 	}
-	rotated := refreshed.token == upstream.token
-	if rotated {
+	needsRotation := refreshed.token == upstream.token
+	if needsRotation {
 		if err := s.upstreamAuth.backoffError(runtime); err != nil {
 			return upstream, true, err
 		}
@@ -513,16 +517,19 @@ func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstream
 		if err != nil || status != http.StatusUnauthorized {
 			return upstream, false, err
 		}
+		// Authoritative endpoint confirms the shared token is expired. Refresh it.
 		runtime, err = s.upstreamAuth.Refresh(ctx, upstream.token)
 		if err != nil {
 			return upstream, true, err
 		}
+		// Preserve the endpoint this request was routed to: the refreshed token is
+		// shared across endpoints, but the request must continue on its endpoint.
 		refreshed, err = upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
 		if err != nil || refreshed.baseURL != upstream.baseURL || refreshed.serverID != upstream.serverID {
 			return upstream, false, err
 		}
 	}
-	if !rotated || refreshed.baseURL != runtime.Endpoints.Default().BaseURL {
+	if !validateViaHandshake && (!needsRotation || refreshed.baseURL != runtime.Endpoints.Default().BaseURL) {
 		status, err := s.probeUpstreamAuth(ctx, refreshed)
 		if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
 			return upstream, false, err
