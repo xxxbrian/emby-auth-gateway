@@ -9,6 +9,8 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 
 	"github.com/pocketbase/dbx"
+	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/types"
 )
 
 func TestPersonalDataStoreContract(t *testing.T) {
@@ -55,6 +57,33 @@ func TestPersonalDataStoreContract(t *testing.T) {
 		}
 	})
 
+	t.Run("playback_timestamps", func(t *testing.T) {
+		start := time.Now().UTC().Truncate(time.Millisecond)
+		state, err := store.UpdatePlaybackState(ctx, alice, "timestamps", func(state *gateway.PlaybackState) {
+			state.PlaybackPositionTicks = 100
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, updated := personalTimestamps(t, app, "user_item_data", state.ID)
+		if created.Before(start) || created.After(time.Now()) || !updated.Equal(created) || !state.UpdatedAt.Equal(updated) {
+			t.Fatalf("fresh playback timestamps = %v, %v, returned %v, want one timestamp since %v", created, updated, state.UpdatedAt, start)
+		}
+
+		writeAt := updated.Add(time.Minute)
+		state, err = store.UpdatePlaybackState(ctx, alice, "timestamps", func(state *gateway.PlaybackState) {
+			state.IsFavorite = true
+			state.UpdatedAt = writeAt
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		newCreated, newUpdated := personalTimestamps(t, app, "user_item_data", state.ID)
+		if !newCreated.Equal(created) || !newUpdated.Equal(writeAt) || !state.UpdatedAt.Equal(newUpdated) {
+			t.Fatalf("updated playback timestamps = %v, %v, returned %v, want %v, %v", newCreated, newUpdated, state.UpdatedAt, created, writeAt)
+		}
+	})
+
 	t.Run("metadata_only_resolution_preserves_user_state", func(t *testing.T) {
 		orphanedAt, seenAt := playedAt.Add(time.Hour), playedAt.Add(2*time.Hour)
 		for _, state := range []gateway.PlaybackState{
@@ -71,6 +100,9 @@ func TestPersonalDataStoreContract(t *testing.T) {
 		before, err := store.FindPlaybackState(ctx, alice, "res-1")
 		if err != nil {
 			t.Fatalf("find before resolution: %v", err)
+		}
+		if !before.UpdatedAt.Equal(playedAt) {
+			t.Fatalf("before.UpdatedAt = %v, want %v", before.UpdatedAt, playedAt)
 		}
 		for _, res := range []gateway.PlaybackState{
 			{GatewayUserID: alice, SyntheticUserID: "syn-alice", ItemID: "res-1", ItemName: "Resolved", ItemType: "Movie", RunTimeTicks: 100000000, Fingerprint: "type=Movie|name=Resolved", OrphanedAt: &orphanedAt},
@@ -152,4 +184,52 @@ func TestPersonalDataStoreContract(t *testing.T) {
 			t.Fatalf("display_preferences rows = %d, err = %v, want 1", len(rows), err)
 		}
 	})
+
+	t.Run("display_preference_timestamps", func(t *testing.T) {
+		pref := gateway.DisplayPreference{GatewayUserID: alice, PreferenceID: "timestamps", Client: "emby", PayloadJSON: `{"SortOrder":"Ascending"}`}
+		start := time.Now().UTC().Truncate(time.Millisecond)
+		if err := store.SaveDisplayPreference(ctx, pref); err != nil {
+			t.Fatal(err)
+		}
+		first, err := store.FindDisplayPreference(ctx, alice, pref.PreferenceID, pref.Client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, updated := personalTimestamps(t, app, "display_preferences", first.ID)
+		if created.Before(start) || created.After(time.Now()) || !updated.Equal(created) || !first.UpdatedAt.Equal(updated) {
+			t.Fatalf("fresh preference timestamps = %v, %v, got %v, want one timestamp since %v", created, updated, first.UpdatedAt, start)
+		}
+
+		time.Sleep(time.Until(updated.Add(time.Millisecond)))
+		pref.PayloadJSON = `{"SortOrder":"Descending"}`
+		if err := store.SaveDisplayPreference(ctx, pref); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.FindDisplayPreference(ctx, alice, pref.PreferenceID, pref.Client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newCreated, newUpdated := personalTimestamps(t, app, "display_preferences", got.ID)
+		if got.ID != first.ID || !newCreated.Equal(created) || !newUpdated.After(updated) || !got.UpdatedAt.Equal(newUpdated) {
+			t.Fatalf("updated preference = %q, %v, %v, got %v, want %q, %v, and updated after %v", got.ID, newCreated, newUpdated, got.UpdatedAt, first.ID, created, updated)
+		}
+	})
+}
+
+func personalTimestamps(t *testing.T, app core.App, collection, id string) (time.Time, time.Time) {
+	t.Helper()
+	var row struct {
+		Created string `db:"created"`
+		Updated string `db:"updated"`
+	}
+	if err := app.DB().Select("created", "updated").From(collection).Where(dbx.HashExp{"id": id}).One(&row); err != nil {
+		t.Fatalf("read %s timestamps: %v", collection, err)
+	}
+	created, createdErr := time.Parse(types.DefaultDateLayout, row.Created)
+	updated, updatedErr := time.Parse(types.DefaultDateLayout, row.Updated)
+	if createdErr != nil || updatedErr != nil || created.IsZero() || updated.IsZero() ||
+		created.Format(types.DefaultDateLayout) != row.Created || updated.Format(types.DefaultDateLayout) != row.Updated {
+		t.Fatalf("%s stored created = %q, updated = %q, want nonzero canonical PocketBase timestamps", collection, row.Created, row.Updated)
+	}
+	return created, updated
 }

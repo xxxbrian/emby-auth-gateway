@@ -891,7 +891,8 @@ func savePlaybackRecord(ctx context.Context, app core.App, record *core.Record, 
 	} else {
 		record.Set("last_seen_at", nil)
 	}
-	record.Set("updated", state.UpdatedAt.Truncate(time.Millisecond))
+	updatedAt, _ := types.ParseDateTime(state.UpdatedAt.UTC().Truncate(time.Millisecond))
+	record.SetRaw("updated", updatedAt)
 	return upsertPersonalRecord(ctx, app, record, "gateway_user", "item_id")
 }
 
@@ -960,11 +961,10 @@ func upsertPersonalRecord(ctx context.Context, app core.App, record *core.Record
 		return err
 	}
 	if record.IsNew() {
-		now := time.Now().UTC().Format(types.DefaultDateLayout)
 		record.Id = core.GenerateDefaultRandomId()
-		record.Set("created", now)
+		record.SetRaw("created", types.NowDateTime().String())
 		if record.GetDateTime("updated").IsZero() {
-			record.Set("updated", now)
+			record.SetRaw("updated", record.GetRaw("created"))
 		}
 	}
 	params, err := record.IgnoreUnchangedFields(true).DBExport(app)

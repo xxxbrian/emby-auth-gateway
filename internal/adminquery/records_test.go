@@ -9,6 +9,9 @@ import (
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 )
 
 func seedAuditRecord(t *testing.T, app core.App, event string, status int, kind string, at time.Time) string {
@@ -212,5 +215,40 @@ func TestUserMediaIsLocalIsolatedAndFiltered(t *testing.T) {
 	}
 	if _, err = q.ListUserMedia(ctx, b, "recent", p.NextCursor, 1); err == nil {
 		t.Fatal("accepted cursor from another user")
+	}
+}
+
+func TestUserMediaPagesThroughPlaybackWrites(t *testing.T) {
+	t.Parallel()
+	app := newTestApp(t)
+	query := New(app, 2)
+	store := pbstore.New(app)
+	ctx := t.Context()
+	userID := seedMediaUser(t, app, "alice")
+	at := time.Date(2026, time.July, 17, 12, 30, 0, 123000000, time.UTC)
+	for i, itemID := range []string{"older", "newer"} {
+		if _, err := store.UpdatePlaybackState(ctx, userID, itemID, func(state *gateway.PlaybackState) {
+			state.PlaybackPositionTicks = 10000000
+			state.IsFavorite = true
+			state.UpdatedAt = at.Add(time.Duration(i) * time.Minute)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, view := range []string{"resume", "favorites"} {
+		t.Run(view, func(t *testing.T) {
+			first, err := query.ListUserMedia(ctx, userID, view, "", 1)
+			if err != nil || len(first.Items) != 1 || !first.HasMore || first.NextCursor == "" {
+				t.Fatalf("first %s page = %+v, err = %v", view, first, err)
+			}
+			second, err := query.ListUserMedia(ctx, userID, view, first.NextCursor, 1)
+			if err != nil || len(second.Items) != 1 || second.HasMore || second.NextCursor != "" {
+				t.Fatalf("second %s page = %+v, err = %v", view, second, err)
+			}
+			if first.Items[0].ItemID != "newer" || second.Items[0].ItemID != "older" {
+				t.Fatalf("%s page items = %q, %q, want newer, older", view, first.Items[0].ItemID, second.Items[0].ItemID)
+			}
+		})
 	}
 }
