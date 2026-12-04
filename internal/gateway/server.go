@@ -493,70 +493,76 @@ func (s *Server) prepareBackendUpgrade(ctx context.Context, r *http.Request, rel
 // source credentials before rotating them. Probe failures deliberately leave
 // the original response in place, since they do not establish global expiry.
 //
-// The gateway can route an upgrade to a non-default endpoint that has no REST
-// interface. Its handshake validates the replacement; regular retries use a probe.
+// For an upgrade, the handshake validates any replacement token. When the
+// request was routed to a non-default endpoint (e.g. a WS-only CDN that may
+// 401 REST paths such as /System/Info), the default endpoint is probed first:
+// only its 401 justifies rotating the shared token for everyone.
 func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstreamRequestSnapshot, validateViaHandshake bool) (upstreamRequestSnapshot, bool, error) {
 	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return upstream, false, err
 	}
+	current, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
+	if err != nil || current.baseURL != upstream.baseURL || current.serverID != upstream.serverID {
+		return upstream, false, err
+	}
+	if current.token != upstream.token {
+		return s.validateRefreshedToken(ctx, upstream, current, validateViaHandshake)
+	}
+	if err := s.upstreamAuth.backoffError(runtime); err != nil {
+		return upstream, true, err
+	}
+	unauthorized, err := s.probeUpstreamAuth(ctx, runtime.Endpoints.Default().BaseURL, current, func(status int) bool { return status == http.StatusUnauthorized })
+	if err != nil || !unauthorized {
+		return upstream, false, err
+	}
+	// Authoritative endpoint confirms the shared token is expired. Refresh it.
+	runtime, err = s.upstreamAuth.Refresh(ctx, upstream.token)
+	if err != nil {
+		return upstream, true, err
+	}
+	// Preserve the endpoint this request was routed to: the refreshed token is
+	// shared across endpoints, but the request must continue on its endpoint.
 	refreshed, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
 	if err != nil || refreshed.baseURL != upstream.baseURL || refreshed.serverID != upstream.serverID {
 		return upstream, false, err
 	}
-	needsRotation := refreshed.token == upstream.token
-	if needsRotation {
-		if err := s.upstreamAuth.backoffError(runtime); err != nil {
-			return upstream, true, err
-		}
-		authority, err := upstreamRequestSnapshotFromRuntime(runtime)
-		if err != nil {
-			return upstream, false, err
-		}
-		status, err := s.probeUpstreamAuth(ctx, authority)
-		if err != nil || status != http.StatusUnauthorized {
-			return upstream, false, err
-		}
-		// Authoritative endpoint confirms the shared token is expired. Refresh it.
-		runtime, err = s.upstreamAuth.Refresh(ctx, upstream.token)
-		if err != nil {
-			return upstream, true, err
-		}
-		// Preserve the endpoint this request was routed to: the refreshed token is
-		// shared across endpoints, but the request must continue on its endpoint.
-		refreshed, err = upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
-		if err != nil || refreshed.baseURL != upstream.baseURL || refreshed.serverID != upstream.serverID {
-			return upstream, false, err
-		}
-	}
-	if !validateViaHandshake && (!needsRotation || refreshed.baseURL != runtime.Endpoints.Default().BaseURL) {
-		status, err := s.probeUpstreamAuth(ctx, refreshed)
-		if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
+	return s.validateRefreshedToken(ctx, upstream, refreshed, validateViaHandshake || refreshed.baseURL == runtime.Endpoints.Default().BaseURL)
+}
+
+func (s *Server) validateRefreshedToken(ctx context.Context, upstream, refreshed upstreamRequestSnapshot, skipProbe bool) (upstreamRequestSnapshot, bool, error) {
+	if !skipProbe {
+		accepted, err := s.probeUpstreamAuth(ctx, refreshed.baseURL, refreshed, func(status int) bool {
+			return status >= http.StatusOK && status < http.StatusMultipleChoices
+		})
+		if err != nil || !accepted {
 			return upstream, false, err
 		}
 	}
 	return refreshed, true, nil
 }
 
-func (s *Server) probeUpstreamAuth(ctx context.Context, upstream upstreamRequestSnapshot) (int, error) {
-	u, err := backendURL(upstream.baseURL, "/System/Info")
+// probeUpstreamAuth checks credentials on the chosen endpoint without cookies
+// or redirects. The caller decides which response establishes the auth state.
+func (s *Server) probeUpstreamAuth(ctx context.Context, baseURL string, upstream upstreamRequestSnapshot, accept func(int) bool) (bool, error) {
+	u, err := backendURL(baseURL, "/System/Info")
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, upstreamAuthTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u, nil)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	s.rewriteRequestHeaders(req.Header, upstream)
 	resp, err := s.upstreamAuth.client.Do(req)
 	wrapResponseBodyOnce(resp)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode, nil
+	return accept(resp.StatusCode), nil
 }
 
 type pathPolicyFailure struct {

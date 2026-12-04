@@ -64,12 +64,7 @@ func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.U
 	if err := gateway.ValidateUpstreamAuthUpdate(update); err != nil {
 		return err
 	}
-	err := s.app.RunInTransaction(func(tx core.App) error {
-		if expected := update.ExpectedRuntime; expected != nil {
-			if _, err := matchUpstreamAuthConfiguration(ctx, tx, expected); err != nil {
-				return err
-			}
-		}
+	return s.writeUpstreamAuth(ctx, update.ExpectedRuntime, func(tx core.App, _ *gateway.UpstreamRuntime) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -102,7 +97,6 @@ func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.U
 		}
 		return gateway.ErrUpstreamAuthConflict
 	})
-	return classifyUpstreamStoreError(ctx, err)
 }
 
 func (s *Store) UpdateUpstreamServerInfo(ctx context.Context, update gateway.UpstreamServerInfoUpdate) error {
@@ -145,6 +139,50 @@ func (s *Store) UpdateUpstreamServerInfo(ctx context.Context, update gateway.Ups
 			return gateway.ErrUpstreamNotFound
 		}
 		return gateway.ErrUpstreamServerInfoConflict
+	})
+	return classifyUpstreamStoreError(ctx, err)
+}
+
+// RecordUpstreamAuthFailure writes a redacted status for the attempted configuration.
+func (s *Store) RecordUpstreamAuthFailure(ctx context.Context, expected *gateway.UpstreamRuntime, attemptedAt time.Time, message string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if expected == nil || attemptedAt.IsZero() || message == "" {
+		return gateway.ErrBadRequest
+	}
+	return s.writeUpstreamAuth(ctx, expected, func(tx core.App, current *gateway.UpstreamRuntime) error {
+		at := attemptedAt.UTC().Truncate(time.Millisecond)
+		if current.Source.LastLoginAt != nil && current.Source.LastLoginAt.After(at) {
+			return gateway.ErrUpstreamAuthConflict
+		}
+		_, err := tx.DB().Update("upstream_sources", dbx.Params{
+			"last_login_at": at.Format(types.DefaultDateLayout), "last_login_error": message,
+			"updated": dbx.NewExp(nextUpstreamUpdated),
+		}, dbx.HashExp{"id": expected.Source.ID, "key": "default", "auth_generation_id": expected.Source.AuthGenerationID}).WithContext(ctx).Execute()
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
+}
+
+func (s *Store) writeUpstreamAuth(ctx context.Context, expected *gateway.UpstreamRuntime, write func(core.App, *gateway.UpstreamRuntime) error) error {
+	err := s.app.RunInTransaction(func(tx core.App) error {
+		if expected == nil {
+			return write(tx, nil)
+		}
+		current, err := loadDefaultUpstreamRuntime(ctx, tx, tx.ConcurrentDB())
+		if err != nil {
+			return err
+		}
+		if current.Source.ID != expected.Source.ID {
+			return gateway.ErrUpstreamNotFound
+		}
+		if !current.MatchesAuthConfiguration(expected) {
+			return gateway.ErrUpstreamAuthConflict
+		}
+		return write(tx, current)
 	})
 	return classifyUpstreamStoreError(ctx, err)
 }

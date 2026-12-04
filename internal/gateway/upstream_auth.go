@@ -85,6 +85,9 @@ func (a *upstreamAuthenticator) Refresh(ctx context.Context, failedToken string)
 
 func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, refresh bool) (*UpstreamRuntime, error) {
 	for range 2 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		runtime, err := a.store.LoadDefaultUpstreamRuntime(ctx)
 		if err != nil {
 			return nil, err
@@ -106,6 +109,8 @@ func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, ref
 			if flight.err != nil || upstreamAuthSatisfied(flight.runtime, failedToken, refresh) {
 				return flight.runtime, flight.err
 			}
+			// A different caller intent may have led the flight. Re-evaluate from
+			// storage and start one new flight only when this caller still needs it.
 		}
 	}
 	return nil, ErrUpstreamAuthConflict
@@ -120,12 +125,7 @@ func (a *upstreamAuthenticator) startFlight(ctx context.Context, failedToken str
 	flight := &upstreamAuthFlight{done: make(chan struct{})}
 	a.flight = flight
 	go func() {
-		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.authTimeout)
-		defer cancel()
-		flight.attempted, flight.err = a.store.LoadDefaultUpstreamRuntime(workCtx)
-		if flight.err == nil {
-			flight.runtime, flight.err = a.lead(workCtx, flight.attempted, failedToken, refresh)
-		}
+		flight.runtime, flight.err = a.lead(ctx, flight, failedToken, refresh)
 		a.mu.Lock()
 		if flight.runtime != nil && !flight.runtime.MatchesAuthConfiguration(flight.attempted) {
 			a.failure = upstreamAuthFailure{}
@@ -147,7 +147,14 @@ func upstreamAuthSatisfied(runtime *UpstreamRuntime, failedToken string, refresh
 	return runtime.Source.BackendToken != failedToken
 }
 
-func (a *upstreamAuthenticator) lead(ctx context.Context, runtime *UpstreamRuntime, failedToken string, refresh bool) (*UpstreamRuntime, error) {
+func (a *upstreamAuthenticator) lead(ctx context.Context, flight *upstreamAuthFlight, failedToken string, refresh bool) (*UpstreamRuntime, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.authTimeout)
+	defer cancel()
+	runtime, err := a.store.LoadDefaultUpstreamRuntime(ctx)
+	if err != nil {
+		return nil, a.leaderError(ctx, err)
+	}
+	flight.attempted = runtime
 	if upstreamAuthSatisfied(runtime, failedToken, refresh) {
 		return runtime, nil
 	}
@@ -160,13 +167,15 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, runtime *UpstreamRunti
 	}
 	attemptedAt := a.clock().UTC()
 	result, loginErr := a.login(ctx, runtime, deviceID)
-	if loginErr == nil && result.Token == runtime.Source.BackendToken {
-		loginErr = errors.New("upstream authentication token collision")
-	}
 	if loginErr != nil {
 		a.recordFailure(runtime, attemptedAt, loginErr)
 		a.cleanupInvocation(result, runtime, deviceID)
 		return nil, loginErr
+	}
+	if result.Token == runtime.Source.BackendToken {
+		err := errors.New("upstream authentication token collision")
+		a.recordFailure(runtime, attemptedAt, err)
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		a.cleanupInvocation(result, runtime, deviceID)
@@ -181,19 +190,18 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, runtime *UpstreamRunti
 		if reloadErr == nil && upstreamAuthOwnershipMatches(current, update) {
 			return current, nil
 		}
-		if errors.Is(err, ErrUpstreamAuthConflict) && reloadErr == nil &&
-			(upstreamAuthSatisfied(current, failedToken, refresh) || current.MatchesAuthConfiguration(runtime)) {
-			a.cleanupInvocationWithCurrent(cleanupCtx, result, runtime, deviceID, current)
-			return current, nil
-		}
 		if reloadErr == nil {
 			a.cleanupInvocationWithCurrent(cleanupCtx, result, runtime, deviceID, current)
+			if errors.Is(err, ErrUpstreamAuthConflict) &&
+				(upstreamAuthSatisfied(current, failedToken, refresh) || current.MatchesAuthConfiguration(runtime)) {
+				return current, nil
+			}
 		}
-		return nil, err
+		return nil, a.leaderError(ctx, err)
 	}
 	authoritative, err := a.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
-		return nil, err
+		return nil, a.leaderError(ctx, err)
 	}
 	if upstreamAuthOwnershipMatches(authoritative, update) {
 		if a.retiring.TryLock() {
@@ -210,6 +218,13 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, runtime *UpstreamRunti
 		return authoritative, nil
 	}
 	return nil, errors.New("upstream authentication persistence mismatch")
+}
+
+func (a *upstreamAuthenticator) leaderError(ctx context.Context, err error) error {
+	if parentErr := ctx.Err(); parentErr != nil {
+		return parentErr
+	}
+	return err
 }
 
 func (a *upstreamAuthenticator) backoffError(runtime *UpstreamRuntime) error {
@@ -280,14 +295,14 @@ func (a *upstreamAuthenticator) login(ctx context.Context, runtime *UpstreamRunt
 	resp, err := a.client.Do(req)
 	if err != nil {
 		switch {
-		case ctx.Err() != nil:
-			return result, ctx.Err()
 		case errors.Is(err, context.DeadlineExceeded):
-			return result, context.DeadlineExceeded
+			err = context.DeadlineExceeded
 		case errors.Is(err, context.Canceled):
-			return result, context.Canceled
+			err = context.Canceled
+		default:
+			err = errors.New("upstream authentication request failed")
 		}
-		return result, errors.New("upstream authentication request failed")
+		return result, a.leaderError(ctx, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, upstreamAuthBodyLimit+1))
