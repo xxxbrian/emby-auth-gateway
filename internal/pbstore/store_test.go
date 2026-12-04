@@ -789,6 +789,31 @@ func TestPlaybackStateIsScopedByGatewayUserAndItem(t *testing.T) {
 	}
 }
 
+func TestPlaybackStateTicksRoundTripWithinExactRange(t *testing.T) {
+	t.Parallel()
+
+	app := newTestApp(t)
+	store := New(app)
+	userID := createGatewayUser(t, app, "alice", "gateway-user")
+	want := gateway.PlaybackState{
+		GatewayUserID:         userID,
+		SyntheticUserID:       "gateway-user",
+		ItemID:                "movie",
+		RunTimeTicks:          1<<53 - 1,
+		PlaybackPositionTicks: 1<<53 - 3,
+	}
+	if err := store.SavePlaybackState(t.Context(), want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.FindPlaybackState(t.Context(), userID, want.ItemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RunTimeTicks != want.RunTimeTicks || got.PlaybackPositionTicks != want.PlaybackPositionTicks {
+		t.Fatalf("runtime/position ticks = %d/%d, want %d/%d", got.RunTimeTicks, got.PlaybackPositionTicks, want.RunTimeTicks, want.PlaybackPositionTicks)
+	}
+}
+
 func TestUserItemDataFieldsAndDisplayPreferencesArePersisted(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)

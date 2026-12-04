@@ -41,6 +41,9 @@ func (s *Server) handlePersonalDataRequest(w http.ResponseWriter, r *http.Reques
 		return false
 	}
 	switch {
+	case (isResumePath(rel) || isNextUpPath(rel)) && queryHasPersonalFilter(r.URL.Query(), "Likes", "Dislikes", "IsFavoriteOrLikes"):
+		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
+		return true
 	case isResumePath(rel):
 		s.writeResumeItems(w, r, session, gatewayToken)
 		return true
@@ -56,7 +59,7 @@ func (s *Server) handlePersonalDataRequest(w http.ResponseWriter, r *http.Reques
 	case queryHasPersonalFilter(r.URL.Query()) && !isAllowedPersonalItemListPath(rel) && !isClearlyNonItemEndpoint(rel):
 		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
 		return true
-	case shouldLocalizePersonalFilter(rel, r.URL.Query()):
+	case isAllowedPersonalItemListPath(rel) && queryHasPersonalFilter(r.URL.Query()):
 		s.writePersonalFilteredItems(w, r, rel, session, gatewayToken)
 		return true
 	default:
@@ -323,13 +326,17 @@ func (s *Server) writePersonalFilteredItems(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	pq := parsePersonalQuery(rel, r.URL.Query())
-	if pq.hasPositive() {
+	pq, err := parsePersonalQuery(rel, r.URL.Query())
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if !pq.matchesState(PlaybackState{}) {
 		s.writePositivePersonalItems(w, r, rel, session, gatewayToken, pq)
 		return
 	}
 	escapedRel := s.escapedRelativePath(r.URL)
-	if pq.hasOnlyNegative() {
+	if len(pq.filters) > 0 {
 		s.writeNegativePersonalItems(w, r, escapedRel, session, gatewayToken, pq)
 		return
 	}
@@ -346,7 +353,16 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	q := cloneQuery(r.URL.Query())
+	pq, err := parsePersonalQuery(rel, r.URL.Query())
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if slices.ContainsFunc(pq.filters, func(filter personalFilter) bool { return filter.name != "IsPlayed" }) {
+		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
+		return
+	}
+	q := pq.backend
 	limit := intQuery(q, "Limit", 0)
 	if limit <= 0 {
 		limit = 20
@@ -355,7 +371,10 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 		limit = latestBackfillLimit
 	}
 	played := true
-	states, _ := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{Played: &played})
+	var states []PlaybackState
+	if len(pq.filters) == 0 {
+		states, _ = s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{Played: &played})
+	}
 	playedSet := playbackStateSet(states)
 	requestLimit := limit
 	status := http.StatusOK
@@ -377,7 +396,14 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 			if id != "" && playedSet[id] {
 				continue
 			}
-			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r)).(map[string]any)
+			if len(pq.filters) > 0 {
+				data, _ := mapField(rewritten, "UserData")
+				played, _ := boolField(data, "Played")
+				if id == "" || !pq.matchesState(PlaybackState{Played: played}) {
+					continue
+				}
+			}
 			kept = append(kept, rewritten)
 			if len(kept) >= limit {
 				break
@@ -398,16 +424,16 @@ func (s *Server) writeFilteredSessions(w http.ResponseWriter, r *http.Request, s
 		http.Error(w, "backend unavailable", http.StatusBadGateway)
 		return
 	}
-	rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, value, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
 	deviceID := upstream.identity.WithDefaults().DeviceID
 	if deviceID == "" {
 		writeJSON(w, status, []any{})
 		return
 	}
-	writeJSON(w, status, filterItemsValue(rewritten, func(item map[string]any) bool {
+	value = filterItemsValue(value, func(item map[string]any) bool {
 		id, _ := stringField(item, "DeviceId")
 		return id == deviceID
-	}))
+	})
+	writeJSON(w, status, s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, value, session, upstream, gatewayToken, s.gatewayBaseForRequest(r)))
 }
 
 func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, session *Session, gatewayToken string) {
@@ -666,7 +692,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session 
 	if len(ids) == 0 {
 		return []any{}, nil
 	}
-	requestQuery := cloneQuery(r.URL.Query())
+	requestQuery := resolutionQueryKeys(r.URL.Query())
 	q := queryForIDResolution(requestQuery, true)
 	out := make([]any, 0, len(ids))
 	now := time.Now().UTC()
@@ -936,7 +962,7 @@ func userDataDTO(state *PlaybackState) map[string]any {
 }
 
 func requestLikes(r *http.Request) (bool, bool) {
-	if raw := r.URL.Query().Get("Likes"); raw != "" {
+	if raw := takeQueryValueFold(r.URL.Query(), "Likes"); raw != "" {
 		v, err := strconv.ParseBool(raw)
 		return v, err == nil
 	}
@@ -948,7 +974,7 @@ func requestLikes(r *http.Request) (bool, bool) {
 }
 
 func requestHide(r *http.Request) (bool, bool) {
-	raw := strings.TrimSpace(r.URL.Query().Get("Hide"))
+	raw := strings.TrimSpace(takeQueryValueFold(r.URL.Query(), "Hide"))
 	if raw == "" {
 		return false, false
 	}
@@ -1178,13 +1204,13 @@ func splitFilterValues(values []string) []string {
 	return filters
 }
 
-func queryHasPersonalFilter(q url.Values) bool {
-	if q.Get("IsPlayed") != "" || q.Get("IsFavorite") != "" || q.Get("IsResumable") != "" {
-		return true
+func queryHasPersonalFilter(q url.Values, names ...string) bool {
+	matches := func(key string) bool {
+		name := canonicalPersonalFilter(key)
+		return name != "" && (len(names) == 0 || slices.Contains(names, name))
 	}
-	for _, filter := range splitFilterValues(q["Filters"]) {
-		switch strings.ToLower(filter) {
-		case "isplayed", "isunplayed", "isresumable", "isfavorite":
+	for key, values := range q {
+		if matches(key) || (strings.EqualFold(key, "Filters") && slices.ContainsFunc(splitFilterValues(values), matches)) {
 			return true
 		}
 	}
@@ -1199,10 +1225,6 @@ func isResumePath(rel string) bool {
 func isLatestItemsPath(rel string) bool {
 	parts := strings.Split(strings.Trim(rel, "/"), "/")
 	return len(parts) == 4 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items") && strings.EqualFold(parts[3], "Latest")
-}
-
-func shouldLocalizePersonalFilter(rel string, q url.Values) bool {
-	return queryHasPersonalFilter(q) && isAllowedPersonalItemListPath(rel)
 }
 
 func isNextUpPath(rel string) bool {

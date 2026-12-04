@@ -17,8 +17,7 @@ type personalQuery struct {
 	rel          string
 	raw          url.Values
 	backend      url.Values
-	positive     map[string]bool
-	negative     map[string]bool
+	filters      []personalFilter
 	pathSeriesID string
 	pathItemType string
 	start        int
@@ -27,66 +26,108 @@ type personalQuery struct {
 	sortOrder    []string
 }
 
+type personalFilter struct {
+	name string
+	want bool
+}
+
+var personalFilterNames = [...]string{"IsPlayed", "IsUnplayed", "IsFavorite", "IsResumable", "Likes", "Dislikes", "IsFavoriteOrLikes"}
+
 type resolvedPersonalItem struct {
 	item  map[string]any
 	state PlaybackState
 }
 
-func parsePersonalQuery(rel string, q url.Values) personalQuery {
+func parsePersonalQuery(rel string, q url.Values) (personalQuery, error) {
+	q = resolutionQueryKeys(q)
 	pq := personalQuery{
-		rel:      rel,
-		raw:      cloneQuery(q),
-		backend:  cloneQuery(q),
-		positive: map[string]bool{},
-		negative: map[string]bool{},
-		start:    intQuery(q, "StartIndex", 0),
-		limit:    intQuery(q, "Limit", 0),
-		sortBy:   splitFilterValues(q["SortBy"]),
+		rel:       rel,
+		raw:       q,
+		backend:   cloneQuery(q),
+		start:     intQuery(q, "StartIndex", 0),
+		limit:     intQuery(q, "Limit", 0),
+		sortBy:    splitFilterValues(q["SortBy"]),
+		sortOrder: splitFilterValues(q["SortOrder"]),
 	}
-	pq.sortOrder = splitFilterValues(q["SortOrder"])
-	filters := splitFilterValues(q["Filters"])
+	filterValues := takeQueryValuesFold(pq.backend, "Filters")
+	filters := splitFilterValues(filterValues)
 	remaining := make([]string, 0, len(filters))
 	for _, filter := range filters {
-		switch strings.ToLower(filter) {
-		case "isplayed":
-			pq.positive["played"] = true
-		case "isunplayed":
-			pq.negative["played"] = true
-		case "isfavorite":
-			pq.positive["favorite"] = true
-		case "isresumable":
-			pq.positive["resumable"] = true
-		default:
+		if name := canonicalPersonalFilter(filter); name != "" {
+			pq.addFilter(name, true)
+		} else {
 			remaining = append(remaining, filter)
 		}
 	}
-	pq.backend.Del("Filters")
-	if len(remaining) > 0 {
+	if len(pq.filters) == 0 && len(filterValues) > 0 {
+		pq.backend = cloneQuery(q)
+	} else if len(remaining) > 0 {
 		pq.backend.Set("Filters", strings.Join(remaining, ","))
 	}
-	pq.applyBoolFilter("IsPlayed", "played")
-	pq.applyBoolFilter("IsFavorite", "favorite")
-	pq.applyBoolFilter("IsResumable", "resumable")
+	for _, name := range personalFilterNames {
+		if raw := takeQueryValueFold(pq.backend, name); raw != "" {
+			value, err := strconv.ParseBool(raw)
+			if err != nil {
+				return personalQuery{}, err
+			}
+			pq.addFilter(name, value)
+		}
+	}
 	pq.applyPathConstraints(rel)
-	return pq
+	return pq, nil
 }
 
-func (pq *personalQuery) applyBoolFilter(queryName, key string) {
-	raw := pq.raw.Get(queryName)
-	if raw == "" {
-		return
+func canonicalPersonalFilter(name string) string {
+	for _, canonical := range personalFilterNames {
+		if strings.EqualFold(name, canonical) {
+			return canonical
+		}
 	}
-	value, err := strconv.ParseBool(raw)
-	if err != nil {
-		pq.backend.Del(queryName)
-		return
+	return ""
+}
+
+func takeQueryValuesFold(q url.Values, name string) []string {
+	values := slices.Clip(q[name])
+	q.Del(name)
+	var variants []string
+	for key := range q {
+		if strings.EqualFold(key, name) {
+			variants = append(variants, key)
+		}
 	}
-	if value {
-		pq.positive[key] = true
-	} else {
-		pq.negative[key] = true
+	slices.Sort(variants)
+	for _, key := range variants {
+		values = append(values, q[key]...)
+		q.Del(key)
 	}
-	pq.backend.Del(queryName)
+	return values
+}
+
+func takeQueryValueFold(q url.Values, name string) string {
+	if values := takeQueryValuesFold(q, name); len(values) > 0 {
+		return values[0]
+	}
+	return ""
+}
+
+func resolutionQueryKeys(q url.Values) url.Values {
+	local := cloneQuery(q)
+	for _, name := range [...]string{"MediaTypes", "IncludeItemTypes", "ExcludeItemTypes", "ParentId", "Recursive", "SeriesId"} {
+		if values := takeQueryValuesFold(local, name); len(values) > 0 {
+			if isLibraryScopeParam(name) || name == "SeriesId" {
+				values = values[:1]
+			}
+			local[name] = values
+		}
+	}
+	return local
+}
+
+func (pq *personalQuery) addFilter(name string, want bool) {
+	if name == "IsUnplayed" {
+		name, want = "IsPlayed", !want
+	}
+	pq.filters = append(pq.filters, personalFilter{name: name, want: want})
 }
 
 func (pq *personalQuery) applyPathConstraints(rel string) {
@@ -104,28 +145,27 @@ func (pq *personalQuery) applyPathConstraints(rel string) {
 	}
 }
 
-func (pq personalQuery) hasPositive() bool { return len(pq.positive) > 0 }
-
-func (pq personalQuery) hasOnlyNegative() bool { return len(pq.positive) == 0 && len(pq.negative) > 0 }
-
 func (pq personalQuery) matchesState(state PlaybackState) bool {
-	if pq.positive["played"] && !state.Played {
-		return false
-	}
-	if pq.positive["favorite"] && !state.IsFavorite {
-		return false
-	}
-	if pq.positive["resumable"] && !state.IsResumable() {
-		return false
-	}
-	if pq.negative["played"] && state.Played {
-		return false
-	}
-	if pq.negative["favorite"] && state.IsFavorite {
-		return false
-	}
-	if pq.negative["resumable"] && state.IsResumable() {
-		return false
+	liked := state.Likes != nil && *state.Likes
+	for _, filter := range pq.filters {
+		var matches bool
+		switch filter.name {
+		case "IsPlayed":
+			matches = state.Played
+		case "IsFavorite":
+			matches = state.IsFavorite
+		case "IsResumable":
+			matches = state.IsResumable()
+		case "Likes":
+			matches = liked
+		case "Dislikes":
+			matches = state.Likes != nil && !*state.Likes
+		case "IsFavoriteOrLikes":
+			matches = state.IsFavorite || liked
+		}
+		if matches != filter.want {
+			return false
+		}
 	}
 	return true
 }
@@ -185,15 +225,21 @@ func (s *Server) writePositivePersonalItems(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "items unavailable", http.StatusInternalServerError)
 		return
 	}
-	if pq.positive["played"] {
+	wantPlayed := slices.Contains(pq.filters, personalFilter{"IsPlayed", true})
+	filterPlayed := wantPlayed || slices.Contains(pq.filters, personalFilter{"IsPlayed", false})
+	if wantPlayed {
 		states = addPlayedContainerCandidates(states)
+	}
+	requested := map[string]bool{}
+	for _, id := range splitFilterValues([]string{takeQueryValueFold(pq.backend, "Ids")}) {
+		requested[id] = true
 	}
 	candidates := make([]PlaybackState, 0, len(states))
 	for _, state := range states {
-		if (state.ItemType == "" || isPlaybackContainer(state.ItemType)) && (pq.positive["played"] || pq.negative["played"]) {
-			state.Played = pq.positive["played"]
+		if filterPlayed && (state.ItemType == "" || isPlaybackContainer(state.ItemType)) {
+			state.Played = wantPlayed
 		}
-		if pq.matchesState(state) && pq.matchesKnownStateStructure(state) {
+		if (len(requested) == 0 || requested[state.ItemID]) && pq.matchesState(state) && pq.matchesKnownStateStructure(state) {
 			candidates = append(candidates, state)
 		}
 	}
@@ -276,6 +322,8 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 	status := http.StatusOK
 	upstreamTotal := -1
 	now := time.Now().UTC()
+	filterPlayed := slices.Contains(pq.filters, personalFilter{"IsPlayed", false})
+	filterResumable := slices.Contains(pq.filters, personalFilter{"IsResumable", false})
 	for scanned < personalScanItemLimit && len(items) < limit {
 		q := cloneQuery(pq.backend)
 		q.Set("StartIndex", strconv.Itoa(backendStart))
@@ -295,7 +343,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 			break
 		}
 		var seriesIDs, seasonIDs []string
-		if pq.negative["played"] || pq.negative["resumable"] {
+		if filterPlayed || filterResumable {
 			seriesIDs, seasonIDs = aggregateItemIDs(batch)
 		}
 		if len(seriesIDs)+len(seasonIDs) > 0 {
@@ -367,7 +415,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 			}
 			var rewritten map[string]any
 			itemType, _ := stringField(item, "Type")
-			if isPlaybackContainer(itemType) && (pq.negative["played"] || (pq.negative["resumable"] && state.PlaybackPositionTicks > 0 && !state.HideFromResume)) {
+			if isPlaybackContainer(itemType) && (filterPlayed || (filterResumable && state.PlaybackPositionTicks > 0 && !state.HideFromResume)) {
 				estimateFromStates = false
 				if aggregates.Series == nil {
 					aggregates, err = s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
@@ -409,7 +457,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 	}
 	total := len(items)
 	if upstreamTotal >= 0 && estimateFromStates {
-		total = estimateNegativeTotal(upstreamTotal, states, pq)
+		total = estimateNegativeTotal(upstreamTotal, states, pq, filterPlayed || filterResumable)
 		if total < len(items)+pq.start {
 			total = len(items) + pq.start
 		}
@@ -595,13 +643,13 @@ func (pq personalQuery) matchesResolvedPath(item map[string]any) bool {
 	return true
 }
 
-func estimateNegativeTotal(upstreamTotal int, states []PlaybackState, pq personalQuery) int {
+func estimateNegativeTotal(upstreamTotal int, states []PlaybackState, pq personalQuery, aggregateFilter bool) int {
 	excluded := 0
 	for _, state := range states {
-		if state.OrphanedAt != nil || !pq.matchesCompleteKnownStateStructure(state) {
+		if state.OrphanedAt != nil || (aggregateFilter && isPlaybackContainer(state.ItemType)) || !pq.matchesCompleteKnownStateStructure(state) {
 			continue
 		}
-		if (pq.negative["played"] && state.Played) || (pq.negative["favorite"] && state.IsFavorite) || (pq.negative["resumable"] && state.IsResumable()) {
+		if !pq.matchesState(state) {
 			excluded++
 		}
 	}

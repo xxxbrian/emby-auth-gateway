@@ -303,4 +303,47 @@ func TestGatewayPersonalDataWithPBStore(t *testing.T) {
 			t.Errorf("Sessions = %s, want only device-backend playing movie 9", payload)
 		}
 	})
+
+	t.Run("grouped_latest_played_filters", func(t *testing.T) {
+		t.Parallel()
+		h := newPersonalDataHarness(t, map[string]string{
+			"/emby/Users/backend-user/Items/Latest": "items_latest.json",
+		})
+		user := h.loginUser(t, "alice", "syn-alice")
+		userPath := "/emby/Users/" + user.syntheticID
+		for _, id := range []string{"16", "17", "18"} {
+			h.do(t, user, http.MethodPost, userPath+"/PlayedItems/"+id, "", http.StatusOK)
+		}
+
+		for _, test := range []struct {
+			name  string
+			query string
+			ids   []string
+		}{
+			{name: "played", query: "?isplayed=true", ids: []string{"13"}},
+			{name: "unplayed", query: "?Filters=IsUnplayed", ids: []string{"10", "9"}},
+			{name: "default", ids: []string{"10", "9", "13"}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				payload := h.do(t, user, http.MethodGet, userPath+"/Items/Latest"+test.query, "", http.StatusOK)
+				var items []struct {
+					ID       string
+					UserData struct{ Played bool }
+				}
+				if err := json.Unmarshal(payload, &items); err != nil {
+					t.Fatal(err)
+				}
+				ids := make([]string, 0, len(items))
+				for _, item := range items {
+					ids = append(ids, item.ID)
+					if item.UserData.Played != (item.ID == "13") {
+						t.Errorf("Latest item %s Played = %t, want %t", item.ID, item.UserData.Played, item.ID == "13")
+					}
+				}
+				if !slices.Equal(ids, test.ids) {
+					t.Errorf("Latest item IDs = %v, want %v", ids, test.ids)
+				}
+			})
+		}
+	})
 }
