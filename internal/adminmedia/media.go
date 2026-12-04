@@ -29,7 +29,7 @@ const (
 	waitTimeout = 8 * time.Second
 )
 
-// fetchTimeout bounds one detached upstream metadata fetch (var for tests).
+// fetchTimeout bounds one detached upstream fetch.
 var fetchTimeout = 15 * time.Second
 
 var ErrInvalid = errors.New("invalid media request")
@@ -334,13 +334,17 @@ func (s *Service) Image(ctx context.Context, source, id, kind, size string) ([]b
 		return cached.data, cached.contentType, 200
 	}
 	s.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, "", http.StatusServiceUnavailable
+	}
 	select {
 	case s.imageAdmissions <- struct{}{}:
-		defer func() { <-s.imageAdmissions }()
 	default:
 		return nil, "", http.StatusServiceUnavailable
 	}
 	ch := s.imageFlights.DoChan(key, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+		defer cancel()
 		select {
 		case s.imageSlots <- struct{}{}:
 			defer func() { <-s.imageSlots }()
@@ -362,7 +366,7 @@ func (s *Service) Image(ctx context.Context, source, id, kind, size string) ([]b
 			return imageResult{status: 502}, nil
 		}
 		current, err := s.SourceRef(ctx)
-		if err != nil {
+		if err != nil || ctx.Err() != nil {
 			return imageResult{status: 503}, nil
 		}
 		if current != source {
@@ -396,9 +400,14 @@ func (s *Service) Image(ctx context.Context, source, id, kind, size string) ([]b
 	})
 	select {
 	case <-ctx.Done():
+		go func() {
+			<-ch
+			<-s.imageAdmissions
+		}()
 		return nil, "", 503
 	case result := <-ch:
-		if result.Err != nil {
+		<-s.imageAdmissions
+		if result.Err != nil || ctx.Err() != nil {
 			return nil, "", 503
 		}
 		r := result.Val.(imageResult)

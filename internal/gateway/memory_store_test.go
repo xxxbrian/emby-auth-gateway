@@ -123,7 +123,7 @@ func (m *MemoryStore) CompareAndSwapUpstreamAuth(ctx context.Context, update Ups
 	}
 	source, matched := m.UpstreamSources[update.SourceID]
 	matched = matched && source.ID == update.SourceID && source.Key == "default" && source.AuthGenerationID == update.ExpectedGenerationID
-	if !matched {
+	if !matched || update.ExpectedRuntime != nil {
 		runtime, _, err := loadMemoryDefaultUpstreamRuntime(m.UpstreamSources, m.UpstreamEndpoints)
 		if err != nil {
 			return err
@@ -131,7 +131,9 @@ func (m *MemoryStore) CompareAndSwapUpstreamAuth(ctx context.Context, update Ups
 		if runtime.Source.ID != update.SourceID {
 			return ErrUpstreamNotFound
 		}
-		return ErrUpstreamAuthConflict
+		if !matched || !runtime.MatchesAuthConfiguration(update.ExpectedRuntime) {
+			return ErrUpstreamAuthConflict
+		}
 	}
 	authenticatedAt := update.AuthenticatedAt.UTC()
 	source.AuthGenerationID = update.GenerationID
@@ -142,6 +144,25 @@ func (m *MemoryStore) CompareAndSwapUpstreamAuth(ctx context.Context, update Ups
 	source.LastLoginAt = &authenticatedAt
 	source.LastLoginError = ""
 	m.UpstreamSources[update.SourceID] = source
+	return nil
+}
+
+func (m *MemoryStore) RecordUpstreamAuthFailure(ctx context.Context, expected *UpstreamRuntime, at time.Time, message string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, key, err := loadMemoryDefaultUpstreamRuntime(m.UpstreamSources, m.UpstreamEndpoints)
+	if err != nil {
+		return err
+	}
+	if !current.MatchesAuthConfiguration(expected) {
+		return ErrUpstreamAuthConflict
+	}
+	source := current.Source
+	source.LastLoginAt, source.LastLoginError = &at, message
+	m.UpstreamSources[key] = source
 	return nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -109,58 +110,83 @@ func TestUpstreamAuthenticatorConcurrentEnsureUsesOneLoginAndCAS(t *testing.T) {
 	}
 }
 
-func TestUpstreamAuthenticatorCanceledWaiterAndLeaderRetry(t *testing.T) {
-	store := &fakeUpstreamAuthStore{runtime: preContractRuntime()}
-	firstStarted := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	var mu sync.Mutex
-	logins := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		logins++
-		attempt := logins
-		mu.Unlock()
-		if attempt == 1 {
-			close(firstStarted)
+func TestUpstreamAuthenticatorSharesLoginAfterFirstWaiterCancels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakeUpstreamAuthStore{runtime: preContractRuntime()}
+		release := make(chan struct{})
+		logins := 0
+		auth := configuredAuth(store, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			logins++
 			select {
+			case <-release:
 			case <-r.Context().Done():
-			case <-releaseFirst:
+				return nil, r.Context().Err()
 			}
-			return
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"AccessToken":"new","ServerId":"server","User":{"Id":"user"}}`))}, nil
+		})})
+		firstCtx, cancelFirst := context.WithCancel(t.Context())
+		defer cancelFirst()
+		firstDone := make(chan error, 1)
+		go func() { _, err := auth.Ensure(firstCtx); firstDone <- err }()
+		synctest.Wait()
+		liveDone := make(chan error, 1)
+		go func() { _, err := auth.Ensure(t.Context()); liveDone <- err }()
+		synctest.Wait()
+		cancelFirst()
+		if err := <-firstDone; !errors.Is(err, context.Canceled) {
+			t.Errorf("canceled waiter error = %v", err)
 		}
-		_, _ = w.Write([]byte(`{"AccessToken":"new","ServerId":"server","User":{"Id":"user"}}`))
-	}))
-	defer server.Close()
-	store.setRuntimeEndpointBaseURL(server.URL)
-	auth := newUpstreamAuthenticator(store, server.Client())
-	auth.deviceID = func() (string, error) { return "NEW", nil }
-	auth.generation = func() (string, error) { return "next", nil }
-	leaderCtx, cancelLeader := context.WithCancel(context.Background())
-	leaderDone := make(chan error, 1)
-	go func() { _, err := auth.Ensure(leaderCtx); leaderDone <- err }()
-	<-firstStarted
-	waiterCtx, cancelWaiter := context.WithCancel(context.Background())
-	waiterDone := make(chan error, 1)
-	go func() { _, err := auth.Ensure(waiterCtx); waiterDone <- err }()
-	cancelWaiter()
-	if err := <-waiterDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled waiter error = %v", err)
+		synctest.Wait()
+		close(release)
+		if err := <-liveDone; err != nil {
+			t.Fatalf("live waiter error = %v", err)
+		}
+		if logins != 1 || store.casCalls != 1 {
+			t.Fatalf("logins=%d CAS=%d, want one login and one CAS", logins, store.casCalls)
+		}
+	})
+}
+
+func TestUpstreamAuthenticatorBacksOffMatchingConfiguration(t *testing.T) {
+	store := &fakeUpstreamAuthStore{runtime: managedRuntime("old")}
+	var logins int
+	auth := configuredAuth(store, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusNoContent, ""
+		if r.URL.Path == "/Users/AuthenticateByName" {
+			logins++
+			status, body = http.StatusUnauthorized, "fixture credential rejected"
+			if r.Body != nil {
+				data, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(data), "replacement-password") {
+					status, body = http.StatusOK, `{"AccessToken":"new","ServerId":"server","User":{"Id":"user"}}`
+				}
+			}
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})})
+	now := time.Now().UTC()
+	auth.clock = func() time.Time { return now }
+	_, firstErr := auth.Refresh(t.Context(), "old")
+	if firstErr == nil {
+		t.Fatal("first login succeeded with rejected credentials")
 	}
-	liveDone := make(chan error, 1)
-	go func() { _, err := auth.Ensure(context.Background()); liveDone <- err }()
-	cancelLeader()
-	close(releaseFirst)
-	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("leader error = %v", err)
+	now = now.Add(4 * time.Second)
+	if _, err := auth.Refresh(t.Context(), "old"); err != firstErr || logins != 1 {
+		t.Fatalf("within first backoff: logins=%d err=%v", logins, err)
 	}
-	if err := <-liveDone; err != nil {
-		t.Fatalf("live waiter retry error = %v", err)
+	now = now.Add(time.Second)
+	if _, err := auth.Refresh(t.Context(), "old"); err == nil || logins != 2 {
+		t.Fatalf("after first backoff: logins=%d err=%v", logins, err)
 	}
-	mu.Lock()
-	gotLogins := logins
-	mu.Unlock()
-	if gotLogins != 2 || store.casCalls != 1 {
-		t.Fatalf("logins=%d CAS=%d", gotLogins, store.casCalls)
+	now = now.Add(5 * time.Second)
+	if _, err := auth.Refresh(t.Context(), "old"); err == nil || logins != 2 {
+		t.Fatalf("within doubled backoff: logins=%d err=%v", logins, err)
+	}
+	store.mu.Lock()
+	store.runtime.Source.BackendPassword = "replacement-password"
+	store.mu.Unlock()
+	if runtime, err := auth.Refresh(t.Context(), "old"); err != nil || runtime.Source.BackendToken != "new" || logins != 3 {
+		t.Fatalf("replacement credentials: logins=%d runtime=%v err=%v", logins, runtime, err)
 	}
 }
 
@@ -362,27 +388,37 @@ func TestUpstreamAuthenticatorCASConflictAndAmbiguousOwnership(t *testing.T) {
 }
 
 func TestUpstreamAuthenticatorRetiresOnlyManagedOldIdentity(t *testing.T) {
-	store := &fakeUpstreamAuthStore{runtime: managedRuntime("old")}
-	store.runtime.Source.ClientIdentity.DeviceID = "OLD-DEVICE"
-	var logoutToken, logoutDevice, logoutUser string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/Sessions/Logout" {
-			logoutToken = r.Header.Get("X-Emby-Token")
-			auth := ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
-			logoutDevice, logoutUser = auth.DeviceID, auth.UserID
-			return
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakeUpstreamAuthStore{runtime: managedRuntime("old")}
+		store.runtime.Source.ClientIdentity.DeviceID = "OLD-DEVICE"
+		release := make(chan struct{})
+		var logout AuthHeader
+		var logoutToken string
+		auth := configuredAuth(store, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/Sessions/Logout" {
+				logoutToken = r.Header.Get("X-Emby-Token")
+				logout = ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
+				<-release
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"AccessToken":"new","ServerId":"server","User":{"Id":"new-user"}}`))}, nil
+		})})
+		done := make(chan error, 1)
+		go func() { _, err := auth.Refresh(t.Context(), "old"); done <- err }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("refresh error = %v", err)
+			}
+		default:
+			t.Error("refresh waited for old identity logout")
 		}
-		_, _ = w.Write([]byte(`{"AccessToken":"new","ServerId":"server","User":{"Id":"new-user"}}`))
-	}))
-	defer server.Close()
-	store.setRuntimeEndpointBaseURL(server.URL)
-	auth := configuredAuth(store, server.Client())
-	if _, err := auth.Refresh(context.Background(), "old"); err != nil {
-		t.Fatal(err)
-	}
-	if logoutToken != "old" || logoutDevice != "OLD-DEVICE" || logoutUser != "user" {
-		t.Fatalf("old logout token=%q device=%q user=%q", logoutToken, logoutDevice, logoutUser)
-	}
+		close(release)
+		if logoutToken != "old" || logout.DeviceID != "OLD-DEVICE" || logout.UserID != "user" {
+			t.Fatalf("old logout token=%q device=%q user=%q", logoutToken, logout.DeviceID, logout.UserID)
+		}
+	})
 }
 
 func TestUpstreamAuthenticatorGeneratorCollisionStopsBeforeLogin(t *testing.T) {
@@ -552,7 +588,21 @@ func (s *fakeUpstreamAuthStore) LoadDefaultUpstreamRuntime(ctx context.Context) 
 	}
 	copy := *s.runtime
 	copy.Source = cloneUpstreamSource(s.runtime.Source)
+	copy.Endpoints = append(UpstreamEndpoints(nil), s.runtime.Endpoints...)
 	return &copy, nil
+}
+
+func (s *fakeUpstreamAuthStore) RecordUpstreamAuthFailure(ctx context.Context, expected *UpstreamRuntime, at time.Time, message string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !s.runtime.MatchesAuthConfiguration(expected) {
+		return ErrUpstreamAuthConflict
+	}
+	s.runtime.Source.LastLoginAt, s.runtime.Source.LastLoginError = &at, message
+	return nil
 }
 
 func (s *fakeUpstreamAuthStore) CompareAndSwapUpstreamAuth(ctx context.Context, update UpstreamAuthUpdate) error {
@@ -562,7 +612,8 @@ func (s *fakeUpstreamAuthStore) CompareAndSwapUpstreamAuth(ctx context.Context, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.casCalls++
-	if s.runtime.Source.AuthGenerationID != update.ExpectedGenerationID {
+	if s.runtime.Source.AuthGenerationID != update.ExpectedGenerationID ||
+		(update.ExpectedRuntime != nil && !s.runtime.MatchesAuthConfiguration(update.ExpectedRuntime)) {
 		return ErrUpstreamAuthConflict
 	}
 	if s.casErr != nil && !s.persistOnCASErr {

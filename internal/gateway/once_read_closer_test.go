@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
 
 func TestOnceReadCloserReturnsFirstCloseResult(t *testing.T) {
@@ -84,6 +85,10 @@ func TestProxyCloseLifecycleInitialSuccess(t *testing.T) {
 }
 
 func TestProxyUnauthorizedAndRangeRetryCloseLifecycle(t *testing.T) {
+	synctest.Test(t, checkProxyUnauthorizedAndRangeRetryCloseLifecycle)
+}
+
+func checkProxyUnauthorizedAndRangeRetryCloseLifecycle(t *testing.T) {
 	initial := newLifecycleCloseBody("stale", nil)
 	probe := newLifecycleCloseBody("stale", nil)
 	auth := newLifecycleCloseBody(`{"AccessToken":"new-token","ServerId":"backend-server","User":{"Id":"backend-user","Name":"shared"}}`, nil)
@@ -130,6 +135,7 @@ func TestProxyUnauthorizedAndRangeRetryCloseLifecycle(t *testing.T) {
 	req := lifecycleGatewayRequest("/emby/Items?api_key=gateway-token")
 	req.Header.Set("Range", "bytes=0-5")
 	server.ServeHTTP(writer, req)
+	synctest.Wait()
 	if writer.Code != http.StatusOK || itemsCalls != 3 {
 		t.Fatalf("status=%d item calls=%d body=%q", writer.Code, itemsCalls, writer.Body.String())
 	}

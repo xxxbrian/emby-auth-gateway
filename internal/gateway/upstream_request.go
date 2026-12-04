@@ -85,7 +85,8 @@ type refreshAudit struct {
 // when audit is non-nil. ok reports a confirmed, successful refresh; only
 // then is the returned snapshot different from upstream.
 func (s *Server) refreshAndAudit(ctx context.Context, upstream upstreamRequestSnapshot, audit *refreshAudit) (upstreamRequestSnapshot, bool, error) {
-	refreshed, confirmed, err := s.refreshAfterUnauthorized(ctx, upstream)
+	webSocket := audit != nil && isWebSocketUpgradeRoute(audit.r, audit.rel)
+	refreshed, confirmed, err := s.refreshAfterUnauthorized(ctx, upstream, webSocket)
 	if confirmed && err == nil {
 		if audit != nil {
 			s.auditBackendTokenRefresh(audit.r, audit.rel, audit.session, "backend_token_refresh", "backend token refreshed "+audit.when, http.StatusOK)
