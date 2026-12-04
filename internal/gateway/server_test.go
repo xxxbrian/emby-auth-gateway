@@ -1866,13 +1866,13 @@ func TestStoppedPlaybackUsesEmbyTicksForResumeThresholds(t *testing.T) {
 		RunTimeTicks:          30 * 60 * embyTicksPerSecond,
 		PlaybackPositionTicks: 3 * 60 * embyTicksPerSecond,
 	}
-	applyStoppedPlaybackState(state, now, false, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
+	applyStoppedPlaybackState(state, now, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
 	if state.Played || state.PlaybackPositionTicks != 3*60*embyTicksPerSecond || state.PlayCount != 0 || state.LastPlayedDate != nil {
 		t.Fatalf("10%% into a 30 minute video should remain resumable: %#v", state)
 	}
 
 	unknownRuntime := &PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "movie-2", PlaybackPositionTicks: 1000}
-	applyStoppedPlaybackState(unknownRuntime, now, false, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
+	applyStoppedPlaybackState(unknownRuntime, now, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
 	if unknownRuntime.Played || unknownRuntime.PlaybackPositionTicks != 1000 || unknownRuntime.PlayCount != 0 {
 		t.Fatalf("unknown runtime should keep resume position instead of completing: %#v", unknownRuntime)
 	}
@@ -1934,7 +1934,7 @@ func TestUserDataVirtualizationIsGatewayUserScoped(t *testing.T) {
 	if u1["Played"] != false || int(u1["PlaybackPositionTicks"].(float64)) != 4200 || u1["PlayedPercentage"].(float64) != 42 || int(u1["PlayCount"].(float64)) != 1 {
 		t.Fatalf("unexpected u1 user data: %#v", u1)
 	}
-	if u2["Played"] != true || int(u2["PlaybackPositionTicks"].(float64)) != 8800 || u2["PlayedPercentage"].(float64) != 100 || int(u2["PlayCount"].(float64)) != 3 || u2["LastPlayedDate"] == "" {
+	if u2["Played"] != true || int(u2["PlaybackPositionTicks"].(float64)) != 8800 || u2["PlayedPercentage"].(float64) != 88 || int(u2["PlayCount"].(float64)) != 3 || u2["LastPlayedDate"] == "" {
 		t.Fatalf("unexpected u2 user data: %#v", u2)
 	}
 	if u3["Played"] != false || int(u3["PlaybackPositionTicks"].(float64)) != 0 || int(u3["PlayCount"].(float64)) != 0 {

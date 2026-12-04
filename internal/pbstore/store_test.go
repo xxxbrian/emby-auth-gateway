@@ -776,6 +776,12 @@ func TestPlaybackStateIsScopedByGatewayUserAndItem(t *testing.T) {
 		t.Fatalf("unexpected u2 state: %#v", state2)
 	}
 
+	played, resumable := true, true
+	rewatches, err := store.ListPlaybackStates(t.Context(), u2, gateway.PlaybackStateFilter{Played: &played, Resumable: &resumable})
+	if err != nil || len(rewatches) != 1 || rewatches[0].ItemID != "item-1" {
+		t.Fatalf("played and resumable states = %+v, err = %v, want item-1", rewatches, err)
+	}
+
 	pctUpdated := 95.0
 	if err := store.SavePlaybackState(context.Background(), gateway.PlaybackState{GatewayUserID: u1, SyntheticUserID: "gateway-user-1", ItemID: "item-1", PlaybackPositionTicks: 9900, PlayedPercentage: &pctUpdated, Played: true, PlayCount: 2}); err != nil {
 		t.Fatalf("update u1 playback state: %v", err)

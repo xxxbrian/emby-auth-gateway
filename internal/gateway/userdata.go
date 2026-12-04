@@ -107,6 +107,11 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
+		if state.LastPlayedDate == nil {
+			if legacyRecency := stateRecency(*state); !legacyRecency.IsZero() {
+				state.LastPlayedDate = &legacyRecency
+			}
+		}
 		update(state)
 		wasContainer := isPlaybackContainer(state.ItemType)
 		itemType, confirmed := s.enrichPlaybackStateMetadata(r.Context(), r, session, gatewayToken, state)
@@ -310,7 +315,7 @@ func (s *Server) writeResumeItems(w http.ResponseWriter, r *http.Request, sessio
 		return stateRecency(states[i]).After(stateRecency(states[j]))
 	})
 	ids := playbackStateIDs(states)
-	items, err := s.resolveItemsByID(r.Context(), r, session, gatewayToken, ids)
+	items, err := s.resolveResumeItems(r.Context(), r, session, gatewayToken, ids)
 	if err != nil {
 		http.Error(w, "resume unavailable", http.StatusInternalServerError)
 		return
@@ -688,7 +693,7 @@ func nextUpPlayedItemIDs(states []PlaybackState) map[string]bool {
 	}))
 }
 
-func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session *Session, gatewayToken string, ids []string) ([]any, error) {
+func (s *Server) resolveResumeItems(ctx context.Context, r *http.Request, session *Session, gatewayToken string, ids []string) ([]any, error) {
 	if len(ids) == 0 {
 		return []any{}, nil
 	}
@@ -723,7 +728,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session 
 			if err != nil {
 				return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
 			}
-			if outcome != resolutionKeep {
+			if outcome != resolutionKeep || !state.IsResumable() {
 				continue
 			}
 			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
@@ -911,19 +916,18 @@ func applyUserDataBodyToState(body map[string]any, state *PlaybackState, now tim
 	if played, ok := boolField(body, "Played"); ok {
 		if played && !state.Played {
 			state.PlayCount++
-		}
-		state.Played = played
-		if played {
 			state.LastPlayedDate = &now
 		}
+		state.Played = played
 	}
-	if ticks, ok := int64Field(body, "PlaybackPositionTicks"); ok {
-		state.PlaybackPositionTicks = ticks
+	ticks, hasPosition := int64Field(body, "PositionTicks")
+	if !hasPosition {
+		ticks, hasPosition = int64Field(body, "PlaybackPositionTicks")
 	}
-	if ticks, ok := int64Field(body, "PositionTicks"); ok {
-		state.PlaybackPositionTicks = ticks
-	}
-	if percentage, ok := float64Field(body, "PlayedPercentage"); ok {
+	if hasPosition {
+		state.PlaybackPositionTicks = max(0, ticks)
+		state.recomputePlayedPercentage()
+	} else if percentage, ok := float64Field(body, "PlayedPercentage"); ok {
 		state.PlayedPercentage = &percentage
 	}
 	if count, ok := int64Field(body, "PlayCount"); ok {
@@ -1058,8 +1062,8 @@ func mergeItemMetadata(state *PlaybackState, item map[string]any) {
 	if v, ok := int64Field(item, "ParentIndexNumber"); ok {
 		state.ParentIndexNumber = int(v)
 	}
-	if v, ok := int64Field(item, "RunTimeTicks"); ok {
-		state.RunTimeTicks = v
+	if ticks, ok := int64Field(item, "RunTimeTicks"); ok && ticks > 0 {
+		state.RunTimeTicks = ticks
 	}
 }
 
@@ -1338,7 +1342,10 @@ func stateRecency(state PlaybackState) time.Time {
 	if state.LastPlayedDate != nil {
 		return *state.LastPlayedDate
 	}
-	return state.UpdatedAt
+	if state.Played || state.PlaybackPositionTicks > 0 {
+		return state.UpdatedAt
+	}
+	return time.Time{}
 }
 
 type episodeIndex struct {

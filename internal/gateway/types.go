@@ -411,7 +411,7 @@ type PlaybackStateFilter struct {
 }
 
 func (s PlaybackState) IsResumable() bool {
-	return s.PlaybackPositionTicks > 0 && !s.Played && !s.HideFromResume
+	return s.PlaybackPositionTicks > 0 && !s.HideFromResume && !(s.Played && isPlaybackContainer(s.ItemType))
 }
 
 type PlaybackAggregate struct {

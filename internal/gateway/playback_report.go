@@ -62,6 +62,13 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	if details.ItemID == "" {
 		return nil
 	}
+	key := playbackGuardKey{GatewayTokenHash: session.GatewayTokenHash, ItemID: details.ItemID}
+	if active, auditEligible := s.playbackGuards.suppress(key); active {
+		if auditEligible {
+			s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "playback_report_suppressed", Message: "playback report suppressed after concurrent playback denial", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusNoContent})
+		}
+		return nil
+	}
 	eventName := playbackEventName(rel)
 	s.noteWebSubtitlePlayback(r, rel, session, details.PlaySessionID)
 	audioPlayID, audioPaused := s.noteAudioPlayback(rel, session, details)
@@ -91,13 +98,6 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 		PlayMethod:    details.PlayMethod,
 		RunTimeTicks:  max(0, details.RunTimeTicks),
 	})
-	key := playbackGuardKey{GatewayTokenHash: session.GatewayTokenHash, ItemID: details.ItemID}
-	if active, auditEligible := s.playbackGuards.suppress(key); active {
-		if auditEligible {
-			s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "playback_report_suppressed", Message: "playback report suppressed after concurrent playback denial", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusNoContent})
-		}
-		return nil
-	}
 	now := time.Now().UTC()
 	if err := s.store.RecordPlaybackEvent(r.Context(), PlaybackEvent{
 		GatewayUserID:    session.GatewayUserID,
@@ -157,21 +157,21 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 		state.RunTimeTicks = details.RunTimeTicks
 	}
 	if details.HasPositionTicks {
-		state.PlaybackPositionTicks = details.PositionTicks
-	}
-	if details.PlayedPercentage != nil {
-		percentage := *details.PlayedPercentage
-		state.PlayedPercentage = &percentage
-	}
-	wasPlayed := state.Played
-	if details.Played != nil {
-		state.Played = *details.Played
+		state.PlaybackPositionTicks = max(0, details.PositionTicks)
 	}
 	if eventName == "stopped" {
 		if state.RunTimeTicks <= 0 || playbackStateNeedsMetadata(state) {
 			s.enrichPlaybackStateMetadata(r.Context(), r, session, gatewayToken, state)
 		}
-		applyStoppedPlaybackState(state, now, wasPlayed, s.resumePolicyForState(state))
+		applyStoppedPlaybackState(state, now, s.resumePolicyForState(state))
+	} else {
+		state.LastPlayedDate = &now
+		state.HideFromResume = false
+		if details.HasPositionTicks || (details.HasRunTimeTicks && state.PlaybackPositionTicks > 0) {
+			state.recomputePlayedPercentage()
+		} else if details.PlayedPercentage != nil {
+			state.PlayedPercentage = details.PlayedPercentage
+		}
 	}
 	state.UpdatedAt = now
 	if err := s.store.SavePlaybackState(r.Context(), *state); err != nil {
@@ -294,8 +294,8 @@ func playbackDetailsFromJSON(obj map[string]any) playbackDetails {
 			details.ParentIndexNumber = int(v)
 			details.HasParentIndexNumber = true
 		}
-		if v, ok := int64Field(item, "RunTimeTicks"); ok {
-			details.RunTimeTicks = v
+		if ticks, ok := int64Field(item, "RunTimeTicks"); ok && ticks > 0 {
+			details.RunTimeTicks = ticks
 			details.HasRunTimeTicks = true
 		}
 		details.Fingerprint = itemFingerprint(item)
@@ -307,7 +307,7 @@ func playbackDetailsFromJSON(obj map[string]any) playbackDetails {
 		details.PositionTicks = ticks
 		details.HasPositionTicks = true
 	}
-	if ticks, ok := int64Field(obj, "RunTimeTicks"); ok && !details.HasRunTimeTicks {
+	if ticks, ok := int64Field(obj, "RunTimeTicks"); ok && ticks > 0 && !details.HasRunTimeTicks {
 		details.RunTimeTicks = ticks
 		details.HasRunTimeTicks = true
 	}
@@ -332,7 +332,7 @@ func playbackDetailsFromValues(values url.Values) playbackDetails {
 		details.PositionTicks = ticks
 		details.HasPositionTicks = true
 	}
-	if ticks, ok := int64Value(values, "RunTimeTicks"); ok {
+	if ticks, ok := int64Value(values, "RunTimeTicks"); ok && ticks > 0 {
 		details.RunTimeTicks = ticks
 		details.HasRunTimeTicks = true
 	}
@@ -412,41 +412,35 @@ func (s *Server) resumePolicyForState(state *PlaybackState) resumePolicy {
 	return policy
 }
 
-func applyStoppedPlaybackState(state *PlaybackState, now time.Time, wasPlayed bool, policy resumePolicy) {
-	completed := state.Played
-	position := state.PlaybackPositionTicks
-	if position < 0 {
-		position = 0
+func (state *PlaybackState) recomputePlayedPercentage() {
+	state.PlayedPercentage = nil
+	if percentage, ok := playedPercentageForItem(state, nil); ok {
+		state.PlayedPercentage = &percentage
 	}
-	runtime := state.RunTimeTicks
-	if !completed && runtime > 0 && position > 0 {
-		percentage := (float64(position) / float64(runtime)) * 100
-		durationSeconds := float64(runtime) / float64(embyTicksPerSecond)
-		switch {
-		case percentage < policy.MinPct:
-			position = 0
-			state.PlayedPercentage = nil
-		case percentage > policy.MaxPct || position >= runtime-embyTicksPerSecond:
-			completed = true
-		case policy.MinDurationSeconds > 0 && durationSeconds < policy.MinDurationSeconds:
-			completed = true
+}
+
+func applyStoppedPlaybackState(state *PlaybackState, now time.Time, policy resumePolicy) {
+	state.PlaybackPositionTicks = max(0, state.PlaybackPositionTicks)
+	state.recomputePlayedPercentage()
+	if state.PlayedPercentage == nil {
+		return
+	}
+	percentage := *state.PlayedPercentage
+	durationSeconds := float64(state.RunTimeTicks) / float64(embyTicksPerSecond)
+	switch {
+	case percentage < policy.MinPct:
+		state.PlaybackPositionTicks = 0
+		state.PlayedPercentage = nil
+	case percentage > policy.MaxPct || state.PlaybackPositionTicks >= state.RunTimeTicks-embyTicksPerSecond ||
+		(policy.MinDurationSeconds > 0 && durationSeconds < policy.MinDurationSeconds):
+		if !state.Played {
+			state.PlayCount++
 		}
-	}
-	if !completed && state.PlayedPercentage != nil && *state.PlayedPercentage >= policy.MaxPct {
-		completed = true
-	}
-	if completed {
-		lastPlayed := now
-		state.LastPlayedDate = &lastPlayed
 		state.Played = true
 		state.PlaybackPositionTicks = 0
 		state.PlayedPercentage = floatPtr(100)
-		if !wasPlayed {
-			state.PlayCount++
-		}
-		return
+		state.LastPlayedDate = &now
 	}
-	state.PlaybackPositionTicks = position
 }
 
 func playbackEventName(rel string) string {

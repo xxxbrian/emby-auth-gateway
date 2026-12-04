@@ -22,6 +22,7 @@ const captionVTT = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nA working subtitle\
 
 type subtitleHarness struct {
 	server     *httptest.Server
+	gateway    *Server
 	manager    *subtitles.Manager
 	store      *MemoryStore
 	marker     *webcontext.Manager
@@ -93,8 +94,8 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 		}
 		t.Cleanup(func() { _ = h.manager.Close() })
 	}
-	gw := NewServer(Config{GatewayBasePath: "/emby", Subtitles: h.manager, WebContext: h.marker, WebSubtitlesEnabled: enabled}, h.store)
-	h.server = httptest.NewServer(gw)
+	h.gateway = NewServer(Config{GatewayBasePath: "/emby", Subtitles: h.manager, WebContext: h.marker, WebSubtitlesEnabled: enabled}, h.store)
+	h.server = httptest.NewServer(h.gateway)
 	t.Cleanup(h.server.Close)
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, h.server.URL+"/emby/web/", nil)
@@ -332,13 +333,25 @@ func TestWebSubtitleStopUsesReportedQuerySession(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("prepared caption status %d", response.StatusCode)
 	}
-	stopped := mustRequest(t, http.MethodPost, h.server.URL+"/emby/Sessions/Playing/Stopped?api_key=web-token&ItemId=item&PlaySessionId="+input.PlaybackID, nil)
-	stopped.AddCookie(h.cookie)
-	response = do(t, stopped)
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusNoContent {
-		t.Fatalf("stop report status %d", response.StatusCode)
+	stop := func() {
+		stopped := mustRequest(t, http.MethodPost, h.server.URL+"/emby/Sessions/Playing/Stopped?api_key=web-token&ItemId=item&PlaySessionId="+input.PlaybackID, nil)
+		stopped.AddCookie(h.cookie)
+		response := do(t, stopped)
+		_ = response.Body.Close()
+		if response.StatusCode != http.StatusNoContent {
+			t.Fatalf("stop report status %d", response.StatusCode)
+		}
 	}
+	guardKey := playbackGuardKey{GatewayTokenHash: HashToken("web-token"), ItemID: "item"}
+	h.gateway.playbackGuards.deny(guardKey)
+	stop()
+	response = do(t, caption)
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("suppressed stop revoked caption grant: status %d", response.StatusCode)
+	}
+	h.gateway.playbackGuards.clearIfGeneration(guardKey, h.gateway.playbackGuards.snapshot(guardKey))
+	stop()
 	response = do(t, caption)
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusNotFound {
