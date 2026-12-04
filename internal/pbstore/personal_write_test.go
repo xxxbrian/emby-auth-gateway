@@ -2,6 +2,7 @@ package pbstore
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -240,6 +241,87 @@ func TestPersonalWriteBoundsUnicodeMetadata(t *testing.T) {
 		!gateway.MediaFingerprintMatches(state.Fingerprint, "Episode", title+"題", "series-1") ||
 		gateway.MediaFingerprintMatches(state.Fingerprint, "Episode", title+"題", "series-2") {
 		t.Errorf("stored fingerprint does not preserve item identity: %q", state.Fingerprint)
+	}
+}
+
+func TestPersonalReadSkipsUnchangedBoundedMetadata(t *testing.T) {
+	t.Parallel()
+	title := strings.Repeat("映", 255)
+	series := strings.Repeat("画", 255)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/emby/Users/backend-user/Items/item-1" {
+			t.Errorf("unexpected metadata path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"Id":"item-1","Name":%q,"Type":"Episode","SeriesId":"series-1","SeriesName":%q}`, title+"題", series+"題")
+	}))
+	defer backend.Close()
+
+	app := personalWriteUpstream(t, backend.URL)
+	store, handler, userID := personalWriteHandler(t, app)
+	seed := postPersonalData(t.Context(), handler, "/Sessions/Playing/Progress", strings.NewReader(`{
+		"ItemId":"item-1","PositionTicks":120000,
+		"Item":{"Id":"item-1","Name":"Initial title","Type":"Episode","SeriesId":"series-1","SeriesName":"Initial series"}
+	}`))
+	if seed.Code != http.StatusNoContent {
+		t.Fatalf("seed status = %d, body = %s", seed.Code, seed.Body)
+	}
+	load := func() {
+		t.Helper()
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/emby/Users/personal-user/Items/item-1?api_key=personal-token", nil)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET status = %d, body = %s", response.Code, response.Body)
+		}
+		var item struct {
+			Name       string `json:"Name"`
+			SeriesName string `json:"SeriesName"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &item); err != nil {
+			t.Fatal(err)
+		}
+		if item.Name != title+"題" || item.SeriesName != series+"題" {
+			t.Fatalf("GET returned %d item and %d series name runes, want both full upstream names", utf8.RuneCountInString(item.Name), utf8.RuneCountInString(item.SeriesName))
+		}
+	}
+	load()
+	state, err := store.FindPlaybackState(t.Context(), userID, "item-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.ItemName != title || state.SeriesName != series {
+		t.Fatal("first GET did not persist both bounded names")
+	}
+
+	updates := trackPersonalRowUpdates(t, app)
+	load()
+	load()
+	if count := updates(); count != 0 {
+		t.Fatalf("two unchanged GETs updated %d personal rows, want zero", count)
+	}
+}
+
+func trackPersonalRowUpdates(t *testing.T, app core.App) func() int {
+	t.Helper()
+	for _, query := range []string{
+		`CREATE TABLE personal_row_updates (item_id TEXT NOT NULL)`,
+		`CREATE TRIGGER track_personal_updates AFTER UPDATE ON user_item_data
+		BEGIN INSERT INTO personal_row_updates VALUES (NEW.item_id); END`,
+	} {
+		if _, err := app.DB().NewQuery(query).Execute(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return func() int {
+		t.Helper()
+		var count int
+		if err := app.DB().NewQuery("SELECT count(*) FROM personal_row_updates").Row(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
 	}
 }
 

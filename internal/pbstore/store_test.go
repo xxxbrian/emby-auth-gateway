@@ -689,10 +689,14 @@ func TestSetEpisodesPlayedPreservesIndependentState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	title := strings.Repeat("映", 255)
+	series := strings.Repeat("画", 255)
 	resolve := func(state *gateway.PlaybackState) error {
 		state.SyntheticUserID = "gateway-user"
+		state.ItemName = title + "題"
 		state.ItemType = "Episode"
 		state.SeriesID = "show"
+		state.SeriesName = series + "題"
 		return nil
 	}
 	ids := []string{"episode", "new-episode"}
@@ -712,6 +716,9 @@ func TestSetEpisodesPlayedPreservesIndependentState(t *testing.T) {
 		if (played && (state.PlayedPercentage == nil || *state.PlayedPercentage != 100)) || (!played && state.PlayedPercentage != nil) {
 			t.Fatalf("played = %v, played percentage = %v", played, state.PlayedPercentage)
 		}
+		if state.ItemName != title || state.SeriesName != series {
+			t.Fatal("episode names were not bounded")
+		}
 		return state
 	}
 	watched := check(true)
@@ -720,8 +727,12 @@ func TestSetEpisodesPlayedPreservesIndependentState(t *testing.T) {
 		dbx.HashExp{"gateway_user": userID, "item_id": "episode"}).Execute(); err != nil {
 		t.Fatal(err)
 	}
+	updates := trackPersonalRowUpdates(t, app)
 	if retry := check(true); !retry.UpdatedAt.Equal(unchanged) || !retry.LastPlayedDate.Equal(*watched.LastPlayedDate) {
 		t.Fatalf("repeated watch changed update or watch time: %#v", retry)
+	}
+	if count := updates(); count != 0 {
+		t.Errorf("repeated watch updated %d episode rows, want zero", count)
 	}
 	if unwatched := check(false); !unwatched.LastPlayedDate.Equal(*watched.LastPlayedDate) {
 		t.Fatalf("unwatch changed last played date: %#v", unwatched)

@@ -501,6 +501,7 @@ func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, ite
 				if err := resolve(state); err != nil {
 					return err
 				}
+				state.BoundDisplayNames(before)
 				if state.ID == "" {
 					record, err := newPlaybackRecord(tx, gatewayUserID, id)
 					if err != nil {
@@ -847,6 +848,7 @@ func (s *Store) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID s
 }
 
 func savePlaybackRecord(ctx context.Context, app core.App, record *core.Record, state *gateway.PlaybackState) error {
+	state.BoundDisplayNames(gateway.PlaybackState{ItemName: record.GetString("item_name"), SeriesName: record.GetString("series_name")})
 	record.Set("synthetic_user_id", state.SyntheticUserID)
 	record.Set("item_name", state.ItemName)
 	record.Set("item_type", state.ItemType)
@@ -910,10 +912,10 @@ func playbackResolutionParams(state gateway.PlaybackState) dbx.Params {
 		"gatewayUserID":     state.GatewayUserID,
 		"itemID":            state.ItemID,
 		"syntheticUserID":   state.SyntheticUserID,
-		"itemName":          playbackDisplayName(state.ItemName),
+		"itemName":          state.ItemName,
 		"itemType":          state.ItemType,
 		"seriesID":          state.SeriesID,
-		"seriesName":        playbackDisplayName(state.SeriesName),
+		"seriesName":        state.SeriesName,
 		"seasonID":          state.SeasonID,
 		"indexNumber":       state.IndexNumber,
 		"parentIndexNumber": state.ParentIndexNumber,
@@ -981,10 +983,6 @@ func upsertPersonalRecord(ctx context.Context, app core.App, record *core.Record
 		if _, changed := params[column]; !changed || column == "id" || column == "gateway_user" {
 			continue
 		}
-		if column == "item_name" || column == "series_name" {
-			params[column] = playbackDisplayName(record.GetString(column))
-			record.Set(column, params[column])
-		}
 		if err := field.ValidateValue(ctx, app, record); err != nil {
 			return fmt.Errorf("%s.%s: %w", record.TableName(), column, err)
 		}
@@ -1000,14 +998,6 @@ func upsertPersonalRecord(ctx context.Context, app core.App, record *core.Record
 	insert := db.Insert(record.TableName(), params)
 	query := insert.SQL() + " ON CONFLICT (" + strings.Join(keys, ", ") + ") DO UPDATE SET " + strings.Join(assignments, ", ") + " RETURNING id"
 	return db.NewQuery(query).WithContext(ctx).Bind(insert.Params()).Row(&record.Id)
-}
-
-func playbackDisplayName(value string) string {
-	if len(value) > 255 {
-		runes := []rune(value)
-		return string(runes[:min(255, len(runes))])
-	}
-	return value
 }
 
 func isUniqueConstraintError(err error) bool {

@@ -649,6 +649,7 @@ func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool 
 	if before.OrphanedAt != after.OrphanedAt || before.SyntheticUserID != after.SyntheticUserID {
 		return true
 	}
+	after.BoundDisplayNames(before)
 	return before.ItemName != after.ItemName ||
 		before.ItemType != after.ItemType ||
 		before.SeriesID != after.SeriesID ||
@@ -658,6 +659,19 @@ func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool 
 		before.ParentIndexNumber != after.ParentIndexNumber ||
 		before.RunTimeTicks != after.RunTimeTicks ||
 		before.Fingerprint != after.Fingerprint
+}
+
+// BoundDisplayNames limits changed names to the stored display length without rewriting existing values.
+func (state *PlaybackState) BoundDisplayNames(before PlaybackState) {
+	bound := func(name, previous string) string {
+		if len(name) > 255 && name != previous {
+			runes := []rune(name)
+			return string(runes[:min(255, len(runes))])
+		}
+		return name
+	}
+	state.ItemName = bound(state.ItemName, before.ItemName)
+	state.SeriesName = bound(state.SeriesName, before.SeriesName)
 }
 
 func seriesHasEligibleNextUpActivity(states []PlaybackState, seriesID string) bool {
