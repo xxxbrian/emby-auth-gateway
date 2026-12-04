@@ -98,6 +98,54 @@ func TestPersonalFiltersUseLocalRatingsAndCaseFoldedQuery(t *testing.T) {
 	}
 }
 
+func TestPositivePersonalFilterIntersectsExplicitIDs(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if ids := query["Ids"]; !slices.Equal(ids, []string{"requested"}) || query.Has("iDs") {
+			t.Errorf("upstream Ids = %v, want only [requested]", ids)
+		}
+		items := make([]map[string]any, 0)
+		for _, id := range strings.Split(query.Get("Ids"), ",") {
+			items = append(items, map[string]any{"Id": id, "Type": "Movie"})
+		}
+		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
+	}))
+	defer upstream.Close()
+
+	store := testStore(upstream.URL + "/emby")
+	session := testSession()
+	store.Sessions[session.GatewayTokenHash] = session
+	liked := true
+	for _, id := range []string{"requested", "other"} {
+		if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID,
+			ItemID: id, ItemType: "Movie", Likes: &liked,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+	for _, query := range []string{"Ids=requested", "iDs=requested&Tag=local", "Ids=requested&iDs=other&Tag=local"} {
+		t.Run(query, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby/Users/gateway-user/Items?api_key=gateway-token&Filters=Likes&"+query, nil))
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", response.Code, response.Body)
+			}
+			var page struct {
+				Items            []any
+				TotalRecordCount int
+			}
+			decodeJSON(t, response.Body, &page)
+			if ids := itemIDsFromResponse(page.Items); !slices.Equal(ids, []string{"requested"}) || page.TotalRecordCount != 1 {
+				t.Errorf("item IDs/count = %v/%d, want [requested]/1", ids, page.TotalRecordCount)
+			}
+		})
+	}
+}
+
 func TestPersonalItemsApplyLocalUnplayedFilter(t *testing.T) {
 	t.Parallel()
 
@@ -296,6 +344,27 @@ func TestPersonalFilterQueryErrors(t *testing.T) {
 				t.Fatalf("response = %d %q, want 400 %q", response.Code, response.Body, test.body)
 			}
 		})
+	}
+}
+
+func TestResumeAndNextUpRejectUnsupportedRatings(t *testing.T) {
+	t.Parallel()
+
+	store := NewMemoryStore()
+	session := testSession()
+	store.Sessions[session.GatewayTokenHash] = session
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+	for _, path := range []string{"/Users/gateway-user/Items/Resume", "/Shows/NextUp"} {
+		for _, query := range []string{"filters=dIsLiKeS", "lIkEs=true", "isFavoriteOrLikes=false"} {
+			t.Run(path+"?"+query, func(t *testing.T) {
+				response := httptest.NewRecorder()
+				server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby"+path+"?api_key=gateway-token&"+query, nil))
+				const want = "unsupported personal filter path\n"
+				if response.Code != http.StatusBadRequest || response.Body.String() != want {
+					t.Errorf("response = %d %q, want 400 %q", response.Code, response.Body, want)
+				}
+			})
+		}
 	}
 }
 

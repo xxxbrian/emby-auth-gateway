@@ -31,6 +31,8 @@ type personalFilter struct {
 	want bool
 }
 
+var personalFilterNames = [...]string{"IsPlayed", "IsUnplayed", "IsFavorite", "IsResumable", "Likes", "Dislikes", "IsFavoriteOrLikes"}
+
 type resolvedPersonalItem struct {
 	item  map[string]any
 	state PlaybackState
@@ -47,7 +49,8 @@ func parsePersonalQuery(rel string, q url.Values) (personalQuery, error) {
 		sortBy:    splitFilterValues(q["SortBy"]),
 		sortOrder: splitFilterValues(q["SortOrder"]),
 	}
-	filters := splitFilterValues(queryValuesFold(q, "Filters"))
+	filterValues := takeQueryValuesFold(pq.backend, "Filters")
+	filters := splitFilterValues(filterValues)
 	remaining := make([]string, 0, len(filters))
 	for _, filter := range filters {
 		if name := canonicalPersonalFilter(filter); name != "" {
@@ -56,36 +59,26 @@ func parsePersonalQuery(rel string, q url.Values) (personalQuery, error) {
 			remaining = append(remaining, filter)
 		}
 	}
-	hasPersonalTokens := len(pq.filters) > 0
-	boolFilters := map[string]struct{}{}
-	for key := range q {
-		if name := canonicalPersonalFilter(key); name != "" {
-			boolFilters[name] = struct{}{}
-			pq.backend.Del(key)
-		} else if hasPersonalTokens && strings.EqualFold(key, "Filters") {
-			pq.backend.Del(key)
-		}
-	}
-	if hasPersonalTokens && len(remaining) > 0 {
+	if len(pq.filters) == 0 && len(filterValues) > 0 {
+		pq.backend = cloneQuery(q)
+	} else if len(remaining) > 0 {
 		pq.backend.Set("Filters", strings.Join(remaining, ","))
 	}
-	for name := range boolFilters {
-		raw := queryValueFold(q, name)
-		if raw == "" {
-			continue
+	for _, name := range personalFilterNames {
+		if raw := takeQueryValueFold(pq.backend, name); raw != "" {
+			value, err := strconv.ParseBool(raw)
+			if err != nil {
+				return personalQuery{}, err
+			}
+			pq.addFilter(name, value)
 		}
-		value, err := strconv.ParseBool(raw)
-		if err != nil {
-			return personalQuery{}, err
-		}
-		pq.addFilter(name, value)
 	}
 	pq.applyPathConstraints(rel)
 	return pq, nil
 }
 
 func canonicalPersonalFilter(name string) string {
-	for _, canonical := range [...]string{"IsPlayed", "IsUnplayed", "IsFavorite", "IsResumable", "Likes", "Dislikes", "IsFavoriteOrLikes"} {
+	for _, canonical := range personalFilterNames {
 		if strings.EqualFold(name, canonical) {
 			return canonical
 		}
@@ -93,27 +86,25 @@ func canonicalPersonalFilter(name string) string {
 	return ""
 }
 
-func queryValuesFold(q url.Values, name string) []string {
-	values := q[name]
+func takeQueryValuesFold(q url.Values, name string) []string {
+	values := slices.Clip(q[name])
+	q.Del(name)
 	var variants []string
 	for key := range q {
-		if key != name && strings.EqualFold(key, name) {
+		if strings.EqualFold(key, name) {
 			variants = append(variants, key)
 		}
 	}
-	if len(variants) == 0 {
-		return values
-	}
-	sort.Strings(variants)
-	values = append([]string(nil), values...)
+	slices.Sort(variants)
 	for _, key := range variants {
 		values = append(values, q[key]...)
+		q.Del(key)
 	}
 	return values
 }
 
-func queryValueFold(q url.Values, name string) string {
-	if values := queryValuesFold(q, name); len(values) > 0 {
+func takeQueryValueFold(q url.Values, name string) string {
+	if values := takeQueryValuesFold(q, name); len(values) > 0 {
 		return values[0]
 	}
 	return ""
@@ -122,16 +113,11 @@ func queryValueFold(q url.Values, name string) string {
 func resolutionQueryKeys(q url.Values) url.Values {
 	local := cloneQuery(q)
 	for _, name := range [...]string{"MediaTypes", "IncludeItemTypes", "ExcludeItemTypes", "ParentId", "Recursive", "SeriesId"} {
-		if values := queryValuesFold(q, name); len(values) > 0 {
+		if values := takeQueryValuesFold(local, name); len(values) > 0 {
 			if isLibraryScopeParam(name) || name == "SeriesId" {
 				values = values[:1]
 			}
 			local[name] = values
-		}
-		for key := range local {
-			if key != name && strings.EqualFold(key, name) {
-				local.Del(key)
-			}
 		}
 	}
 	return local
@@ -244,12 +230,16 @@ func (s *Server) writePositivePersonalItems(w http.ResponseWriter, r *http.Reque
 	if wantPlayed {
 		states = addPlayedContainerCandidates(states)
 	}
+	requested := map[string]bool{}
+	for _, id := range splitFilterValues([]string{takeQueryValueFold(pq.backend, "Ids")}) {
+		requested[id] = true
+	}
 	candidates := make([]PlaybackState, 0, len(states))
 	for _, state := range states {
 		if filterPlayed && (state.ItemType == "" || isPlaybackContainer(state.ItemType)) {
 			state.Played = wantPlayed
 		}
-		if pq.matchesState(state) && pq.matchesKnownStateStructure(state) {
+		if (len(requested) == 0 || requested[state.ItemID]) && pq.matchesState(state) && pq.matchesKnownStateStructure(state) {
 			candidates = append(candidates, state)
 		}
 	}

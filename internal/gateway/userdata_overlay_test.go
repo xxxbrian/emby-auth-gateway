@@ -75,3 +75,52 @@ func TestProxyUserDataOverlaySelectsRecommendationsAndNowPlaying(t *testing.T) {
 		})
 	}
 }
+
+func TestFilteredSessionsOnlyOverlaySelectedDevice(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTestJSON(w, []map[string]any{
+			{"Id": "selected", "DeviceId": "backend-device", "NowPlayingItem": map[string]any{"Id": "selected-movie", "Type": "Movie", "Name": "Current title"}},
+			{"Id": "excluded", "DeviceId": "other-device", "NowPlayingItem": map[string]any{"Id": "excluded-movie", "Type": "Movie", "Name": "Other device title"}},
+		})
+	}))
+	defer upstream.Close()
+	store := testStore(upstream.URL + "/emby")
+	source := store.UpstreamSources["source"]
+	source.ClientIdentity = backendIdentityForTest("backend-device")
+	store.UpstreamSources["source"] = source
+	session := testSession()
+	store.Sessions[session.GatewayTokenHash] = session
+	for _, id := range []string{"selected-movie", "excluded-movie"} {
+		if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID,
+			ItemID: id, ItemType: "Movie", ItemName: "Stored title", IsFavorite: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/emby/Sessions?api_key=gateway-token", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", response.Code, response.Body)
+	}
+	var sessions []map[string]any
+	decodeJSON(t, response.Body, &sessions)
+	if len(sessions) != 1 || sessions[0]["Id"] != "selected" {
+		t.Fatalf("sessions = %v, want only the selected backend device", sessions)
+	}
+	item, _ := mapField(sessions[0], "NowPlayingItem")
+	userData, _ := mapField(item, "UserData")
+	if userData["IsFavorite"] != true {
+		t.Errorf("selected UserData = %v, want the local favorite", userData)
+	}
+	for id, title := range map[string]string{"selected-movie": "Current title", "excluded-movie": "Stored title"} {
+		state, err := store.FindPlaybackState(t.Context(), session.GatewayUserID, id)
+		if err != nil || state == nil || state.ItemName != title {
+			t.Errorf("stored item %s = %#v, %v, want title %q", id, state, err, title)
+		}
+	}
+}
