@@ -1934,7 +1934,7 @@ func TestUserDataVirtualizationIsGatewayUserScoped(t *testing.T) {
 	if u1["Played"] != false || int(u1["PlaybackPositionTicks"].(float64)) != 4200 || u1["PlayedPercentage"].(float64) != 42 || int(u1["PlayCount"].(float64)) != 1 {
 		t.Fatalf("unexpected u1 user data: %#v", u1)
 	}
-	if u2["Played"] != true || int(u2["PlaybackPositionTicks"].(float64)) != 8800 || u2["PlayedPercentage"].(float64) != 100 || int(u2["PlayCount"].(float64)) != 3 || u2["LastPlayedDate"] == "" {
+	if u2["Played"] != true || int(u2["PlaybackPositionTicks"].(float64)) != 8800 || u2["PlayedPercentage"].(float64) != 88 || int(u2["PlayCount"].(float64)) != 3 || u2["LastPlayedDate"] == "" {
 		t.Fatalf("unexpected u2 user data: %#v", u2)
 	}
 	if u3["Played"] != false || int(u3["PlaybackPositionTicks"].(float64)) != 0 || int(u3["PlayCount"].(float64)) != 0 {

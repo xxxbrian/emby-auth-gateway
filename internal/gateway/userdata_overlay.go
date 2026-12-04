@@ -275,11 +275,11 @@ func isBaseItemType(itemType string) bool {
 func applyPlaybackStateToUserData(userData map[string]any, state *PlaybackState, item map[string]any, aggregate *PlaybackAggregate) {
 	userData["Played"] = state.Played
 	userData["PlaybackPositionTicks"] = state.PlaybackPositionTicks
-	if state.Played {
+	if state.Played && (state.PlaybackPositionTicks <= 0 || isPlaybackContainer(state.ItemType)) {
 		userData["PlayedPercentage"] = 100.0
 	} else if percentage, ok := playedPercentageForItem(state, item); ok {
 		userData["PlayedPercentage"] = percentage
-	} else if state.PlayedPercentage != nil {
+	} else if !state.Played && state.PlayedPercentage != nil {
 		userData["PlayedPercentage"] = *state.PlayedPercentage
 	} else {
 		delete(userData, "PlayedPercentage")

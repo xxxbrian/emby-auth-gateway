@@ -315,7 +315,7 @@ func (s *Server) writeResumeItems(w http.ResponseWriter, r *http.Request, sessio
 		return stateRecency(states[i]).After(stateRecency(states[j]))
 	})
 	ids := playbackStateIDs(states)
-	items, err := s.resolveItemsByID(r.Context(), r, session, gatewayToken, ids)
+	items, err := s.resolveResumeItems(r.Context(), r, session, gatewayToken, ids)
 	if err != nil {
 		http.Error(w, "resume unavailable", http.StatusInternalServerError)
 		return
@@ -693,7 +693,7 @@ func nextUpPlayedItemIDs(states []PlaybackState) map[string]bool {
 	}))
 }
 
-func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session *Session, gatewayToken string, ids []string) ([]any, error) {
+func (s *Server) resolveResumeItems(ctx context.Context, r *http.Request, session *Session, gatewayToken string, ids []string) ([]any, error) {
 	if len(ids) == 0 {
 		return []any{}, nil
 	}
@@ -728,7 +728,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, r *http.Request, session 
 			if err != nil {
 				return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
 			}
-			if outcome != resolutionKeep {
+			if outcome != resolutionKeep || !state.IsResumable() {
 				continue
 			}
 			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
@@ -1062,8 +1062,8 @@ func mergeItemMetadata(state *PlaybackState, item map[string]any) {
 	if v, ok := int64Field(item, "ParentIndexNumber"); ok {
 		state.ParentIndexNumber = int(v)
 	}
-	if v, ok := int64Field(item, "RunTimeTicks"); ok {
-		state.RunTimeTicks = v
+	if ticks, ok := int64Field(item, "RunTimeTicks"); ok && ticks > 0 {
+		state.RunTimeTicks = ticks
 	}
 }
 

@@ -294,8 +294,8 @@ func playbackDetailsFromJSON(obj map[string]any) playbackDetails {
 			details.ParentIndexNumber = int(v)
 			details.HasParentIndexNumber = true
 		}
-		if v, ok := int64Field(item, "RunTimeTicks"); ok {
-			details.RunTimeTicks = v
+		if ticks, ok := int64Field(item, "RunTimeTicks"); ok && ticks > 0 {
+			details.RunTimeTicks = ticks
 			details.HasRunTimeTicks = true
 		}
 		details.Fingerprint = itemFingerprint(item)
@@ -307,7 +307,7 @@ func playbackDetailsFromJSON(obj map[string]any) playbackDetails {
 		details.PositionTicks = ticks
 		details.HasPositionTicks = true
 	}
-	if ticks, ok := int64Field(obj, "RunTimeTicks"); ok && !details.HasRunTimeTicks {
+	if ticks, ok := int64Field(obj, "RunTimeTicks"); ok && ticks > 0 && !details.HasRunTimeTicks {
 		details.RunTimeTicks = ticks
 		details.HasRunTimeTicks = true
 	}
@@ -332,7 +332,7 @@ func playbackDetailsFromValues(values url.Values) playbackDetails {
 		details.PositionTicks = ticks
 		details.HasPositionTicks = true
 	}
-	if ticks, ok := int64Value(values, "RunTimeTicks"); ok {
+	if ticks, ok := int64Value(values, "RunTimeTicks"); ok && ticks > 0 {
 		details.RunTimeTicks = ticks
 		details.HasRunTimeTicks = true
 	}
