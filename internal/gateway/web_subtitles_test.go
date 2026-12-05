@@ -34,6 +34,16 @@ type subtitleHarness struct {
 	requests   atomic.Int32
 }
 
+// defaultSubtitleStreams is the fixture's video, audio and two subtitle tracks.
+func defaultSubtitleStreams(id string) []any {
+	return []any{
+		map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
+		map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
+		map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/2/0/Stream.vtt?api_key=backend-token"},
+		map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
+	}
+}
+
 func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarness {
 	t.Helper()
 	return newSubtitleHarnessSources(t, enabled, unavailable, 1)
@@ -51,6 +61,13 @@ func newSubtitleHarnessSources(t *testing.T, enabled, unavailable bool, count in
 // wrapper can observe the lookups the whole request performs.
 func newSubtitleHarnessStore(t *testing.T, enabled, unavailable bool, count int, store Store) *subtitleHarness {
 	t.Helper()
+	return newSubtitleHarnessStreams(t, enabled, unavailable, count, store, defaultSubtitleStreams)
+}
+
+// newSubtitleHarnessStreams builds the harness with the given MediaStreams
+// projection for every source.
+func newSubtitleHarnessStreams(t *testing.T, enabled, unavailable bool, count int, store Store, subtitleStreams func(sourceID string) []any) *subtitleHarness {
+	t.Helper()
 	h := &subtitleHarness{}
 	sourceID := func(index int) string {
 		if index == 0 {
@@ -63,12 +80,7 @@ func newSubtitleHarnessStore(t *testing.T, enabled, unavailable bool, count int,
 		return map[string]any{"Id": id, "Container": "mkv", "Size": 16, "RunTimeTicks": 600000000,
 			"SupportsDirectPlay": true, "SupportsDirectStream": true, "SupportsTranscoding": false, "DefaultSubtitleStreamIndex": 2,
 			"DirectStreamUrl": "/Videos/item/" + id + "/original.mkv?api_key=backend-token", "HasSubtitles": true,
-			"MediaStreams": []any{
-				map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
-				map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
-				map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/2/0/Stream.vtt?api_key=backend-token"},
-				map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
-			}}
+			"MediaStreams": subtitleStreams(id)}
 	}
 	sources := make([]any, 0, count)
 	for i := range count {
@@ -87,7 +99,7 @@ func newSubtitleHarnessStore(t *testing.T, enabled, unavailable bool, count int,
 				return
 			}
 			w.Header().Set("Content-Type", "text/vtt")
-			if strings.Contains(r.URL.Path, "/3/") {
+			if strings.Contains(r.URL.Path, "/3/") || strings.Contains(r.URL.Path, "/7/") {
 				_, _ = io.WriteString(w, captionVTT)
 			}
 		case strings.HasSuffix(r.URL.Path, "/original.mkv"):
@@ -676,4 +688,71 @@ func TestItemDetailDoesNotProbeSubtitles(t *testing.T) {
 		}
 	}
 	t.Fatalf("PlaybackInfo prepared no caption: probes=%d snapshot=%#v", h.probes.Load(), h.manager.Snapshot())
+}
+
+// The ordinary upstream subtitle-document path keeps the Emby stream index and
+// its language metadata verbatim, including BCP 47 forms and a non-contiguous
+// index. P35 replaces the indexed extractor behind this path, so the adapter
+// contract it integrates against is pinned here: the index selects the track
+// and the language is passed through, never renumbered or normalized away.
+func TestUpstreamSubtitleDocumentsPreserveIndexAndBCP47Metadata(t *testing.T) {
+	h := newSubtitleHarnessStreams(t, true, false, 1, nil, func(id string) []any {
+		return []any{
+			map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
+			map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
+			map[string]any{"Type": "Subtitle", "Index": 4, "Codec": "vtt", "Language": "zh-Hans", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/4/0/Stream.vtt?api_key=backend-token"},
+			map[string]any{"Type": "Subtitle", "Index": 7, "Codec": "subrip", "Language": "pt-BR", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/7/0/Stream.vtt?api_key=backend-token"},
+		}
+	})
+	original := h.info(t, "native-token", nil, "")
+	data, _ := json.Marshal(original)
+	var media transcode.MediaSource
+	if err := json.Unmarshal(data, &media); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := h.store.LoadDefaultUpstreamRuntime(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := upstreamRequestSnapshotFromRuntime(runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := h.store.FindSessionByTokenHash(context.Background(), HashToken("web-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw := proxyRewriter{session: session, upstream: upstream, clientToken: "web-token", publicBase: h.server.URL + "/emby", serverID: h.gateway.cfg.GatewayServerID}
+	in, paths := h.gateway.webSubtitleInput(rw, original, media, "item", "play")
+	if len(in.Tracks) != 2 {
+		t.Fatalf("tracks = %#v", in.Tracks)
+	}
+	for _, want := range []struct {
+		index    int
+		language string
+	}{
+		{4, "zh-Hans"},
+		{7, "pt-BR"},
+	} {
+		var found *subtitles.Track
+		for i := range in.Tracks {
+			if in.Tracks[i].Index == want.index {
+				found = &in.Tracks[i]
+			}
+		}
+		if found == nil {
+			t.Fatalf("stream index %d was renumbered or dropped: %#v", want.index, in.Tracks)
+		}
+		if found.Language != want.language {
+			t.Fatalf("track %d language = %q, want %q", want.index, found.Language, want.language)
+		}
+		if !strings.Contains(paths[want.index], "/Subtitles/"+fmt.Sprint(want.index)+"/") {
+			t.Fatalf("track %d delivery path = %q", want.index, paths[want.index])
+		}
+	}
+	// The document itself is served through the same adapter and index.
+	body, format, err := h.gateway.fetchWebSubtitle(context.Background(), rw, "item", paths[7])
+	if err != nil || format != "vtt" || !strings.Contains(string(body), "WEBVTT") {
+		t.Fatalf("upstream document path: format=%q err=%v body=%q", format, err, body)
+	}
 }
