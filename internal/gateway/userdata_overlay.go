@@ -18,7 +18,7 @@ func (s *Server) rewriteProxyJSON(ctx context.Context, ex *proxyExchange, v any)
 	items := selectResponseBaseItems(v, ex.route)
 	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDsFromBaseItems(items))
 	if err != nil {
-		s.noteOverlayFailure(ctx, ex, err)
+		s.noteOverlayFailure(ctx, ex)
 		states = nil
 	}
 	now := time.Now().UTC()
@@ -26,7 +26,7 @@ func (s *Server) rewriteProxyJSON(ctx context.Context, ex *proxyExchange, v any)
 		id, _ := stringField(item, "Id")
 		if state := states[id]; state != nil {
 			if _, err := s.reconcileReadState(ctx, state, item, true, now); err != nil {
-				s.noteOverlayFailure(ctx, ex, err)
+				s.noteOverlayFailure(ctx, ex)
 				delete(states, id)
 			}
 		}
@@ -37,7 +37,7 @@ func (s *Server) rewriteProxyJSON(ctx context.Context, ex *proxyExchange, v any)
 	if len(seriesIDs)+len(seasonIDs) != 0 {
 		aggregates, err = s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
 		if err != nil {
-			s.noteOverlayFailure(ctx, ex, err)
+			s.noteOverlayFailure(ctx, ex)
 			aggregates = PlaybackAggregates{Series: map[string]PlaybackAggregate{}, Seasons: map[string]PlaybackAggregate{}}
 		}
 		s.applyChildCountsToAggregates(ctx, ex, items, seriesIDs, seasonIDs, &aggregates)

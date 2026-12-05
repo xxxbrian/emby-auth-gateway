@@ -561,7 +561,7 @@ func (s *Server) pathPolicyAllows(ex *proxyExchange) bool {
 func (s *Server) writePathPolicyFailure(ex *proxyExchange, failure *pathPolicyFailure) {
 	ctx := ex.r.Context()
 	if failure.err != nil {
-		s.audit(ctx, ex.pathPolicyAuditEntry(ctx, "path_policy_error", "path policy check failed", http.StatusInternalServerError))
+		ex.audit(ctx, "path_policy_error", "path policy check failed", http.StatusInternalServerError)
 		http.Error(ex.w, "path policy unavailable", http.StatusInternalServerError)
 		return
 	}
@@ -569,7 +569,7 @@ func (s *Server) writePathPolicyFailure(ex *proxyExchange, failure *pathPolicyFa
 	if decision := failure.decision; decision.PolicyID != "" || decision.Reason != "" {
 		message = fmt.Sprintf("path policy denied request: policy=%s reason=%s", decision.PolicyID, decision.Reason)
 	}
-	s.audit(ctx, ex.pathPolicyAuditEntry(ctx, "path_denied", message, http.StatusForbidden))
+	ex.audit(ctx, "path_denied", message, http.StatusForbidden)
 	ex.w.Header().Set("Cache-Control", "no-store")
 	http.Error(ex.w, "forbidden", http.StatusForbidden)
 }

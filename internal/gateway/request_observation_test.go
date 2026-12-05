@@ -139,7 +139,8 @@ func TestUserDataSaveFailureEmitsReliabilityAndAudit(t *testing.T) {
 			audits = append(audits, a)
 		}
 	}
-	if len(audits) != 2 || audits[0].Path != "/Users/gateway-user/FavoriteItems/item-1" || !strings.Contains(audits[0].Message, "disk full") || audits[0].GatewayUserID != "u1" {
+	if len(audits) != 2 || audits[0].Path != "/Users/gateway-user/FavoriteItems/item-1" ||
+		audits[0].Message != "user data save failed" || audits[0].GatewayUserID != "u1" {
 		t.Fatalf("audits = %+v", audits)
 	}
 }

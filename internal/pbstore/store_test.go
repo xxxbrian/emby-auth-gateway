@@ -1193,9 +1193,27 @@ func TestAuditIsWritable(t *testing.T) {
 	store := New(app)
 	userID := createGatewayUser(t, app, "alice", "gateway-user")
 
-	if err := store.RecordAudit(context.Background(), gateway.AuditLog{GatewayUserID: userID, SyntheticUserID: "gateway-user", Event: "login_success", Message: "login succeeded", RemoteIP: "127.0.0.1", Method: "POST", Path: "/Users/AuthenticateByName", Status: 200, ErrorKind: "upstream_read_error", Direction: "upstream", BytesTransferred: 123, DurationMS: 45, UpstreamStatus: 206, ResponseCommitted: true}); err != nil {
-		t.Fatalf("record audit: %v", err)
+	writer, err := app.NonconcurrentDB().(*dbx.DB).Begin()
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer writer.Rollback()
+	recorded := make(chan error, 1)
+	go func() {
+		recorded <- store.RecordAudit(t.Context(), gateway.AuditLog{GatewayUserID: userID, SyntheticUserID: "gateway-user", Event: "login_success", Message: "login succeeded", RemoteIP: "127.0.0.1", Method: "POST", Path: "/Users/AuthenticateByName", Status: 200, ErrorKind: "upstream_read_error", Direction: "upstream", BytesTransferred: 123, DurationMS: 45, UpstreamStatus: 206, ResponseCommitted: true})
+	}()
+	select {
+	case err := <-recorded:
+		if err != nil {
+			t.Fatalf("record audit: %v", err)
+		}
+	case <-time.After(time.Second):
+		_ = writer.Rollback()
+		<-recorded
+		t.Fatal("record audit waited for the held write connection")
+	}
+	_ = writer.Rollback()
+	store.CloseAudits(t.Context())
 
 	audits, err := app.FindRecordsByFilter("audit_logs", "gateway_user = {:gatewayUserID} && event = 'login_success'", "", 0, 0, dbx.Params{"gatewayUserID": userID})
 	if err != nil {

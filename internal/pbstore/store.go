@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -19,7 +20,8 @@ import (
 )
 
 type Store struct {
-	app core.App
+	app    core.App
+	audits auditQueue
 }
 
 const playbackStateItemIDBatchLimit = 50
@@ -27,7 +29,15 @@ const playbackStateItemIDBatchLimit = 50
 const nextUpstreamUpdated = `max(strftime('%Y-%m-%d %H:%M:%fZ', 'now'), coalesce(strftime('%Y-%m-%d %H:%M:%fZ', updated, '+0.001 seconds'), ''))`
 
 func New(app core.App) *Store {
-	return &Store{app: app}
+	store := &Store{app: app}
+	db := app.NonconcurrentDB()
+	store.audits.write = func(ctx context.Context, entries []gateway.AuditLog) error {
+		return writeAuditBatch(ctx, db, entries)
+	}
+	store.audits.report = func(drops auditDrops) {
+		slog.Warn("Gateway audit events dropped", "queue_rejected", drops.rejected, "write_failed", drops.failed, "drain_abandoned", drops.abandoned)
+	}
+	return store
 }
 
 func (s *Store) LoadDefaultUpstreamRuntime(ctx context.Context) (*gateway.UpstreamRuntime, error) {
@@ -364,31 +374,6 @@ func (s *Store) FindUserBySyntheticID(ctx context.Context, syntheticID string) (
 		return nil, gateway.ErrDisabled
 	}
 	return userFromRecord(record), nil
-}
-
-func (s *Store) RecordAudit(ctx context.Context, entry gateway.AuditLog) error {
-	collection, err := s.app.FindCollectionByNameOrId("audit_logs")
-	if err != nil {
-		return err
-	}
-	record := core.NewRecord(collection)
-	if entry.GatewayUserID != "" {
-		record.Set("gateway_user", entry.GatewayUserID)
-	}
-	record.Set("synthetic_user_id", entry.SyntheticUserID)
-	record.Set("event", entry.Event)
-	record.Set("message", entry.Message)
-	record.Set("remote_ip", entry.RemoteIP)
-	record.Set("method", entry.Method)
-	record.Set("path", entry.Path)
-	record.Set("status", entry.Status)
-	record.Set("error_kind", entry.ErrorKind)
-	record.Set("direction", entry.Direction)
-	record.Set("bytes_transferred", entry.BytesTransferred)
-	record.Set("duration_ms", entry.DurationMS)
-	record.Set("upstream_status", entry.UpstreamStatus)
-	record.Set("response_committed", entry.ResponseCommitted)
-	return s.app.Save(record)
 }
 
 func (s *Store) CheckPathPolicy(ctx context.Context, method, relativePath string) (gateway.PathPolicyDecision, error) {

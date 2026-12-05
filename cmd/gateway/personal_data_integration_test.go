@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -47,7 +48,9 @@ func newPersonalDataHarness(t *testing.T, extraFixtures map[string]string) *pers
 	saveFixtureRecord(t, app, fixtureRecord(t, app, "upstream_endpoints", map[string]any{
 		"source": src.Id, "key": "primary", "base_url": upstream.URL + "/emby", "enabled": true, "is_default": true,
 	}))
-	gw := gateway.NewServer(gateway.Config{GatewayBasePath: fixedGatewayBasePath, GatewayServerID: "gateway-test", HTTPClient: upstream.Client()}, pbstore.New(app))
+	store := pbstore.New(app)
+	t.Cleanup(func() { store.CloseAudits(context.Background()) })
+	gw := gateway.NewServer(gateway.Config{GatewayBasePath: fixedGatewayBasePath, GatewayServerID: "gateway-test", HTTPClient: upstream.Client()}, store)
 	r := newTestRouter(t, app, false)
 	mountGatewayRoutes(r, http.NotFoundHandler(), gw, false)
 	mux, err := r.BuildMux()

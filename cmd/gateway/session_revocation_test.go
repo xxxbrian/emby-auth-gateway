@@ -475,6 +475,7 @@ func TestGatewaySessionCreationRechecksAuthenticatedUser(t *testing.T) {
 				authenticated: make(chan error, 1),
 				resume:        make(chan struct{}),
 			}
+			t.Cleanup(func() { store.CloseAudits(context.Background()) })
 			server := gateway.NewServer(gateway.Config{}, store)
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/emby/Users/AuthenticateByName",
 				strings.NewReader(`{"Username":"alice","Pw":"test-pass"}`))

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -101,19 +102,43 @@ func (s *Server) writeProxyResponse(ex *proxyExchange, resp *http.Response, kind
 
 func (s *Server) copyProxyBodyOrAbort(ex *proxyExchange, body io.Reader) {
 	// Count generic proxied body bytes as live forwarded traffic.
-	dst := newCountedWriter(ex.w, s.meter, nil)
+	dst := proxyDownstreamWriter{newCountedWriter(ex.w, s.meter, nil)}
 	src := newCountedReader(body, s.meter, nil)
-	if _, err := io.Copy(dst, src); err != nil {
+	if _, err := io.Copy(dst, src); err != nil || ex.r.Context().Err() != nil {
 		s.abortProxyBody(ex, err)
 	}
 }
 
 func (s *Server) abortProxyBody(ex *proxyExchange, err error) {
+	ctx := ex.r.Context()
+	var writeErr *proxyDownstreamError
+	if ctx.Err() != nil || errors.As(err, &writeErr) {
+		panic(http.ErrAbortHandler)
+	}
 	if s.meter != nil {
 		s.meter.NoteError()
 	}
-	ex.audit(ex.r.Context(), "proxy_read_failed", err.Error(), http.StatusBadGateway)
+	message := "backend response read failed"
+	if errors.Is(err, errInvalidImageBody) {
+		message = errInvalidImageBody.Error()
+	}
+	ex.audit(ctx, "proxy_read_failed", message, http.StatusBadGateway)
 	panic(http.ErrAbortHandler)
+}
+
+type proxyDownstreamError struct{ error }
+
+type proxyDownstreamWriter struct{ io.Writer }
+
+func (w proxyDownstreamWriter) Write(data []byte) (int, error) {
+	n, err := w.Writer.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return n, &proxyDownstreamError{err}
+	}
+	return n, nil
 }
 
 func setContentLength(header http.Header, length int64) {

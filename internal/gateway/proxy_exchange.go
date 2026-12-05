@@ -123,7 +123,7 @@ func (ex *proxyExchange) refreshAudit(when, pathOverride string) *refreshAudit {
 func (ex *proxyExchange) auditEntry(event, message string, status int) AuditLog {
 	entry := AuditLog{
 		GatewayUserID: sessionGatewayUserID(ex.session), SyntheticUserID: sessionSyntheticUserID(ex.session),
-		Event: event, Message: message, Path: ex.route.rel, Status: status,
+		Event: event, Message: message, Path: ex.redactAuditPath(ex.route.rel), Status: status,
 	}
 	if ex.r != nil {
 		entry.Method, entry.RemoteIP = ex.r.Method, ex.server.clientIP(ex.r)

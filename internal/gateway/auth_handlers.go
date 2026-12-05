@@ -22,7 +22,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	}
 	attempt := s.logins.reserve(form.Username, s.clientIP(r))
 	if attempt == nil {
-		s.auditLoginFailure(r.Context(), r, form.Username, "login blocked", http.StatusUnauthorized)
+		s.auditLoginFailure(r, nil, "login blocked", http.StatusUnauthorized)
 		s.emit(observe.Event{
 			Kind:       observe.KindAuthLogin,
 			Outcome:    observe.OutcomeDenied,
@@ -40,7 +40,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	}
 	if form.Username == "" || password == "" {
 		attempt.settle(false)
-		s.auditLoginFailure(r.Context(), r, form.Username, "missing credentials", http.StatusBadRequest)
+		s.auditLoginFailure(r, nil, "missing credentials", http.StatusBadRequest)
 		s.emit(observe.Event{
 			Kind:       observe.KindAuthLogin,
 			Outcome:    observe.OutcomeError,
@@ -54,7 +54,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user, err := s.store.AuthenticateGatewayUser(ctx, form.Username, password)
 	if err != nil && !errors.Is(err, ErrInvalidCredentials) {
-		s.auditLoginFailure(ctx, r, form.Username, "authentication unavailable", http.StatusInternalServerError)
+		s.auditLoginFailure(r, nil, "authentication unavailable", http.StatusInternalServerError)
 		s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeError, RouteClass: observe.RouteAuth, Username: form.Username})
 		http.Error(w, "authentication unavailable", http.StatusInternalServerError)
 		return
@@ -62,7 +62,10 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	failed := err != nil || user == nil || !user.Enabled
 	attempt.settle(failed)
 	if failed {
-		s.rejectInvalidCredentials(w, r, form.Username)
+		if user == nil && strings.TrimSpace(form.Username) != "" {
+			user, _ = s.store.FindGatewayUserByUsername(ctx, form.Username)
+		}
+		s.rejectInvalidCredentials(w, r, form.Username, user)
 		return
 	}
 
@@ -89,7 +92,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.SaveSession(ctx, session, user.AuthFingerprint); err != nil {
 		if errors.Is(err, ErrInvalidCredentials) {
-			s.rejectInvalidCredentials(w, r, form.Username)
+			s.rejectInvalidCredentials(w, r, form.Username, user)
 			return
 		}
 		s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "session_save_failure", Message: "session save failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusInternalServerError})
@@ -120,8 +123,8 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, authenticationResultDTO(*user, session, token, s.cfg.GatewayServerID))
 }
 
-func (s *Server) rejectInvalidCredentials(w http.ResponseWriter, r *http.Request, username string) {
-	s.auditLoginFailure(r.Context(), r, username, "invalid credentials", http.StatusUnauthorized)
+func (s *Server) rejectInvalidCredentials(w http.ResponseWriter, r *http.Request, username string, user *GatewayUser) {
+	s.auditLoginFailure(r, user, "invalid credentials", http.StatusUnauthorized)
 	s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeDenied, RouteClass: observe.RouteAuth, Username: username})
 	http.Error(w, "failed to authenticate", http.StatusUnauthorized)
 }
@@ -286,15 +289,20 @@ func (s *Server) activeSession(w http.ResponseWriter, r *http.Request, token str
 	return session, http.StatusOK
 }
 
-func (s *Server) auditLoginFailure(ctx context.Context, r *http.Request, username, message string, status int) {
-	entry := AuditLog{Event: "login_failure", Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: status}
-	if strings.TrimSpace(username) != "" {
-		if user, err := s.store.FindGatewayUserByUsername(ctx, username); err == nil && user != nil {
-			entry.GatewayUserID = user.ID
-			entry.SyntheticUserID = user.SyntheticUserID
-		}
+func (s *Server) auditLoginFailure(r *http.Request, user *GatewayUser, message string, status int) {
+	entry := AuditLog{
+		Event:    "login_failure",
+		Message:  message,
+		RemoteIP: s.clientIP(r),
+		Method:   r.Method,
+		Path:     redactAuditPath(r.URL.Path, ExtractToken(r)),
+		Status:   status,
 	}
-	s.audit(ctx, entry)
+	if user != nil {
+		entry.GatewayUserID = user.ID
+		entry.SyntheticUserID = user.SyntheticUserID
+	}
+	s.audit(r.Context(), entry)
 }
 
 func userDTO(user GatewayUser, serverID string) map[string]any {
