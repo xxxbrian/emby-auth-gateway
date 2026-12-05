@@ -101,7 +101,25 @@ func (s *Server) handleAudioStop(ex *proxyExchange) bool {
 	if s.cfg.Transcoder == nil {
 		return false
 	}
-	id := ex.r.URL.Query().Get("PlaySessionId")
+	// Clients spell PlaySessionId in different cases, like every other playback
+	// parameter. The exact spelling wins when several variants arrive together.
+	id := ""
+	fallback := ""
+	for key, values := range ex.r.URL.Query() {
+		if !strings.EqualFold(key, "PlaySessionId") || len(values) == 0 {
+			continue
+		}
+		if key == "PlaySessionId" {
+			id = values[0]
+			break
+		}
+		if fallback == "" {
+			fallback = values[0]
+		}
+	}
+	if id == "" {
+		id = fallback
+	}
 	if !strings.HasPrefix(id, "eag-") {
 		return false
 	}
