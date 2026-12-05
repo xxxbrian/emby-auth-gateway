@@ -168,8 +168,8 @@ func TestPre0126SchemaPointsAtV0126WithoutWrites(t *testing.T) {
 	if !errors.Is(err, ErrUnsupportedSchema) {
 		t.Fatalf("pre-0.12.6 schema = %v", err)
 	}
-	if msg := err.Error(); !strings.Contains(msg, "predates 0.12.6") || !strings.Contains(msg, "start v0.12.6 once") || !strings.Contains(msg, "then v0.13.3 once") || !strings.Contains(msg, "v0.13.4") {
-		t.Fatalf("pre-0.12.6 error does not explain the upgrade path: %v", err)
+	if msg := err.Error(); !strings.Contains(msg, "predates 0.12.6") || !strings.Contains(msg, "if this installation ran") || !strings.Contains(msg, "start v0.12.6 once") || !strings.Contains(msg, "then v0.13.3 once") || !strings.Contains(msg, "v0.13.4") {
+		t.Fatalf("pre-0.12.6 error does not explain the conditional upgrade path: %v", err)
 	}
 	if fullFingerprint(t, app) != before {
 		t.Fatal("Ensure changed a pre-0.12.6 database")
@@ -204,8 +204,8 @@ func TestPre0133SchemaPointsAtV0133WithoutWrites(t *testing.T) {
 	if !errors.Is(err, ErrUnsupportedSchema) {
 		t.Fatalf("pre-0.13.3 schema = %v", err)
 	}
-	if msg := err.Error(); !strings.Contains(msg, "predates 0.13.3") || !strings.Contains(msg, "start v0.13.3 once") || !strings.Contains(msg, "v0.13.4") {
-		t.Fatalf("pre-0.13.3 error does not explain the upgrade path: %v", err)
+	if msg := err.Error(); !strings.Contains(msg, "predates 0.13.3") || !strings.Contains(msg, "if this installation ran") || !strings.Contains(msg, "start v0.13.3 once") || !strings.Contains(msg, "v0.13.4") {
+		t.Fatalf("pre-0.13.3 error does not explain the conditional upgrade path: %v", err)
 	}
 	if fullFingerprint(t, app) != before {
 		t.Fatal("Ensure changed a pre-0.13.3 database")

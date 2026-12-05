@@ -50,9 +50,9 @@ func Ensure(app core.App) error {
 	case existingSchema:
 		return validate(app)
 	case pre0133Schema:
-		return fmt.Errorf("%w: database predates 0.13.3; start v0.13.3 once to upgrade it, then start v0.13.4", ErrUnsupportedSchema)
+		return fmt.Errorf("%w: schema predates 0.13.3 (playback_events present); if this installation ran v0.12.6 through v0.13.2, start v0.13.3 once to upgrade it, then start v0.13.4", ErrUnsupportedSchema)
 	case pre0126Schema:
-		return fmt.Errorf("%w: database predates 0.12.6; start v0.12.6 once, then v0.13.3 once, to upgrade it before starting v0.13.4", ErrUnsupportedSchema)
+		return fmt.Errorf("%w: schema predates 0.12.6 (no admin history collections); if this installation ran a release before v0.12.6, start v0.12.6 once, then v0.13.3 once, before starting v0.13.4", ErrUnsupportedSchema)
 	case freshSchema:
 		return initializeFreshSchema(app, core.GenerateDefaultRandomId)
 	default:

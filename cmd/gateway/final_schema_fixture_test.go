@@ -43,6 +43,11 @@ const v0133FixtureSHA256 = "a6f40041d661a8f2bed80c95326a3fa276a194e20567d66bf6a7
 
 var currentApplicationCollections = []string{"audit_logs", "display_preferences", "gateway_sessions", "item_child_counts", "media_streams", "metric_rollups", "path_policies", "playback_sessions", "route_rules", "upstream_endpoints", "upstream_sources", "user_item_data", "users"}
 
+// Write-free assertions cover gateway schema validation after PocketBase
+// system bootstrap: the baseline data.db hash comes from a closed,
+// initialized copy, because the first open of a fixture directory lets
+// PocketBase create auxiliary.db and rewrite its own migration state before
+// gateway validation runs.
 func TestProductionBootstrapAcceptsV0133SchemaWithoutWrites(t *testing.T) {
 	seed := openFixtureApp(t, v0133Fixture, v0133FixtureSHA256)
 	assertApplicationCollectionSet(t, seed, currentApplicationCollections)
@@ -50,9 +55,10 @@ func TestProductionBootstrapAcceptsV0133SchemaWithoutWrites(t *testing.T) {
 	if err := seed.ClearBootstrap(); err != nil {
 		t.Fatalf("reset fixture database: %v", err)
 	}
+	dataPath := filepath.Join(seed.DataDir(), "data.db")
+	beforeHash := hashFileBytes(t, dataPath)
 
 	app := newGatewayApp()
-	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	if err := app.Bootstrap(); err != nil {
 		t.Fatalf("production bootstrap v0133 schema: %v", err)
 	}
@@ -71,6 +77,12 @@ func TestProductionBootstrapAcceptsV0133SchemaWithoutWrites(t *testing.T) {
 	}
 	if restarted := fixtureFingerprint(t, app); restarted != after {
 		t.Fatal("second production bootstrap changed the validated database")
+	}
+	if err := app.ClearBootstrap(); err != nil {
+		t.Fatalf("close production app: %v", err)
+	}
+	if got := hashFileBytes(t, dataPath); got != beforeHash {
+		t.Fatal("accepted production bootstrap changed data.db bytes after closing")
 	}
 }
 
@@ -100,42 +112,40 @@ func TestProductionBootstrapRefusesV0126SchemaWithoutWrites(t *testing.T) {
 				t.Fatalf("reset fixture database: %v", err)
 			}
 			dataPath := filepath.Join(seed.DataDir(), "data.db")
-			databaseBytes, err := os.ReadFile(dataPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			beforeHash := fixtureSHA256(databaseBytes)
+			beforeHash := hashFileBytes(t, dataPath)
 
 			app := newGatewayApp()
-			t.Cleanup(func() { _ = app.ClearBootstrap() })
-			err = app.Bootstrap()
+			err := app.Bootstrap()
 			if !errors.Is(err, pbschema.ErrUnsupportedSchema) {
 				t.Fatalf("bootstrap v0126 = %v, want unsupported schema", err)
 			}
-			if mutation.name == "exact" {
-				if msg := err.Error(); !strings.Contains(msg, "start v0.13.3 once") || !strings.Contains(msg, "v0.13.4") {
-					t.Fatalf("refusal does not explain the v0.13.3 upgrade path: %v", err)
+			if mutation.name != "partial" {
+				// Exact and mixed copies match the legacy marker, so the guidance
+				// must be conditional on the known installed version: the mixed
+				// copy fails the tagged upgrader despite matching it.
+				if msg := err.Error(); !strings.Contains(msg, "if this installation ran") || !strings.Contains(msg, "start v0.13.3 once") || !strings.Contains(msg, "v0.13.4") {
+					t.Fatalf("refusal does not make the v0.13.3 upgrade conditional: %v", err)
 				}
 			}
 			if got := fixtureFingerprint(t, app); got != before {
 				t.Fatal("refusing v0126 changed schema or rows")
 			}
-			data, err := os.ReadFile(dataPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := fixtureSHA256(data); got != beforeHash {
-				t.Fatal("refusing v0126 changed data.db bytes")
-			}
 			fixtureBackups(t, app.DataDir(), 0)
+			if err := app.ClearBootstrap(); err != nil {
+				t.Fatalf("close refused app: %v", err)
+			}
+			if got := hashFileBytes(t, dataPath); got != beforeHash {
+				t.Fatal("refusing v0126 changed data.db bytes after closing")
+			}
 		})
 	}
 }
 
-// The v0133 fixture carries the upgrade provenance of the frozen v0126
-// fixture: the v0.13.3 bootstrap observed the exact v0.12.6 schema on a temp
-// copy, upgraded it in one transaction, and the frozen result retains the
-// v0126 collection identities. This test is the in-tree record of that proof.
+// TestV0133FixtureDerivesFromTheV0126Fixture compares structural properties
+// of the two pinned fixtures: identical collection identities and default
+// policy rows on one side, the retired playback_events table and metric
+// counters on the other. The observed v0.13.3 tagged-bootstrap upgrade that
+// produced the new fixture is recorded in ADR 0006.
 func TestV0133FixtureDerivesFromTheV0126Fixture(t *testing.T) {
 	old := openFixtureApp(t, v0126Fixture, v0126FixtureSHA256)
 	rollups, err := old.FindCollectionByNameOrId("metric_rollups")
@@ -323,6 +333,15 @@ func quoteIdentifier(value string) string {
 func fixtureSHA256(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func hashFileBytes(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fixtureSHA256(data)
 }
 
 func assertApplicationCollectionSet(t *testing.T, app core.App, want []string) {

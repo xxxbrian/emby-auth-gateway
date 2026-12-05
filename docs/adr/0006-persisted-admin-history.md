@@ -116,13 +116,22 @@ Keep the pre-upgrade archive to restore the database for an earlier binary.
 
 0.13.4 closes the transition: the upgrade step, the backup dispatch and the
 legacy validation are removed, and the 0.13.3 schema is frozen as the new
-pinned fixture (`cmd/gateway/testdata/v0133`). The fixture is a v0.12.6
-database copy that the v0.13.3 production bootstrap upgraded in its single
-transaction, so the v0126 collection identities carry into the pin. A
-database that still holds `playback_events` was never opened by 0.13.3 and
-is refused with an `ErrUnsupportedSchema` that says to start v0.13.3 once,
-then v0.13.4; it is never written and no backup is taken. Fresh setup and
-exact validation of the current schema are the only successful paths.
+pinned fixture (`cmd/gateway/testdata/v0133`). The fixture was observed being
+produced by the tagged v0.13.3 production bootstrap
+(`c5a7a2153fe861244c020ce7e3d464f4ce9c447c`): booted on a temporary copy of
+the v0.12.6 fixture, it wrote one `pre-0-13-3-schema-*.zip` backup and
+upgraded the copy in one transaction, dropping `playback_events` and removing
+`userdata_fails` and `overlay_fails` from `metric_rollups`; the frozen result
+(VACUUMed) keeps the v0126 collection identities.
+
+A database that still holds `playback_events` was not upgraded by 0.13.3 and
+is refused. Because a mixed or damaged copy can match that shape without the
+tagged upgrader accepting it, the refusal makes its guidance conditional on
+the known installed version: an installation that ran v0.12.6 through v0.13.2
+must start v0.13.3 once, then v0.13.4. Gateway schema validation is read-only
+after PocketBase system bootstrap; refused databases are never written and no
+backup is taken. Fresh setup and exact validation of the current schema are
+the only successful paths.
 
 ## Consequences
 

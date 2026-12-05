@@ -266,7 +266,7 @@ Use `--backend-user-agent`, `--backend-authorization-client`, `--backend-authori
 
 ### Database contract and upgrades
 
-A fresh database initializes the canonical schema. Startup validates the current schema read-only and refuses partial, modified, or older schemas without writing to the database.
+A fresh database initializes the canonical schema. After PocketBase finishes its own system bootstrap, gateway schema validation is read-only: it accepts the exact current schema and refuses partial, modified, or older schemas without writing or taking a backup.
 
 - For an existing database from v0.12.6 through v0.13.2, stop the old gateway and start **v0.13.3 once** with the same data directory before starting v0.13.4. v0.13.3 validates the previous schema, saves `pre-0-13-3-schema-*.zip` to the configured PocketBase backup destination (by default `pb_data/backups`), and applies the schema change in one transaction. Confirm startup succeeds before moving on. v0.13.4 has no upgrade step: it refuses those databases until v0.13.3 has upgraded them.
 - For a database from v0.12.5 or earlier, start v0.12.6 once first. Then follow the v0.13.3 upgrade above.
