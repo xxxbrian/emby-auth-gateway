@@ -39,7 +39,7 @@ func TestNativeWebProfile(t *testing.T) {
 func TestRealTransportWindows(t *testing.T) {
 	path := ffmpegFixture(t, "mkv")
 	source := fileSource(t, path, "mkv", 40*TicksPerSecond)
-	timeline, err := ReadTimeline(context.Background(), source)
+	timeline, err := ReadTimeline(context.Background(), source, source.Media.MediaStreams[0])
 	if err != nil {
 		t.Fatal(err)
 	}

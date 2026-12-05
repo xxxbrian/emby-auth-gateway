@@ -27,7 +27,7 @@ func newFakeManager(t *testing.T, cfg Config, deps runtimeDeps) *Manager {
 		cuts[index] = int64(index) * 4 * TicksPerSecond
 	}
 	timeline := Timeline{Cuts: cuts, Keys: cuts[:20]}
-	deps.probe = func(context.Context, Source) (Timeline, error) { return timeline, nil }
+	deps.probe = func(context.Context, Source, Stream) (Timeline, error) { return timeline, nil }
 	defaults := defaultRuntimeDeps(cfg)
 	deps.retryBackoff = defaults.retryBackoff
 	deps.maxJobsPerOwner, deps.unpreparedTTL = defaults.maxJobsPerOwner, defaults.unpreparedTTL

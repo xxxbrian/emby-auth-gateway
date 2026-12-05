@@ -244,3 +244,56 @@ func TestManagerCanceledWaiterAndCacheRecovery(t *testing.T) {
 		t.Fatal("worker shutdown did not join")
 	}
 }
+
+func TestServeInputRejectsMalformedRanges(t *testing.T) {
+	t.Parallel()
+	const media = "0123456789abcdefghijklmnopqrstuvwxyz"
+	failOpen := func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
+		return nil, nil, errors.New("ranges that cannot parse must not open the source")
+	}
+	serve := func(manager *Manager, header string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/input/key", nil)
+		req.Header.Set("Range", header)
+		recorder := httptest.NewRecorder()
+		manager.serveInput(recorder, req)
+		return recorder
+	}
+	jobSource := Source{Media: MediaSource{Size: int64(len(media))}, Open: failOpen}
+	for _, test := range []struct {
+		name   string
+		header string
+		want   int
+	}{
+		{name: "letters for the first byte", header: "bytes=abc-50", want: http.StatusRequestedRangeNotSatisfiable},
+		{name: "letters for the last byte", header: "bytes=10-xyz", want: http.StatusRequestedRangeNotSatisfiable},
+		{name: "extra range part", header: "bytes=10-20-30", want: http.StatusRequestedRangeNotSatisfiable},
+		{name: "inverted range", header: "bytes=30-10", want: http.StatusRequestedRangeNotSatisfiable},
+		{name: "open-ended first bytes", header: "bytes=0-9", want: http.StatusPartialContent},
+		{name: "suffix bytes", header: "bytes=-5", want: http.StatusPartialContent},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			source := jobSource
+			if test.want == http.StatusPartialContent {
+				source.Open = func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
+					return io.NopCloser(strings.NewReader(media[offset : offset+length])), ctx, nil
+				}
+			}
+			manager := &Manager{inputs: map[string]*job{"key": {source: source, ctx: t.Context(), running: true}}}
+			recorder := serve(manager, test.header)
+			if recorder.Code != test.want {
+				t.Fatalf("Range %q: status = %d, want %d", test.header, recorder.Code, test.want)
+			}
+			switch test.header {
+			case "bytes=0-9":
+				if recorder.Body.String() != media[:10] || recorder.Header().Get("Content-Range") != "bytes 0-9/36" {
+					t.Fatalf("open-ended range body = %q range %q", recorder.Body.String(), recorder.Header().Get("Content-Range"))
+				}
+			case "bytes=-5":
+				if recorder.Body.String() != media[len(media)-5:] || recorder.Header().Get("Content-Range") != "bytes 31-35/36" {
+					t.Fatalf("suffix range body = %q range %q", recorder.Body.String(), recorder.Header().Get("Content-Range"))
+				}
+			}
+		})
+	}
+}
