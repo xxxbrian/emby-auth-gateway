@@ -277,3 +277,51 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 		t.Fatal("logout did not retire only the caller's encoding")
 	}
 }
+func TestAudioStopRecognizesPlaySessionIdCaseInsensitively(t *testing.T) {
+	// Emby clients spell PlaySessionId in different cases; the local stop must
+	// match all of them, with the exact spelling winning over case variants.
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(418) // any upstream response proves the stop missed the local path
+	}))
+	defer backend.Close()
+	manager, err := transcode.New(context.Background(), transcode.Config{CacheDir: t.TempDir(), Workers: 1, CacheBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	server := NewServer(Config{GatewayBasePath: "/emby", Transcoder: manager}, testStoreWithSession(backend))
+	gateway := httptest.NewServer(server)
+	defer gateway.Close()
+	for _, test := range []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{name: "canonical spelling", query: "PlaySessionId=eag-one", want: http.StatusNoContent},
+		{name: "lower spelling", query: "playsessionid=eag-one", want: http.StatusNoContent},
+		{name: "mixed spelling", query: "PlaySessionID=eag-one", want: http.StatusNoContent},
+		{name: "upstream spelling", query: "PlaySessionId=upstream-play", want: 418},
+		{name: "exact spelling wins over variant", query: "playsessionid=eag-one&PlaySessionId=upstream-play", want: 418},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, method := range []string{http.MethodDelete, http.MethodPost} {
+				url := gateway.URL + "/emby/Videos/ActiveEncodings?" + test.query + "&api_key=gateway-token"
+				if method == http.MethodPost {
+					url = gateway.URL + "/emby/Videos/ActiveEncodings/Delete?" + test.query + "&api_key=gateway-token"
+				}
+				response := do(t, mustRequest(t, method, url, nil))
+				_ = response.Body.Close()
+				if response.StatusCode != test.want {
+					t.Fatalf("%s %s: status = %d, want %d", method, test.query, response.StatusCode, test.want)
+				}
+			}
+		})
+	}
+}
+
+func testStoreWithSession(backend *httptest.Server) *MemoryStore {
+	store := NewMemoryStore()
+	configureTestUpstream(store, backend.URL+"/emby")
+	store.Sessions[HashToken("gateway-token")] = testSession()
+	return store
+}
