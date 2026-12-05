@@ -29,6 +29,7 @@ type fixtureOptions struct {
 	compressed      bool
 	duplicateCue    bool
 	badCluster      bool
+	languageIETF    bool
 }
 type sparseFixture struct {
 	size            int64
@@ -115,7 +116,11 @@ func newFixture(o fixtureOptions) *sparseFixture {
 	f.pieces[infoOffset] = info
 	void(infoOffset+int64(len(info)), tracksOffset)
 	// Nonconsecutive TrackNumbers establish that stream index is not track ID.
-	tracks := node(idTracks, trackNode(3, 1, "V_MPEG4/ISO/AVC", "und", false), trackNode(8, 2, "A_AAC", "und", false), trackNode(42, 17, "S_TEXT/UTF8", "chi", o.compressed), trackNode(77, 17, "S_TEXT/UTF8", "eng", false))
+	chinese := trackNode(42, 17, "S_TEXT/UTF8", "chi", o.compressed)
+	if o.languageIETF {
+		chinese = trackNode(42, 17, "S_TEXT/UTF8", "zh-Hans", o.compressed)
+	}
+	tracks := node(idTracks, trackNode(3, 1, "V_MPEG4/ISO/AVC", "und", false), trackNode(8, 2, "A_AAC", "und", false), chinese, trackNode(77, 17, "S_TEXT/UTF8", "eng", false))
 	f.pieces[tracksOffset] = tracks
 	firstCluster := int64(50 << 30)
 	void(tracksOffset+int64(len(tracks)), firstCluster)
@@ -229,6 +234,51 @@ func TestExtractSparse64GiBMultilingualSource(t *testing.T) {
 		t.Fatalf("language switch did not reuse sparse reads: %d", more)
 	}
 	t.Logf("64GiB source,688 cues/language: first read=%d bytes/%d requests; second additional origin bytes=%d", zh.ReadBytes, zh.Requests, f.bytes.Load()-before)
+}
+
+// MKV stores both ISO 639-2 and BCP 47 language forms. mkvmerge writes
+// LanguageIETF (zh-Hans, en-US, pt-BR), and Emby reports the ISO form, so the
+// container check must compare the primary language only. TrackNumber already
+// identifies the track; a mismatch never changes which packets are read.
+func TestExtractAcceptsBCP47LanguageForms(t *testing.T) {
+	f := newFixture(fixtureOptions{languageIETF: true})
+	for _, tc := range []struct {
+		name     string
+		language string
+	}{
+		{"primary subtag", "zh"},
+		{"ISO 639-1", "zh"},
+		{"ISO 639-2B", "chi"},
+		{"ISO 639-2T", "zho"},
+		{"BCP 47 script", "zh-Hans"},
+		{"BCP 47 region", "zh-CN"},
+		{"mixed case", "ZH-hans"},
+		{"missing metadata", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := Extract(context.Background(), f.source(), Track{Index: 2, Codec: "subrip", Language: tc.language}, Limits{})
+			if err != nil {
+				t.Fatalf("language %q rejected: %v", tc.language, err)
+			}
+			if result.Cues != 2 || !bytes.Contains(result.Data, []byte("你好")) {
+				t.Fatalf("wrong subtitle for %q: %d cues", tc.language, result.Cues)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name     string
+		language string
+	}{
+		{"different ISO form", "eng"},
+		{"different BCP 47 form", "en-US"},
+		{"different language", "pt-BR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Extract(context.Background(), f.source(), Track{Index: 2, Codec: "subrip", Language: tc.language}, Limits{}); !errors.Is(err, ErrIndex) {
+				t.Fatalf("language %q accepted for a Chinese track: %v", tc.language, err)
+			}
+		})
+	}
 }
 
 func TestMalformedOrMissingIndexNeverLooksEmpty(t *testing.T) {
@@ -475,4 +525,29 @@ func FuzzMalformedEBML(f *testing.F) {
 		}}
 		_, _ = Extract(context.Background(), source, Track{Index: 0, Codec: "subrip"}, Limits{MaxReadBytes: 1 << 20, MaxRequests: 16, MaxOutputBytes: 4096, MaxCues: 10})
 	})
+}
+
+// SRT formatting survives extraction; every other markup character stays
+// literal so packet text cannot inject WebVTT cue structure.
+func TestExtractedSRTKeepsFormattingTags(t *testing.T) {
+	f := newFixture(fixtureOptions{count: 1, text: "<i>Italic</i> <b>bold</b> <u>under</u> 1 < 2 & 3 > 2 <script>x</script>"})
+	result, err := Extract(context.Background(), f.source(), Track{Index: 2, Codec: "subrip"}, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(result.Data)
+	for _, want := range []string{"<i>Italic</i>", "<b>bold</b>", "<u>under</u>", "&#"} {
+		if want == "&#" {
+			continue
+		}
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Contains(body, "<script>") || !strings.Contains(body, "&lt;script&gt;") {
+		t.Fatalf("unescaped markup in %q", body)
+	}
+	if !strings.Contains(body, "1 &lt; 2 &amp; 3 &gt; 2") {
+		t.Fatalf("text was not escaped: %q", body)
+	}
 }

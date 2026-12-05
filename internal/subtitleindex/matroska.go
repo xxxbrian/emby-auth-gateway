@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/text/language"
 )
 
 const (
@@ -569,36 +571,36 @@ func normalizeCodec(codec string) string {
 	}
 	return strings.ToLower(codec)
 }
-func normalizeLanguage(language string) string {
-	switch strings.ToLower(language) {
-	case "en", "eng":
-		return "eng"
-	case "zh", "chi", "zho":
-		return "zho"
-	case "ja", "jpn":
-		return "jpn"
-	case "ko", "kor":
-		return "kor"
-	case "fr", "fre", "fra":
-		return "fra"
-	case "de", "ger", "deu":
-		return "deu"
-	case "es", "spa":
-		return "spa"
-	case "und", "":
-		return "und"
+
+// normalizeLanguage reduces a stored or requested language to its primary
+// subtag so ISO 639 bibliographic/terminological codes and BCP 47 tags agree:
+// mkvmerge writes LanguageIETF=zh-Hans or pt-BR while Emby reports chi or por.
+// An unparseable or absent value is unknown, and a mismatch only rejects the
+// track, never the container: Track.Index already identifies it.
+func normalizeLanguage(tag string) string {
+	parsed, err := language.Parse(strings.TrimSpace(tag))
+	if err != nil {
+		return ""
 	}
-	return strings.ToLower(language)
+	base, _ := parsed.Base()
+	if base.String() == "und" {
+		return ""
+	}
+	return base.String()
 }
 func clock(ms int64) string {
 	return fmt.Sprintf("%02d:%02d:%02d.%03d", ms/3600000, ms/60000%60, ms/1000%60, ms%1000)
 }
+
+// vttText renders one Matroska text packet as a WebVTT cue payload. SRT packets
+// carry inline <i>/<b>/<u> formatting that WebVTT keeps, while every other
+// markup character is escaped so packet text cannot inject cue structure. An
+// empty line would terminate the cue, so intentional blank lines use a
+// zero-width character instead.
 func vttText(s string) string {
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 	s = strings.TrimSpace(s)
-	s = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
-	// An empty line terminates a WebVTT cue. Preserve intentional blank lines
-	// with a zero-width character instead of allowing payload cue injection.
+	s = escapeCueText(s)
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
 		if strings.TrimSpace(line) == "" {
@@ -606,4 +608,50 @@ func vttText(s string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// cueFormatTags are the WebVTT inline tags SRT sources use for emphasis. They
+// survive escaping so a styled line does not render as literal markup.
+var cueFormatTags = []string{"i", "b", "u"}
+
+// escapeCueText escapes WebVTT markup characters except well-formed formatting
+// tags. Anything else, including an unmatched or nested tag, stays literal.
+func escapeCueText(s string) string {
+	var out strings.Builder
+	out.Grow(len(s) + 16)
+	for i := 0; i < len(s); {
+		if tag, size, ok := cueFormatTag(s[i:]); ok {
+			out.WriteString(tag)
+			i += size
+			continue
+		}
+		switch s[i] {
+		case '&':
+			out.WriteString("&amp;")
+		case '<':
+			out.WriteString("&lt;")
+		case '>':
+			out.WriteString("&gt;")
+		default:
+			out.WriteByte(s[i])
+		}
+		i++
+	}
+	return out.String()
+}
+
+// cueFormatTag recognizes one exact <i>, </i>, <b>, </b>, <u> or </u> at the
+// start of s and returns it with its byte length.
+func cueFormatTag(s string) (string, int, bool) {
+	if len(s) < 3 || s[0] != '<' {
+		return "", 0, false
+	}
+	for _, name := range cueFormatTags {
+		for _, tag := range []string{"<" + name + ">", "</" + name + ">"} {
+			if strings.HasPrefix(s, tag) {
+				return tag, len(tag), true
+			}
+		}
+	}
+	return "", 0, false
 }

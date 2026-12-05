@@ -54,6 +54,18 @@ type Input struct {
 	ValidTrack func(context.Context, Track) bool
 }
 
+// Authority answers this projection's authorization questions with checks
+// already performed for the same request, so one response does not repeat the
+// same session, runtime and route lookups for every source and track.
+//
+// A manager never stores it: jobs, workers, source reads and cached grants keep
+// calling Input's own checks, which verify the current session, upstream
+// generation and delivery policy. Callers drop it when the request ends.
+type Authority struct {
+	Valid      func(context.Context) bool
+	ValidTrack func(context.Context, Track) bool
+}
+
 type Selection struct {
 	Playback bool
 	// Recover allows small indexed preparation for an explicitly selected
@@ -63,6 +75,8 @@ type Selection struct {
 	// already-ready artifacts, as required for catalog/list responses.
 	Probe bool
 	Index *int
+	// Authority is optional and valid only for this call.
+	Authority *Authority
 }
 
 type Ready struct {
@@ -72,7 +86,10 @@ type Ready struct {
 }
 
 type TrackView struct {
-	Index      int    `json:"index"`
+	Index int `json:"index"`
+	// Hidden reports that Web playback cannot offer this track now; Reason
+	// carries the code explaining why when one is known.
+	Hidden     bool   `json:"hidden"`
 	Language   string `json:"language"`
 	Name       string `json:"name"`
 	State      string `json:"state"`
@@ -100,8 +117,14 @@ type JobView struct {
 }
 
 type Snapshot struct {
-	Enabled           bool      `json:"enabled"`
-	Reason            string    `json:"reason,omitempty"`
+	Enabled bool   `json:"enabled"`
+	Reason  string `json:"reason,omitempty"`
+	// HiddenTracks counts tracks the current Web projection omits, and
+	// HiddenReady counts hidden tracks that are otherwise in service. They
+	// make ADR 0005's deliberate hide-until-ready behavior observable
+	// without treating every absent choice as an error.
+	HiddenTracks      int       `json:"hidden_tracks"`
+	HiddenReady       int       `json:"hidden_ready"`
 	BootID            string    `json:"boot_id"`
 	Workers           int       `json:"workers"`
 	Active            int       `json:"active"`
