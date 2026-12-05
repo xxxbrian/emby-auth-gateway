@@ -36,7 +36,7 @@ func mapCacheError(err error) error {
 func (c *catalog) protect(key string, delta int)       { c.Protect(key, delta) }
 func (c *catalog) has(key string) bool                 { return c.Has(key) }
 func (c *catalog) dropPrefix(prefix string)            { c.RetirePrefix(prefix)() }
-func (c *catalog) store(key string, data []byte) error { return mapCacheError(c.Put(key, "", data)) }
+func (c *catalog) store(key string, data []byte) error { return mapCacheError(c.Put(key, data)) }
 func (c *catalog) open(key string) (*blobstore.Lease, error) {
 	l, err := c.Open(key)
 	if err != nil {
@@ -45,7 +45,7 @@ func (c *catalog) open(key string) (*blobstore.Lease, error) {
 	return l, nil
 }
 func (c *catalog) begin(key string) (*cacheWriter, error) {
-	w, err := c.Begin(key, "")
+	w, err := c.Begin(key)
 	if err != nil {
 		return nil, mapCacheError(err)
 	}

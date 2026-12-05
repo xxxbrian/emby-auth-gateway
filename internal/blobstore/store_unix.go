@@ -38,11 +38,11 @@ type Stats struct {
 }
 
 type entry struct {
-	key, file, meta string
-	size            int64
-	pins            int
-	retired         bool
-	lru             *list.Element
+	key, file string
+	size      int64
+	pins      int
+	retired   bool
+	lru       *list.Element
 }
 
 type unlinkTarget struct {
@@ -74,7 +74,6 @@ type Store struct {
 type Lease struct {
 	*os.File
 	Size  int64
-	Meta  string
 	store *Store
 	entry *entry
 	once  sync.Once
@@ -83,11 +82,11 @@ type Lease struct {
 
 // Writer streams bytes into a quota-reserved file before publishing its key.
 type Writer struct {
-	store           *Store
-	file            *os.File
-	name, key, meta string
-	bytes           int64
-	closed, done    bool
+	store        *Store
+	file         *os.File
+	name, key    string
+	bytes        int64
+	closed, done bool
 }
 
 var _ io.ReadSeekCloser = (*Lease)(nil)
@@ -234,16 +233,16 @@ func (s *Store) Protect(key string, delta int) {
 	}
 }
 
-// ProtectLive atomically protects an existing live key and returns its tag.
-func (s *Store) ProtectLive(key string) (string, bool) {
+// ProtectLive atomically protects an existing live key.
+func (s *Store) ProtectLive(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.entries[key]; !s.closed && e != nil {
 		s.protected[key]++
 		s.lru.MoveToFront(e.lru)
-		return e.meta, true
+		return true
 	}
-	return "", false
+	return false
 }
 
 func (s *Store) dropLocked(e *entry) {
@@ -289,7 +288,7 @@ func (s *Store) Open(key string) (*Lease, error) {
 	e.pins++
 	s.hits++
 	s.lru.MoveToFront(e.lru)
-	file, size, meta := e.file, e.size, e.meta
+	file, size := e.file, e.size
 	s.opWG.Add(1)
 	s.mu.Unlock()
 	f, err := s.data.Open(file)
@@ -304,10 +303,10 @@ func (s *Store) Open(key string) (*Lease, error) {
 		s.releasePin(e)
 		return nil, ErrNotFound
 	}
-	return &Lease{File: f, Size: size, Meta: meta, store: s, entry: e}, nil
+	return &Lease{File: f, Size: size, store: s, entry: e}, nil
 }
 
-func (s *Store) Begin(key, meta string) (*Writer, error) {
+func (s *Store) Begin(key string) (*Writer, error) {
 	if !s.enterIO() {
 		return nil, ErrClosed
 	}
@@ -317,7 +316,7 @@ func (s *Store) Begin(key, meta string) (*Writer, error) {
 	if err != nil {
 		return nil, ErrStorage
 	}
-	return &Writer{store: s, file: f, name: name, key: key, meta: meta}, nil
+	return &Writer{store: s, file: f, name: name, key: key}, nil
 }
 
 func (w *Writer) closeFile() error {
@@ -399,7 +398,7 @@ func (w *Writer) Commit() error {
 		if v, ok := s.evictLocked(0, len(s.entries) >= s.maxEntries); !ok {
 			err = ErrCapacity
 		} else {
-			e := &entry{key: w.key, file: w.name, size: w.bytes, meta: w.meta}
+			e := &entry{key: w.key, file: w.name, size: w.bytes}
 			e.lru = s.lru.PushFront(e)
 			s.entries[w.key], victims = e, v
 			s.reserved, s.used, w.bytes, w.done = s.reserved-w.bytes, s.used+w.bytes, 0, true
@@ -414,14 +413,14 @@ func (w *Writer) Commit() error {
 	return nil
 }
 
-func (s *Store) Put(key, meta string, data []byte) error {
+func (s *Store) Put(key string, data []byte) error {
 	if len(data) == 0 {
 		return ErrCapacity
 	}
 	if s.Has(key) {
 		return nil
 	}
-	w, err := s.Begin(key, meta)
+	w, err := s.Begin(key)
 	if err != nil {
 		return err
 	}

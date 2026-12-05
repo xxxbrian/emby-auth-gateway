@@ -75,7 +75,7 @@ func TestLRUPinsProtectAndRetiredLeaseAccounting(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	for k, v := range map[string]string{"a": "12345678", "b": "abcdefgh"} {
-		if err := s.Put(k, "vtt", []byte(v)); err != nil {
+		if err := s.Put(k, []byte(v)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -83,24 +83,24 @@ func TestLRUPinsProtectAndRetiredLeaseAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if body, _ := io.ReadAll(la); string(body) != "12345678" || la.Meta != "vtt" {
-		t.Fatalf("open a = %q %q", body, la.Meta)
+	if body, _ := io.ReadAll(la); string(body) != "12345678" {
+		t.Fatalf("open a = %q", body)
 	}
 	_ = la.Close()
-	if err := s.Put("c", "ass", []byte("ijklmnop")); err != nil {
+	if err := s.Put("c", []byte("ijklmnop")); err != nil {
 		t.Fatal(err)
 	}
 	if s.Has("b") || !s.Has("a") || !s.Has("c") {
 		t.Fatalf("unexpected LRU state: a=%v b=%v c=%v", s.Has("a"), s.Has("b"), s.Has("c"))
 	}
-	if meta, ok := s.ProtectLive("a"); !ok || meta != "vtt" {
-		t.Fatalf("ProtectLive a = %v %q", ok, meta)
+	if !s.ProtectLive("a") {
+		t.Fatal("ProtectLive a failed")
 	}
 	lc, err := s.Open("c")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Put("d", "vtt", []byte("x")); !errors.Is(err, ErrCapacity) {
+	if err := s.Put("d", []byte("x")); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("protected/pinned evicted: %v", err)
 	}
 	s.RetirePrefix("c")()
@@ -112,7 +112,7 @@ func TestLRUPinsProtectAndRetiredLeaseAccounting(t *testing.T) {
 		t.Fatalf("post-close stats = %+v", st)
 	}
 	s.Protect("a", -1)
-	if err := s.Put("d", "vtt", []byte("1234567890")); err != nil {
+	if err := s.Put("d", []byte("1234567890")); err != nil {
 		t.Fatalf("unprotected entry not evicted: %v", err)
 	}
 }

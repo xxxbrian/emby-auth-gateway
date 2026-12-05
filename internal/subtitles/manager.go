@@ -317,12 +317,11 @@ func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
 			if err != nil {
 				continue
 			}
-			format, ok := m.store.ProtectLive(t.artifact)
-			if !ok {
+			if !m.store.ProtectLive(t.artifact) {
 				t.state = "unknown"
 				continue
 			}
-			g = &grant{id: id, owner: in.Owner, playback: in.PlaybackID, item: in.ItemID, jobKey: j.key, index: track.Index, artifact: t.artifact, format: format, input: in, last: time.Now()}
+			g = &grant{id: id, owner: in.Owner, playback: in.PlaybackID, item: in.ItemID, jobKey: j.key, index: track.Index, artifact: t.artifact, format: t.format, input: in, last: time.Now()}
 			m.grants[id] = g
 		} else {
 			if !m.store.Has(t.artifact) {
@@ -493,7 +492,7 @@ func (m *Manager) publish(ctx context.Context, j *job, t *trackState, key string
 	if !canceled {
 		m.store.Protect(key, 1)
 		defer m.store.Protect(key, -1)
-		putErr = m.store.Put(key, format, data)
+		putErr = m.store.Put(key, data)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -553,14 +552,14 @@ func (m *Manager) Open(ctx context.Context, owner, itemID, grantID string) (io.R
 		m.mu.Unlock()
 		return nil, "", ErrUnavailable
 	}
-	artifact := g.artifact
+	artifact, format := g.artifact, g.format
 	g.last = time.Now()
 	m.mu.Unlock()
 	lease, err := m.store.Open(artifact)
 	if err != nil {
 		return nil, "", ErrUnavailable
 	}
-	return lease, lease.Meta, nil
+	return lease, format, nil
 }
 
 func (m *Manager) End(owner, playbackID string) {
@@ -700,7 +699,7 @@ func (m *Manager) Snapshot() Snapshot {
 			if t.artifact != "" && m.store.Has(t.artifact) {
 				size = t.bytes
 			}
-			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: t.state, Format: t.format, Mode: "upstream", Bytes: size, Cues: t.cues, Reason: t.reason})
+			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: t.state, Format: t.format, Bytes: size, Cues: t.cues, Reason: t.reason})
 		}
 		sort.Slice(v.Tracks, func(i, k int) bool { return v.Tracks[i].Index < v.Tracks[k].Index })
 		s.Jobs = append(s.Jobs, v)

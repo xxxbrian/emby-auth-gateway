@@ -15,7 +15,6 @@ services:
       - GATEWAY_AUDIO_CACHE_DIR=${GATEWAY_AUDIO_CACHE_DIR:-/tmp/emby-gateway-audio-cache}
       - GATEWAY_WEB_SUBTITLES_ENABLED=${GATEWAY_WEB_SUBTITLES_ENABLED:-false}
       - GATEWAY_SUBTITLE_CACHE_BUDGET=${GATEWAY_SUBTITLE_CACHE_BUDGET:-128MiB}
-      - GATEWAY_SUBTITLE_SOURCE_CACHE_BUDGET=${GATEWAY_SUBTITLE_SOURCE_CACHE_BUDGET:-256MiB}
       - GATEWAY_SUBTITLE_CACHE_DIR=${GATEWAY_SUBTITLE_CACHE_DIR:-/app/subtitle_cache}
       # Opt-in Web serving. Blank (default) keeps API-only mode.
       # Point at a directory that already contains Emby Web files (web root).
