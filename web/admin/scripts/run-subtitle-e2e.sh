@@ -40,7 +40,7 @@ fi
 
 e2e_build_spa
 e2e_gateway_binary "${SUBTITLE_TEMP}/gateway"
-e2e_go build -o "${SUBTITLE_TEMP}/fixture" ./internal/subtitleindex/testdata/fixture
+e2e_go build -o "${SUBTITLE_TEMP}/fixture" ./internal/subtitles/testdata/fixture
 "${SUBTITLE_TEMP}/fixture" --dir "${SUBTITLE_TEMP}/media" --http 127.0.0.1:0 --file "${SUBTITLE_E2E_MEDIA_FILE:-}" >"${SUBTITLE_TEMP}/upstream.log" 2>&1 &
 SUBTITLE_UPSTREAM_PID=$!
 for _ in {1..120}; do
@@ -68,7 +68,7 @@ env GATEWAY_PUBLIC_URL="${SUBTITLE_E2E_BASE}/emby" GATEWAY_WEB_ASSETS_DIR="${SUB
   GATEWAY_AUDIO_TRANSCODING_ENABLED=true GATEWAY_AUDIO_TRANSCODING_WORKERS=2 \
   GATEWAY_AUDIO_CACHE_DIR="${SUBTITLE_TEMP}/audio-cache" GATEWAY_AUDIO_CACHE_BUDGET=32MiB \
   GATEWAY_WEB_SUBTITLES_ENABLED="${SUBTITLE_E2E_FEATURE_ENABLED:-true}" GATEWAY_SUBTITLE_CACHE_DIR="${SUBTITLE_TEMP}/subtitle-cache" \
-  GATEWAY_SUBTITLE_CACHE_BUDGET=32MiB GATEWAY_SUBTITLE_SOURCE_CACHE_BUDGET=32MiB \
+  GATEWAY_SUBTITLE_CACHE_BUDGET=32MiB \
   "${SUBTITLE_TEMP}/gateway" --dev=false --dir "${SUBTITLE_TEMP}/pb" serve --http="127.0.0.1:${SUBTITLE_PORT}" >"${SUBTITLE_TEMP}/gateway.log" 2>&1 &
 SUBTITLE_GATEWAY_PID=$!
 for _ in {1..60}; do
