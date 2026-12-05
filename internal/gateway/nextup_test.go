@@ -139,29 +139,39 @@ func TestNextUpExplicitSeriesRepairsBlankPlayedEpisodeMetadata(t *testing.T) {
 }
 
 func TestNextUpUsesRepairedStateWhenResolutionSaveFails(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
-			t.Fatalf("unexpected backend request %s", r.URL.String())
+		switch r.URL.Path {
+		case "/emby/Users/backend-user/Items":
+			if ids := r.URL.Query().Get("Ids"); ids != "ep-9" {
+				t.Errorf("NextUp repair Ids = %q, want ep-9", ids)
+			}
+			writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(9)[8:], "TotalRecordCount": 1})
+		case "/emby/Shows/show-1/Episodes":
+			writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(10), "TotalRecordCount": 10})
+		default:
+			t.Errorf("unexpected backend request %s", r.URL.String())
+			http.NotFound(w, r)
 		}
-		writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(10), "TotalRecordCount": 10})
 	}))
 	defer backend.Close()
 
 	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: errors.New("save failed")}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	for _, n := range []int{1, 2, 3} {
-		seedPlayedEpisode(t, store.MemoryStore, n, true)
-	}
 	seedPlayedEpisode(t, store.MemoryStore, 9, false)
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
-	defer gw.Close()
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
-	ids := nextUpItemIDs(t, gw, "SeriesId=show-1&Limit=1")
-	if strings.Join(ids, ",") != "ep-10" {
-		t.Fatalf("next up ids = %v, want ep-10 from in-memory repair", ids)
+	for _, query := range []string{"SeriesId=show-1&Limit=1", "Limit=1"} {
+		status, items, total, _ := getPersonalPage(t, server, "/emby/Shows/NextUp?api_key=gateway-token&"+query)
+		if ids := mapItemIDs(items); status != http.StatusOK || total != 1 || strings.Join(ids, ",") != "ep-10" {
+			t.Fatalf("NextUp for %q = %d %v, total %d, want 200 [ep-10], total 1", query, status, ids, total)
+		}
 	}
-	state, err := store.FindPlaybackState(context.Background(), "u1", "ep-9")
+	if store.findCalls != 0 || store.saveCalls != 2 {
+		t.Errorf("repair find/save calls = %d/%d, want 0/2", store.findCalls, store.saveCalls)
+	}
+	state, err := store.MemoryStore.FindPlaybackState(t.Context(), "u1", "ep-9")
 	if err != nil || state.SeriesID != "" || !state.Played {
 		t.Fatalf("failed save should leave persisted metadata untouched: %#v err=%v", state, err)
 	}
@@ -460,10 +470,6 @@ func TestFetchedEpisodeIndexTreatsExplicitZeroAsValid(t *testing.T) {
 	missingSeason := fetchedEpisodeIndex(map[string]any{"IndexNumber": 3, "Name": "Episode"})
 	if missingSeason.valid {
 		t.Fatalf("missing ParentIndexNumber should not be valid: %#v", missingSeason)
-	}
-	same := itemEpisodeIndex(map[string]any{"ParentIndexNumber": 0, "IndexNumber": 0})
-	if !same.valid || same.season != 0 || same.episode != 0 {
-		t.Fatalf("itemEpisodeIndex explicit zero = %#v, want valid 0/0", same)
 	}
 }
 

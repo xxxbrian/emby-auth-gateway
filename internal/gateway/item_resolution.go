@@ -217,6 +217,62 @@ func idResolutionResponseComplete(value any, requested map[string]bool, items []
 	return true
 }
 
+func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
+	var (
+		all      []map[string]any
+		seen     = map[string]bool{}
+		upstream upstreamRequestSnapshot
+		total    = -1
+		start    = 0
+	)
+	for start < personalScanItemLimit {
+		q := cloneQuery(baseQuery)
+		q.Set("StartIndex", strconv.Itoa(start))
+		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
+		q.Set("EnableTotalRecordCount", "true")
+		value, status, snap, err := s.fetchBackendJSON(ctx, ex, path, q.Encode())
+		if err != nil || status < 200 || status >= 300 {
+			if start == 0 {
+				return nil, false, snap, false
+			}
+			return all, false, upstream, true
+		}
+		if start == 0 {
+			upstream = snap
+		}
+		if n, ok := totalRecordCount(value); ok {
+			if n < 0 || n > personalScanItemLimit || (total >= 0 && n != total) {
+				break
+			}
+			total = n
+		}
+		if obj, ok := value.(map[string]any); ok {
+			value = obj["Items"]
+		}
+		batch, ok := value.([]any)
+		if !ok || len(batch) > personalScanItemLimit-start || (total >= 0 && start+len(batch) > total) {
+			break
+		}
+		for _, row := range batch {
+			item, _ := row.(map[string]any)
+			id, _ := stringField(item, "Id")
+			if id == "" || seen[id] {
+				return all, false, upstream, true
+			}
+			seen[id] = true
+			all = append(all, item)
+		}
+		if total >= 0 && len(all) == total {
+			return all, true, upstream, true
+		}
+		if len(batch) == 0 || (total < 0 && len(batch) < personalScanBatchLimit) {
+			break
+		}
+		start += len(batch)
+	}
+	return all, false, upstream, true
+}
+
 func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {
 	if before.OrphanedAt != after.OrphanedAt || before.SyntheticUserID != after.SyntheticUserID {
 		return true
