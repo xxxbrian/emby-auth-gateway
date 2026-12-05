@@ -381,7 +381,9 @@ func selectTrack(b []byte, want Track) (selectedTrack, error) {
 			if kind != 17 || codec != "S_TEXT/UTF8" || unsupported {
 				return ErrUnsupported
 			}
-			if want.Language != "" && language != "" && normalizeLanguage(want.Language) != normalizeLanguage(language) {
+			// Only two known, different languages disagree. An unknown on either
+			// side is a hint at most: Track.Index already locates the track.
+			if wanted, actual := normalizeLanguage(want.Language), normalizeLanguage(language); wanted != "" && actual != "" && wanted != actual {
 				return ErrIndex
 			}
 			chosen.number = number
@@ -575,17 +577,22 @@ func normalizeCodec(codec string) string {
 // normalizeLanguage reduces a stored or requested language to its primary
 // subtag so ISO 639 bibliographic/terminological codes and BCP 47 tags agree:
 // mkvmerge writes LanguageIETF=zh-Hans or pt-BR while Emby reports chi or por.
-// An unparseable or absent value is unknown, and a mismatch only rejects the
-// track, never the container: Track.Index already identifies it.
+//
+// An empty, unparseable or unspecified value returns "", which the caller reads
+// as unknown rather than as a language. That distinction matters because
+// Language.Parse reports und's primary subtag as "en": testing Base() for "und"
+// would silently turn an unlabeled track into an English one. The canonical tag
+// keeps und as its first subtag, with or without further subtags, so the
+// unspecified case is recognized there instead.
 func normalizeLanguage(tag string) string {
 	parsed, err := language.Parse(strings.TrimSpace(tag))
 	if err != nil {
 		return ""
 	}
-	base, _ := parsed.Base()
-	if base.String() == "und" {
+	if primary, _, _ := strings.Cut(parsed.String(), "-"); primary == "und" {
 		return ""
 	}
+	base, _ := parsed.Base()
 	return base.String()
 }
 func clock(ms int64) string {

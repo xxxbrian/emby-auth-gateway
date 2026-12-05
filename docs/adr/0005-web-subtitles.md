@@ -102,8 +102,13 @@ already projected its priority list, marks the job for one more pass. Only a
 track whose work has not reached a result reports a pending state; when the last
 Web viewer leaves, its stopped tracks report that reason instead of continuing
 to look busy. Language comparison reduces stored and requested forms to their
-primary subtag, so `zh-Hans`, `chi` and `zho` agree, and a mismatch only hides a
-track because `Track.Index` already identifies it. SRT emphasis tags survive
+primary subtag, so `zh-Hans`, `chi` and `zho` agree. An absent, unparseable or
+unspecified form (`und`, including `und` with further subtags) is unknown rather
+than a language, and an unknown on either side is not a mismatch: the track is
+still accepted. Only two known and different primary subtags reject the track,
+which hides it because `Track.Index` already identifies it. That rule needs
+stating because BCP 47 parsing reports `und`'s primary subtag as `en`, so an
+unlabeled track must never be inferred as English. SRT emphasis tags survive
 conversion, while all other markup stays literal.
 
 ### Cache ownership and limits

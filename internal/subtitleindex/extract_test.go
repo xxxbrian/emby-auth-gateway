@@ -2,6 +2,7 @@ package subtitleindex
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -29,7 +30,8 @@ type fixtureOptions struct {
 	compressed      bool
 	duplicateCue    bool
 	badCluster      bool
-	languageIETF    bool
+	// chineseLanguage overrides the Chinese track's language; empty keeps chi.
+	chineseLanguage string
 }
 type sparseFixture struct {
 	size            int64
@@ -116,10 +118,7 @@ func newFixture(o fixtureOptions) *sparseFixture {
 	f.pieces[infoOffset] = info
 	void(infoOffset+int64(len(info)), tracksOffset)
 	// Nonconsecutive TrackNumbers establish that stream index is not track ID.
-	chinese := trackNode(42, 17, "S_TEXT/UTF8", "chi", o.compressed)
-	if o.languageIETF {
-		chinese = trackNode(42, 17, "S_TEXT/UTF8", "zh-Hans", o.compressed)
-	}
+	chinese := trackNode(42, 17, "S_TEXT/UTF8", cmp.Or(o.chineseLanguage, "chi"), o.compressed)
 	tracks := node(idTracks, trackNode(3, 1, "V_MPEG4/ISO/AVC", "und", false), trackNode(8, 2, "A_AAC", "und", false), chinese, trackNode(77, 17, "S_TEXT/UTF8", "eng", false))
 	f.pieces[tracksOffset] = tracks
 	firstCluster := int64(50 << 30)
@@ -240,42 +239,52 @@ func TestExtractSparse64GiBMultilingualSource(t *testing.T) {
 // LanguageIETF (zh-Hans, en-US, pt-BR), and Emby reports the ISO form, so the
 // container check must compare the primary language only. TrackNumber already
 // identifies the track; a mismatch never changes which packets are read.
-func TestExtractAcceptsBCP47LanguageForms(t *testing.T) {
-	f := newFixture(fixtureOptions{languageIETF: true})
+// Track.Index locates the track; the language is only a consistency check.
+// Stored and requested forms reduce to a primary subtag so ISO 639 and BCP 47
+// agree, and an unknown on either side (absent, unparseable, or und with or
+// without subtags) is not a mismatch. Language.Parse reports und's primary
+// subtag as en, so an unlabeled track must never be inferred as English.
+func TestExtractComparesOnlyKnownPrimaryLanguages(t *testing.T) {
+	named, unnamed := newFixture(fixtureOptions{chineseLanguage: "zh-Hans"}), newFixture(fixtureOptions{chineseLanguage: "und"})
 	for _, tc := range []struct {
-		name     string
-		language string
+		name, track, language string
+		ok                    bool
 	}{
-		{"primary subtag", "zh"},
-		{"ISO 639-1", "zh"},
-		{"ISO 639-2B", "chi"},
-		{"ISO 639-2T", "zho"},
-		{"BCP 47 script", "zh-Hans"},
-		{"BCP 47 region", "zh-CN"},
-		{"mixed case", "ZH-hans"},
-		{"missing metadata", ""},
+		{"primary subtag", "zh", "zh", true},
+		{"ISO 639-2B", "zh", "chi", true},
+		{"ISO 639-2T", "zh", "zho", true},
+		{"BCP 47 script", "zh", "zh-Hans", true},
+		{"BCP 47 region", "zh", "zh-CN", true},
+		{"mixed case", "zh", "ZH-hans", true},
+		{"missing metadata", "zh", "", true},
+		{"unspecified", "zh", "und", true},
+		{"unspecified with subtag", "zh", "und-Latn", true},
+		{"unparseable", "zh", "x", true},
+		{"unlabeled track", "und", "chi", true},
+		{"unlabeled track, unspecified", "und", "und-Latn", true},
+		{"different ISO form", "zh", "eng", false},
+		{"different BCP 47 form", "zh", "en-US", false},
+		{"different language", "zh", "pt-BR", false},
+		{"different language with subtag", "zh", "es-419", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := Extract(context.Background(), f.source(), Track{Index: 2, Codec: "subrip", Language: tc.language}, Limits{})
-			if err != nil {
-				t.Fatalf("language %q rejected: %v", tc.language, err)
+			source := named
+			if tc.track == "und" {
+				source = unnamed
 			}
-			if result.Cues != 2 || !bytes.Contains(result.Data, []byte("你好")) {
-				t.Fatalf("wrong subtitle for %q: %d cues", tc.language, result.Cues)
+			result, err := Extract(context.Background(), source.source(), Track{Index: 2, Codec: "subrip", Language: tc.language}, Limits{})
+			if !tc.ok {
+				if !errors.Is(err, ErrIndex) {
+					t.Fatalf("language %q accepted for a %q track: %v", tc.language, tc.track, err)
+				}
+				return
 			}
-		})
-	}
-	for _, tc := range []struct {
-		name     string
-		language string
-	}{
-		{"different ISO form", "eng"},
-		{"different BCP 47 form", "en-US"},
-		{"different language", "pt-BR"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := Extract(context.Background(), f.source(), Track{Index: 2, Codec: "subrip", Language: tc.language}, Limits{}); !errors.Is(err, ErrIndex) {
-				t.Fatalf("language %q accepted for a Chinese track: %v", tc.language, err)
+			if err != nil || result.Cues != 2 || !bytes.Contains(result.Data, []byte("你好")) {
+				t.Fatalf("%q track with %q: err=%v cues=%d", tc.track, tc.language, err, result.Cues)
+			}
+			// An unknown language does not relax the other track checks.
+			if _, err = Extract(context.Background(), source.source(), Track{Index: 2, Codec: "ass"}, Limits{}); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("wrong codec accepted: %v", err)
 			}
 		})
 	}
