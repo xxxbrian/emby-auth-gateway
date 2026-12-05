@@ -143,7 +143,7 @@ func createTestUserWithName(t *testing.T, app core.App, username, syntheticUserI
 	return record.Id
 }
 
-func createGatewaySession(t *testing.T, app core.App, userID, tokenHash string, expiresAt time.Time, revokedAt *time.Time) {
+func createGatewaySession(t *testing.T, app core.App, userID, tokenHash string, expiresAt time.Time, revokedAt *time.Time) string {
 	t.Helper()
 	sessions, err := app.FindCollectionByNameOrId("gateway_sessions")
 	if err != nil {
@@ -161,37 +161,32 @@ func createGatewaySession(t *testing.T, app core.App, userID, tokenHash string, 
 	if err := app.Save(record); err != nil {
 		t.Fatalf("save gateway session: %v", err)
 	}
+	return record.Id
 }
 
 func TestBindTranscodeSessionRetirement(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		if os.Getenv("GATEWAY_REQUIRE_FFMPEG_TESTS") == "1" {
-			t.Fatal(err)
-		}
+	if _, err := exec.LookPath("ffmpeg"); err != nil && os.Getenv("GATEWAY_REQUIRE_FFMPEG_TESTS") != "1" {
 		t.Skip("ffmpeg unavailable")
 	}
 	app := newProductionGatewayApp(t)
 	t.Cleanup(func() { _ = app.ClearBootstrap() })
-	audio, err := transcode.New(context.Background(), transcode.Config{CacheDir: t.TempDir(), Workers: 1, CacheBytes: 16 << 20})
+	audio, err := transcode.New(t.Context(), transcode.Config{CacheDir: t.TempDir(), Workers: 1, CacheBytes: 16 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = audio.Close() })
 	bindTranscodeSessionRetirement(app, audio)
 
-	aliceID := createTestUserWithName(t, app, "alice", "11111111111111111111111111111111")
-	bobID := createTestUserWithName(t, app, "bob", "22222222222222222222222222222222")
+	aliceID := createTestUser(t, app)
+	bobID := createTestUserWithName(t, app, "bob", "peer-user")
 	exp := time.Now().UTC().Add(time.Hour)
-	createGatewaySession(t, app, aliceID, "alice-s1", exp, nil)
+	sessionID := createGatewaySession(t, app, aliceID, "alice-s1", exp, nil)
 	createGatewaySession(t, app, aliceID, "alice-s2", exp, nil)
 	createGatewaySession(t, app, bobID, "bob-s1", exp, nil)
 
-	src := transcode.Source{
-		Media: transcode.MediaSource{ID: "src", Container: "mkv", Size: 64},
-		Open: func(ctx context.Context, _, _ int64) (io.ReadCloser, context.Context, error) {
-			return io.NopCloser(strings.NewReader("")), ctx, nil
-		},
-	}
+	src := transcode.Source{Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
+		return nil, nil, transcode.ErrSource
+	}}
 	plan := transcode.Plan{Container: "mp4", AudioCodec: "copy", AudioChannels: 2}
 	create := func(owner string) string {
 		id, err := audio.Create(transcode.Identity{Owner: owner, ItemID: "item"}, src, plan, 0)
@@ -203,18 +198,9 @@ func TestBindTranscodeSessionRetirement(t *testing.T) {
 	jobA1, jobA2, jobB1 := create("alice-s1"), create("alice-s2"), create("bob-s1")
 
 	// Rolled-back revocation must not retire active jobs.
-	s1, err := app.FindFirstRecordByData("gateway_sessions", "gateway_token_hash", "alice-s1")
-	if err != nil {
-		t.Fatal(err)
-	}
 	rollbackErr := errors.New("abort transaction")
 	if err := app.RunInTransaction(func(txApp core.App) error {
-		rec, err := txApp.FindRecordById("gateway_sessions", s1.Id)
-		if err != nil {
-			return err
-		}
-		rec.Set("revoked_at", time.Now().UTC())
-		if err := txApp.Save(rec); err != nil {
+		if err := controlplane.RevokeSessionByID(t.Context(), txApp, sessionID); err != nil {
 			return err
 		}
 		return rollbackErr
@@ -223,13 +209,13 @@ func TestBindTranscodeSessionRetirement(t *testing.T) {
 	}
 
 	// Single-session revocation retires only alice-s1; user disable retires alice-s2 without touching bob.
-	if err := controlplane.RevokeSessionByID(context.Background(), app, s1.Id); err != nil {
+	if err := controlplane.RevokeSessionByID(t.Context(), app, sessionID); err != nil {
 		t.Fatal(err)
 	}
 	if audio.OwnsItem("alice-s1", jobA1, "item") || !audio.OwnsItem("alice-s2", jobA2, "item") || !audio.OwnsItem("bob-s1", jobB1, "item") {
 		t.Fatal("single-session revocation did not isolate owner")
 	}
-	if err := controlplane.SetUserEnabled(context.Background(), app, aliceID, false); err != nil {
+	if err := controlplane.SetUserEnabled(t.Context(), app, aliceID, false); err != nil {
 		t.Fatal(err)
 	}
 	if audio.OwnsItem("alice-s2", jobA2, "item") || !audio.OwnsItem("bob-s1", jobB1, "item") {

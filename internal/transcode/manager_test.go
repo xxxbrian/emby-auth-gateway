@@ -182,28 +182,11 @@ func TestManagerDemandSeekAndIsolation(t *testing.T) {
 	if !samePlayback {
 		t.Fatal("audio change created another logical playback")
 	}
-
-	final, err := m.Create(Identity{Owner: "owner", ItemID: "item"}, source, *plan, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !m.StopEncoding("owner", next) || !m.OwnsItem("owner", next, "item") {
-		t.Fatal("stop before replacement removed the current encoding")
-	}
-	m.LinkReplacement("owner", next, final)
-	if _, err := m.Manifest(t.Context(), "owner", next); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("late manifest after linking a stopped encoding = %v, want ErrNotFound", err)
-	}
-	m.mu.Lock()
-	samePlayback = m.jobs[final].playbackID == id
-	m.mu.Unlock()
-	if !samePlayback {
-		t.Fatal("stop before replacement lost the logical playback")
-	}
-	if !m.End("owner", final) {
+	id = next
+	if !m.End("owner", id) {
 		t.Fatal("stop did not find playback")
 	}
-	if _, _, err = m.Open(context.Background(), "owner", final, 0); !errors.Is(err, ErrNotFound) {
+	if _, _, err = m.Open(context.Background(), "owner", id, 0); !errors.Is(err, ErrNotFound) {
 		t.Fatal("ended playback remained available")
 	}
 }

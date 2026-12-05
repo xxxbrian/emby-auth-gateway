@@ -1,75 +1,37 @@
 package transcode
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-func fakeTimeline(segments int) Timeline {
-	cuts := make([]int64, segments+1)
-	for i := range cuts {
-		cuts[i] = int64(i) * 4 * TicksPerSecond
-	}
-	return Timeline{Cuts: cuts, Keys: cuts[:segments]}
-}
-
-func fakeSource(size int64) Source {
-	media := testMedia()
-	media.Size = size
-	return Source{
-		Media: media,
-		Open: func(ctx context.Context, _, length int64) (io.ReadCloser, context.Context, error) {
-			return io.NopCloser(strings.NewReader(strings.Repeat("x", int(length)))), ctx, nil
-		},
-	}
-}
-
-func fakePlan() Plan {
-	return Plan{Container: "mp4", Video: Stream{Index: 0, Type: "Video", Codec: "h264"}, Audio: Stream{Index: 1, Type: "Audio", Codec: "aac", Channels: 2}, AudioCodec: "copy", AudioChannels: 2, Reason: "container_remux"}
-}
-
 func newFakeManager(t *testing.T, cfg Config, deps runtimeDeps) *Manager {
 	t.Helper()
 	cfg.Workers = max(1, cfg.Workers)
-	if cfg.MaxJobs == 0 {
-		cfg.MaxJobs = 8
+	cfg.MaxJobs = cmp.Or(cfg.MaxJobs, 8)
+	cfg.CacheBytes = 16 << 20
+	cfg.IdleTTL = time.Hour
+	cfg.WorkTimeout = 5 * time.Second
+	cuts := make([]int64, 21)
+	for index := range cuts {
+		cuts[index] = int64(index) * 4 * TicksPerSecond
 	}
-	if cfg.CacheBytes == 0 {
-		cfg.CacheBytes = 16 << 20
-	}
-	if cfg.IdleTTL == 0 {
-		cfg.IdleTTL = time.Hour
-	}
-	if cfg.WorkTimeout == 0 {
-		cfg.WorkTimeout = 5 * time.Second
-	}
-	def := defaultRuntimeDeps(cfg)
-	if deps.probe == nil {
-		deps.probe = func(context.Context, Source) (Timeline, error) { return fakeTimeline(20), nil }
-	}
-	if deps.now == nil {
-		deps.now = def.now
-	}
-	if deps.retryBackoff == nil {
-		deps.retryBackoff = func(int) time.Duration { return 0 }
-	}
-	if deps.maxJobsPerOwner == 0 {
-		deps.maxJobsPerOwner = def.maxJobsPerOwner
-	}
-	if deps.unpreparedTTL == 0 {
-		deps.unpreparedTTL = def.unpreparedTTL
-	}
-	m, err := startManager(context.Background(), cfg, t.TempDir(), nil, "fake", map[string]bool{"aac": true, "eac3": true}, deps)
+	timeline := Timeline{Cuts: cuts, Keys: cuts[:20]}
+	deps.probe = func(context.Context, Source) (Timeline, error) { return timeline, nil }
+	defaults := defaultRuntimeDeps(cfg)
+	deps.retryBackoff = defaults.retryBackoff
+	deps.maxJobsPerOwner, deps.unpreparedTTL = defaults.maxJobsPerOwner, defaults.unpreparedTTL
+	m, err := startManager(t.Context(), cfg, t.TempDir(), nil, "fake", nil, deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,122 +43,124 @@ func newFakeManager(t *testing.T, cfg Config, deps runtimeDeps) *Manager {
 }
 
 func emitFakeSegment(spec runSpec, index int) error {
-	if spec.Allow != nil {
-		if err := spec.Allow(index); err != nil {
-			return err
-		}
+	if err := spec.Allow(index); err != nil {
+		return err
 	}
 	w, err := spec.Writer(index)
 	if err != nil || w == nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "seg-%d", index); err != nil {
+	if _, err := io.WriteString(w, "fake segment"); err != nil {
 		w.abort()
 		return err
 	}
 	return spec.Commit(index, w)
 }
 
+type pausedRun struct {
+	ctx    context.Context
+	spec   runSpec
+	result chan func() error
+}
+
+func (run pausedRun) emit() error {
+	return emitFakeSegment(run.spec, run.spec.Start)
+}
+
+func newPausedManager(t *testing.T, cfg Config, deps runtimeDeps) (*Manager, <-chan pausedRun) {
+	t.Helper()
+	runs := make(chan pausedRun, max(1, cfg.Workers))
+	deps.run = func(ctx context.Context, spec runSpec) error {
+		result := make(chan func() error, 1)
+		select {
+		case runs <- pausedRun{ctx: ctx, spec: spec, result: result}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case finish := <-result:
+			return finish()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return newFakeManager(t, cfg, deps), runs
+}
+
 func mustCreateJob(t *testing.T, m *Manager, owner, item string) string {
 	t.Helper()
-	id, err := m.Create(Identity{Owner: owner, ItemID: item}, fakeSource(1024), fakePlan(), 0)
+	id, err := createFakeJob(m, owner, item)
 	if err != nil {
 		t.Fatalf("Create(%s,%s): %v", owner, item, err)
 	}
 	return id
 }
 
-func mustOpenSeg(t *testing.T, ctx context.Context, m *Manager, owner, id string, index int) {
-	t.Helper()
-	f, n, err := m.Open(ctx, owner, id, index)
-	if err != nil || n == 0 {
-		if f != nil {
-			_ = f.Close()
-		}
-		t.Fatalf("Open(%s,%d): n=%d err=%v", owner, index, n, err)
-	}
-	_ = f.Close()
+func createFakeJob(m *Manager, owner, item string) (string, error) {
+	source := Source{Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
+		return nil, nil, ErrSource
+	}}
+	return m.Create(Identity{Owner: owner, ItemID: item}, source, Plan{Container: "mp4", AudioCodec: "copy"}, 0)
 }
 
-func newFFmpegFixtureManager(t *testing.T, cfg Config, wrap func(Source) Source) (*Manager, Source, Plan) {
+func openSegment(ctx context.Context, m *Manager, owner, id string, index int) (int64, error) {
+	reader, size, err := m.Open(ctx, owner, id, index)
+	if reader != nil {
+		_ = reader.Close()
+	}
+	return size, err
+}
+
+func mustOpenSeg(t *testing.T, m *Manager, owner, id string, index int) {
 	t.Helper()
-	source := fileSource(t, ffmpegFixture(t, "mkv"), "mkv", 40*TicksPerSecond)
-	plan, err := Choose(source.Media, Request{Profile: testProfile("2")})
-	if err != nil {
-		t.Fatal(err)
+	if size, err := openSegment(t.Context(), m, owner, id, index); err != nil || size == 0 {
+		t.Fatalf("Open(%s,%d): n=%d err=%v", owner, index, size, err)
 	}
-	if wrap != nil {
-		source = wrap(source)
+}
+
+func requireError(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Fatalf("error = %v, want %v", err, want)
 	}
-	cfg.CacheDir = t.TempDir()
-	m, err := New(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = m.Close() })
-	return m, source, *plan
 }
 
 func TestSchedulerPerOwnerEvictionProtectsBusyAndUnpreparedTTL(t *testing.T) {
-	var mu sync.Mutex
-	clock := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
-	advance := func(d time.Duration) { mu.Lock(); clock = clock.Add(d); mu.Unlock() }
-
-	runStarted := make(chan struct{}, 2)
-	m := newFakeManager(t, Config{Workers: 2, MaxJobs: 4, IdleTTL: time.Hour}, runtimeDeps{
-		now: now, unpreparedTTL: 2 * time.Minute,
-		run: func(ctx context.Context, spec runSpec) error {
-			runStarted <- struct{}{}
-			<-ctx.Done()
-			return ctx.Err()
-		},
+	synctest.Test(t, func(t *testing.T) {
+		const owner = "owner-a"
+		m, runs := newPausedManager(t, Config{Workers: 2, MaxJobs: 4}, runtimeDeps{})
+		var jobs []string
+		for range 6 {
+			jobs = append(jobs, mustCreateJob(t, m, owner, "item"))
+			time.Sleep(time.Second)
+		}
+		first, prepared, unprepared := jobs[3], jobs[4], jobs[5]
+		if m.OwnsItem(owner, first, "item") || !m.OwnsItem(owner, prepared, "item") || !m.OwnsItem(owner, unprepared, "item") {
+			t.Fatal("owner overflow did not evict only the oldest job")
+		}
+		_, err := m.Manifest(t.Context(), owner, prepared)
+		requireError(t, err, nil)
+		time.Sleep(3 * time.Minute)
+		if !m.OwnsItem(owner, prepared, "item") || m.OwnsItem(owner, unprepared, "item") {
+			t.Fatal("short TTL did not retire only the unprepared job")
+		}
+		busy := mustCreateJob(t, m, owner, "busy")
+		openAsync(t.Context(), m, owner, prepared, 0)
+		openAsync(t.Context(), m, owner, busy, 0)
+		synctest.Wait()
+		if len(runs) != 2 {
+			t.Fatal("owner jobs did not occupy both workers")
+		}
+		_, err = createFakeJob(m, owner, "overflow")
+		requireError(t, err, ErrCapacity)
+		mustCreateJob(t, m, "owner-b", "peer")
 	})
-
-	for range 3 {
-		mustCreateJob(t, m, "owner-a", "churn")
-		advance(time.Second)
-	}
-	id1 := mustCreateJob(t, m, "owner-a", "i1")
-	advance(time.Second)
-	id2 := mustCreateJob(t, m, "owner-a", "i2")
-	advance(time.Second)
-	id3 := mustCreateJob(t, m, "owner-a", "i3")
-	if m.OwnsItem("owner-a", id1, "i1") || !m.OwnsItem("owner-a", id2, "i2") || !m.OwnsItem("owner-a", id3, "i3") {
-		t.Fatalf("oldest idle job not evicted: id1=%v id2=%v id3=%v", m.OwnsItem("owner-a", id1, "i1"), m.OwnsItem("owner-a", id2, "i2"), m.OwnsItem("owner-a", id3, "i3"))
-	}
-	if _, err := m.Manifest(context.Background(), "owner-a", id2); err != nil {
-		t.Fatal(err)
-	}
-	advance(3 * time.Minute)
-	m.sweepOnce()
-	if !m.OwnsItem("owner-a", id2, "i2") || m.OwnsItem("owner-a", id3, "i3") {
-		t.Fatalf("unprepared TTL mismatch: prepared=%v unprepared=%v", m.OwnsItem("owner-a", id2, "i2"), m.OwnsItem("owner-a", id3, "i3"))
-	}
-
-	id4 := mustCreateJob(t, m, "owner-a", "i4")
-	waitCtx, cancelWait := context.WithCancel(t.Context())
-	defer cancelWait()
-	wait2 := openAsync(waitCtx, m, "owner-a", id2, 0)
-	wait4 := openAsync(waitCtx, m, "owner-a", id4, 0)
-	<-runStarted
-	<-runStarted
-	if _, err := m.Create(Identity{Owner: "owner-a", ItemID: "i5"}, fakeSource(1024), fakePlan(), 0); !errors.Is(err, ErrCapacity) {
-		t.Fatalf("busy owner Create = %v, want ErrCapacity", err)
-	}
-	mustCreateJob(t, m, "owner-b", "peer")
-	cancelWait()
-	<-wait2
-	<-wait4
 }
 
 func openAsync(ctx context.Context, m *Manager, owner, id string, index int) <-chan error {
 	ch := make(chan error, 1)
 	go func() {
-		f, _, err := m.Open(ctx, owner, id, index)
-		if f != nil {
-			_ = f.Close()
-		}
+		_, err := openSegment(ctx, m, owner, id, index)
 		ch <- err
 	}()
 	return ch
@@ -204,19 +168,9 @@ func openAsync(ctx context.Context, m *Manager, owner, id string, index int) <-c
 
 func TestSchedulerEndedQueuedJobsDoNotExhaustCapacity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		release := make(chan struct{})
-		m := newFakeManager(t, Config{MaxJobs: 3}, runtimeDeps{
-			run: func(ctx context.Context, spec runSpec) error {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-release:
-					return emitFakeSegment(spec, spec.Start)
-				}
-			},
-		})
+		m, runs := newPausedManager(t, Config{MaxJobs: 3}, runtimeDeps{})
 		waitBlocker := openAsync(t.Context(), m, "blocker", mustCreateJob(t, m, "blocker", "item"), 0)
-		synctest.Wait()
+		blocker := <-runs
 		for range 6 {
 			id := mustCreateJob(t, m, "churn", "item")
 			done := openAsync(t.Context(), m, "churn", id, 0)
@@ -224,31 +178,17 @@ func TestSchedulerEndedQueuedJobsDoNotExhaustCapacity(t *testing.T) {
 			if !m.jobs[id].queued || !m.End("churn", id) {
 				t.Fatal("churn job was not queued and ended")
 			}
-			if err := <-done; !errors.Is(err, ErrNotFound) {
-				t.Fatalf("ended job err = %v, want ErrNotFound", err)
-			}
+			requireError(t, <-done, ErrNotFound)
 		}
-		close(release)
-		mustOpenSeg(t, t.Context(), m, "live", mustCreateJob(t, m, "live", "item"), 0)
-		if err := <-waitBlocker; err != nil {
-			t.Fatalf("blocker: %v", err)
-		}
+		blocker.result <- blocker.emit
+		requireError(t, <-waitBlocker, nil)
+		live := mustCreateJob(t, m, "live", "item")
+		ready := openAsync(t.Context(), m, "live", live, 0)
+		producer := <-runs
+		producer.result <- producer.emit
+		requireError(t, <-ready, nil)
+		mustOpenSeg(t, m, "live", live, 0)
 	})
-}
-
-func TestManagerAdjacentDemandReusesSingleProducerRun(t *testing.T) {
-	m, source, plan := newFFmpegFixtureManager(t, Config{Workers: 1, CacheBytes: 32 << 20}, nil)
-	id, err := m.Create(Identity{Owner: "owner", ItemID: "item"}, source, plan, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for index := range 6 {
-		mustOpenSeg(t, context.Background(), m, "owner", id, index)
-	}
-	m.publishObservation()
-	if snap := m.Snapshot(); len(snap.Jobs) != 1 || snap.Jobs[0].Runs != 1 {
-		t.Fatalf("sequential 6 segments used runs=%d (jobs=%d), want 1", snap.Jobs[0].Runs, len(snap.Jobs))
-	}
 }
 
 func TestSchedulerBackpressureAndPeerSlotYield(t *testing.T) {
@@ -273,12 +213,12 @@ func TestSchedulerBackpressureAndPeerSlotYield(t *testing.T) {
 			},
 		})
 		ownerJob, peerJob := mustCreateJob(t, m, "owner", "item"), mustCreateJob(t, m, "peer", "item")
-		mustOpenSeg(t, t.Context(), m, "owner", ownerJob, 0)
+		mustOpenSeg(t, m, "owner", ownerJob, 0)
 		synctest.Wait()
 		if m.cache.has(ownerJob + "/4") {
 			t.Error("produced past lookahead without new demand")
 		}
-		mustOpenSeg(t, t.Context(), m, "owner", ownerJob, 4)
+		mustOpenSeg(t, m, "owner", ownerJob, 4)
 		if runs := m.jobs[ownerJob].runs; runs != 1 {
 			t.Fatalf("adjacent demand used %d runs, want 1", runs)
 		}
@@ -286,11 +226,8 @@ func TestSchedulerBackpressureAndPeerSlotYield(t *testing.T) {
 		peerDone := openAsync(t.Context(), m, "peer", peerJob, 0)
 		synctest.Wait()
 		close(boundary)
-		for _, done := range []<-chan error{peerDone, ownerDone} {
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-		}
+		requireError(t, <-peerDone, nil)
+		requireError(t, <-ownerDone, nil)
 		synctest.Wait()
 		if runs := m.jobs[ownerJob].runs; runs != 2 {
 			t.Fatalf("contested boundary used %d owner runs, want yield and resume", runs)
@@ -300,165 +237,116 @@ func TestSchedulerBackpressureAndPeerSlotYield(t *testing.T) {
 
 func TestSchedulerJoinsInputBeforeNextRunAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		inputs, finish := make(chan string, 2), make(chan struct{})
-		m := newFakeManager(t, Config{}, runtimeDeps{
-			run: func(ctx context.Context, spec runSpec) error {
-				inputs <- spec.Input
-				if spec.Start == 0 {
-					select {
-					case <-finish:
-						return emitFakeSegment(spec, 0)
-					case <-ctx.Done():
-					}
-				}
-				<-ctx.Done()
-				return ctx.Err()
-			},
-		})
-		closing := make(chan chan struct{}, 1)
-		source := fakeSource(1)
-		source.Open = func(ctx context.Context, _, _ int64) (io.ReadCloser, context.Context, error) {
+		m, runs := newPausedManager(t, Config{}, runtimeDeps{})
+		closing, release := make(chan struct{}, 1), make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		source := Source{Media: MediaSource{Size: 1}, Open: func(ctx context.Context, _, _ int64) (io.ReadCloser, context.Context, error) {
 			return sectionCloser{strings.NewReader("x"), closeFunc(func() error {
-				release := make(chan struct{})
-				closing <- release
+				closing <- struct{}{}
 				<-release
 				return nil
 			})}, ctx, nil
-		}
-		id, err := m.Create(Identity{Owner: "owner", ItemID: "item"}, source, fakePlan(), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		blockClose := func(input string) func() {
+		}}
+		id, err := m.Create(Identity{Owner: "owner", ItemID: "item"}, source, Plan{Container: "mp4", AudioCodec: "copy"}, 0)
+		requireError(t, err, nil)
+		blockClose := func(input string) {
 			go m.serveInput(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, input, nil))
-			release := <-closing
-			unblock := sync.OnceFunc(func() { close(release) })
-			t.Cleanup(unblock)
-			return unblock
+			<-closing
 		}
 		first := openAsync(t.Context(), m, "owner", id, 0)
-		oldInput := <-inputs
-		unblockOld := blockClose(oldInput)
-		close(finish)
-		if err := <-first; err != nil {
-			t.Fatal(err)
-		}
+		oldRun := <-runs
+		oldInput := oldRun.spec.Input
+		blockClose(oldInput)
+		oldRun.result <- oldRun.emit
+		requireError(t, <-first, nil)
 		openAsync(t.Context(), m, "owner", id, 1)
 		synctest.Wait()
-		if len(inputs) != 0 {
+		if len(runs) != 0 {
 			t.Error("next run began while the previous input was closing")
 		}
-		unblockOld()
-		newInput := <-inputs
+		release <- struct{}{}
+		newInput := (<-runs).spec.Input
 		recorder := httptest.NewRecorder()
 		m.serveInput(recorder, httptest.NewRequest(http.MethodHead, oldInput, nil))
 		if recorder.Code != http.StatusNotFound || oldInput == newInput {
 			t.Errorf("old input status = %d, reused URL = %t", recorder.Code, oldInput == newInput)
 		}
-		unblockNew := blockClose(newInput)
+		blockClose(newInput)
 		closed := make(chan error, 1)
 		go func() { closed <- m.Close() }()
 		synctest.Wait()
 		if len(closed) != 0 {
 			t.Error("Close returned while input was closing")
 		}
-		unblockNew()
-		if err := <-closed; err != nil {
-			t.Fatal(err)
-		}
+		release <- struct{}{}
+		requireError(t, <-closed, nil)
 	})
 }
 
 func TestSchedulerDiscardsSupersededRunResult(t *testing.T) {
-	returnError, started := make(chan struct{}), make(chan context.Context, 1)
-	var runs atomic.Int32
-	m := newFakeManager(t, Config{}, runtimeDeps{
-		run: func(ctx context.Context, spec runSpec) error {
-			if runs.Add(1) == 1 {
-				started <- ctx
-				select {
-				case <-returnError:
-					return ErrIndex
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			return emitFakeSegment(spec, spec.Start)
-		},
-	})
+	m, runs := newPausedManager(t, Config{}, runtimeDeps{})
 	id := mustCreateJob(t, m, "owner", "item")
 	done := openAsync(t.Context(), m, "owner", id, 0)
-	runCtx := <-started
+	first := <-runs
 	m.mu.Lock()
-	close(returnError)
-	<-runCtx.Done()
+	first.result <- func() error { return ErrIndex }
+	<-first.ctx.Done()
 	m.preemptRunLocked(m.jobs[id])
 	m.mu.Unlock()
-	if err := <-done; err != nil || runs.Load() != 2 {
-		t.Fatalf("live demand err = %v, runs = %d, want success from replacement", err, runs.Load())
+	select {
+	case replacement := <-runs:
+		replacement.result <- replacement.emit
+	case err := <-done:
+		t.Fatalf("live demand completed with %v before the replacement run", err)
+	}
+	requireError(t, <-done, nil)
+	m.publishObservation()
+	if jobs := m.Snapshot().Jobs; len(jobs) != 1 || jobs[0].Runs != 2 {
+		t.Fatalf("jobs = %+v, want one job after two runs", jobs)
 	}
 }
 
 func TestSchedulerPreemptsOnSeekAndLossOfDemand(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		firstRun := make(chan context.Context, 1)
-		staleWriter := make(chan error, 1)
-		seek := make(chan int, 1)
-		atBoundary, release := make(chan struct{}), make(chan struct{})
-		m := newFakeManager(t, Config{}, runtimeDeps{
+		m, runs := newPausedManager(t, Config{}, runtimeDeps{
 			preemptDelay: defaultPreemptDelay, parkDelay: 30 * time.Second,
-			run: func(ctx context.Context, spec runSpec) error {
-				switch spec.Start {
-				case 0:
-					firstRun <- ctx
-					<-ctx.Done()
-					writer, err := spec.Writer(spec.Start)
-					if writer != nil {
-						writer.abort()
-					}
-					staleWriter <- err
-					return ctx.Err()
-				case 1:
-					close(atBoundary)
-					select {
-					case <-release:
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				default:
-					seek <- spec.Start
-				}
-				return emitFakeSegment(spec, spec.Start)
-			},
 		})
 		id := mustCreateJob(t, m, "owner", "item")
 		ctx, cancel := context.WithCancel(t.Context())
 		waiter := openAsync(ctx, m, "owner", id, 0)
-		runCtx := <-firstRun
+		first := <-runs
+		first.result <- func() error {
+			<-first.ctx.Done()
+			writer, err := first.spec.Writer(first.spec.Start)
+			if writer != nil {
+				writer.abort()
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("obsolete writer error = %v, want cancellation", err)
+			}
+			return first.ctx.Err()
+		}
+		synctest.Wait()
 		seeking := openAsync(t.Context(), m, "owner", id, 12)
 		time.Sleep(2 * defaultPreemptDelay)
-		if runCtx.Err() != nil {
+		if first.ctx.Err() != nil {
 			t.Fatal("seek preempted an active in-window waiter")
 		}
 		cancel()
-		if err := <-waiter; !errors.Is(err, context.Canceled) {
-			t.Fatalf("original waiter err = %v, want cancellation", err)
+		requireError(t, <-waiter, context.Canceled)
+		seek := <-runs
+		if seek.spec.Start != 12 {
+			t.Fatalf("seek started at %d, want 12", seek.spec.Start)
 		}
-		if err := <-staleWriter; !errors.Is(err, context.Canceled) {
-			t.Fatalf("obsolete writer err = %v, want cancellation", err)
-		}
-		if start, err := <-seek, <-seeking; start != 12 || err != nil {
-			t.Fatalf("seek started at %d and returned %v", start, err)
-		}
+		seek.result <- seek.emit
+		requireError(t, <-seeking, nil)
 
 		abandonCtx, abandon := context.WithCancel(t.Context())
 		abandoned := openAsync(abandonCtx, m, "owner", id, 1)
-		<-atBoundary
+		atBoundary := <-runs
 		abandon()
-		if err := <-abandoned; !errors.Is(err, context.Canceled) {
-			t.Fatalf("abandoned waiter err = %v, want cancellation", err)
-		}
-		close(release)
+		requireError(t, <-abandoned, context.Canceled)
+		atBoundary.result <- atBoundary.emit
 		time.Sleep(2 * defaultPreemptDelay)
 		synctest.Wait()
 		if m.HasActiveWork() {
@@ -469,30 +357,27 @@ func TestSchedulerPreemptsOnSeekAndLossOfDemand(t *testing.T) {
 
 func TestSchedulerStopCancelsExistingDemandBeforeReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		started := make(chan struct{})
-		var attempts atomic.Int32
-		m := newFakeManager(t, Config{}, runtimeDeps{
-			run: func(ctx context.Context, spec runSpec) error {
-				if attempts.Add(1) == 1 {
-					close(started)
-					<-ctx.Done()
-					return ctx.Err()
-				}
-				return emitFakeSegment(spec, spec.Start)
-			},
-		})
-		id := mustCreateJob(t, m, "owner", "item")
-		waiter := openAsync(t.Context(), m, "owner", id, 0)
-		<-started
-		m.StopEncoding("owner", id)
-		synctest.Wait()
-		next := mustCreateJob(t, m, "owner", "item")
-		m.LinkReplacement("owner", id, next)
-		if err := <-waiter; !errors.Is(err, context.Canceled) || attempts.Load() != 1 {
-			t.Errorf("pre-stop demand err = %v, runs = %d, want cancellation without restart", err, attempts.Load())
+		const owner, item = "owner", "item"
+		m, runs := newPausedManager(t, Config{}, runtimeDeps{})
+		initial, id := mustCreateJob(t, m, owner, item), mustCreateJob(t, m, owner, item)
+		m.LinkReplacement(owner, initial, id)
+		m.StopEncoding(owner, initial)
+		waiter := openAsync(t.Context(), m, owner, id, 0)
+		<-runs
+		if !m.StopEncoding(owner, id) || !m.OwnsItem(owner, id, item) {
+			t.Fatal("stop before replacement removed the current encoding")
 		}
-		if m.OwnsItem("owner", id, "item") || !m.OwnsItem("owner", next, "item") {
-			t.Fatal("linking after the stop did not retire only the previous encoding")
+		synctest.Wait()
+		if previous := m.jobs[id]; previous == nil || previous.runs != 1 {
+			t.Fatal("pre-stop demand restarted the encoding")
+		}
+		next := mustCreateJob(t, m, owner, item)
+		m.LinkReplacement(owner, id, next)
+		requireError(t, <-waiter, context.Canceled)
+		_, err := m.Manifest(t.Context(), owner, id)
+		requireError(t, err, ErrNotFound)
+		if !m.OwnsItem(owner, next, item) || m.jobs[next].playbackID != initial {
+			t.Fatal("replacement lost the logical playback")
 		}
 	})
 }
@@ -502,7 +387,6 @@ func TestSchedulerTransientRecoveryBoundsAndTerminalErrors(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var attempts atomic.Int32
 			m := newFakeManager(t, Config{}, runtimeDeps{
-				retryBackoff: defaultRetryBackoff,
 				run: func(ctx context.Context, spec runSpec) error {
 					if attempts.Add(1) <= retryCooldownThreshold {
 						return ErrWorker
@@ -511,10 +395,9 @@ func TestSchedulerTransientRecoveryBoundsAndTerminalErrors(t *testing.T) {
 				},
 			})
 			id := mustCreateJob(t, m, "owner", "item")
-			for failure := range retryCooldownThreshold {
-				if _, _, err := m.Open(t.Context(), "owner", id, 0); !errors.Is(err, ErrWorker) {
-					t.Fatalf("failure %d = %v, want ErrWorker", failure+1, err)
-				}
+			for range retryCooldownThreshold {
+				_, err := openSegment(t.Context(), m, "owner", id, 0)
+				requireError(t, err, ErrWorker)
 			}
 			recovery := openAsync(t.Context(), m, "owner", id, 0)
 			time.Sleep(maxRetryBackoff - time.Millisecond)
@@ -544,9 +427,8 @@ func TestSchedulerTransientRecoveryBoundsAndTerminalErrors(t *testing.T) {
 			})
 			id := mustCreateJob(t, m, "owner", "item")
 			for range 2 {
-				if _, _, err := m.Open(context.Background(), "owner", id, 0); !errors.Is(err, tc.want) {
-					t.Fatalf("got %v, want %v", err, tc.want)
-				}
+				_, err := openSegment(t.Context(), m, "owner", id, 0)
+				requireError(t, err, tc.want)
 				m.StopEncoding("owner", id)
 			}
 			if attempts.Load() != 1 {
@@ -556,56 +438,73 @@ func TestSchedulerTransientRecoveryBoundsAndTerminalErrors(t *testing.T) {
 	}
 }
 
-func TestManagerTransientSourceFailureRecoversOnNextDemand(t *testing.T) {
-	var failWorkerOpens atomic.Bool
-	m, source, plan := newFFmpegFixtureManager(t, Config{Workers: 1, CacheBytes: 32 << 20, WorkTimeout: 10 * time.Second}, func(base Source) Source {
-		return Source{Media: base.Media, Open: func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
-			if failWorkerOpens.Load() {
-				return nil, nil, ErrSource
+func TestManagerAdjacentDemandAndTransientSourceRecovery(t *testing.T) {
+	source := fileSource(t, ffmpegFixture(t, "mkv"), "mkv", 40*TicksPerSecond)
+	plan, err := Choose(source.Media, Request{Profile: testProfile("2")})
+	requireError(t, err, nil)
+	m, err := New(t.Context(), Config{CacheDir: t.TempDir(), Workers: 1, CacheBytes: 32 << 20, WorkTimeout: 10 * time.Second})
+	requireError(t, err, nil)
+	t.Cleanup(func() { _ = m.Close() })
+
+	for _, scenario := range []string{"healthy", "after_source_failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			const owner = "owner"
+			var fail atomic.Bool
+			input := source
+			input.Open = func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
+				if fail.Load() {
+					return nil, nil, ErrSource
+				}
+				return source.Open(ctx, offset, length)
 			}
-			return base.Open(ctx, offset, length)
-		}}
-	})
-	id, err := m.Create(Identity{Owner: "owner", ItemID: "item"}, source, plan, 0)
-	if err != nil {
-		t.Fatal(err)
+			id, err := m.Create(Identity{Owner: owner, ItemID: "item"}, input, *plan, 0)
+			requireError(t, err, nil)
+			t.Cleanup(func() { m.End(owner, id) })
+			wantRuns := 1
+			if scenario == "after_source_failure" {
+				_, err := m.Manifest(t.Context(), owner, id)
+				requireError(t, err, nil)
+				fail.Store(true)
+				if _, err := openSegment(t.Context(), m, owner, id, 0); err == nil {
+					t.Fatal("expected transient failure")
+				}
+				fail.Store(false)
+				wantRuns++
+			}
+			for index := range 6 {
+				mustOpenSeg(t, m, owner, id, index)
+			}
+			m.publishObservation()
+			if jobs := m.Snapshot().Jobs; len(jobs) != 1 || jobs[0].Runs != wantRuns {
+				t.Fatalf("jobs after six adjacent segments = %+v, want one job with %d runs", jobs, wantRuns)
+			}
+		})
 	}
-	if _, err := m.Manifest(context.Background(), "owner", id); err != nil {
-		t.Fatal(err)
-	}
-	failWorkerOpens.Store(true)
-	if f, _, err := m.Open(context.Background(), "owner", id, 0); err == nil {
-		_ = f.Close()
-		t.Fatal("expected transient failure")
-	}
-	failWorkerOpens.Store(false)
-	mustOpenSeg(t, context.Background(), m, "owner", id, 0)
 }
 
 func TestServeInputChunksLargeRangeAndClosesEachChunk(t *testing.T) {
 	const total = int64(3<<20 + 512)
 	var lengths []int64
-	var active atomic.Int32
-	var overlapped atomic.Bool
+	var active int
 	source := Source{
 		Media: MediaSource{Size: total},
 		Open: func(ctx context.Context, _, length int64) (io.ReadCloser, context.Context, error) {
-			if active.Add(1) > 1 {
-				overlapped.Store(true)
+			if active != 0 {
+				t.Error("opened a chunk before closing its predecessor")
 			}
+			active++
 			lengths = append(lengths, length)
-			var once sync.Once
 			return sectionCloser{
-				Reader: io.LimitReader(strings.NewReader(strings.Repeat("a", int(length))), length),
-				Closer: closeFunc(func() error { once.Do(func() { active.Add(-1) }); return nil }),
+				Reader: strings.NewReader(strings.Repeat("a", int(length))),
+				Closer: closeFunc(func() error { active--; return nil }),
 			}, ctx, nil
 		},
 	}
 	m := &Manager{inputs: map[string]*runClaim{"k": {job: &job{source: source}, ctx: t.Context()}}}
 	rec := httptest.NewRecorder()
 	m.serveInput(rec, httptest.NewRequest(http.MethodGet, "/input/k", nil))
-	if rec.Code != http.StatusOK || int64(rec.Body.Len()) != total || len(lengths) != 3 || lengths[0] != 1<<20 || lengths[1] != 2<<20 || lengths[2] != 512 || overlapped.Load() || active.Load() != 0 {
-		t.Fatalf("status=%d bytes=%d lengths=%v overlap=%v active=%d", rec.Code, rec.Body.Len(), lengths, overlapped.Load(), active.Load())
+	if rec.Code != http.StatusOK || int64(rec.Body.Len()) != total || !slices.Equal(lengths, []int64{1 << 20, 2 << 20, 512}) || active != 0 {
+		t.Fatalf("status=%d bytes=%d lengths=%v active=%d", rec.Code, rec.Body.Len(), lengths, active)
 	}
 }
 
