@@ -11,17 +11,13 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 const lookaheadSegments = 4
@@ -36,7 +32,6 @@ type Manager struct {
 	queue       chan *job
 	probes      chan struct{}
 	cache       *catalog
-	lock        *os.File
 	server      *http.Server
 	inputBase   string
 	version     string
@@ -123,16 +118,16 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	if cfg.CacheDir == "" {
 		return nil, fmt.Errorf("audio cache directory is required")
 	}
-	root, lock, err := openCache(cfg.CacheDir)
+	cache, err := openAudioCache(cfg.CacheDir, cfg.CacheBytes)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	m := &Manager{cfg: cfg, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, inputs: map[string]*job{}, queue: make(chan *job, cfg.MaxJobs), probes: make(chan struct{}, cfg.Workers), cache: &catalog{root: root, budget: cfg.CacheBytes, entries: map[string]*artifact{}}, lock: lock, version: version, decoders: decoders}
+	m := &Manager{cfg: cfg, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, inputs: map[string]*job{}, queue: make(chan *job, cfg.MaxJobs), probes: make(chan struct{}, cfg.Workers), cache: cache, version: version, decoders: decoders}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		cancel()
-		_ = lock.Close()
+		_ = cache.Close()
 		return nil, err
 	}
 	m.inputBase = "http://" + listener.Addr().String() + "/input/"
@@ -196,50 +191,6 @@ func checkFFmpeg(ctx context.Context, path string) (string, map[string]bool, err
 	}
 	decoders["dts"] = decoders["dca"]
 	return version, decoders, nil
-}
-
-func openCache(dir string) (string, *os.File, error) {
-	if err := os.MkdirAll(dir, 0750); err != nil {
-		return "", nil, err
-	}
-	st, err := os.Lstat(dir)
-	if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-		return "", nil, fmt.Errorf("audio cache must be a directory, not a symlink")
-	}
-	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return "", nil, err
-	}
-	fail := func(err error) (string, *os.File, error) { _ = lock.Close(); return "", nil, err }
-	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return fail(fmt.Errorf("audio cache is already in use"))
-	}
-	marker := filepath.Join(dir, ".gateway-audio-cache")
-	b, err := os.ReadFile(marker)
-	if errors.Is(err, os.ErrNotExist) {
-		entries, e := os.ReadDir(dir)
-		if e != nil {
-			return fail(e)
-		}
-		for _, entry := range entries {
-			if entry.Name() != ".lock" {
-				return fail(fmt.Errorf("audio cache directory is not empty or gateway-owned"))
-			}
-		}
-		if err = os.WriteFile(marker, []byte("gateway-audio-cache-v1\n"), 0600); err != nil {
-			return fail(err)
-		}
-	} else if err != nil || string(b) != "gateway-audio-cache-v1\n" {
-		return fail(fmt.Errorf("audio cache ownership marker is invalid"))
-	}
-	root := filepath.Join(dir, "segments")
-	if err = os.RemoveAll(root); err != nil {
-		return fail(err)
-	}
-	if err = os.Mkdir(root, 0700); err != nil {
-		return fail(err)
-	}
-	return root, lock, nil
 }
 
 // Create registers an immutable plan. Source metadata and media are loaded only
@@ -440,9 +391,19 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 			return &memoryFile{Reader: strings.NewReader(string(data))}, int64(len(data)), nil
 		}
 		if index >= 0 {
-			if f, e := m.cache.open(j.id + "/" + strconv.Itoa(index)); e == nil {
+			key := j.id + "/" + strconv.Itoa(index)
+			m.mu.Unlock()
+			if f, e := m.cache.open(key); e == nil {
+				return f, f.Size, nil
+			}
+			m.mu.Lock()
+			if j.closed {
 				m.mu.Unlock()
-				return f, f.entry.size, nil
+				return nil, 0, ErrNotFound
+			}
+			if m.cache.has(key) {
+				m.mu.Unlock()
+				continue
 			}
 		}
 		if j.failure != "" {
@@ -549,23 +510,33 @@ func (m *Manager) work(j *job) {
 		},
 		Writer: func(index int) (*cacheWriter, error) {
 			m.mu.Lock()
-			defer m.mu.Unlock()
-			if !valid() {
+			ok := valid()
+			m.mu.Unlock()
+			if !ok {
 				return nil, context.Canceled
 			}
 			return m.cache.begin(j.id + "/" + strconv.Itoa(index))
 		},
 		Commit: func(index int, w *cacheWriter) error {
 			m.mu.Lock()
-			defer m.mu.Unlock()
-			if !valid() {
+			ok := valid()
+			m.mu.Unlock()
+			if !ok {
 				return context.Canceled
 			}
 			if err := w.commit(); err != nil {
 				return err
 			}
+			key := j.id + "/" + strconv.Itoa(index)
+			m.mu.Lock()
+			if !valid() {
+				m.mu.Unlock()
+				m.cache.Delete(key)
+				return context.Canceled
+			}
 			j.produced = j.timeline.Cuts[index+1]
 			changed(j)
+			m.mu.Unlock()
 			return nil
 		},
 	})
@@ -595,13 +566,15 @@ func (m *Manager) work(j *job) {
 
 func (m *Manager) StopEncoding(owner, id string) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	j, err := m.get(owner, id)
 	if err != nil {
+		m.mu.Unlock()
 		return false
 	}
 	if replacement, err := m.get(owner, j.replacement); err == nil && replacement.identity.ItemID == j.identity.ItemID {
-		m.end(j)
+		cleanup := m.end(j)
+		m.mu.Unlock()
+		cleanup()
 		return true
 	}
 	j.generation++
@@ -611,6 +584,7 @@ func (m *Manager) StopEncoding(owner, id string) bool {
 	j.failure = ""
 	j.lastUse = time.Now()
 	changed(j)
+	m.mu.Unlock()
 	return true
 }
 
@@ -629,15 +603,17 @@ func (m *Manager) LinkReplacement(owner, previousID, nextID string) {
 }
 func (m *Manager) End(owner, id string) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	j, err := m.get(owner, id)
 	if err != nil {
+		m.mu.Unlock()
 		return false
 	}
-	m.end(j)
+	cleanup := m.end(j)
+	m.mu.Unlock()
+	cleanup()
 	return true
 }
-func (m *Manager) end(j *job) {
+func (m *Manager) end(j *job) func() {
 	j.closed = true
 	j.state = "stopped"
 	if j.failure != "" {
@@ -648,20 +624,25 @@ func (m *Manager) end(j *job) {
 	changed(j)
 	delete(m.jobs, j.id)
 	delete(m.inputs, j.inputKey)
-	m.cache.dropPrefix(j.id + "/")
+	cleanup := m.cache.RetirePrefix(j.id + "/")
 	m.recent = append(m.recent, m.jobView(j, nil))
 	if len(m.recent) > 100 {
 		m.recent = append([]JobView(nil), m.recent[len(m.recent)-100:]...)
 	}
+	return cleanup
 }
 
 func (m *Manager) EndOwner(owner string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var cleanups []func()
 	for _, j := range m.jobs {
 		if j.identity.Owner == owner {
-			m.end(j)
+			cleanups = append(cleanups, m.end(j))
 		}
+	}
+	m.mu.Unlock()
+	for _, cleanup := range cleanups {
+		cleanup()
 	}
 }
 
@@ -685,10 +666,14 @@ func (m *Manager) maintain() {
 					cancel()
 				}
 				m.mu.Lock()
+				var cleanup func()
 				if !j.closed && (!valid[j.identity.Owner] || now.Sub(j.lastUse) > m.cfg.IdleTTL) {
-					m.end(j)
+					cleanup = m.end(j)
 				}
 				m.mu.Unlock()
+				if cleanup != nil {
+					cleanup()
+				}
 			}
 		}
 	}
@@ -731,14 +716,13 @@ func (m *Manager) Close() error {
 	}
 	m.closed = true
 	for _, j := range m.jobs {
-		m.end(j)
+		_ = m.end(j)
 	}
 	m.cancel()
 	m.mu.Unlock()
 	_ = m.server.Close()
 	m.wg.Wait()
-	err := os.RemoveAll(m.cache.root)
-	return errors.Join(err, m.lock.Close())
+	return m.cache.Close()
 }
 
 func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {

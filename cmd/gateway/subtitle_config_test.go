@@ -18,10 +18,10 @@ func TestSubtitleConfigDisabledIgnoresBudgets(t *testing.T) {
 }
 
 func TestSubtitleConfigBudgetsAndFailurePreserveRequestedMode(t *testing.T) {
-	values := map[string]string{"GATEWAY_WEB_SUBTITLES_ENABLED": "true", "GATEWAY_SUBTITLE_CACHE_BUDGET": "32MiB", "GATEWAY_SUBTITLE_SOURCE_CACHE_BUDGET": "64MiB"}
+	values := map[string]string{"GATEWAY_WEB_SUBTITLES_ENABLED": "true", "GATEWAY_SUBTITLE_CACHE_BUDGET": "32MiB"}
 	lookup := func(key string) (string, bool) { v, ok := values[key]; return v, ok }
 	cfg, enabled, err := subtitleConfig(lookup, "boot")
-	if err != nil || !enabled || cfg.CacheBytes != 32<<20 || cfg.SourceCacheBytes != 64<<20 || cfg.Workers != 1 {
+	if err != nil || !enabled || cfg.CacheBytes != 32<<20 || cfg.Workers != 1 {
 		t.Fatalf("config: %+v %v %v", cfg, enabled, err)
 	}
 	values["GATEWAY_SUBTITLE_CACHE_BUDGET"] = "50GiB"

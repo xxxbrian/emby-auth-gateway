@@ -178,7 +178,11 @@ func TestRealFFmpegWindows(t *testing.T) {
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, path) }))
 	defer server.Close()
-	cache := &catalog{root: t.TempDir(), budget: 32 << 20, entries: map[string]*artifact{}}
+	cache, err := openAudioCache(t.TempDir(), 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cache.Close() }()
 	var firstTracks []movieTrack
 	var initData []byte
 	for _, start := range []int{0, 4, 1} {
@@ -227,7 +231,11 @@ func TestRealFFmpegWindows(t *testing.T) {
 	}
 }
 func TestCachePinsAndReservation(t *testing.T) {
-	c := &catalog{root: t.TempDir(), budget: 8, entries: map[string]*artifact{}}
+	c, err := openAudioCache(t.TempDir(), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
 	if err := c.store("a", []byte("12345678")); err != nil {
 		t.Fatal(err)
 	}
@@ -254,13 +262,17 @@ func TestCachePinsAndReservation(t *testing.T) {
 	}
 	w.abort()
 	used, reserved, _, _, _, _ := c.stats()
-	if used+reserved > c.budget || reserved != 0 {
+	if used+reserved > 8 || reserved != 0 {
 		t.Fatalf("accounting used=%d reserved=%d", used, reserved)
 	}
 }
 
 func TestCacheProtectsPendingDemand(t *testing.T) {
-	c := &catalog{root: t.TempDir(), budget: 8, entries: map[string]*artifact{}}
+	c, err := openAudioCache(t.TempDir(), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
 	c.protect("wanted", 1)
 	if err := c.store("wanted", []byte("12345678")); err != nil {
 		t.Fatal(err)
@@ -279,6 +291,32 @@ func TestCacheProtectsPendingDemand(t *testing.T) {
 	_ = reader.Close()
 	if err = c.store("prefetch", []byte("x")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCacheRetiredLeaseKeepsPinnedAccounting(t *testing.T) {
+	c, err := openAudioCache(t.TempDir(), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if err := c.store("job/0", []byte("12345678")); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := c.open("job/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.dropPrefix("job/")
+	if used, _, pinned, _, _, _ := c.stats(); used != 8 || pinned != 8 {
+		_ = lease.Close()
+		t.Fatalf("retired leased stats: used=%d pinned=%d, want 8/8", used, pinned)
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if used, _, pinned, _, _, _ := c.stats(); used != 0 || pinned != 0 {
+		t.Fatalf("after lease close: used=%d pinned=%d, want 0/0", used, pinned)
 	}
 }
 

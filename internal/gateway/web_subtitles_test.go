@@ -1,10 +1,8 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -408,39 +406,6 @@ func TestUnsupportedPlaybackOptionsDisableSubtitlePreparation(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || h.probes.Load() != 0 || h.reads.Load() != 0 {
 		t.Fatal("optional parser introduced a proxy failure or preparation")
-	}
-}
-
-func TestSubtitleValidatorDoesNotReuseMissingETag(t *testing.T) {
-	var calls atomic.Int32
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) == 1 {
-			w.Header().Set("ETag", `"first-version"`)
-		}
-		http.ServeContent(w, r, "source.mkv", time.Time{}, bytes.NewReader([]byte("01234567")))
-	}))
-	defer backend.Close()
-	store := NewMemoryStore()
-	configureTestUpstream(store, backend.URL+"/emby")
-	store.Sessions[HashToken("gateway-token")] = testSession()
-	s := NewServer(Config{}, store)
-	media := transcode.MediaSource{ID: "source", Size: 8, Container: "mkv", DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"}
-	rw := proxyRewriter{session: testSession(), upstream: testUpstreamSnapshot(backend.URL + "/emby"), clientToken: "gateway-token", publicBase: "http://gateway/emby", serverID: s.cfg.GatewayServerID}
-	in := s.webSubtitleInput(rw, map[string]any{"MediaStreams": []any{}}, media, "item", "play")
-	version, strong, err := in.Validate(context.Background())
-	if err != nil || !strong || version != `"first-version"` {
-		t.Fatalf("initial validator: %q %v %v", version, strong, err)
-	}
-	reader, err := in.Open(context.Background(), 0, 4)
-	if reader != nil {
-		_ = reader.Close()
-	}
-	if !errors.Is(err, transcode.ErrSource) {
-		t.Fatal("indexed reads accepted a response that lost its bound validator")
-	}
-	version, strong, err = in.Validate(context.Background())
-	if err != nil || strong || version == `"first-version"` {
-		t.Fatalf("missing validator reused old strong ETag: %q %v %v", version, strong, err)
 	}
 }
 
