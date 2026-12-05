@@ -242,33 +242,6 @@ func (s *Server) handlePersonalFilteredItems(ex *proxyExchange) bool {
 	return true
 }
 
-func (s *Server) writeResumeItems(ex *proxyExchange) {
-	w, r, session := ex.w, ex.r, ex.session
-	if queryHasPersonalFilter(r.URL.Query(), "Likes", "Dislikes", "IsFavoriteOrLikes") {
-		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
-		return
-	}
-	resumable := true
-	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{Resumable: &resumable, IncludeOrphaned: true})
-	if err != nil {
-		http.Error(w, "resume unavailable", http.StatusInternalServerError)
-		return
-	}
-	sort.SliceStable(states, func(i, j int) bool {
-		return stateRecency(states[i]).After(stateRecency(states[j]))
-	})
-	ids := playbackStateIDs(states)
-	items, err := s.resolveResumeItems(r.Context(), ex, ids)
-	if err != nil {
-		http.Error(w, "resume unavailable", http.StatusInternalServerError)
-		return
-	}
-	items = groupResumeItems(items)
-	total := len(items)
-	items = pageItems(items, r.URL.Query())
-	writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": intQuery(r.URL.Query(), "StartIndex", 0)})
-}
-
 func (s *Server) writePersonalFilteredItems(ex *proxyExchange) {
 	w, r := ex.w, ex.r
 	if ex.route.userID != "" && ex.route.userID != ex.session.SyntheticUserID {
@@ -522,38 +495,6 @@ func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, p
 	return all, false, upstream, true
 }
 
-func uniqueRequestedItemIDs(items []map[string]any, requested map[string]bool) map[string]bool {
-	seen := map[string]bool{}
-	for _, item := range items {
-		id, _ := stringField(item, "Id")
-		if id == "" || (requested != nil && !requested[id]) {
-			continue
-		}
-		seen[id] = true
-	}
-	return seen
-}
-
-func idResolutionResponseComplete(value any, requested map[string]bool, items []map[string]any) bool {
-	if requested == nil {
-		return false
-	}
-	total, ok := totalRecordCount(value)
-	if !ok {
-		return false
-	}
-	obj, _ := value.(map[string]any)
-	rows, ok := obj["Items"].([]any)
-	if !ok || len(rows) != total {
-		return false
-	}
-	found := uniqueRequestedItemIDs(items, requested)
-	if len(found) != total || total > len(requested) {
-		return false
-	}
-	return true
-}
-
 func (s *Server) applyResolvedItemsToStates(ctx context.Context, states []PlaybackState, items []map[string]any, requested map[string]bool, orphanMissing bool, now time.Time) []PlaybackState {
 	byID := resolvedItemsByID(items)
 	for i := range states {
@@ -567,35 +508,6 @@ func (s *Server) applyResolvedItemsToStates(ctx context.Context, states []Playba
 		}
 	}
 	return states
-}
-
-func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {
-	if before.OrphanedAt != after.OrphanedAt || before.SyntheticUserID != after.SyntheticUserID {
-		return true
-	}
-	after.BoundDisplayNames(before)
-	return before.ItemName != after.ItemName ||
-		before.ItemType != after.ItemType ||
-		before.SeriesID != after.SeriesID ||
-		before.SeriesName != after.SeriesName ||
-		before.SeasonID != after.SeasonID ||
-		before.IndexNumber != after.IndexNumber ||
-		before.ParentIndexNumber != after.ParentIndexNumber ||
-		before.RunTimeTicks != after.RunTimeTicks ||
-		before.Fingerprint != after.Fingerprint
-}
-
-// BoundDisplayNames limits changed names to the stored display length without rewriting existing values.
-func (state *PlaybackState) BoundDisplayNames(before PlaybackState) {
-	bound := func(name, previous string) string {
-		if len(name) > 255 && name != previous {
-			runes := []rune(name)
-			return string(runes[:min(255, len(runes))])
-		}
-		return name
-	}
-	state.ItemName = bound(state.ItemName, before.ItemName)
-	state.SeriesName = bound(state.SeriesName, before.SeriesName)
 }
 
 func seriesHasEligibleNextUpActivity(states []PlaybackState, seriesID string) bool {
@@ -650,145 +562,6 @@ func nextUpPlayedItemIDs(states []PlaybackState) map[string]bool {
 	return playbackStateSet(filterStates(states, func(state PlaybackState) bool {
 		return state.Played && state.OrphanedAt == nil
 	}))
-}
-
-func (s *Server) resolveResumeItems(ctx context.Context, ex *proxyExchange, ids []string) ([]any, error) {
-	r, session := ex.r, ex.session
-	if len(ids) == 0 {
-		return []any{}, nil
-	}
-	requestQuery := resolutionQueryKeys(r.URL.Query())
-	q := queryForIDResolution(requestQuery, true)
-	out := make([]any, 0, len(ids))
-	now := time.Now().UTC()
-	for start := 0; start < len(ids); start += personalIDBatchLimit {
-		end := start + personalIDBatchLimit
-		if end > len(ids) {
-			end = len(ids)
-		}
-		batchIDs := ids[start:end]
-		requested := setIDResolutionBatch(q, batchIDs)
-		value, status, upstream, err := s.fetchBackendJSON(ctx, ex, userItemsPath(session.SyntheticUserID), q.Encode())
-		if err != nil || status < 200 || status >= 300 {
-			continue
-		}
-		items := extractItems(value)
-		orphanMissing := !hasLibraryScope(q) && idResolutionResponseComplete(value, requested, items)
-		byID := resolvedItemsByID(items)
-		for _, id := range batchIDs {
-			item, ok := byID[id]
-			if (!ok && !orphanMissing) || (ok && !itemMatchesResolutionQuery(item, requestQuery)) {
-				continue
-			}
-			state, err := s.stateForItem(ctx, session, id)
-			if err != nil {
-				return nil, err
-			}
-			outcome, err := s.reconcileReadState(ctx, state, item, ok, now)
-			if err != nil {
-				return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
-			}
-			if outcome != resolutionKeep || !state.IsResumable() {
-				continue
-			}
-			rewritten := s.rewriteProxyJSON(ctx, ex.forUpstream(upstream), item)
-			if m, ok := rewritten.(map[string]any); ok {
-				out = append(out, m)
-			}
-		}
-	}
-	return out, nil
-}
-
-func resolvedItemsByID(items []map[string]any) map[string]map[string]any {
-	byID := make(map[string]map[string]any, len(items))
-	for _, item := range items {
-		if id, ok := stringField(item, "Id"); ok {
-			byID[id] = item
-		}
-	}
-	return byID
-}
-
-func queryForIDResolution(q url.Values, membership bool) url.Values {
-	copy := cloneQuery(q)
-	for name := range copy {
-		if !isIDResolutionProjectionParam(name) && !(membership && isLibraryScopeParam(name)) {
-			copy.Del(name)
-		}
-	}
-	return copy
-}
-
-func isIDResolutionProjectionParam(name string) bool {
-	switch strings.ToLower(name) {
-	case "fields", "enableimagetypes", "imagetypelimit", "enableimages", "enableuserdata", "enableuserdatas":
-		return true
-	default:
-		return false
-	}
-}
-
-func setIDResolutionBatch(q url.Values, ids []string) map[string]bool {
-	q.Set("Ids", strings.Join(ids, ","))
-	q.Set("Limit", strconv.Itoa(len(ids)))
-	q.Set("EnableTotalRecordCount", "true")
-	requested := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		requested[id] = true
-	}
-	return requested
-}
-
-func isLibraryScopeParam(name string) bool {
-	return strings.EqualFold(name, "ParentId") || strings.EqualFold(name, "Recursive")
-}
-
-func hasLibraryScope(q url.Values) bool {
-	for name := range q {
-		if isLibraryScopeParam(name) {
-			return true
-		}
-	}
-	return false
-}
-
-func itemMatchesResolutionQuery(item map[string]any, q url.Values) bool {
-	if mediaTypes := lowerSet(splitFilterValues(q["MediaTypes"])); len(mediaTypes) > 0 {
-		mediaType, _ := stringField(item, "MediaType")
-		if !mediaTypes[strings.ToLower(mediaType)] {
-			return false
-		}
-	}
-	if includeTypes := lowerSet(splitFilterValues(q["IncludeItemTypes"])); len(includeTypes) > 0 {
-		itemType, _ := stringField(item, "Type")
-		if !includeTypes[strings.ToLower(itemType)] {
-			return false
-		}
-	}
-	if excludeTypes := lowerSet(splitFilterValues(q["ExcludeItemTypes"])); len(excludeTypes) > 0 {
-		itemType, _ := stringField(item, "Type")
-		if excludeTypes[strings.ToLower(itemType)] {
-			return false
-		}
-	}
-	if seriesID := strings.TrimSpace(q.Get("SeriesId")); seriesID != "" {
-		itemSeriesID, _ := stringField(item, "SeriesId")
-		if itemSeriesID != seriesID {
-			return false
-		}
-	}
-	return true
-}
-
-func lowerSet(values []string) map[string]bool {
-	set := map[string]bool{}
-	for _, value := range values {
-		if value != "" {
-			set[strings.ToLower(value)] = true
-		}
-	}
-	return set
 }
 
 func userItemsPath(syntheticID string) string {
@@ -1183,34 +956,6 @@ func queryHasPersonalFilter(q url.Values, names ...string) bool {
 	return false
 }
 
-func groupResumeItems(items []any) []any {
-	grouped := make([]any, 0, len(items))
-	seenSeries := map[string]bool{}
-	for _, item := range items {
-		m, ok := item.(map[string]any)
-		if ok {
-			if seriesID, _ := stringField(m, "SeriesId"); seriesID != "" {
-				if seenSeries[seriesID] {
-					continue
-				}
-				seenSeries[seriesID] = true
-			} else if seriesID, _ := stringField(m, "SeriesID"); seriesID != "" {
-				if seenSeries[seriesID] {
-					continue
-				}
-				seenSeries[seriesID] = true
-			}
-		} else if state, ok := item.(PlaybackState); ok && state.SeriesID != "" {
-			if seenSeries[state.SeriesID] {
-				continue
-			}
-			seenSeries[state.SeriesID] = true
-		}
-		grouped = append(grouped, item)
-	}
-	return grouped
-}
-
 func playbackStateIDs(states []PlaybackState) []string {
 	ids := make([]string, 0, len(states))
 	for _, state := range states {
@@ -1376,11 +1121,11 @@ func intQuery(q url.Values, name string, fallback int) int {
 }
 
 func cloneQuery(q url.Values) url.Values {
-	copy := url.Values{}
+	cloned := url.Values{}
 	for k, vals := range q {
-		copy[k] = append([]string(nil), vals...)
+		cloned[k] = append([]string(nil), vals...)
 	}
-	return copy
+	return cloned
 }
 
 func floatPtr(v float64) *float64 {
