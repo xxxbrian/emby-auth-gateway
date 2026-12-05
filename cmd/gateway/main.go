@@ -266,6 +266,22 @@ func newGatewayApp() *pocketbase.PocketBase {
 			})
 		}
 
+		store := pbstore.New(e.App)
+		closeAudits := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			store.CloseAudits(ctx)
+		}
+		e.App.OnTerminate().BindFunc(func(event *core.TerminateEvent) error {
+			closeAudits()
+			return event.Next()
+		})
+		defer func() {
+			if !mounted {
+				closeAudits()
+			}
+		}()
+
 		gw := newGatewayServerForServe(gateway.Config{
 			PublicBaseURL:            strings.TrimRight(os.Getenv("GATEWAY_PUBLIC_URL"), "/"),
 			GatewayBasePath:          fixedGatewayBasePath,
@@ -282,7 +298,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 			WebContext:               webMarker,
 			WebSubtitlesEnabled:      captionEnabled,
 			TrustedProxy:             trustedProxy,
-		}, pbstore.New(e.App))
+		}, store)
 		registry.SetMediaBufferProvider(gw.MediaBufferControllerSnapshot)
 		// Telemetry consumer is best-effort; never block gateway start.
 		startTelemetryForServe(registry)

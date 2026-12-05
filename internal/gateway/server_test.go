@@ -1426,7 +1426,7 @@ func TestAuditLogsForAuthDependencyFailures(t *testing.T) {
 	})
 }
 
-func TestLoginFailureAuditAssociatesExistingUser(t *testing.T) {
+func TestMissingAndBlockedLoginAudit(t *testing.T) {
 	backend := testAuthBackend(t)
 	defer backend.Close()
 	store := testStore(backend.URL + "/emby")
@@ -1439,8 +1439,8 @@ func TestLoginFailureAuditAssociatesExistingUser(t *testing.T) {
 		t.Fatalf("missing password status = %d, want 400", missingResp.StatusCode)
 	}
 	last := store.AuditLogs[len(store.AuditLogs)-1]
-	if last.Event != "login_failure" || last.GatewayUserID != "u1" || last.SyntheticUserID != "gateway-user" {
-		t.Fatalf("missing credentials audit not associated with gateway user: %#v", last)
+	if last.Event != "login_failure" || last.GatewayUserID != "" || last.SyntheticUserID != "" {
+		t.Fatalf("missing credentials audit = %#v, want unassociated login failure", last)
 	}
 
 	for i := 0; i < loginFailureLimit; i++ {
@@ -1453,8 +1453,8 @@ func TestLoginFailureAuditAssociatesExistingUser(t *testing.T) {
 		t.Fatalf("blocked login status = %d, want 401", blockedResp.StatusCode)
 	}
 	last = store.AuditLogs[len(store.AuditLogs)-1]
-	if last.Event != "login_failure" || last.Message != "login blocked" || last.GatewayUserID != "u1" || last.SyntheticUserID != "gateway-user" {
-		t.Fatalf("blocked audit not associated with gateway user: %#v", last)
+	if last.Event != "login_failure" || last.Message != "login blocked" || last.GatewayUserID != "" || last.SyntheticUserID != "" {
+		t.Fatalf("blocked audit = %#v, want unassociated login failure", last)
 	}
 }
 

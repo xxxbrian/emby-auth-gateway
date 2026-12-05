@@ -265,7 +265,7 @@ func (s *Server) writeAnonymousFullImage(ex *proxyExchange, resp *http.Response)
 	copyAnonymousImageResponseHeaders(w.Header(), resp.Header)
 	setContentLength(w.Header(), resp.ContentLength)
 	w.WriteHeader(http.StatusOK)
-	validator.dst = newCountedWriter(w, s.meter, nil)
+	validator.dst = proxyDownstreamWriter{newCountedWriter(w, s.meter, nil)}
 	n, err := io.Copy(validator, src)
 	if err == nil && n > anonymousImageBodyLimit {
 		err = errInvalidImageBody

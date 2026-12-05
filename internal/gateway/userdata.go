@@ -31,7 +31,7 @@ func (s *Server) handlePlaybackReport(ex *proxyExchange) {
 			http.Error(ex.w, "bad request body", http.StatusBadRequest)
 			return
 		}
-		s.noteUserDataWriteFailure(ex, err)
+		s.noteUserDataWriteFailure(ex)
 		http.Error(ex.w, "playback state unavailable", http.StatusInternalServerError)
 		return
 	}
@@ -45,7 +45,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 	writeState := func(itemID string, update func(*PlaybackState)) {
 		state, err := s.stateForItem(r.Context(), session, itemID)
 		if err != nil {
-			s.noteUserDataWriteFailure(ex, err)
+			s.noteUserDataWriteFailure(ex)
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
@@ -69,7 +69,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 		valid := !updatesPlayed || apply(state)
 		if valid && updatesPlayed && isPlaybackContainer(state.ItemType) {
 			if err := s.setContainerPlayed(r.Context(), ex, *state); err != nil {
-				s.noteUserDataWriteFailure(ex, err)
+				s.noteUserDataWriteFailure(ex)
 				http.Error(w, "episode state unavailable", http.StatusBadGateway)
 				return
 			}
@@ -83,7 +83,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 			})
 		}
 		if err != nil {
-			s.noteUserDataWriteFailure(ex, err)
+			s.noteUserDataWriteFailure(ex)
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
@@ -226,7 +226,7 @@ func (s *Server) handleDisplayPreferences(ex *proxyExchange) bool {
 		return true
 	}
 	if err := s.store.SaveDisplayPreference(r.Context(), DisplayPreference{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, PreferenceID: parts[1], Client: client, PayloadJSON: string(data), UpdatedAt: time.Now().UTC()}); err != nil {
-		s.noteUserDataWriteFailure(ex, err)
+		s.noteUserDataWriteFailure(ex)
 		http.Error(w, "display preferences unavailable", http.StatusInternalServerError)
 		return true
 	}

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
@@ -134,24 +136,104 @@ func TestCountEgressWriteFailureCountsOneError(t *testing.T) {
 	}
 }
 
-func TestCopyProxyBodyFailureCountsOneError(t *testing.T) {
-	meter := telemetry.NewByteMeter()
-	s := NewServer(Config{Meter: meter}, testStore("http://backend.invalid/emby"))
-	r := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/test", nil)
-	w := &countedFailureWriter{err: errors.New("write failed")}
-
-	func() {
-		defer func() {
-			if recovered := recover(); recovered != http.ErrAbortHandler {
-				t.Fatalf("panic=%v want http.ErrAbortHandler", recovered)
+func TestCommittedProxyCopyFailure(t *testing.T) {
+	t.Parallel()
+	const gif = "GIF89afixture;"
+	const rel = "/test/fixture-token"
+	for _, tc := range []struct {
+		name                       string
+		image, partial, short      bool
+		canceled, upstream, broken bool
+		failWrite                  int
+	}{
+		{name: "ordinary upstream", upstream: true},
+		{name: "ordinary downstream", failWrite: 1},
+		{name: "ordinary short write", short: true, failWrite: 1},
+		{name: "ordinary canceled", canceled: true},
+		{name: "image upstream", image: true, upstream: true},
+		{name: "image invalid", image: true, broken: true},
+		{name: "image downstream chunk", image: true, failWrite: 1},
+		{name: "image downstream tail", image: true, failWrite: 2},
+		{name: "image partial first write", image: true, partial: true, failWrite: 1},
+		{name: "image canceled", image: true, canceled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewMemoryStore()
+			meter := telemetry.NewByteMeter()
+			server := NewServer(Config{Meter: meter}, store)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/emby"+rel, nil)
+			req.Header.Set("X-Emby-Token", "fixture-token")
+			status, kind, contentType := http.StatusOK, proxyResponsePassthrough, "application/custom"
+			if tc.image {
+				kind, contentType = proxyResponseImage, "image/gif"
 			}
-		}()
-		s.copyProxyBodyOrAbort(s.newProxyExchange(w, r, resolveRoute(r, "/test", "")), strings.NewReader("payload"))
-	}()
-
-	if got := meter.ErrorTotal(); got != 1 {
-		t.Fatalf("errors=%d want 1", got)
+			if tc.partial {
+				status = http.StatusPartialContent
+			}
+			payload := gif
+			if tc.broken {
+				payload = strings.TrimSuffix(gif, ";") + "x"
+			}
+			var reader io.Reader = strings.NewReader(payload)
+			if tc.upstream || tc.canceled {
+				failure := iotest.ErrReader(errors.New("fixture sensitive upstream detail"))
+				if tc.canceled {
+					failure = cancelCopyReader{cancel: cancel}
+				}
+				reader = io.MultiReader(reader, failure)
+			}
+			resp := &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(reader), ContentLength: int64(len(payload))}
+			writer := &proxyCopyWriter{ResponseRecorder: httptest.NewRecorder(), failWrite: tc.failWrite, short: tc.short}
+			ex := server.newProxyExchange(writer, req, resolveRoute(req, rel, ""))
+			ex.session = testSession()
+			abort := func() (recovered any) {
+				defer func() { recovered = recover() }()
+				server.writeProxyResponse(ex, resp, kind)
+				return nil
+			}()
+			if abort != http.ErrAbortHandler || writer.Code != status {
+				t.Errorf("abort/status = %v/%d, want %v/%d", abort, writer.Code, http.ErrAbortHandler, status)
+			}
+			var want uint64
+			if tc.upstream || tc.broken {
+				want = 1
+			}
+			if errors, audits := meter.ErrorTotal(), len(store.AuditLogs); errors != want || audits != int(want) {
+				t.Fatalf("meter errors/audits = %d/%d, want %d/%d", errors, audits, want, want)
+			}
+			if want != 0 && (store.AuditLogs[0].Event != "proxy_read_failed" || store.AuditLogs[0].Status != http.StatusBadGateway ||
+				store.AuditLogs[0].Path != "/test/[redacted]" || store.AuditLogs[0].GatewayUserID != ex.session.GatewayUserID ||
+				strings.Contains(store.AuditLogs[0].Message, "fixture sensitive upstream detail")) {
+				t.Errorf("upstream audit = %#v", store.AuditLogs[0])
+			}
+		})
 	}
+}
+
+type cancelCopyReader struct{ cancel context.CancelFunc }
+
+func (r cancelCopyReader) Read([]byte) (int, error) {
+	r.cancel()
+	return 0, io.ErrUnexpectedEOF
+}
+
+type proxyCopyWriter struct {
+	*httptest.ResponseRecorder
+	failWrite, writes int
+	short             bool
+}
+
+func (w *proxyCopyWriter) Write(data []byte) (int, error) {
+	w.writes++
+	if w.writes == w.failWrite {
+		if w.short {
+			return w.ResponseRecorder.Write(data[:len(data)-1])
+		}
+		return 0, errors.New("fixture downstream failure")
+	}
+	return w.ResponseRecorder.Write(data)
 }
 
 type countedFailureWriter struct {
