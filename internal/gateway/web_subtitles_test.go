@@ -547,11 +547,6 @@ func (s *countingStore) ListRouteRules(ctx context.Context) ([]RouteRule, error)
 	return s.MemoryStore.ListRouteRules(ctx)
 }
 
-func newCountingSubtitleHarness(t *testing.T) (*subtitleHarness, *countingStore) {
-	t.Helper()
-	return newCountingSubtitleHarnessSources(t, 1)
-}
-
 func newCountingSubtitleHarnessSources(t *testing.T, sources int) (*subtitleHarness, *countingStore) {
 	t.Helper()
 	counting := &countingStore{MemoryStore: NewMemoryStore()}
