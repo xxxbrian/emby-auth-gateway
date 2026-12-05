@@ -118,13 +118,12 @@ GATEWAY_WEB_SUBTITLES_ENABLED=true
 GATEWAY_SUBTITLE_CACHE_BUDGET=128MiB
 ```
 
-Valid upstream ASS, SRT, and WebVTT documents are validated and cached. A track is
-prepared from its own upstream document; an empty or invalid delivery stays
-hidden, and the gateway never reads the original container or captures bytes from
-audio playback to rebuild it.
+Valid upstream ASS, SRT, and WebVTT documents are validated and cached. A track
+is prepared from its own upstream document; an empty or invalid delivery stays
+hidden, and the gateway never reads the original media to rebuild it.
 Only ready tracks appear in Web subtitle choices. Failed, unsupported, or pending
-tracks are hidden; a missing default becomes subtitles Off so subtitle failure
-alone does not reject otherwise playable audio/video.
+tracks are hidden; a missing default becomes subtitles Off
+so subtitle failure alone does not reject otherwise playable audio/video.
 
 The first visit may therefore show fewer subtitle choices. An explicit detail or
 playback request can prepare the default/selected candidate within a small
@@ -136,7 +135,7 @@ The deployment uses one subtitle worker, independent of audio workers. A Web
 response waits at most two seconds across its sources. Normal preparation has a
 30-second deadline and every upstream document is capped at 8 MiB. These are
 admission limits, not a promise that every track can be prepared. Local container
-extraction, full-file scanning, MP4 subtitle indexing, embedded ASS recovery,
+extraction, whole-file scanning, MP4 subtitle indexing, embedded ASS recovery,
 PGS/VobSub conversion, OCR, and subtitle burn-in are not implemented. A 50 GB
 file is never downloaded in full by this feature just to find a subtitle.
 
@@ -147,33 +146,18 @@ Changing that path in Compose requires a matching volume mount. Each budget
 accepts an integer with `B`, `KiB`, `MiB`, or `GiB`, from 1 MiB through 16 GiB.
 Keep the directory separate from PocketBase and the audio cache.
 
-The cache owns two marked, locked subdirectories. Extracted results with a
-validated strong source ETag can be reused across restarts while retained;
-startup discards artifact files older than seven days, and capacity can evict
-unused files earlier. Valid upstream-delivered documents are scoped to the
-current process. Raw source ranges are disposable and cleared at startup. Requests for
-different languages reuse retained source ranges where they overlap; subtitle
-results are independent of raw-video retention. The raw cache has a separate
-4096-entry limit, so its 64 KiB playback-capture pages retain at most 256 MiB even
-when a larger byte budget is configured.
-
-Only confirmed Web audio-conversion reads with a current strong ETag can
-opportunistically populate the raw cache. Capture reads no extra source bytes;
-normal native and direct-play streams are not wrapped. A bounded asynchronous
-queue keeps disk I/O off the playback read path; a busy/full queue, cache pressure,
-or write failure drops this optional capture. Its memory is bounded to 1 MiB of
-queued pages, one 64 KiB writer page, and 64 KiB per active captured reader.
-There is no guarantee against rereading
-an evicted range, and increasing the cache budget does not enable whole-file
-scanning. With the defaults, the new caches add at most 384 MiB of managed disk
-data, separate from the existing audio disk cache and media-buffer RAM budget.
+The cache owns one marked, locked subdirectory. Prepared documents are scoped to
+the current process and cleared at startup; the 4096-entry limit bounds files and
+metadata as well as bytes. There is no raw source cache, and increasing this
+budget does not enable whole-file scanning. The 128 MiB default is separate from
+the audio disk cache and media-buffer RAM budget.
 
 Invalid subtitle settings, cache startup failure, or unavailable local Web assets
 disable this optional runtime without stopping the existing audio/video service.
 If Web context verification is available, unavailable subtitle tracks stay
 hidden in confirmed Web responses. `/admin` → **Web subtitles** shows the status
-and reason, source sizes, byte budgets, cache reuse, preparation modes, and each
-track's availability and reuse across restarts. Admin reads never start work.
+and reason, source sizes, the cache budget, active grants, and each track's
+availability and output format. Admin reads never start work.
 Turning `GATEWAY_WEB_SUBTITLES_ENABLED=false` restores the original Web subtitle
 metadata path; no database migration or vendor JavaScript change is involved.
 
@@ -188,7 +172,7 @@ unmodified Emby Web assets. It exercises native-client isolation alongside Web
 subtitle rendering of both embedded languages including later cues, seeking,
 language switching, and Admin visibility. `EMBY_WEB_TEST_ASSETS` can reuse an
 existing asset tree. Unit tests extract both languages from the committed
-Matroska fixture; they are not full-movie production performance measurements. See [ADR 0005](docs/adr/0005-web-subtitles.md) and the
+Matroska fixture; they are not full-movie performance measurements. See [ADR 0005](docs/adr/0005-web-subtitles.md) and the
 [design and evidence notes](docs/design/shared-source-cache-and-subtitles.md)
 for the implementation boundary and deferred extensions.
 
