@@ -50,7 +50,8 @@ func (b *mediaBuffer) assertInvariantsLocked() {
 		if expectedDebt < 0 {
 			expectedDebt = 0
 		}
-		if request.target != expectedTarget || request.debt != expectedDebt || request.owned < 0 || request.owned%mediaBufferChunkSize != 0 {
+		if request.target != expectedTarget || request.debt != expectedDebt || request.owned < 0 ||
+			request.owned > mediaBufferRequestCap || request.owned%mediaBufferChunkSize != 0 {
 			panic("invalid media buffer request accounting")
 		}
 		expectedOwned := int64(len(request.chunks)) * mediaBufferChunkSize

@@ -19,48 +19,53 @@ func TestMediaBufferConstructorBoundaries(t *testing.T) {
 	}
 }
 
-func TestMediaBufferReleaseDoesNotScanRetainedChunks(t *testing.T) {
-	const retained = 1 << 16
-	ownedChunk := &mediaBufferChunk{id: 1, generation: 1, ownerID: 1, data: make([]byte, mediaBufferChunkSize)}
-	request := &mediaBufferRequest{
-		id:     1,
-		target: mediaBufferChunkSize,
-		owned:  mediaBufferChunkSize,
-		notify: make(chan struct{}, 1),
-		chunks: map[*mediaBufferChunk]uint64{ownedChunk: 1},
+func TestMediaBufferReclaimsExcessFreeChunks(t *testing.T) {
+	const retained = 32
+	const freeBytes = retained * mediaBufferChunkSize
+	const budget = (retained + 4) * mediaBufferChunkSize
+	buffer := mustMediaBuffer(t, budget)
+	request := buffer.register()
+	held := requireAcceptedMediaBufferLease(t, request)
+	held.bytes()[0] = 'h'
+	leases := make([]mediaBufferLease, retained+2)
+	for index := range leases {
+		leases[index] = requireAcceptedMediaBufferLease(t, request)
 	}
-	buffer := &mediaBuffer{
-		hardBudget: int64(retained+1) * mediaBufferChunkSize,
-		allocated:  int64(retained+1) * mediaBufferChunkSize,
-		owned:      mediaBufferChunkSize,
-		free:       make([]*mediaBufferChunk, retained, retained+1),
-		requests:   []*mediaBufferRequest{request},
-	}
-	request.buffer = buffer
-	lease := mediaBufferLease{chunk: ownedChunk, requestID: request.id, generation: ownedChunk.generation}
-
-	// Nil retained entries deliberately make any exhaustive pool scan panic.
-	// Production release needs only lease-map validation and scalar accounting.
-	allocations := testing.AllocsPerRun(100, func() {
-		buffer.free = buffer.free[:retained]
-		buffer.owned = mediaBufferChunkSize
-		request.owned = mediaBufferChunkSize
-		ownedChunk.ownerID = request.id
-		request.chunks[ownedChunk] = ownedChunk.generation
+	notify := requireMediaBufferRequest(t, request)
+	assertMediaBufferSnapshot(t, buffer, budget, budget, 0)
+	release := func(lease mediaBufferLease) {
 		if err := request.releaseOptional(lease); err != nil {
-			panic(err)
+			t.Fatal(err)
 		}
+	}
+	for _, lease := range leases[:retained] {
+		release(lease)
+	}
+
+	released := retained
+	allocations := testing.AllocsPerRun(1, func() {
+		release(leases[released])
+		released++
 	})
-	if allocations != 0 {
-		t.Fatalf("release allocations=%f want 0", allocations)
+	assertMediaBufferSnapshot(t, buffer, freeBytes+2*mediaBufferChunkSize, 2*mediaBufferChunkSize, freeBytes)
+	if allocations != 0 || leases[retained].bytes() != nil || leases[retained+1].bytes() != nil {
+		t.Fatalf("releasing above the retention limit used %v allocations or retained backing", allocations)
 	}
-	if buffer.owned != 0 || len(buffer.free) != retained+1 || buffer.allocated != int64(len(buffer.free))*mediaBufferChunkSize {
-		t.Fatalf("accounting after release: allocated=%d owned=%d free=%d", buffer.allocated, buffer.owned, len(buffer.free))
+	if err := request.cancelOptionalRequest(); err != nil {
+		t.Fatal(err)
 	}
+	requireNoMediaBufferNotification(t, notify)
+	assertMediaBufferSnapshot(t, buffer, freeBytes+mediaBufferChunkSize, mediaBufferChunkSize, freeBytes)
+	if data := held.bytes(); len(data) != int(mediaBufferChunkSize) || data[0] != 'h' {
+		t.Fatal("reclamation changed a chunk still held by the request")
+	}
+	release(held)
+	closeMediaBufferRequests(t, request)
+	assertMediaBufferSnapshot(t, buffer, freeBytes, 0, freeBytes)
 }
 
 func TestMediaBufferTargetsAndAlignedRemainder(t *testing.T) {
-	const budget = int64(2 << 30)
+	const budget = 5*mediaBufferRequestCap - 4*mediaBufferChunkSize
 	buffer := mustMediaBuffer(t, budget)
 	requests := make([]*mediaBufferRequest, 0, 5)
 	for count := 1; count <= 5; count++ {
@@ -361,6 +366,49 @@ func TestMediaBufferRequesterFIFOUsesRequestOrder(t *testing.T) {
 		}
 	}
 	closeMediaBufferRequests(t, firstRegistered, secondRegistered, thirdRegistered)
+}
+
+func TestMediaBufferGrantsRotatePastBlockedWaitersAfterChurn(t *testing.T) {
+	t.Parallel()
+	buffer := mustMediaBuffer(t, 5*mediaBufferChunkSize)
+	holder := buffer.register()
+	var held [4]mediaBufferLease
+	for index := range held {
+		held[index] = requireAcceptedMediaBufferLease(t, holder)
+	}
+	skipped := buffer.register()
+	skippedLease := requireAcceptedMediaBufferLease(t, skipped)
+	winner := buffer.register()
+	departing := buffer.register()
+	successor := buffer.register()
+	skippedNotify := requireMediaBufferRequest(t, skipped)
+	winnerNotify := requireMediaBufferRequest(t, winner)
+	departingNotify := requireMediaBufferRequest(t, departing)
+	successorNotify := requireMediaBufferRequest(t, successor)
+
+	if err := holder.releaseOptional(held[0]); err != nil {
+		t.Fatal(err)
+	}
+	requireNoMediaBufferNotification(t, skippedNotify)
+	requireNotifiedAcceptance(t, winner, winnerNotify)
+	requireNoMediaBufferNotification(t, departingNotify)
+	requireNoMediaBufferNotification(t, successorNotify)
+
+	closeMediaBufferRequests(t, departing)
+	newcomer := buffer.register()
+	newcomerNotify := requireMediaBufferRequest(t, newcomer)
+	if err := skipped.releaseOptional(skippedLease); err != nil {
+		t.Fatal(err)
+	}
+	requireNoMediaBufferNotification(t, skippedNotify)
+	successorLease := requireNotifiedAcceptance(t, successor, successorNotify)
+	requireNoMediaBufferNotification(t, newcomerNotify)
+	if err := successor.releaseOptional(successorLease); err != nil {
+		t.Fatal(err)
+	}
+	requireNotifiedAcceptance(t, skipped, skippedNotify)
+	requireNoMediaBufferNotification(t, newcomerNotify)
+	closeMediaBufferRequests(t, holder, skipped, winner, successor, newcomer)
 }
 
 func TestMediaBufferLocalDebtBlocksOnlyIndebtedWaiter(t *testing.T) {

@@ -33,7 +33,7 @@ type mediaBufferClock struct {
 }
 
 func newMediaBufferClock() *mediaBufferClock {
-	return &mediaBufferClock{origin: time.Now().UTC()}
+	return &mediaBufferClock{origin: time.Now()}
 }
 
 func newFakeMediaBufferClock(origin time.Time, initialMS int64) *mediaBufferClock {
@@ -115,7 +115,7 @@ func newMediaBufferLiveState(identity mediaBufferLiveIdentity, clock *mediaBuffe
 	identity.SourceRef = sanitizeMediaBufferIdentity(identity.SourceRef)
 	identity.MediaMode = sanitizeMediaBufferIdentity(identity.MediaMode)
 	now := clock.nowMS()
-	state := &mediaBufferLiveState{identity: identity, clock: clock, startedAt: clock.origin}
+	state := &mediaBufferLiveState{identity: identity, clock: clock, startedAt: clock.origin.UTC()}
 	state.lifecycle.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferLifecycleStarting), now))
 	state.producer.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferProducerIdle), now))
 	state.consumer.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferConsumerIdle), now))

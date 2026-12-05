@@ -135,6 +135,22 @@ func TestSelectedConditionAlwaysUsesFinitePriority(t *testing.T) {
 	}
 }
 
+func TestMediaBufferWaitUsesZeroElapsedAge(t *testing.T) {
+	t.Parallel()
+	startedAt := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	snapshot := MediaBufferLiveSnapshot{
+		StreamID:  1,
+		StartedAt: startedAt,
+		AgeMS:     0,
+		Lifecycle: MediaBufferTimedValue{Value: uint8(MediaBufferLifecycleActive)},
+		Producer:  MediaBufferTimedValue{Value: uint8(MediaBufferProducerReadingBase)},
+	}
+	got := mediaBufferStreamDTO("boot", snapshot, 0, 0, startedAt.Add(time.Hour), startedAt)
+	if got.AgeMS != 0 || got.WaitCondition != WaitUpstreamStall || got.WaitDurationMS != 0 || got.Health != MediaBufferHealthHealthy {
+		t.Fatalf("stream at zero elapsed age = %+v", got)
+	}
+}
+
 func TestMediaBufferGaugeAndCompletionStoresFixedBacking(t *testing.T) {
 	r := New(nil)
 	if len(r.mediaMin.slots) != minBuckets || cap(r.mediaMin.slots) != minBuckets {
