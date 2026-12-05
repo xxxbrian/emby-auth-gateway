@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted (0.12.6). The schema transition closed in 0.13.0.
-The next transition opens in 0.13.3 and closes in 0.13.4.
+Accepted (0.12.6). The first schema transition closed in 0.13.0.
+The second transition opened in 0.13.3 and closes in 0.13.4.
 
 ## Context
 
@@ -113,6 +113,24 @@ overlay failures remain visible in live reliability counters and audit logs.
 
 Start 0.13.3 once on the existing data directory before starting 0.13.4.
 Keep the pre-upgrade archive to restore the database for an earlier binary.
+
+0.13.4 closes the transition: the upgrade step, the backup dispatch and the
+legacy validation are removed, and the 0.13.3 schema is frozen as the new
+pinned fixture (`cmd/gateway/testdata/v0133`). The fixture was observed being
+produced by the tagged v0.13.3 production bootstrap
+(`c5a7a2153fe861244c020ce7e3d464f4ce9c447c`): booted on a temporary copy of
+the v0.12.6 fixture, it wrote one `pre-0-13-3-schema-*.zip` backup and
+upgraded the copy in one transaction, dropping `playback_events` and removing
+`userdata_fails` and `overlay_fails` from `metric_rollups`; the frozen result
+(VACUUMed) keeps the v0126 collection identities.
+
+0.13.4 refuses an application schema that includes `playback_events`. Mixed
+or damaged databases can also carry that collection. The refusal bases its
+upgrade guidance on the known installed version. Installations that ran
+v0.12.6 through v0.13.2 must start v0.13.3 once, then v0.13.4. Gateway schema
+validation is read-only after PocketBase system bootstrap. Refusal during
+validation leaves the database untouched and creates no backup. Fresh setup
+and exact validation of the current schema are the only successful paths.
 
 ## Consequences
 
