@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	mediaBufferChunkSize  int64 = 32 << 10
-	mediaBufferRequestCap int64 = 512 << 20
+	mediaBufferChunkSize       int64 = 32 << 10
+	mediaBufferReadAheadWindow int64 = 16 << 20
+	mediaBufferRequestCap            = mediaBufferReadAheadWindow - mediaBufferChunkSize
+	mediaBufferIdleChunkLimit        = 32
 )
 
 var (
@@ -356,6 +358,7 @@ func (r *mediaBufferRequest) recomputeDebtLocked() {
 func (b *mediaBuffer) scheduleLocked() {
 	population := b.waiters
 	b.waiters = population[:0]
+	resume := 0
 	for _, r := range population {
 		if !b.canGrantLocked(r) {
 			b.waiters = append(b.waiters, r)
@@ -378,14 +381,18 @@ func (b *mediaBuffer) scheduleLocked() {
 		r.recomputeDebtLocked()
 		b.addRequestCountersLocked(r)
 		b.owned += mediaBufferChunkSize
+		resume = len(b.waiters)
 		b.projectRequestLocked(r)
 		select {
 		case r.notify <- struct{}{}:
 		default:
 		}
 	}
-	for index := len(b.waiters); index < len(population); index++ {
-		population[index] = nil
+	clear(population[len(b.waiters):])
+	if resume > 0 && resume < len(b.waiters) {
+		slices.Reverse(b.waiters[:resume])
+		slices.Reverse(b.waiters[resume:])
+		slices.Reverse(b.waiters)
 	}
 }
 
@@ -445,7 +452,12 @@ func (b *mediaBuffer) releaseAcceptedLocked(r *mediaBufferRequest, chunk *mediaB
 
 func (b *mediaBuffer) releaseOwnedChunkLocked(r *mediaBufferRequest, chunk *mediaBufferChunk) {
 	chunk.ownerID = 0
-	b.free = append(b.free, chunk)
+	if len(b.free) < mediaBufferIdleChunkLimit {
+		b.free = append(b.free, chunk)
+	} else {
+		chunk.data = nil
+		b.allocated -= mediaBufferChunkSize
+	}
 	b.removeOwnedChunkCountersLocked(r)
 }
 
@@ -532,7 +544,7 @@ func drainMediaBufferNotification(notify chan struct{}) {
 }
 
 func (b *mediaBuffer) accountingErrorLocked() error {
-	if int64(len(b.free)) > b.hardBudget/mediaBufferChunkSize {
+	if len(b.free) > mediaBufferIdleChunkLimit || int64(len(b.free)) > b.hardBudget/mediaBufferChunkSize {
 		return errMediaBufferCopyState
 	}
 	freeBytes := int64(len(b.free)) * mediaBufferChunkSize

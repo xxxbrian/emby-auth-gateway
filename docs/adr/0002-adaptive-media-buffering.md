@@ -4,6 +4,9 @@
 
 Accepted
 
+The [v0.13.4 amendment](#v0134-read-ahead-and-pool-retention) defines the
+current read-ahead window, pool retention, and grant rotation.
+
 ## Purpose
 
 The gateway MUST provide preconfigured buffering that bridges bursty upstream
@@ -484,3 +487,39 @@ retention, bitrate metadata, weighted targets, water filling, DRR, growth credit
 membership hysteresis, user/session quotas, output pacing, startup prebuffer,
 forced eviction, and asynchronous support for non-closeable readers. Each requires
 a later ADR supported by v1 evidence.
+
+## v0.13.4 read-ahead and pool retention
+
+This decision supersedes the v1 request cap, sticky pool, and grant rotation
+details, including the associated worked examples and acceptance criteria.
+
+An enabled stream MUST have a 16 MiB read-ahead window. This holds about 1.3
+seconds of data at 100 Mbit/s and limits discarded upstream bytes on a seek.
+Reserve one 32 KiB quantum of the window for the private base. For `N > 0`,
+each request's optional target is `min(16 MiB - C, align(floor(H / N)))`.
+The controller recomputes targets and request-local debt on membership changes.
+
+The controller MUST charge each optional chunk at grant and hold that charge
+through a pending grant, an upstream read, FIFO queue residence, and the
+downstream write. The base and optional ownership together bound how much data
+can be read before the downstream writer accepts it. Short reads still hold
+their full chunk. The consumer writes queued data as soon as it is available.
+The copy queue MAY reuse cleared descriptor storage while the stream is active
+and MUST release that storage on close.
+
+The pool MUST reuse a free chunk before allocating under `H`. It retains up to
+32 free chunks (1 MiB) across all streams, including at quiescence, to absorb
+short gaps between acquisitions. On release at that limit, drop the returned
+chunk's backing slice and decrease both `O` and `P` by `C` under the controller
+lock. On release below the limit, transfer `C` from `O` to `F`. Thus
+`P = O + F` and `0 <= O <= P <= H` hold while the pool can shrink. Pending
+grants and accepted chunks both follow this rule on release.
+
+Each scheduler turn MUST visit each waiting producer at most once and grant at
+most one chunk per eligible requester. The next turn starts at the first
+remaining waiter after the last successful grant, wrapping when necessary.
+Remove departing waiters from that order and append new waiters at its tail.
+The existing optional-acquisition predicate uses the revised target.
+
+Elapsed observation time MUST use the monotonic clock. Exported timestamps use
+UTC. ADR 0003 governs the one-way projection of controller and copy state.

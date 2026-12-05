@@ -64,6 +64,21 @@ func TestMediaBufferLivePackedWordsIdentityAndFakeClock(t *testing.T) {
 	}
 }
 
+func TestMediaBufferClockUsesMonotonicOriginAndUTCTimestamps(t *testing.T) {
+	t.Parallel()
+	clock := newMediaBufferClock()
+	if clock.origin == clock.origin.Round(0) {
+		t.Fatal("elapsed clock origin has no monotonic reading")
+	}
+	live := newMediaBufferLiveState(mediaBufferLiveIdentity{BootID: "boot", StreamID: 1}, clock)
+	if got, want := live.MediaBufferLiveSnapshot().StartedAt, clock.origin.UTC(); got != want {
+		t.Fatalf("started_at = %v, want %v", got, want)
+	}
+	if got, want := live.completedAtMS(1234), clock.origin.UTC().Add(1234*time.Millisecond); got != want {
+		t.Fatalf("completed_at = %v, want %v", got, want)
+	}
+}
+
 func TestMediaBufferLiveOperationBoundariesRestartSameEnum(t *testing.T) {
 	clock := newFakeMediaBufferClock(time.Unix(0, 0), 0)
 	live := newMediaBufferLiveState(mediaBufferLiveIdentity{BootID: "boot", StreamID: 1}, clock)

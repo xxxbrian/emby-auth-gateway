@@ -220,6 +220,80 @@ func TestMediaBufferCopyQueuePreservesLargeFIFOOrder(t *testing.T) {
 	}
 }
 
+func TestMediaBufferCopyQueueReusesBackingAfterDrain(t *testing.T) {
+	t.Parallel()
+	queue := &mediaBufferCopyQueue{notify: make(chan struct{}, 1)}
+	event := mediaBufferCopyEvent{
+		buffer: mediaBufferCopyBuffer{base: true, data: make([]byte, mediaCopyBufferSize)},
+		length: mediaCopyBufferSize,
+	}
+	if !queue.publish(event) {
+		t.Fatal("publish failed")
+	}
+	slot := &queue.events[0]
+	if got, ok := queue.next(t.Context(), nil); !ok || got.length != event.length {
+		t.Fatalf("dequeue length = %d, ok = %v", got.length, ok)
+	}
+	if slot.buffer.data != nil {
+		t.Fatal("drained queue retained a chunk reference")
+	}
+	if !queue.publish(event) || &queue.events[0] != slot {
+		t.Fatal("publish after drain did not reuse the cleared slot")
+	}
+	if drained := queue.close(); len(drained) != 1 || cap(queue.events) != 0 {
+		t.Fatalf("close drained %d events and retained capacity %d", len(drained), cap(queue.events))
+	}
+}
+
+func TestMediaBufferCopyReadAheadWindow(t *testing.T) {
+	t.Parallel()
+	const window = 16 << 20
+	const budget = window + 2*mediaBufferChunkSize
+	const length = budget + 2*mediaBufferChunkSize
+	for _, name := range []string{"resume", "cancel"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			writer := newMediaBufferBlockingWriter(nil)
+			release := sync.OnceFunc(func() { close(writer.release) })
+			defer func() {
+				cancel()
+				release()
+			}()
+			waiting := make(chan struct{})
+			hooks := &mediaBufferCopyHooks{onOptionalWait: sync.OnceFunc(func() { close(waiting) })}
+			fixture := bytes.NewReader(make([]byte, length))
+			resultCh, source, request := startMediaBufferCopy(t, ctx, writer, fixture, length, budget, hooks)
+			awaitMediaBufferSignal(t, writer.started)
+			awaitMediaBufferSignal(t, waiting)
+			owned := request.snapshot().Owned
+			read := length - int64(fixture.Len())
+
+			if name == "cancel" {
+				cancel()
+			}
+			release()
+			result := awaitMediaBufferResult(t, resultCh)
+			assertMediaBufferSourceClosedOnce(t, source)
+			reclaimed := request.snapshot()
+			closeMediaBufferCopyRequests(t, request)
+
+			if read != window || owned != window-mediaBufferChunkSize {
+				t.Fatalf("blocked writer: read = %d, optional owned = %d, want %d and %d", read, owned, window, window-mediaBufferChunkSize)
+			}
+			if reclaimed.Owned != 0 || reclaimed.Requesting || result.InvariantObserved {
+				t.Fatalf("cleanup: request = %+v, result = %+v", reclaimed, result)
+			}
+			if name == "cancel" {
+				if !errors.Is(result.Err, context.Canceled) || result.BytesWritten != mediaBufferChunkSize {
+					t.Fatalf("canceled copy = %+v", result)
+				}
+			} else if result.Err != nil || result.BytesRead != length || result.BytesWritten != length {
+				t.Fatalf("resumed copy = %+v, want %d bytes", result, length)
+			}
+		})
+	}
+}
+
 func TestMediaBufferCopyCancellationWhileWaitingForCapacity(t *testing.T) {
 	buffer := mustMediaBufferCopyController(t, 2*mediaBufferChunkSize)
 	blocker := buffer.register()

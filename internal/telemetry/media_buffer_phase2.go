@@ -354,7 +354,7 @@ func conditionStart(s MediaBufferLiveSnapshot, c MediaBufferWaitCondition) time.
 }
 func conditionDuration(s MediaBufferLiveSnapshot, now time.Time, c MediaBufferWaitCondition) time.Duration {
 	current := s.AgeMS
-	if current <= 0 && !s.StartedAt.IsZero() {
+	if current < 0 && !s.StartedAt.IsZero() {
 		current = now.Sub(s.StartedAt).Milliseconds()
 	}
 	elapsed := current - conditionTransitionMS(s, c)

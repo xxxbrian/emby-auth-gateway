@@ -50,7 +50,7 @@ type mediaBufferCopyQueue struct {
 	mu      sync.Mutex
 	events  []mediaBufferCopyEvent
 	head    int32
-	bytes   int32 // bounded by the 512 MiB request cap plus one private base
+	bytes   int32
 	notify  chan struct{}
 	closing bool
 	live    *mediaBufferLiveState
@@ -535,7 +535,7 @@ func (q *mediaBufferCopyQueue) close() []mediaBufferCopyEvent {
 
 func (q *mediaBufferCopyQueue) compactLocked() {
 	if q.head == int32(len(q.events)) {
-		q.events = nil
+		q.events = q.events[:0]
 		q.head = 0
 		return
 	}
