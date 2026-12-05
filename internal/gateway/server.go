@@ -283,7 +283,7 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 		s.handleUpgradeProxy(ex, proxyURL)
 		return
 	}
-	body, rawBody, replayable, err := s.rewriteRequestBody(r, session, upstream, gatewayToken)
+	body, rawBody, replayable, err := ex.rewriteRequestBody()
 	if err != nil {
 		http.Error(w, "bad request body", http.StatusBadRequest)
 		return
@@ -320,7 +320,7 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 				ex.setUpstream(up)
 				reqBody = nil
 				if rawBody != nil {
-					reqBody = s.rewriteRequestBodyData(rawBody, session, up, gatewayToken)
+					reqBody = ex.rewriter().rewriteRequestBodyData(r.Header.Get("Content-Type"), ex.route, rawBody)
 				}
 			}
 			ctx := s.withRedirectPathPolicy(r.Context(), up.baseURL)
@@ -528,7 +528,7 @@ func (s *Server) probeUpstreamAuth(ctx context.Context, baseURL string, upstream
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, upstreamAuthTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return false, err
 	}
@@ -648,43 +648,6 @@ func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRu
 	return upstreamRequestSnapshotFromRuntimeEndpoint(runtime, endpointKey)
 }
 
-// proxyURL builds the upstream URL from an escaped path relative to the gateway.
-func (s *Server) proxyURL(upstream upstreamRequestSnapshot, session *Session, escapedRel, rawQuery, gatewayToken string) (*url.URL, error) {
-	if strings.TrimSpace(upstream.baseURL) == "" {
-		return nil, errors.New("empty backend base url")
-	}
-	baseURL, err := url.Parse(upstream.baseURL)
-	if err != nil {
-		return nil, err
-	}
-	if baseURL.Path == "" {
-		baseURL.Path = "/"
-	}
-	q, err := parseRawQuery(rawQuery)
-	if err != nil {
-		return nil, errMalformedQuery
-	}
-	rewriteProxyQueryValues(q, gatewayToken, session, upstream)
-	escapedRel = rewriteProxyUserPath(escapedRel, session.SyntheticUserID, upstream.userID)
-	u := baseURL.JoinPath(strings.TrimRight(escapedRel, "/"))
-	u.RawQuery = q.Encode()
-	return u, nil
-}
-
-func rewriteProxyUserPath(escapedRel, syntheticID, upstreamID string) string {
-	route, rest, hasID := strings.Cut(strings.TrimPrefix(escapedRel, "/"), "/")
-	name, err := url.PathUnescape(route)
-	if err != nil || !hasID || !strings.EqualFold(name, "Users") || syntheticID == "" {
-		return escapedRel
-	}
-	escapedID, _, _ := strings.Cut(rest, "/")
-	id, err := url.PathUnescape(escapedID)
-	if err != nil || id != syntheticID {
-		return escapedRel
-	}
-	return "/" + route + "/" + url.PathEscape(upstreamID) + rest[len(escapedID):]
-}
-
 func (s *Server) rewriteRequestHeaders(h http.Header, upstream upstreamRequestSnapshot) {
 	stripResourceCookie(h)
 	for name := range h {
@@ -725,37 +688,35 @@ func backendAuthHeader(identity BackendClientIdentity, userID, token string) Aut
 	}
 }
 
-func (s *Server) rewriteRequestBody(r *http.Request, session *Session, upstream upstreamRequestSnapshot, gatewayToken string) (io.Reader, []byte, bool, error) {
-	if r.Body == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
-		return nil, nil, true, nil
-	}
-	if !isRewriteableContentType(r.Header.Get("Content-Type")) {
-		return r.Body, nil, false, nil
-	}
-	data, err := io.ReadAll(http.MaxBytesReader(nilResponseWriter{}, r.Body, 10<<20))
-	if err != nil {
-		return nil, nil, false, err
-	}
-	return s.rewriteRequestBodyData(data, session, upstream, gatewayToken), data, true, nil
-}
-
-func (s *Server) rewriteRequestBodyData(data []byte, session *Session, upstream upstreamRequestSnapshot, gatewayToken string) io.Reader {
-	text := strings.ReplaceAll(string(data), gatewayToken, upstream.token)
-	text = strings.ReplaceAll(text, session.SyntheticUserID, upstream.userID)
-	return strings.NewReader(text)
-}
-
-func backendURL(base, rel string) (string, error) {
+// backendURL joins a configured upstream base URL and an escaped relative path
+// as URL components, preserving base escaping, escaped relative segments, and
+// meaningful trailing slashes without letting relative segments escape base.
+func backendURL(base, escapedRel string) (*url.URL, error) {
 	if strings.TrimSpace(base) == "" {
-		return "", errors.New("empty backend base url")
+		return nil, errors.New("empty backend base url")
 	}
 	baseURL, err := url.Parse(base)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	basePath := strings.TrimRight(baseURL.Path, "/")
-	baseURL.Path = path.Join(basePath, "/"+strings.TrimLeft(rel, "/"))
-	return baseURL.String(), nil
+	if baseURL.Opaque != "" {
+		return nil, errors.New("opaque backend base url")
+	}
+	if baseURL.Path == "" {
+		baseURL.Path = "/"
+	}
+	if escapedRel == "" {
+		return baseURL.JoinPath(), nil
+	}
+	if _, err := url.PathUnescape(escapedRel); err != nil {
+		return nil, err
+	}
+	trailingSlash := strings.HasSuffix(escapedRel, "/")
+	cleaned := path.Clean("/" + escapedRel)
+	if trailingSlash && !strings.HasSuffix(cleaned, "/") {
+		cleaned += "/"
+	}
+	return baseURL.JoinPath(cleaned), nil
 }
 
 func (s *Server) relativePath(requestPath string) (string, bool) {

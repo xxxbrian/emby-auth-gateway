@@ -283,7 +283,7 @@ func (a *upstreamAuthenticator) login(ctx context.Context, runtime *UpstreamRunt
 		return result, errors.New("upstream authentication URL invalid")
 	}
 	body, _ := json.Marshal(map[string]string{"Username": runtime.Source.BackendUsername, "Pw": runtime.Source.BackendPassword})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
 	if err != nil {
 		return result, errors.New("upstream authentication request invalid")
 	}
@@ -420,7 +420,7 @@ func (a *upstreamAuthenticator) logout(ctx context.Context, endpoint UpstreamEnd
 	if err != nil {
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
 	if err != nil {
 		return
 	}

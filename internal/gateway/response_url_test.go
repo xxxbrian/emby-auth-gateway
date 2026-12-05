@@ -60,8 +60,15 @@ func TestResponseURLRewritesUseCapturedSnapshotAfterRuntimeChange(t *testing.T) 
 	if got := rw.rewriteResponseLocation(input, "/Items/a"); got != publicBase+want {
 		t.Fatalf("location rewrite = %q", got)
 	}
-	if got := rw.rewriteString("backend-token backend-user backend-server"); got != "gateway-token gateway-user gateway-server" {
-		t.Fatalf("scalar rewrite = %q", got)
+	rewritten := rw.rewriteJSONValue(map[string]any{
+		"AccessToken": "backend-token",
+		"UserId":      "backend-user",
+		"ServerId":    "backend-server",
+		"Name":        "Title mentioning backend-user and backend-server with backend-token",
+	}).(map[string]any)
+	if rewritten["AccessToken"] != "gateway-token" || rewritten["UserId"] != "gateway-user" || rewritten["ServerId"] != "gateway-server" ||
+		rewritten["Name"] != "Title mentioning backend-user and backend-server with [redacted]" {
+		t.Fatalf("structured JSON rewrite = %#v", rewritten)
 	}
 	if strings.Contains(strings.Join([]string{rw.rewriteMediaReference(input, false), rw.rewriteM3U8Reference(input, "/Videos/a/master.m3u8"), rw.rewriteResponseLocation(input, "/Items/a")}, " "), changedRuntime.baseURL) {
 		t.Fatal("response rewrite used a later runtime")

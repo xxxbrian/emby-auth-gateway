@@ -796,7 +796,7 @@ func userItemsPath(syntheticID string) string {
 }
 
 func (s *Server) fetchBackendJSON(ctx context.Context, ex *proxyExchange, escapedRel, rawQuery string) (any, int, upstreamRequestSnapshot, error) {
-	r, session, gatewayToken := ex.r, ex.session, ex.responseToken()
+	r, session := ex.r, ex.session
 	runtime, err := s.upstreamAuth.Ensure(ctx)
 	if err != nil {
 		// Confirmed Ensure failure only; cancellation/deadline must not flip auth state.
@@ -811,7 +811,7 @@ func (s *Server) fetchBackendJSON(ctx context.Context, ex *proxyExchange, escape
 	}
 	result, err := s.doUpstreamWithRefresh(ctx, upstream, upstreamCall{
 		build: func(up upstreamRequestSnapshot, _ bool) (*http.Request, error) {
-			u, err := s.proxyURL(up, session, escapedRel, rawQuery, gatewayToken)
+			u, err := ex.responseRewriterFor(up).proxyURL(escapedRel, rawQuery)
 			if err != nil {
 				return nil, err
 			}

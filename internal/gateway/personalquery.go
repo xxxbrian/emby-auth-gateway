@@ -405,7 +405,7 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 						http.Error(w, "items unavailable", http.StatusInternalServerError)
 						return
 					}
-					s.applyChildCountsToAggregates(ctx, nil, batch, &aggregates)
+					s.applyChildCountsToAggregates(ctx, nil, batch, seriesIDs, seasonIDs, &aggregates)
 				}
 				if aggregate := aggregateForItem(item, id, aggregates); aggregate != nil && aggregate.KnownItemCount > 0 {
 					total := aggregateEpisodeTotal(item, aggregate)

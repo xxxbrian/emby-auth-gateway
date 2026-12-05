@@ -53,21 +53,21 @@ func TestSnapshotSuccessfulRefreshUsesCompleteReplacement(t *testing.T) {
 	session := testSession()
 	old := upstreamRequestSnapshot{baseURL: "https://old.example/emby", serverID: "old-server", userID: "old-user", token: "old-token", identity: backendIdentityForTest("old-device")}
 	newSnapshot := upstreamRequestSnapshot{baseURL: "https://new.example/emby", serverID: "new-server", userID: "new-user", token: "new-token", identity: BackendClientIdentity{UserAgent: "new-agent", Client: "new-client", Device: "new-device", DeviceID: "new-device-id", Version: "new-version"}}
-	q, err := server.proxyURL(newSnapshot, session, "/Users/"+session.SyntheticUserID+"/Items", "api_key=gateway-token", "gateway-token")
+	rw := proxyRewriter{session: session, upstream: newSnapshot, clientToken: "gateway-token", serverID: "gateway-server"}
+	q, err := rw.proxyURL("/Users/"+session.SyntheticUserID+"/Items", "api_key=gateway-token")
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := http.Header{}
 	server.rewriteRequestHeaders(h, newSnapshot)
-	body := server.rewriteRequestBodyData([]byte(`{"Token":"gateway-token","UserId":"`+session.SyntheticUserID+`"}`), session, newSnapshot, "gateway-token")
+	body := rw.rewriteRequestBodyData("application/json", proxyRoute{}, []byte(`{"Token":"gateway-token","UserId":"`+session.SyntheticUserID+`"}`))
 	if q.Host != "new.example" || q.Query().Get("api_key") != "new-token" || !strings.Contains(h.Get("X-Emby-Authorization"), `UserId="new-user"`) || h.Get("User-Agent") != "new-agent" || !strings.Contains(readString(body), "new-token") || strings.Contains(q.String()+h.Get("X-Emby-Authorization"), old.token) {
-		t.Fatalf("retry mixed snapshots: url=%q headers=%#v body=%q", q.String(), h, readString(server.rewriteRequestBodyData([]byte(`x`), session, newSnapshot, "gateway-token")))
+		t.Fatalf("retry mixed snapshots: url=%q headers=%#v body=%q", q.String(), h, readString(rw.rewriteRequestBodyData("text/plain", proxyRoute{}, []byte(`x`))))
 	}
 }
 
 func TestProxyURLRewritesOnlyUserIDSegment(t *testing.T) {
 	t.Parallel()
-	server := &Server{}
 	for _, tc := range []struct{ basePath, id, rel, want string }{
 		{"", "viewer", "/Users/viewer/Items/viewer-cut", "/Users/upstream-user/Items/viewer-cut"},
 		{"/viewer/%62ase", "viewer", "/Users/viewer/Items/viewer-cut", "/viewer/%62ase/Users/upstream-user/Items/viewer-cut"},
@@ -75,8 +75,8 @@ func TestProxyURLRewritesOnlyUserIDSegment(t *testing.T) {
 		{"/viewer/%62ase", "viewer", "/Items/viewer/Images/Primary", "/viewer/%62ase/Items/viewer/Images/Primary"},
 		{"/viewer/%62ase", "Reading Club", "/u%73ers/Reading%20Club/Items/%31-%25", "/viewer/%62ase/u%73ers/upstream-user/Items/%31-%25"},
 	} {
-		upstream := upstreamRequestSnapshot{baseURL: "https://upstream.example" + tc.basePath, userID: "upstream-user"}
-		target, err := server.proxyURL(upstream, &Session{SyntheticUserID: tc.id}, tc.rel, "", "")
+		rw := proxyRewriter{session: &Session{SyntheticUserID: tc.id}, upstream: upstreamRequestSnapshot{baseURL: "https://upstream.example" + tc.basePath, userID: "upstream-user"}}
+		target, err := rw.proxyURL(tc.rel, "")
 		if err != nil {
 			t.Fatal(err)
 		}

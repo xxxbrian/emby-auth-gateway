@@ -92,6 +92,9 @@ func float64Field(obj map[string]any, name string) (float64, bool) {
 }
 
 func field(obj map[string]any, name string) (any, bool) {
+	if value, ok := obj[name]; ok {
+		return value, true
+	}
 	for key, value := range obj {
 		if strings.EqualFold(key, name) {
 			return value, true

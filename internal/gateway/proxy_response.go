@@ -79,9 +79,13 @@ func (s *Server) writeProxyResponse(ex *proxyExchange, resp *http.Response, kind
 		rw := ex.responseRewriter()
 		var out []byte
 		if kind == proxyResponseM3U8 {
-			out = rw.rewriteM3U8(data, rel)
+			out = rw.rewriteM3U8(data, ex.route.escapedRel)
 		} else {
-			out = rw.rewriteBytes(data)
+			out, err = rw.scrubCredentialBytes(data)
+			if err != nil {
+				s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response could not be safely scrubbed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
+				return
+			}
 		}
 		commit()
 		w.WriteHeader(resp.StatusCode)

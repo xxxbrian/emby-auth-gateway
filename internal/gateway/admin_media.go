@@ -132,11 +132,7 @@ func (s *Server) adminMediaRead(ctx context.Context, sourceRef string, endpoint 
 				return nil, errAdminMediaSourceChanged
 			}
 			path, query := endpoint(up)
-			rawURL, err := backendURL(up.baseURL, path)
-			if err != nil {
-				return nil, errAdminMediaSourceUnavailable
-			}
-			u, err := url.Parse(rawURL)
+			u, err := backendURL(up.baseURL, path)
 			if err != nil {
 				return nil, errAdminMediaSourceUnavailable
 			}

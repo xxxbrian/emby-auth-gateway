@@ -144,7 +144,8 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		if err != nil || !decision.Allowed {
 			return nil, transcode.ErrSource
 		}
-		target, err := a.server.proxyURL(upstream, &a.session, parsed.EscapedPath(), parsed.RawQuery, a.token)
+		rw := proxyRewriter{session: &a.session, upstream: upstream, clientToken: a.token, publicBase: a.publicBase, serverID: a.server.cfg.GatewayServerID}
+		target, err := rw.proxyURL(parsed.EscapedPath(), parsed.RawQuery)
 		if err != nil {
 			return nil, transcode.ErrSource
 		}

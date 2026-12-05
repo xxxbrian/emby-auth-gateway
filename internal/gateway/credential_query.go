@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -95,35 +94,6 @@ func (s *Server) guardGenericQueryTokens(ctx context.Context, values []string, g
 		return errCredentialConflict
 	}
 	return nil
-}
-
-func rewriteProxyQueryValues(q url.Values, gatewayToken string, session *Session, upstream upstreamRequestSnapshot) {
-	for key, vals := range q {
-		for i, val := range vals {
-			if val == session.SyntheticUserID {
-				vals[i] = upstream.userID
-			}
-			// Any query value exactly equal to the selected gateway token must
-			// be rewritten, including under arbitrary keys such as signature=.
-			if gatewayToken != "" && val == gatewayToken {
-				vals[i] = upstream.token
-			}
-		}
-		q[key] = vals
-	}
-
-	for _, key := range strictQueryAuthKeys {
-		vals := q[key]
-		if len(vals) == 0 {
-			continue
-		}
-		for i, val := range vals {
-			if strings.TrimSpace(val) != "" {
-				vals[i] = upstream.token
-			}
-		}
-		q[key] = vals
-	}
 }
 
 func writeCredentialQueryError(w http.ResponseWriter, err error) {
