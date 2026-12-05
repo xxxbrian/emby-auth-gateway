@@ -33,7 +33,6 @@ type Config struct {
 
 type Stats struct {
 	Used, Reserved, Pinned  int64
-	Entries                 int
 	Hits, Misses, Evictions uint64
 }
 
@@ -222,8 +221,10 @@ func (s *Store) Has(key string) bool {
 	return !s.closed && s.entries[key] != nil
 }
 
-// Protect adjusts a demand/grant protection count for key without blocking retirement.
-func (s *Store) Protect(key string, delta int) {
+// Protect adjusts a demand/grant protection count for key without blocking
+// retirement. A positive delta also dedupes a live key from a concurrent
+// eviction and reports whether the entry exists.
+func (s *Store) Protect(key string, delta int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if next := s.protected[key] + delta; next <= 0 {
@@ -231,18 +232,12 @@ func (s *Store) Protect(key string, delta int) {
 	} else {
 		s.protected[key] = next
 	}
-}
-
-// ProtectLive atomically protects an existing live key.
-func (s *Store) ProtectLive(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e := s.entries[key]; !s.closed && e != nil {
-		s.protected[key]++
-		s.lru.MoveToFront(e.lru)
-		return true
+	e := s.entries[key]
+	if delta <= 0 || s.closed || e == nil {
+		return false
 	}
-	return false
+	s.lru.MoveToFront(e.lru)
+	return true
 }
 
 func (s *Store) dropLocked(e *entry) {
@@ -509,7 +504,7 @@ func (s *Store) retire(match func(string) bool) func() {
 func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{Used: s.used, Reserved: s.reserved, Pinned: s.pinnedBytes, Entries: len(s.entries), Hits: s.hits, Misses: s.misses, Evictions: s.evictions}
+	return Stats{Used: s.used, Reserved: s.reserved, Pinned: s.pinnedBytes, Hits: s.hits, Misses: s.misses, Evictions: s.evictions}
 }
 
 func (s *Store) VisitLive(fn func(key string, size int64)) {
