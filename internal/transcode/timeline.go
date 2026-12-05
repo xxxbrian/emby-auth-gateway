@@ -12,6 +12,8 @@ import (
 
 const (
 	maxIndexBytes    = 24 << 20
+	maxIndexRequests = 512
+	maxSeekHeadBytes = 1 << 20
 	maxKeyframes     = 200_000
 	maxDurationTicks = 72 * 3600 * TicksPerSecond
 	segmentTarget    = 4 * TicksPerSecond
@@ -57,47 +59,70 @@ func makeTimeline(keys []int64, duration int64) (Timeline, error) {
 }
 
 type indexReader struct {
-	ctx    context.Context
-	source Source
-	used   int64
-	blocks map[int64][]byte
+	ctx      context.Context
+	source   Source
+	used     int64
+	requests int
+	blocks   map[int64][]byte
 }
 
-func (r *indexReader) read(offset int64, n int) ([]byte, error) {
-	if offset < 0 || n < 0 || int64(n) > r.source.Media.Size-offset || n > maxIndexBytes {
+func (r *indexReader) read(offset, n int64) ([]byte, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if offset < 0 || n < 0 || offset > r.source.Media.Size || n > r.source.Media.Size-offset || n > maxIndexBytes {
 		return nil, ErrIndex
 	}
-	if n <= 4096 {
-		start := offset / 4096 * 4096
-		if offset+int64(n) <= start+4096 {
-			if b := r.blocks[start]; b != nil {
-				return b[offset-start : offset-start+int64(n)], nil
-			}
-			b, err := r.fetch(start, int(min(4096, r.source.Media.Size-start)))
+	if n == 0 {
+		return []byte{}, nil
+	}
+	if n > 4096 {
+		return r.fetch(offset, n)
+	}
+	first, last := offset/4096*4096, (offset+n-1)/4096*4096
+	for page := first; page <= last; page += 4096 {
+		if r.blocks[page] == nil {
+			b, err := r.fetch(page, min(4096, r.source.Media.Size-page))
 			if err != nil {
 				return nil, err
 			}
-			r.blocks[start] = b
-			return b[offset-start : offset-start+int64(n)], nil
+			r.blocks[page] = b
 		}
 	}
-	return r.fetch(offset, n)
+	if first == last {
+		return r.blocks[first][offset-first : offset-first+n], nil
+	}
+	return append(append([]byte(nil), r.blocks[first][offset-first:]...), r.blocks[last][:offset+n-last]...), nil
 }
-func (r *indexReader) fetch(offset int64, n int) ([]byte, error) {
-	if r.used+int64(n) > maxIndexBytes {
+func (r *indexReader) fetch(offset, n int64) ([]byte, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if n > maxIndexBytes-r.used || r.requests >= maxIndexRequests {
 		return nil, ErrIndex
 	}
-	r.used += int64(n)
-	body, _, err := r.source.Open(r.ctx, offset, int64(n))
-	if err != nil {
-		return nil, ErrSource
+	r.requests++
+	body, _, err := r.source.Open(r.ctx, offset, n)
+	if err != nil || body == nil {
+		if body != nil {
+			_ = body.Close()
+		}
+		return nil, r.sourceErr()
 	}
-	defer body.Close()
-	b := make([]byte, n)
-	if _, err = io.ReadFull(body, b); err != nil {
-		return nil, ErrSource
+	b := make([]byte, int(n))
+	got, readErr := io.ReadFull(body, b)
+	closeErr := body.Close()
+	r.used += int64(got)
+	if readErr != nil || closeErr != nil {
+		return nil, r.sourceErr()
 	}
 	return b, nil
+}
+func (r *indexReader) sourceErr() error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	return ErrSource
 }
 
 func ReadTimeline(ctx context.Context, source Source, video Stream) (timeline Timeline, err error) {
@@ -111,7 +136,7 @@ func ReadTimeline(ctx context.Context, source Source, video Stream) (timeline Ti
 	}
 	r := &indexReader{ctx: ctx, source: source, blocks: make(map[int64][]byte)}
 	switch strings.ToLower(source.Media.Container) {
-	case "mkv":
+	case "mkv", "matroska":
 		return matroskaTimeline(r, video)
 	case "mp4", "mov":
 		return mp4Timeline(r, video)
@@ -131,8 +156,8 @@ func ebmlVint(b []byte, keep bool) (uint64, int, error) {
 			return 0, 0, ErrIndex
 		}
 	}
-	if len(b) < n {
-		return 0, 0, io.ErrUnexpectedEOF
+	if len(b) < n || (keep && n > 4) {
+		return 0, 0, ErrIndex
 	}
 	v := uint64(b[0])
 	if !keep {
@@ -147,10 +172,14 @@ func ebmlVint(b []byte, keep bool) (uint64, int, error) {
 type element struct {
 	id         uint64
 	start, end int64
+	unknown    bool
 }
 
-func (r *indexReader) ebml(offset int64) (element, error) {
-	b, err := r.read(offset, int(min(16, r.source.Media.Size-offset)))
+func (r *indexReader) ebml(offset, boundary int64) (element, error) {
+	if offset < 0 || offset >= boundary || boundary > r.source.Media.Size {
+		return element{}, ErrIndex
+	}
+	b, err := r.read(offset, min(12, boundary-offset))
 	if err != nil {
 		return element{}, err
 	}
@@ -163,13 +192,14 @@ func (r *indexReader) ebml(offset int64) (element, error) {
 		return element{}, err
 	}
 	start := offset + int64(n+m)
-	if size == uint64(1)<<uint(7*m)-1 {
-		size = uint64(r.source.Media.Size - start)
+	unknown := size == uint64(1)<<uint(7*m)-1
+	if unknown {
+		size = uint64(boundary - start)
 	}
-	if size > uint64(r.source.Media.Size-start) {
+	if size > uint64(boundary-start) {
 		return element{}, ErrIndex
 	}
-	return element{id: id, start: start, end: start + int64(size)}, nil
+	return element{id: id, start: start, end: start + int64(size), unknown: unknown}, nil
 }
 func elements(b []byte, visit func(uint64, []byte) error) error {
 	for off := 0; off < len(b); {
@@ -182,7 +212,7 @@ func elements(b []byte, visit func(uint64, []byte) error) error {
 			return err
 		}
 		start := off + n + m
-		if size > uint64(len(b)-start) {
+		if size == uint64(1)<<uint(7*m)-1 || size > uint64(len(b)-start) {
 			return ErrIndex
 		}
 		end := start + int(size)
@@ -226,8 +256,8 @@ func selectCandidate(ordinals []int, planned Stream) int {
 
 func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
 	var segment element
-	for offset, n := int64(0), 0; n < 4; n++ {
-		e, err := r.ebml(offset)
+	for offset, n := int64(0), 0; n < 4 && offset < r.source.Media.Size; n++ {
+		e, err := r.ebml(offset, r.source.Media.Size)
 		if err != nil {
 			return Timeline{}, err
 		}
@@ -235,65 +265,125 @@ func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
 			segment = e
 			break
 		}
+		if e.unknown {
+			return Timeline{}, ErrIndex
+		}
 		offset = e.end
 	}
 	if segment.id == 0 {
 		return Timeline{}, ErrIndex
 	}
-	positions := map[uint64]int64{}
-	for offset, n := segment.start, 0; offset < segment.end && n < 32; n++ {
-		e, err := r.ebml(offset)
-		if err != nil {
-			return Timeline{}, err
+	positions, seenSeekHeads, secondarySeekHead := map[uint64]int64{}, map[int64]bool{}, int64(-1)
+	// Only the singleton elements the timeline consumes must agree on one
+	// offset. RFC 9559 lets a SeekHead reference distinct Clusters, so repeated
+	// Cluster targets are legal and are ignored here.
+	singleton := func(id uint64) bool {
+		switch id {
+		case 0x1549a966, 0x1654ae6b, 0x1c53bb6b, 0x114d9b74:
+			return true
 		}
-		positions[e.id] = offset
-		if e.id == 0x114d9b74 {
-			b, err := r.read(e.start, int(e.end-e.start))
-			if err != nil {
-				return Timeline{}, err
+		return false
+	}
+	record := func(id uint64, p int64) error {
+		if !singleton(id) {
+			return nil
+		}
+		if prev, ok := positions[id]; ok && prev != p {
+			return ErrIndex
+		}
+		positions[id] = p
+		return nil
+	}
+	parseSeekHead := func(headOffset int64, e element, allowSecondary bool) error {
+		seenSeekHeads[headOffset] = true
+		if e.unknown || e.end-e.start > maxSeekHeadBytes {
+			return ErrIndex
+		}
+		b, err := r.read(e.start, e.end-e.start)
+		if err != nil {
+			return err
+		}
+		return elements(b, func(id uint64, b []byte) error {
+			if id != 0x4dbb {
+				return nil
 			}
-			err = elements(b, func(id uint64, b []byte) error {
-				if id != 0x4dbb {
+			var target, pos uint64
+			var seen uint8
+			if err := elements(b, func(id uint64, b []byte) error {
+				if id != 0x53ab && id != 0x53ac {
 					return nil
 				}
-				var target, pos uint64
-				if err := elements(b, func(id uint64, b []byte) error {
-					v, err := unsigned(b)
-					if id == 0x53ab {
-						target = v
-					}
-					if id == 0x53ac {
-						pos = v
-					}
-					return err
-				}); err != nil {
-					return err
+				v, err := unsigned(b)
+				bit := uint8(1)
+				if id == 0x53ac {
+					bit, pos = 2, v
+				} else {
+					target = v
 				}
-				if pos > uint64(segment.end-segment.start) {
+				if err != nil || seen&bit != 0 {
 					return ErrIndex
 				}
-				positions[target] = segment.start + int64(pos)
+				seen |= bit
 				return nil
-			})
-			if err != nil {
-				return Timeline{}, err
+			}); err != nil || seen != 3 || pos >= uint64(segment.end-segment.start) {
+				return ErrIndex
 			}
+			p := segment.start + int64(pos)
+			if target == 0x114d9b74 {
+				if allowSecondary && secondarySeekHead < 0 && !seenSeekHeads[p] {
+					secondarySeekHead = p
+				}
+				return nil
+			}
+			return record(target, p)
+		})
+	}
+	for offset, n := segment.start, 0; offset < segment.end && n < 32; n++ {
+		e, err := r.ebml(offset, segment.end)
+		if err != nil {
+			return Timeline{}, err
 		}
 		if e.id == 0x1f43b675 {
 			break
 		}
+		if e.unknown {
+			return Timeline{}, ErrIndex
+		}
+		if e.id == 0x114d9b74 {
+			err = parseSeekHead(offset, e, true)
+		} else {
+			err = record(e.id, offset)
+		}
+		if err != nil {
+			return Timeline{}, err
+		}
 		offset = e.end
+	}
+	if (positions[0x1549a966] == 0 || positions[0x1654ae6b] == 0 || positions[0x1c53bb6b] == 0) && secondarySeekHead >= 0 && !seenSeekHeads[secondarySeekHead] {
+		se, err := r.ebml(secondarySeekHead, segment.end)
+		if err != nil {
+			return Timeline{}, err
+		}
+		if se.id != 0x114d9b74 {
+			return Timeline{}, ErrIndex
+		}
+		if err := parseSeekHead(secondarySeekHead, se, false); err != nil {
+			return Timeline{}, err
+		}
 	}
 	load := func(id uint64) ([]byte, error) {
 		p, ok := positions[id]
 		if !ok {
 			return nil, ErrIndex
 		}
-		e, err := r.ebml(p)
-		if err != nil || e.id != id {
+		e, err := r.ebml(p, segment.end)
+		if err != nil {
+			return nil, err
+		}
+		if e.id != id || e.unknown {
 			return nil, ErrIndex
 		}
-		return r.read(e.start, int(e.end-e.start))
+		return r.read(e.start, e.end-e.start)
 	}
 	info, err := load(0x1549a966)
 	if err != nil {

@@ -31,7 +31,9 @@ func newFakeManager(t *testing.T, cfg Config, deps runtimeDeps) *Manager {
 	defaults := defaultRuntimeDeps(cfg)
 	deps.retryBackoff = defaults.retryBackoff
 	deps.maxJobsPerOwner, deps.unpreparedTTL = defaults.maxJobsPerOwner, defaults.unpreparedTTL
-	m, err := startManager(t.Context(), cfg, t.TempDir(), nil, "fake", nil, deps)
+	cache, err := openAudioCache(t.TempDir(), cfg.CacheBytes)
+	requireError(t, err, nil)
+	m, err := startManager(t.Context(), cfg, cache, "fake", nil, deps)
 	requireError(t, err, nil)
 	t.Cleanup(func() { _ = m.Close() })
 	requireError(t, m.server.Close(), nil)

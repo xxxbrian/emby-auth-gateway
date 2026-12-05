@@ -9,7 +9,12 @@ import (
 )
 
 func TestMediaSourceProvenanceJobSnapshotOwnershipAndImmutability(t *testing.T) {
-	m := &Manager{ctx: context.Background(), cfg: Config{MaxJobs: 4}, jobs: map[string]*job{}, cache: &catalog{}}
+	cache, err := openAudioCache(t.TempDir(), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cache.Close() }()
+	m := &Manager{ctx: context.Background(), cfg: Config{MaxJobs: 4}, jobs: map[string]*job{}, cache: cache}
 	identity := Identity{Owner: "secret-owner", ItemID: "movie", SourceRef: "catalog-a"}
 	source := Source{Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
 		t.Fatal("observation performed source I/O")

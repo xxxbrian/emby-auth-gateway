@@ -5,7 +5,6 @@ package subtitles
 import (
 	"context"
 	"errors"
-	"io"
 	"time"
 )
 
@@ -16,15 +15,12 @@ var (
 )
 
 type Config struct {
-	Dir              string
-	CacheBytes       int64
-	SourceCacheBytes int64
-	Workers          int
-	PrepareTimeout   time.Duration
-	WorkTimeout      time.Duration
-	MaxReadBytes     int64
-	MaxRequests      int
-	BootID           string
+	Dir            string
+	CacheBytes     int64
+	Workers        int
+	PrepareTimeout time.Duration
+	WorkTimeout    time.Duration
+	BootID         string
 }
 
 type Track struct {
@@ -43,10 +39,7 @@ type Input struct {
 	SourceKey  string
 	SourceName string
 	Size       int64
-	Container  string
 	Tracks     []Track
-	Open       func(context.Context, int64, int64) (io.ReadCloser, error)
-	Validate   func(context.Context) (version string, strong bool, err error)
 	Fetch      func(context.Context, Track) (data []byte, format string, err error)
 	Valid      func(context.Context) bool
 	// ValidTrack rechecks current delivery policy without probing the origin.
@@ -56,9 +49,6 @@ type Input struct {
 
 type Selection struct {
 	Playback bool
-	// Recover allows small indexed preparation for an explicitly selected
-	// first-party Web detail preview. It never permits a source scan.
-	Recover bool
 	// Probe permits bounded upstream subtitle requests. False only projects
 	// already-ready artifacts, as required for catalog/list responses.
 	Probe bool

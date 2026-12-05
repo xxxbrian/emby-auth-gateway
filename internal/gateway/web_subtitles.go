@@ -6,14 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"maps"
 	"math"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/subtitles"
@@ -373,15 +371,13 @@ func (s *Server) prepareWebSubtitleSource(ctx context.Context, rw proxyRewriter,
 		return false
 	}
 	input := s.webSubtitleInput(rw, obj, media, itemID, playID)
-	selection := subtitles.Selection{Probe: probe, Index: media.DefaultSubtitleStreamIndex, Recover: probe}
+	selection := subtitles.Selection{Probe: probe, Index: media.DefaultSubtitleStreamIndex}
 	if options != nil {
 		if options.request.SubtitleStreamIndex != nil {
 			selection.Index = options.request.SubtitleStreamIndex
 		}
 		if options.sourceID == "" || options.sourceID == media.ID {
 			selection.Playback = info && options.playback
-		} else {
-			selection.Recover = false
 		}
 	}
 	var ready []subtitles.Ready
@@ -445,7 +441,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 	}
 	input := subtitles.Input{Owner: session.GatewayTokenHash, PlaybackID: playID, ItemID: itemID, SourceID: media.ID,
 		SourceKey: subtitleSourceKey(upstream, itemID, media), SourceName: media.Name,
-		Size: media.Size, Container: media.Container}
+		Size: media.Size}
 	// Cached caption delivery must retain the original upstream binding even
 	// when it needs no source read. Loading runtime state does not authenticate
 	// upstream or perform an origin request, unlike upstreamAuth.Ensure.
@@ -459,23 +455,6 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		}
 		current, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
 		return err == nil && sameSubtitleBinding(current, upstream)
-	}
-	var versionMu sync.Mutex
-	var expectedETag string
-	input.Open = func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
-		body, _, err := access.open(ctx, offset, length)
-		if err != nil {
-			return nil, err
-		}
-		versionMu.Lock()
-		expected := expectedETag
-		versionMu.Unlock()
-		current, _ := body.(*audioSourceBody)
-		if expected != "" && (current == nil || current.etag != expected) {
-			_ = body.Close()
-			return nil, transcode.ErrSource
-		}
-		return body, nil
 	}
 	paths := make(map[int]string)
 	for _, raw := range obj["MediaStreams"].([]any) {
@@ -510,36 +489,6 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		}
 		current, err := s.selectUpstreamSnapshot(ctx, runtime, http.MethodGet, path, false)
 		return err == nil && sameSubtitleBinding(current, upstream)
-	}
-	input.Validate = func(ctx context.Context) (string, bool, error) {
-		if media.Size <= 0 {
-			return "", false, subtitles.ErrUnavailable
-		}
-		body, _, err := access.open(ctx, 0, min(4096, media.Size))
-		if err != nil {
-			return "", false, err
-		}
-		data, err := io.ReadAll(body)
-		_ = body.Close()
-		if err != nil {
-			return "", false, err
-		}
-		etag := ""
-		if current, ok := body.(*audioSourceBody); ok {
-			etag = current.etag
-		}
-		strong := strings.HasPrefix(etag, "\"") && strings.HasSuffix(etag, "\"")
-		if strong {
-			versionMu.Lock()
-			expectedETag = etag
-			versionMu.Unlock()
-			return etag, true, nil
-		}
-		versionMu.Lock()
-		expectedETag = ""
-		versionMu.Unlock()
-		hash := sha256.Sum256(data)
-		return hex.EncodeToString(hash[:]), false, nil
 	}
 	input.Fetch = func(ctx context.Context, track subtitles.Track) ([]byte, string, error) {
 		return s.fetchWebSubtitle(ctx, rw, itemID, paths[track.Index])
