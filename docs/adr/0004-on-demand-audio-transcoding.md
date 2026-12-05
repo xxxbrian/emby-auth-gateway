@@ -114,9 +114,10 @@ Three identities have different lifetimes:
    recovery can replace a run without creating another user playback.
 
 Each negotiated output has a distinct stream ID used in Emby URLs. A replacement
-retains the logical playback ID. The client's explicit stop-encoding operation
-retires the old output after negotiation; stopping an encoding without a
-replacement leaves the same output address available for later demand.
+retains the logical playback ID. The old output retires once both the
+replacement is linked and stop-encoding arrives, in either order. A stop
+without a replacement leaves the old address available for later demand.
+Serving or registering new segment demand on that plan clears its pending stop.
 
 Every published segment belongs to a plan and has a known source-time interval.
 Runs may publish only while they own the corresponding production generation.
@@ -197,11 +198,12 @@ URLs are not cache identities or Admin data.
 
 Upstream reconfiguration uses the existing authoritative exclusion boundary.
 Non-forced reconfiguration checks active conversion work directly. Each source
-transfer captures the upstream generation, performs upstream I/O and
-acquires/compares the response validator (`ETag`) outside media-gate admission,
-rechecks the upstream generation at admission, then retains the validator and
-hands off the body only when admission succeeds; admission is released after
-body cleanup. A run does not recursively hold the same gate across chunks.
+transfer captures the upstream generation before upstream I/O. It reads and
+compares the response validator (`ETag`) outside media-gate admission, then
+rechecks the upstream generation at admission. Successful admission retains the
+first available validator and hands off the body. The transfer releases
+admission after body cleanup, including any close started by cancellation.
+Each chunk has its own admission.
 Forced reconfiguration interrupts admitted reads and writes and waits, bounded
 and cancellable, for current I/O cleanup to finish (409 when it does not);
 subsequent reads reject a changed origin/backend identity or media version.
@@ -220,18 +222,17 @@ Bound both the number and lifetime of retained sessions and outstanding demands.
 | Requested segment is being produced | Join its bounded wait; do not launch duplicate work |
 | Demand is near the current run | Reuse the active producer, sliding the bounded lookahead horizon forward |
 | Demand jumps outside the produced range | Preempt obsolete work (debounced) once no in-window waiter remains, then start at the new random-access point |
-| Pause or no new demand | Pause output via pipe backpressure at the lookahead limit; yield immediately to queued peers or pause, or park after a short idle grace period |
+| Pause or no new demand | Apply pipe backpressure at the lookahead limit and release the worker for queued peers, explicit pause, or expiry of the idle grace period |
 | All waiters cancel before satisfaction | Preempt the abandoned run promptly after a short debounce |
 | Resume after parking | Use retained segments and restart only when more output is needed |
 | Seek to an evicted range | Regenerate the required interval using the same timeline |
 | Audio/source selection changes | Negotiate a new plan revision, or mark the prior plan for retirement on direct-play/fallback transitions |
-| Stop, logout, revocation, expiry, or shutdown | Cancel work, remove from scheduling, close source I/O, join processes/readers, release reservations |
+| Playback stop, logout, revocation, expiry, or shutdown | Remove the plan and its pending work immediately. Canceled runs close source I/O, reap the process, and release reservations during cleanup. Shutdown waits for cleanup. |
 
-Use one serialized state owner per task and a bounded mutex-guarded FIFO queue
-that removes ended or demand-less tasks immediately. It chooses production from
-active demands (preferring segment demand over init-only demand), not simply the
-last arriving packet or the largest segment number. Canceled and out-of-order
-requests must not repeatedly move work away from a valid current demand.
+The manager serializes task state and owns a bounded FIFO queue that removes
+ended or demand-less tasks immediately. Production starts from the oldest
+unsatisfied segment demand and falls back to init-only demand. Canceled and
+out-of-order requests must not repeatedly move work away from a valid current demand.
 Single-flight production is separate from individual HTTP waiters; canceling one
 waiter does not cancel work still needed by another.
 
@@ -247,8 +248,8 @@ waits for exit, with a bounded forced-termination path. A stall watchdog enforce
 parked at the lookahead horizon). Transient worker, source, capacity, and stall
 errors fail only the affected current demands and allow bounded backoff recovery
 (resetting on progress); deterministic index, unsupported-media, and output
-track-mismatch errors are immediately terminal. Parking releases CPU slots; it
-must not keep an abandoned upstream download alive indefinitely.
+track-mismatch errors are immediately terminal. The idle grace bounds both the
+worker slot lease and the lifetime of an upstream read parked at the horizon.
 
 Handle the verified stop-encoding route locally for local plans. Stopping an old
 encoding run is distinct from ending playback or deleting a negotiated replacement
@@ -298,7 +299,8 @@ active-worker limit, cache directory, and cache budget. Keep ordinary timing and
 lookahead policies as documented bounded defaults until measurements justify
 public tuning. Plan creation enforces a conservative per-owner live-job cap
 (evicting that owner's oldest idle plan before rejecting busy overflow) and a
-shorter TTL for unprepared or superseded plans. On `PlaybackInfo` capacity
+shorter TTL for unprepared plans and plans marked for retirement after a
+direct-play or fallback transition. On `PlaybackInfo` capacity
 exhaustion, preserve the upstream play methods and normal gateway rewrite
 instead of returning 503. Direct playback does not consume a conversion slot.
 

@@ -243,9 +243,12 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 		t.Fatalf("owner A = %d %+v", status, first)
 	}
 	status, fallback := postInfo("AudioStreamIndex=1&api_key=token-b")
-	fbSource := fallback["MediaSources"].([]any)[0].(map[string]any)
-	if status != http.StatusOK || fallback["PlaySessionId"] != "upstream-play" || fbSource["SupportsDirectPlay"] != true || fbSource["SupportsDirectStream"] != true {
+	if status != http.StatusOK || fallback["PlaySessionId"] != "upstream-play" {
 		t.Fatalf("capacity fallback = %d %+v", status, fallback)
+	}
+	fbSource := fallback["MediaSources"].([]any)[0].(map[string]any)
+	if fbSource["SupportsDirectPlay"] != true || fbSource["SupportsDirectStream"] != true {
+		t.Fatalf("capacity fallback changed play methods: %+v", fbSource)
 	}
 	if got, _ := fbSource["DirectStreamUrl"].(string); !strings.Contains(got, "api_key=token-b") || strings.Contains(got, "backend-token") {
 		t.Fatalf("capacity fallback skipped rewrite: %q", got)
