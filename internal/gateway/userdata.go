@@ -148,7 +148,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 func (s *Server) setContainerPlayed(ctx context.Context, ex *proxyExchange, container PlaybackState) error {
 	session := ex.session
 	query := url.Values{"ParentId": {container.ItemID}, "Recursive": {"true"}, "IncludeItemTypes": {"Episode"}}
-	episodes, complete, _, _ := s.fetchCompleteEpisodes(ctx, ex, userItemsPath(session.SyntheticUserID), query)
+	episodes, complete, _ := s.fetchCompleteEpisodes(ctx, ex, userItemsPath(session.SyntheticUserID), query)
 	if !complete {
 		return errors.New("incomplete container episode list")
 	}
@@ -292,19 +292,26 @@ func userItemsPath(syntheticID string) string {
 }
 
 func (s *Server) fetchBackendJSON(ctx context.Context, ex *proxyExchange, escapedRel, rawQuery string) (any, int, upstreamRequestSnapshot, error) {
-	r, session := ex.r, ex.session
+	upstream, err := s.personalUpstreamSnapshot(ctx, ex.session)
+	if err != nil {
+		return nil, 0, upstreamRequestSnapshot{}, err
+	}
+	return s.fetchBackendJSONFrom(ctx, ex, upstream, escapedRel, rawQuery)
+}
+
+func (s *Server) personalUpstreamSnapshot(ctx context.Context, session *Session) (upstreamRequestSnapshot, error) {
 	runtime, err := s.upstreamAuth.Ensure(ctx)
 	if err != nil {
 		// Confirmed Ensure failure only; cancellation/deadline must not flip auth state.
 		if ctx.Err() == nil {
 			s.emitAuthUnavailable(session)
 		}
-		return nil, 0, upstreamRequestSnapshot{}, err
+		return upstreamRequestSnapshot{}, err
 	}
-	upstream, err := upstreamRequestSnapshotFromRuntime(runtime)
-	if err != nil {
-		return nil, 0, upstreamRequestSnapshot{}, err
-	}
+	return upstreamRequestSnapshotFromRuntime(runtime)
+}
+
+func (s *Server) fetchBackendJSONFrom(ctx context.Context, ex *proxyExchange, upstream upstreamRequestSnapshot, escapedRel, rawQuery string) (any, int, upstreamRequestSnapshot, error) {
 	result, err := s.doUpstreamWithRefresh(ctx, upstream, upstreamCall{
 		build: func(up upstreamRequestSnapshot, _ bool) (*http.Request, error) {
 			u, err := ex.responseRewriterFor(up).proxyURL(escapedRel, rawQuery)
@@ -313,7 +320,7 @@ func (s *Server) fetchBackendJSON(ctx context.Context, ex *proxyExchange, escape
 			}
 			// The whole body is parsed and merged locally, so client Range and
 			// conditional validator headers must not reach upstream.
-			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, withoutConditionalHeaders(withoutRangeHeaders(r.Header)), nil, up)
+			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, withoutConditionalHeaders(withoutRangeHeaders(ex.r.Header)), nil, up)
 		},
 		audit: ex.refreshAudit("after unauthorized response", escapedRel),
 	})

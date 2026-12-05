@@ -3228,7 +3228,7 @@ func TestNextUpUsesGatewaySeriesState(t *testing.T) {
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
-	resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Shows/NextUp?api_key=gateway-token&Limit=1", nil))
+	resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby"+nextUpPagePath+"&api_key=gateway-token&Limit=1", nil))
 	defer resp.Body.Close()
 	var body map[string]any
 	decodeJSON(t, resp.Body, &body)
@@ -3282,7 +3282,7 @@ func TestNextUpContinuesFromLatestWatchedNotFirstUnplayed(t *testing.T) {
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
-	resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Shows/NextUp?api_key=gateway-token&SeriesId=show-1&Limit=1", nil))
+	resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby"+nextUpPagePath+"&api_key=gateway-token&SeriesId=show-1&Limit=1", nil))
 	defer resp.Body.Close()
 	var body map[string]any
 	decodeJSON(t, resp.Body, &body)
@@ -3436,7 +3436,7 @@ func TestStoppedPlaybackEnrichesIncompleteEpisodeMetadataForNextUp(t *testing.T)
 		t.Fatalf("complete state triggered extra item lookup: %d", itemLookups)
 	}
 
-	nextUp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Shows/NextUp?api_key=gateway-token&SeriesId=show-1&Limit=1", nil))
+	nextUp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby"+nextUpPagePath+"&api_key=gateway-token&SeriesId=show-1&Limit=1", nil))
 	defer nextUp.Body.Close()
 	var body map[string]any
 	decodeJSON(t, nextUp.Body, &body)

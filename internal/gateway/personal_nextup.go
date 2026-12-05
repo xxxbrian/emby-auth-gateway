@@ -1,189 +1,254 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
+	"maps"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
+const (
+	nextUpDefaultLimit = 20
+	nextUpMaxLimit     = 100
+)
+
+type nextUpResult struct {
+	item     map[string]any
+	seriesID string
+	upstream upstreamRequestSnapshot
+	recency  time.Time
+}
+
 func (s *Server) writeNextUpItems(ex *proxyExchange) {
 	w, r, session := ex.w, ex.r, ex.session
-	ctx, query := r.Context(), r.URL.Query()
+	ctx, query := r.Context(), resolutionQueryKeys(r.URL.Query())
 	if queryHasPersonalFilter(query, "Likes", "Dislikes", "IsFavoriteOrLikes") {
 		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
 		return
 	}
 	states, err := s.store.ListPlaybackStates(ctx, session.GatewayUserID, PlaybackStateFilter{IncludeOrphaned: true})
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		http.Error(w, "next up unavailable", http.StatusInternalServerError)
 		return
 	}
-	seriesID := strings.TrimSpace(query.Get("SeriesId"))
-	if seriesID == "" {
-		s.repairIncompleteNextUpStates(ctx, ex, states)
+	byID := make(map[string]*PlaybackState, len(states))
+	for index := range states {
+		byID[states[index].ItemID] = &states[index]
 	}
-	series := recentlyActiveSeries(states)
+	seriesID := strings.TrimSpace(query.Get("SeriesId"))
+	var series []string
 	if seriesID != "" {
 		series = []string{seriesID}
+	} else {
+		s.repairNextUpStates(ctx, ex, query, states, byID)
+		series = activeNextUpSeries(states)
 	}
-	maxSeries := intQuery(query, "Limit", 20) + 20
-	if maxSeries > 0 && len(series) > maxSeries {
-		series = series[:maxSeries]
-	}
-	items := make([]any, 0, len(series))
-	episodeQuery := queryForIDResolution(query, false)
-	now := time.Now().UTC()
-	explicitSeries := seriesID != ""
-	for _, id := range series {
-		episodes, complete, upstream, ok := s.fetchCompleteEpisodes(ctx, ex, "/Shows/"+url.PathEscape(id)+"/Episodes", episodeQuery)
-		if !ok {
-			continue
-		}
-		if complete && len(episodes) > 0 {
-			_ = s.store.SaveItemChildCount(ctx, ItemChildCount{ItemID: episodeCountKey("Series", id), ChildCount: len(episodes)})
-		}
-		sort.SliceStable(episodes, func(i, j int) bool {
-			return episodeOrderLess(episodes[i], episodes[j])
-		})
-		s.reconcileNextUpEpisodes(ctx, states, episodes, now)
-		if !complete {
-			continue
-		}
-		if !explicitSeries && !seriesHasEligibleNextUpActivity(states, id) {
-			continue
-		}
-		last := lastWatchedEpisodeIndexFromItems(episodes, states)
-		playedByID := nextUpPlayedItemIDs(states)
-		for _, episode := range episodes {
-			episodeID, _ := stringField(episode, "Id")
-			if episodeID == "" || playedByID[episodeID] || !episodeAfter(episode, last) {
-				continue
-			}
-			rewritten := s.rewriteProxyJSON(ctx, ex.forUpstream(upstream), episode)
-			if item, ok := rewritten.(map[string]any); ok {
-				items = append(items, item)
-			}
-			break
-		}
-	}
-	page := localPageFromQuery(query)
-	paged, total := pageSlice(items, page)
-	writeJSON(w, http.StatusOK, map[string]any{"Items": paged, "TotalRecordCount": total, "StartIndex": page.start})
-}
 
-func (s *Server) repairIncompleteNextUpStates(ctx context.Context, ex *proxyExchange, states []PlaybackState) {
-	ids := newestIncompleteActiveItemIDs(states, personalIDBatchLimit)
-	if len(ids) == 0 {
+	var results []nextUpResult
+	if len(series) != 0 && ctx.Err() == nil {
+		if upstream, err := s.personalUpstreamSnapshot(ctx, session); err == nil {
+			ex = ex.forUpstream(upstream)
+			results = s.nextUpResults(ctx, ex, query, series, byID)
+		}
+	}
+	if ctx.Err() != nil {
 		return
 	}
-	preloaded := make(map[string]*PlaybackState, len(states))
+	page := localPageFromQuery(query)
+	page.limit = min(max(intQueryFold(query, "Limit", nextUpDefaultLimit), 1), nextUpMaxLimit)
+	paged, total := pageSlice(results, page)
+	items := s.hydrateNextUpPage(ctx, ex, query, paged)
+	if ctx.Err() == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
+	}
+}
+
+func (s *Server) repairNextUpStates(ctx context.Context, ex *proxyExchange, query url.Values, states []PlaybackState, byID map[string]*PlaybackState) {
+	var pending []*PlaybackState
 	for index := range states {
-		preloaded[states[index].ItemID] = &states[index]
+		state := &states[index]
+		if nextUpActive(state) && (state.OrphanedAt != nil || playbackStateNeedsMetadata(state)) {
+			pending = append(pending, state)
+		}
+	}
+	slices.SortFunc(pending, func(left, right *PlaybackState) int {
+		return cmp.Or(stateRecency(*right).Compare(stateRecency(*left)), cmp.Compare(left.ItemID, right.ItemID))
+	})
+	pending = pending[:min(len(pending), personalIDBatchLimit)]
+	ids := make([]string, 0, len(pending))
+	for _, state := range pending {
+		ids = append(ids, state.ItemID)
 	}
 	_, _ = s.resolveItemsByID(ctx, ex, itemResolutionRequest{
 		ids:           ids,
-		query:         ex.r.URL.Query(),
-		preloaded:     preloaded,
+		query:         nextUpEpisodeQuery(query),
+		preloaded:     byID,
 		failSoftStore: true,
 	})
 }
 
-func (s *Server) reconcileNextUpEpisodes(ctx context.Context, states []PlaybackState, episodes []map[string]any, now time.Time) {
-	byID := resolvedItemsByID(episodes)
+func activeNextUpSeries(states []PlaybackState) []string {
+	series := make(map[string]struct{})
 	for index := range states {
 		state := &states[index]
-		if item, ok := byID[state.ItemID]; ok {
-			_, _ = s.reconcileReadState(ctx, state, item, true, now)
+		if state.SeriesID != "" && state.OrphanedAt == nil && nextUpActive(state) {
+			series[state.SeriesID] = struct{}{}
 		}
 	}
+	return slices.Sorted(maps.Keys(series))
 }
 
-func seriesHasEligibleNextUpActivity(states []PlaybackState, seriesID string) bool {
-	if seriesID == "" {
-		return false
-	}
-	for _, state := range states {
-		if state.OrphanedAt != nil || state.SeriesID != seriesID {
-			continue
-		}
-		if state.Played || state.PlaybackPositionTicks > 0 {
-			return true
-		}
-	}
-	return false
+func nextUpActive(state *PlaybackState) bool {
+	kind := strings.TrimSpace(state.ItemType)
+	return state.ItemID != "" && (kind == "" || strings.EqualFold(kind, "Episode")) &&
+		(state.Played || state.IsResumable())
 }
 
-func newestIncompleteActiveItemIDs(states []PlaybackState, limit int) []string {
-	if limit <= 0 {
-		return nil
-	}
-	type pair struct {
-		id string
-		t  time.Time
-	}
-	pairs := make([]pair, 0, len(states))
-	for index := range states {
-		state := &states[index]
-		if state.ItemID == "" {
-			continue
+func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url.Values, series []string, states map[string]*PlaybackState) []nextUpResult {
+	episodeQuery := nextUpEpisodeQuery(query)
+	episodeQuery.Set("UserId", ex.session.SyntheticUserID)
+	explicit := strings.TrimSpace(query.Get("SeriesId")) != ""
+	unscoped := !hasRestrictiveScope(episodeQuery)
+	results := make([]nextUpResult, 0, len(series))
+	var counts []ItemChildCount
+	for batch := range slices.Chunk(series, nextUpFetchConcurrency) {
+		var workers sync.WaitGroup
+		var lists [nextUpFetchConcurrency]nextUpEpisodeList
+		for index, id := range batch {
+			workers.Go(func() {
+				lists[index] = s.loadNextUpEpisodes(ctx, ex, id, episodeQuery)
+			})
 		}
-		if !state.Played && state.PlaybackPositionTicks == 0 {
-			continue
+		workers.Wait()
+		if ctx.Err() != nil {
+			return nil
 		}
-		if !playbackStateNeedsMetadata(state) {
-			continue
+		for index, seriesID := range batch {
+			list := lists[index]
+			if unscoped && list.learnChildCount && len(list.items) > 0 {
+				counts = append(counts, ItemChildCount{ItemID: episodeCountKey("Series", seriesID), ChildCount: len(list.items)})
+			}
+			if item, recency := s.chooseNextUpEpisode(ctx, seriesID, list, states, explicit); item != nil {
+				results = append(results, nextUpResult{item: item, seriesID: seriesID, upstream: list.upstream, recency: recency})
+			}
 		}
-		pairs = append(pairs, pair{id: state.ItemID, t: stateRecency(*state)})
 	}
-	sort.SliceStable(pairs, func(i, j int) bool { return pairs[i].t.After(pairs[j].t) })
-	if len(pairs) > limit {
-		pairs = pairs[:limit]
+	if len(counts) > 0 && ctx.Err() == nil {
+		_ = s.store.SaveItemChildCounts(ctx, counts)
 	}
-	ids := make([]string, 0, len(pairs))
-	for _, p := range pairs {
-		ids = append(ids, p.id)
-	}
-	return ids
+	slices.SortFunc(results, func(left, right nextUpResult) int {
+		return cmp.Or(right.recency.Compare(left.recency), cmp.Compare(left.seriesID, right.seriesID))
+	})
+	return results
 }
 
-func nextUpPlayedItemIDs(states []PlaybackState) map[string]bool {
-	played := map[string]bool{}
-	for _, state := range states {
-		if state.Played && state.OrphanedAt == nil && state.ItemID != "" {
-			played[state.ItemID] = true
-		}
-	}
-	return played
-}
-
-func recentlyActiveSeries(states []PlaybackState) []string {
-	latest := map[string]time.Time{}
-	for _, state := range states {
-		if state.SeriesID == "" {
+func (s *Server) chooseNextUpEpisode(ctx context.Context, seriesID string, list nextUpEpisodeList, states map[string]*PlaybackState, explicit bool) (map[string]any, time.Time) {
+	now, recency := time.Now().UTC(), time.Time{}
+	last := episodeIndex{}
+	active, includeSpecials := false, false
+	for _, episode := range list.items {
+		id, _ := stringField(episode, "Id")
+		state := states[id]
+		if state == nil || (state.SeriesID != "" && state.SeriesID != seriesID) {
 			continue
 		}
-		recency := stateRecency(state)
-		if recency.After(latest[state.SeriesID]) {
-			latest[state.SeriesID] = recency
+		outcome, _ := s.reconcileReadState(ctx, state, episode, true, now)
+		if outcome != resolutionKeep || !nextUpActive(state) || !nextUpEpisodeInSeries(episode, seriesID) {
+			continue
+		}
+		active = true
+		if stamp := stateRecency(*state); stamp.After(recency) {
+			recency = stamp
+		}
+		index := fetchedEpisodeIndex(episode)
+		if index.valid && (!last.valid || indexAfter(index, last)) {
+			last = index
+		}
+		season, hasSeason := int64Field(episode, "ParentIndexNumber")
+		includeSpecials = includeSpecials || (hasSeason && season == 0)
+	}
+	if !list.complete || (!explicit && !active) {
+		return nil, time.Time{}
+	}
+	var next map[string]any
+	for _, episode := range list.items {
+		id, _ := stringField(episode, "Id")
+		state := states[id]
+		if !nextUpEpisodeInSeries(episode, seriesID) || (state != nil && state.OrphanedAt == nil && state.Played) {
+			continue
+		}
+		season, hasSeason := int64Field(episode, "ParentIndexNumber")
+		index := fetchedEpisodeIndex(episode)
+		if (!includeSpecials && hasSeason && season == 0) || (last.valid && (!index.valid || !indexAfter(index, last))) {
+			continue
+		}
+		if next == nil || episodeOrderLess(episode, next) {
+			next = episode
 		}
 	}
-	type pair struct {
-		seriesID string
-		time     time.Time
+	return next, recency
+}
+
+func nextUpEpisodeInSeries(episode map[string]any, seriesID string) bool {
+	kind, _ := stringField(episode, "Type")
+	series, _ := stringField(episode, "SeriesId")
+	return (kind == "" || strings.EqualFold(kind, "Episode")) && (series == "" || series == seriesID)
+}
+
+func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, page []nextUpResult) []map[string]any {
+	items := make([]map[string]any, 0, len(page))
+	if len(page) == 0 {
+		return items
 	}
-	pairs := make([]pair, 0, len(latest))
-	for seriesID, t := range latest {
-		pairs = append(pairs, pair{seriesID: seriesID, time: t})
+	projection := queryForIDResolution(query, true)
+	for _, name := range []string{"Fields", "EnableImages", "EnableImageTypes", "ImageTypeLimit"} {
+		if values := takeQueryValuesFold(projection, name); len(values) > 0 {
+			projection[name] = values
+		}
 	}
-	sort.SliceStable(pairs, func(i, j int) bool { return pairs[i].time.After(pairs[j].time) })
-	ids := make([]string, 0, len(pairs))
-	for _, p := range pairs {
-		ids = append(ids, p.seriesID)
+	var hydrated map[string]map[string]any
+	var upstream upstreamRequestSnapshot
+	if !strings.EqualFold(strings.TrimSpace(projection.Get("EnableImages")), "false") || strings.TrimSpace(projection.Get("Fields")) != "" {
+		takeQueryValuesFold(projection, "EnableUserData")
+		takeQueryValuesFold(projection, "EnableUserDatas")
+		projection.Set("EnableUserData", "false")
+		ids := make([]string, 0, len(page))
+		for _, result := range page {
+			id, _ := stringField(result.item, "Id")
+			ids = append(ids, id)
+		}
+		setIDResolutionBatch(projection, ids)
+		value, status, snapshot, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, userItemsPath(ex.session.SyntheticUserID), projection.Encode())
+		if err == nil && status >= 200 && status < 300 {
+			hydrated, upstream = resolvedItemsByID(extractItems(value)), snapshot
+		}
 	}
-	return ids
+	for _, result := range page {
+		item := maps.Clone(result.item)
+		delete(item, "Path")
+		delete(item, "ProviderIds")
+		id, _ := stringField(item, "Id")
+		if projected := hydrated[id]; projected != nil && upstream == result.upstream &&
+			nextUpEpisodeInSeries(projected, result.seriesID) && fingerprintsCompatible(itemFingerprint(result.item), itemFingerprint(projected)) {
+			for name, value := range projected {
+				if !strings.EqualFold(name, "UserData") {
+					item[name] = value
+				}
+			}
+		}
+		if rewritten, ok := s.rewriteProxyJSON(ctx, ex.forUpstream(result.upstream), item).(map[string]any); ok {
+			items = append(items, rewritten)
+		}
+	}
+	return items
 }
 
 type episodeIndex struct {
@@ -192,52 +257,17 @@ type episodeIndex struct {
 	valid   bool
 }
 
-func lastWatchedEpisodeIndexFromItems(episodes []map[string]any, states []PlaybackState) episodeIndex {
-	active := make(map[string]bool, len(states))
-	for _, state := range states {
-		if state.ItemID == "" || state.OrphanedAt != nil {
-			continue
-		}
-		if !state.Played && state.PlaybackPositionTicks == 0 {
-			continue
-		}
-		active[state.ItemID] = true
+func episodeOrderLess(left, right map[string]any) bool {
+	leftIndex, rightIndex := fetchedEpisodeIndex(left), fetchedEpisodeIndex(right)
+	if leftIndex.valid != rightIndex.valid {
+		return leftIndex.valid
 	}
-	last := episodeIndex{}
-	for _, episode := range episodes {
-		id, _ := stringField(episode, "Id")
-		if id == "" || !active[id] {
-			continue
-		}
-		idx := fetchedEpisodeIndex(episode)
-		if !idx.valid {
-			continue
-		}
-		if !last.valid || indexAfter(idx, last) {
-			last = idx
-		}
+	if leftIndex != rightIndex {
+		return indexAfter(rightIndex, leftIndex)
 	}
-	return last
-}
-
-func episodeAfter(item map[string]any, last episodeIndex) bool {
-	if !last.valid {
-		return true
-	}
-	idx := fetchedEpisodeIndex(item)
-	return idx.valid && indexAfter(idx, last)
-}
-
-func episodeOrderLess(a, b map[string]any) bool {
-	ai := fetchedEpisodeIndex(a)
-	bi := fetchedEpisodeIndex(b)
-	if ai.valid != bi.valid {
-		return ai.valid && !bi.valid
-	}
-	if !ai.valid {
-		return false
-	}
-	return indexAfter(bi, ai)
+	leftID, _ := stringField(left, "Id")
+	rightID, _ := stringField(right, "Id")
+	return leftID < rightID
 }
 
 func fetchedEpisodeIndex(item map[string]any) episodeIndex {
@@ -249,9 +279,9 @@ func fetchedEpisodeIndex(item map[string]any) episodeIndex {
 	return episodeIndex{season: int(season), episode: int(episode), valid: true}
 }
 
-func indexAfter(a, b episodeIndex) bool {
-	if a.season != b.season {
-		return a.season > b.season
+func indexAfter(left, right episodeIndex) bool {
+	if left.season != right.season {
+		return left.season > right.season
 	}
-	return a.episode > b.episode
+	return left.episode > right.episode
 }

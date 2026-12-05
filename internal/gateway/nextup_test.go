@@ -59,7 +59,7 @@ func seedPlayedEpisode(t *testing.T, store *MemoryStore, n int, complete bool) P
 
 func nextUpItemIDs(t *testing.T, gw *httptest.Server, rawQuery string) []string {
 	t.Helper()
-	resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Shows/NextUp?api_key=gateway-token&"+rawQuery, nil))
+	resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby"+nextUpPagePath+"&api_key=gateway-token&"+rawQuery, nil))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("next up status = %d, want 200", resp.StatusCode)
@@ -159,7 +159,7 @@ func TestNextUpUsesRepairedStateWhenResolutionSaveFails(t *testing.T) {
 	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
 	for _, query := range []string{"SeriesId=show-1&Limit=1", "Limit=1"} {
-		items, total, _ := getPersonalPage(t, server, "/Shows/NextUp?"+query)
+		items, total, _ := getPersonalPage(t, server, nextUpPagePath+"&"+query)
 		if ids := itemIDsFromResponse(items); total != 1 || strings.Join(ids, ",") != "ep-10" {
 			t.Fatalf("NextUp for %q = %v, total %d, want [ep-10], total 1", query, ids, total)
 		}

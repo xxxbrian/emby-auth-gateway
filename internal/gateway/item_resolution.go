@@ -220,29 +220,31 @@ func idResolutionResponseComplete(value any, requested map[string]bool, items []
 	return true
 }
 
-func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
+func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values) ([]map[string]any, bool, upstreamRequestSnapshot) {
+	upstream := ex.upstream
+	if upstream.baseURL == "" {
+		var err error
+		upstream, err = s.personalUpstreamSnapshot(ctx, ex.session)
+		if err != nil {
+			return nil, false, upstream
+		}
+	}
 	var (
-		all      []map[string]any
-		seen     = map[string]bool{}
-		upstream upstreamRequestSnapshot
-		total    = -1
-		start    = 0
+		all   []map[string]any
+		seen  = map[string]bool{}
+		total = -1
+		start = 0
 	)
-	for start < personalScanItemLimit {
+	for start < personalScanItemLimit && ctx.Err() == nil {
 		q := cloneQuery(baseQuery)
 		q.Set("StartIndex", strconv.Itoa(start))
 		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
 		q.Set("EnableTotalRecordCount", "true")
-		value, status, snap, err := s.fetchBackendJSON(ctx, ex, path, q.Encode())
-		if err != nil || status < 200 || status >= 300 {
-			if start == 0 {
-				return nil, false, snap, false
-			}
-			return all, false, upstream, true
+		value, status, snap, err := s.fetchBackendJSONFrom(ctx, ex, upstream, path, q.Encode())
+		if err != nil || status < 200 || status >= 300 || (start > 0 && snap != upstream) {
+			break
 		}
-		if start == 0 {
-			upstream = snap
-		}
+		upstream = snap
 		if n, ok := totalRecordCount(value); ok {
 			if n < 0 || n > personalScanItemLimit || (total >= 0 && n != total) {
 				break
@@ -260,20 +262,20 @@ func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, p
 			item, _ := row.(map[string]any)
 			id, _ := stringField(item, "Id")
 			if id == "" || seen[id] {
-				return all, false, upstream, true
+				return all, false, upstream
 			}
 			seen[id] = true
 			all = append(all, item)
 		}
 		if total >= 0 && len(all) == total {
-			return all, true, upstream, true
+			return all, true, upstream
 		}
 		if len(batch) == 0 || (total < 0 && len(batch) < personalScanBatchLimit) {
 			break
 		}
 		start += len(batch)
 	}
-	return all, false, upstream, true
+	return all, false, upstream
 }
 
 func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {

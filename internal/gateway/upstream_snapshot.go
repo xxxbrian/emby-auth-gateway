@@ -7,12 +7,14 @@ import "fmt"
 // records the key of the endpoint the request was routed to; it is set for
 // the default endpoint too.
 type upstreamRequestSnapshot struct {
-	baseURL     string
-	endpointKey string
-	serverID    string
-	userID      string
-	token       string
-	identity    BackendClientIdentity
+	baseURL      string
+	endpointKey  string
+	sourceID     string
+	generationID string
+	serverID     string
+	userID       string
+	token        string
+	identity     BackendClientIdentity
 }
 
 // upstreamRequestSnapshotFromRuntime projects the runtime with the default
@@ -43,5 +45,9 @@ func upstreamRequestSnapshotFromRuntimeEndpoint(runtime *UpstreamRuntime, endpoi
 	if endpoint == nil {
 		return upstreamRequestSnapshot{}, invalidUpstreamTopology(fmt.Sprintf("endpoint %q unavailable", endpointKey))
 	}
-	return upstreamRequestSnapshot{baseURL: endpoint.BaseURL, endpointKey: endpoint.Key, serverID: runtime.Source.ServerID, userID: runtime.Source.BackendUserID, token: runtime.Source.BackendToken, identity: runtime.Source.ClientIdentity}, nil
+	return upstreamRequestSnapshot{
+		baseURL: endpoint.BaseURL, endpointKey: endpoint.Key,
+		sourceID: runtime.Source.ID, generationID: runtime.Source.AuthGenerationID,
+		serverID: runtime.Source.ServerID, userID: runtime.Source.BackendUserID, token: runtime.Source.BackendToken, identity: runtime.Source.ClientIdentity,
+	}, nil
 }
