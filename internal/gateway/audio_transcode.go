@@ -21,7 +21,7 @@ func (s *Server) negotiateAudioResponse(ex *proxyExchange, value any) error {
 		return nil
 	}
 	options := ex.playbackOptions
-	if options == nil || len(options.request.Profile.DirectPlayProfiles)+len(options.request.Profile.TranscodingProfiles) == 0 {
+	if options == nil {
 		return nil
 	}
 	root, ok := value.(map[string]any)
@@ -30,6 +30,15 @@ func (s *Server) negotiateAudioResponse(ex *proxyExchange, value any) error {
 	}
 	sources, ok := root["MediaSources"].([]any)
 	if !ok || len(sources) == 0 {
+		return nil
+	}
+	retirePrevious := func() {
+		if options.playback && strings.HasPrefix(options.previousID, "eag-") {
+			s.cfg.Transcoder.RetireOnStop(session.GatewayTokenHash, options.previousID, ex.route.itemID)
+		}
+	}
+	if len(options.request.Profile.DirectPlayProfiles)+len(options.request.Profile.TranscodingProfiles) == 0 {
+		retirePrevious()
 		return nil
 	}
 	var selected map[string]any
@@ -61,6 +70,7 @@ func (s *Server) negotiateAudioResponse(ex *proxyExchange, value any) error {
 	}
 	plan, err := transcode.Choose(media, request)
 	if err != nil || plan == nil {
+		retirePrevious()
 		return nil
 	}
 	// A metadata preview advertises capability without registering an execution
@@ -82,6 +92,10 @@ func (s *Server) negotiateAudioResponse(ex *proxyExchange, value any) error {
 	cancel()
 	id, err := s.cfg.Transcoder.Create(identity, source, *plan, options.start)
 	if err != nil {
+		if errors.Is(err, transcode.ErrCapacity) {
+			retirePrevious()
+			return nil
+		}
 		return err
 	}
 	if options.previousID != "" {
@@ -229,7 +243,14 @@ func writeAudioError(w http.ResponseWriter, err error) {
 func (s *Server) noteAudioPlayback(ex *proxyExchange, details playbackDetails) (string, bool) {
 	session := ex.session
 	playID := details.PlaySessionID
-	if s.cfg.Transcoder == nil || !strings.HasPrefix(playID, "eag-") {
+	if s.cfg.Transcoder == nil {
+		return "", false
+	}
+	if details.ItemID != "" && ex.route.playbackEvent != "stopped" {
+		directPlayStart := ex.route.playbackEvent == "playing" && (details.PlayMethod == "DirectPlay" || details.PlayMethod == "DirectStream")
+		s.cfg.Transcoder.RetireSuperseded(session.GatewayTokenHash, details.ItemID, playID, directPlayStart)
+	}
+	if !strings.HasPrefix(playID, "eag-") {
 		return "", false
 	}
 	if !s.cfg.Transcoder.OwnsItem(session.GatewayTokenHash, playID, details.ItemID) {

@@ -188,7 +188,8 @@ explicit capability result. Do not hide whole-file scans in the start path or
 guess segment timestamps. The supported-input contract and its failure behavior
 must be exercised before adding formats.
 
-FFmpeg reads a narrowly scoped internal HTTP source with Range support. The
+FFmpeg reads a narrowly scoped internal HTTP source with Range support, served
+from bounded escalating upstream Range chunks (`1 MiB` to `8 MiB`). The
 gateway remains responsible for upstream credentials, required headers, endpoint
 selection, redirects, refresh, and source-version checks. This endpoint requires
 no additional public port or deployment service. Credentials and expiring signed
@@ -196,12 +197,16 @@ URLs are not cache identities or Admin data.
 
 Upstream reconfiguration uses the existing authoritative exclusion boundary.
 Non-forced reconfiguration checks active conversion work directly. Each source
-transfer acquires the media gate before validating its binding and releases it
-when its body closes. A run does not recursively hold the same read lock.
-Forced reconfiguration waits, bounded and cancellable, for current I/O to drain
-(409 when it does not); subsequent reads reject a changed
-origin/backend identity or media version. Credential/device rotation alone does
-not change media identity. No observation is used as the only guard.
+transfer captures the upstream generation, performs upstream I/O and
+acquires/compares the response validator (`ETag`) outside media-gate admission,
+rechecks the upstream generation at admission, then retains the validator and
+hands off the body only when admission succeeds; admission is released after
+body cleanup. A run does not recursively hold the same gate across chunks.
+Forced reconfiguration interrupts admitted reads and writes and waits, bounded
+and cancellable, for current I/O cleanup to finish (409 when it does not);
+subsequent reads reject a changed origin/backend identity or media version.
+Credential/device rotation alone does not change media identity. No observation
+is used as the only guard.
 
 ## Demand, scheduling, and lifecycle
 
@@ -213,19 +218,22 @@ Bound both the number and lifetime of retained sessions and outstanding demands.
 | --- | --- |
 | Requested segment exists | Pin and serve the complete artifact |
 | Requested segment is being produced | Join its bounded wait; do not launch duplicate work |
-| Demand is near the current run | Continue production with bounded lookahead |
-| Demand jumps outside the produced range | Schedule a run from the appropriate source random-access point |
-| Pause or no new demand | Stop production at the lookahead limit; park the task and retain useful segments |
+| Demand is near the current run | Reuse the active producer, sliding the bounded lookahead horizon forward |
+| Demand jumps outside the produced range | Preempt obsolete work (debounced) once no in-window waiter remains, then start at the new random-access point |
+| Pause or no new demand | Pause output via pipe backpressure at the lookahead limit; yield immediately to queued peers or pause, or park after a short idle grace period |
+| All waiters cancel before satisfaction | Preempt the abandoned run promptly after a short debounce |
 | Resume after parking | Use retained segments and restart only when more output is needed |
 | Seek to an evicted range | Regenerate the required interval using the same timeline |
-| Audio/source selection changes | Negotiate a new plan revision and retire obsolete work |
-| Stop, revocation, expiry, or shutdown | Cancel work, close source I/O, join processes/readers, release reservations |
+| Audio/source selection changes | Negotiate a new plan revision, or mark the prior plan for retirement on direct-play/fallback transitions |
+| Stop, logout, revocation, expiry, or shutdown | Cancel work, remove from scheduling, close source I/O, join processes/readers, release reservations |
 
-Use one serialized state owner per task. It chooses production from active
-demands, not simply the last arriving packet or the largest segment number.
-Canceled and out-of-order requests must not repeatedly move work away from a
-valid current demand. Single-flight production is separate from individual HTTP
-waiters; canceling one waiter does not cancel work still needed by another.
+Use one serialized state owner per task and a bounded mutex-guarded FIFO queue
+that removes ended or demand-less tasks immediately. It chooses production from
+active demands (preferring segment demand over init-only demand), not simply the
+last arriving packet or the largest segment number. Canceled and out-of-order
+requests must not repeatedly move work away from a valid current demand.
+Single-flight production is separate from individual HTTP waiters; canceling one
+waiter does not cancel work still needed by another.
 
 The public manifest retains the full timeline after cache eviction. A missing
 artifact is generated on demand or returns a deliberate bounded error; an
@@ -234,14 +242,22 @@ Publish complete files atomically and discard unfinished trailing output.
 
 FFmpeg runs use task-owned contexts, not manifest/segment request contexts.
 The Go owner drains bounded progress/error streams, requests termination, and
-waits for exit, with a bounded forced-termination path. Parking releases CPU
-slots; it must not keep an abandoned upstream download alive indefinitely.
+waits for exit, with a bounded forced-termination path. A stall watchdog enforces
+`WorkTimeout` per active progress step (resetting on progress and pausing while
+parked at the lookahead horizon). Transient worker, source, capacity, and stall
+errors fail only the affected current demands and allow bounded backoff recovery
+(resetting on progress); deterministic index, unsupported-media, and output
+track-mismatch errors are immediately terminal. Parking releases CPU slots; it
+must not keep an abandoned upstream download alive indefinitely.
 
 Handle the verified stop-encoding route locally for local plans. Stopping an old
 encoding run is distinct from ending playback or deleting a negotiated replacement
-plan. This distinction is required by the client's audio-change sequence.
-Every stop and segment operation remains scoped to the authenticated user's
-playback; one user's stop cannot stop another user's worker.
+plan. This distinction is required by the client's audio-change sequence; direct-play
+and fallback transitions mark the prior plan for retirement on stop-encoding or
+when the new play session starts. Gateway logout and committed session revocation
+or deletion retire only that owner's jobs immediately. Every stop and segment
+operation remains scoped to the authenticated user's playback; one user's stop
+or retirement cannot end another user's worker.
 
 Worker completion and generated-media position never mark an item watched.
 UserData continues to reflect client playback reports through the existing local
@@ -280,8 +296,11 @@ reuse proven-identical immutable artifacts without changing playback semantics.
 Expose a small startup configuration: enablement, FFmpeg location if needed,
 active-worker limit, cache directory, and cache budget. Keep ordinary timing and
 lookahead policies as documented bounded defaults until measurements justify
-public tuning. Overload has a bounded queue/deadline and an explicit result.
-Direct playback does not consume a conversion slot.
+public tuning. Plan creation enforces a conservative per-owner live-job cap
+(evicting that owner's oldest idle plan before rejecting busy overflow) and a
+shorter TTL for unprepared or superseded plans. On `PlaybackInfo` capacity
+exhaustion, preserve the upstream play methods and normal gateway rewrite
+instead of returning 503. Direct playback does not consume a conversion slot.
 
 ## Admin information model
 
@@ -388,8 +407,10 @@ and duration to 72 hours. Selected subtitles must have an existing external
 delivery URL; subtitle burn-in or loss of embedded selected subtitles is rejected.
 The inspected real episode's default and external subtitles use external delivery.
 The default runtime uses four workers, a four-segment lookahead, a 4 GiB cache,
-128 retained output plans, six-hour idle expiry, and a 90-second work deadline.
-CPU/RSS process sampling is implemented for Linux; other platforms report null.
+128 retained output plans (capped at four per owner by default), a two-minute
+unprepared-plan TTL, six-hour idle expiry for prepared plans, and a 90-second
+active-work stall deadline. CPU/RSS process sampling is implemented for Linux;
+other platforms report null.
 
 ## References
 

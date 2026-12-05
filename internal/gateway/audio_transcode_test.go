@@ -173,3 +173,120 @@ func TestGatewayAudioPlaybackLifecycle(t *testing.T) {
 		t.Fatal("revoked session can read media")
 	}
 }
+
+func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		if os.Getenv("GATEWAY_REQUIRE_FFMPEG_TESTS") == "1" {
+			t.Fatal(err)
+		}
+		t.Skip("ffmpeg unavailable")
+	}
+	media := map[string]any{
+		"Id": "source-1", "Name": "HD source", "Container": "mkv", "Size": int64(1024),
+		"Bitrate": 1000000, "RunTimeTicks": 200000000,
+		"SupportsDirectPlay": true, "SupportsDirectStream": true, "SupportsTranscoding": false,
+		"DefaultAudioStreamIndex": 1,
+		"DirectStreamUrl":         "/Videos/item-1/original.mkv?MediaSourceId=source-1&api_key=backend-token",
+		"MediaStreams": []any{
+			map[string]any{"Index": 0, "Type": "Video", "Codec": "h264", "Width": 64, "Height": 64, "Profile": "Constrained Baseline", "Level": 10},
+			map[string]any{"Index": 1, "Type": "Audio", "Codec": "eac3", "Channels": 6, "BitRate": 448000, "SampleRate": 48000},
+			map[string]any{"Index": 2, "Type": "Audio", "Codec": "aac", "Channels": 2, "BitRate": 192000, "SampleRate": 48000},
+		},
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/PlaybackInfo"):
+			writeTestJSON(w, map[string]any{"PlaySessionId": "upstream-play", "MediaSources": []any{media}})
+		case strings.HasSuffix(r.URL.Path, "/Items/item-1"):
+			writeTestJSON(w, map[string]any{"Id": "item-1", "Type": "Movie", "Name": "Fixture movie", "MediaType": "Video", "RunTimeTicks": 200000000, "MediaSources": []any{media}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+
+	store := NewMemoryStore()
+	configureTestUpstream(store, backend.URL+"/emby")
+	ownerA := testSession()
+	ownerA.GatewayTokenHash = HashToken("token-a")
+	ownerB := testSession()
+	ownerB.GatewayTokenHash, ownerB.GatewayUserID, ownerB.GatewayUsername, ownerB.SyntheticUserID = HashToken("token-b"), "u2", "bob", "synthetic-u2"
+	store.Sessions[ownerA.GatewayTokenHash], store.Sessions[ownerB.GatewayTokenHash] = ownerA, ownerB
+
+	manager, err := transcode.New(context.Background(), transcode.Config{CacheDir: t.TempDir(), Workers: 1, MaxJobs: 1, CacheBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	server := NewServer(Config{GatewayBasePath: "/emby", Transcoder: manager, Meter: telemetry.NewByteMeter()}, store)
+	gw := httptest.NewServer(server)
+	defer gw.Close()
+
+	profile := `{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mkv,mp4","VideoCodec":"h264","AudioCodec":"aac"}],"TranscodingProfiles":[{"Type":"Video","Container":"m4s,ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac","MaxAudioChannels":"2"}]}}`
+	postInfo := func(query string) (int, map[string]any) {
+		t.Helper()
+		req := mustRequest(t, http.MethodPost, gw.URL+"/emby/Items/item-1/PlaybackInfo?IsPlayback=true&MediaSourceId=source-1&"+query, strings.NewReader(profile))
+		req.Header.Set("Content-Type", "application/json")
+		resp := do(t, req)
+		defer resp.Body.Close()
+		var body map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, body
+	}
+
+	// Owner A occupies MaxJobs=1; Owner B hits ErrCapacity and gets the rewritten upstream PlaybackInfo (200, not 503).
+	status, first := postInfo("AudioStreamIndex=1&api_key=token-a")
+	jobA, _ := first["PlaySessionId"].(string)
+	if status != http.StatusOK || !strings.HasPrefix(jobA, "eag-") {
+		t.Fatalf("owner A = %d %+v", status, first)
+	}
+	status, fallback := postInfo("AudioStreamIndex=1&api_key=token-b")
+	fbSource := fallback["MediaSources"].([]any)[0].(map[string]any)
+	if status != http.StatusOK || fallback["PlaySessionId"] != "upstream-play" || fbSource["SupportsDirectPlay"] != true || fbSource["SupportsDirectStream"] != true {
+		t.Fatalf("capacity fallback = %d %+v", status, fallback)
+	}
+	if got, _ := fbSource["DirectStreamUrl"].(string); !strings.Contains(got, "api_key=token-b") || strings.Contains(got, "backend-token") {
+		t.Fatalf("capacity fallback skipped rewrite: %q", got)
+	}
+
+	// Owner A switches to direct-play AAC with CurrentPlaySessionId and stops encoding -> old job retires.
+	if status, _ = postInfo("AudioStreamIndex=2&CurrentPlaySessionId=" + jobA + "&api_key=token-a"); status != http.StatusOK {
+		t.Fatalf("direct-play switch = %d", status)
+	}
+	resp := do(t, mustRequest(t, http.MethodPost, gw.URL+"/emby/Videos/ActiveEncodings/Delete?PlaySessionId="+jobA+"&api_key=token-a", nil))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || manager.OwnsItem(ownerA.GatewayTokenHash, jobA, "item-1") {
+		t.Fatalf("direct-play stop status=%d stillOwned=%v", resp.StatusCode, manager.OwnsItem(ownerA.GatewayTokenHash, jobA, "item-1"))
+	}
+
+	// Peer isolation across direct-play Sessions/Playing start and /Sessions/Logout.
+	manager2, err := transcode.New(context.Background(), transcode.Config{CacheDir: t.TempDir(), Workers: 1, MaxJobs: 4, CacheBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager2.Close()
+	server.cfg.Transcoder = manager2
+
+	_, playA := postInfo("AudioStreamIndex=1&api_key=token-a")
+	_, playB := postInfo("AudioStreamIndex=1&api_key=token-b")
+	jobA2, _ := playA["PlaySessionId"].(string)
+	jobB, _ := playB["PlaySessionId"].(string)
+	_, _ = postInfo("AudioStreamIndex=2&CurrentPlaySessionId=" + jobA2 + "&api_key=token-a")
+	startReq := mustRequest(t, http.MethodPost, gw.URL+"/emby/Sessions/Playing?api_key=token-a", strings.NewReader(`{"ItemId":"item-1","PlaySessionId":"upstream-play","PlayMethod":"DirectPlay"}`))
+	startReq.Header.Set("Content-Type", "application/json")
+	resp = do(t, startReq)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || manager2.OwnsItem(ownerA.GatewayTokenHash, jobA2, "item-1") || !manager2.OwnsItem(ownerB.GatewayTokenHash, jobB, "item-1") {
+		t.Fatalf("direct-play start status=%d aOwned=%v bOwned=%v", resp.StatusCode, manager2.OwnsItem(ownerA.GatewayTokenHash, jobA2, "item-1"), manager2.OwnsItem(ownerB.GatewayTokenHash, jobB, "item-1"))
+	}
+
+	_, playA3 := postInfo("AudioStreamIndex=1&api_key=token-a")
+	jobA3, _ := playA3["PlaySessionId"].(string)
+	resp = do(t, mustRequest(t, http.MethodPost, gw.URL+"/emby/Sessions/Logout?api_key=token-b", nil))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || manager2.OwnsItem(ownerB.GatewayTokenHash, jobB, "item-1") || !manager2.OwnsItem(ownerA.GatewayTokenHash, jobA3, "item-1") {
+		t.Fatalf("logout status=%d bOwned=%v aOwned=%v", resp.StatusCode, manager2.OwnsItem(ownerB.GatewayTokenHash, jobB, "item-1"), manager2.OwnsItem(ownerA.GatewayTokenHash, jobA3, "item-1"))
+	}
+}
