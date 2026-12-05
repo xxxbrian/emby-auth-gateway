@@ -454,6 +454,12 @@ func TestNegativeContainerMembershipUsesReconciledEpisodeState(t *testing.T) {
 	}
 }
 
+type failingAggregateStore struct{ *MemoryStore }
+
+func (*failingAggregateStore) ListPlaybackAggregates(context.Context, string, []string, []string) (PlaybackAggregates, error) {
+	return PlaybackAggregates{}, errors.New("aggregate lookup failed")
+}
+
 func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -503,6 +509,10 @@ func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
 			}
 			if got := requests.Load(); got != 1 {
 				t.Errorf("upstream requests = %d, want 1", got)
+			}
+			if test.filter == "IsPlayed=true" {
+				server := NewServer(Config{GatewayBasePath: "/emby"}, &failingAggregateStore{store})
+				playbackLifecycleRequest(t, server, http.MethodGet, "/Users/gateway-user/Items?"+test.filter, "", http.StatusInternalServerError)
 			}
 		})
 	}

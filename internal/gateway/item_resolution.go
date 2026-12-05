@@ -79,6 +79,9 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 			return nil, fmt.Errorf("%w: backend status %d", errPersonalUpstream, status)
 		}
 		items := extractItems(value)
+		if items == nil {
+			return nil, fmt.Errorf("%w: invalid item list", errPersonalUpstream)
+		}
 		if req.learnChildCounts {
 			learnChildCountsFromItems(ctx, s.store, session, items)
 		}

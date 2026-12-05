@@ -366,16 +366,28 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 		episode     = `{"Id":"episode","Type":"Episode","SeriesId":"show","Name":"New title"}`
 		movie       = `{"Id":"movie","Type":"Movie"}`
 		fingerprint = "v1:seriesid=show&type=episode"
+		minimal     = `{"Id":"season-minimal","Type":"Season","ChildCount":1,"Path":"/library/season-minimal"}`
+		explicit    = `{"Id":"season-explicit","Type":"Season","SeriesId":"show","ChildCount":1}`
+		other       = `{"Id":"other","Type":"Season","SeriesId":"other-show","ChildCount":1}`
 	)
 	for _, test := range []struct {
 		name, target, upstream, ids, response, wantTitle, seasonID string
+		favoriteSeasons                                            []string
+		favoriteSeries, favoriteFingerprint                        string
 		wantIDs                                                    []string
 		wantTotal                                                  int
 	}{
 		{
 			name: "scoped seasons", target: seasonsPath + "?IsFavorite=false", upstream: seasonsPath,
-			response: `{"Items":[{"Id":"season","Type":"Season","ChildCount":1},{"Id":"other","Type":"Season","SeriesId":"other-show","ChildCount":1}],"TotalRecordCount":2}`,
-			wantIDs:  []string{"season"},
+			response:        `{"Items":[{"Id":"season","Type":"Season","ChildCount":1},` + minimal + `,` + explicit + `,` + other + `,{"Id":"wrong-type","Type":"Movie"}],"TotalRecordCount":5}`,
+			favoriteSeasons: []string{"season-minimal", "season-explicit"}, favoriteSeries: "old-show",
+			favoriteFingerprint: "v1:path=2nREd139CQPOH0Z6qNPiGw&seriesid=old-show&type=season",
+			wantIDs:             []string{"season", "season-minimal", "season-explicit"},
+		},
+		{
+			name: "generic Ids require season scope evidence", target: seasonsPath + "?IsFavorite=true", upstream: backendPath,
+			ids: "season-minimal,season-explicit,other", response: `{"Items":[` + minimal + `,` + explicit + `,` + other + `],"TotalRecordCount":3}`,
+			favoriteSeasons: []string{"season-minimal", "season-explicit", "other"}, wantIDs: []string{"season-explicit"},
 		},
 		{
 			name: "played container first", target: itemsPath + "?IsPlayed=true", upstream: backendPath, ids: "show,episode",
@@ -384,6 +396,11 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 		{
 			name: "unplayed container first", target: itemsPath + "?IsPlayed=false", upstream: backendPath,
 			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title",
+		},
+		{
+			name: "episode repair after aggregate load", target: itemsPath + "?IsUnplayed=true", upstream: backendPath,
+			response:  `{"Items":[{"Id":"other-show","Type":"Series","RecursiveItemCount":1},` + episode + `,` + show + `],"TotalRecordCount":3}`,
+			wantTitle: "New title", wantIDs: []string{"other-show"},
 		},
 		{
 			name: "off page title", target: itemsPath + "?IsPlayed=false&Limit=1", upstream: backendPath,
@@ -408,6 +425,15 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 			}))
 			user := h.loginUser(t, "alice", "syn-alice")
 			store := pbstore.New(h.app)
+			for index, id := range test.favoriteSeasons {
+				playedAt := time.Unix(1000-int64(index), 0).UTC()
+				state := gateway.PlaybackState{GatewayUserID: user.id, SyntheticUserID: user.syntheticID, ItemID: id,
+					ItemType: "Season", SeriesID: test.favoriteSeries, Fingerprint: test.favoriteFingerprint,
+					IsFavorite: true, LastPlayedDate: &playedAt}
+				if _, err := store.UpdatePlaybackState(t.Context(), user.id, id, func(current *gateway.PlaybackState) { *current = state }); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if test.wantTitle != "" {
 				playedAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 				showPlayedAt := playedAt.Add(time.Second)
@@ -443,6 +469,9 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 			wantTotal := max(len(test.wantIDs), test.wantTotal)
 			if !slices.Equal(ids, test.wantIDs) || page.TotalRecordCount != wantTotal {
 				t.Errorf("page = %v with total %d, want %v with total %d", ids, page.TotalRecordCount, test.wantIDs, wantTotal)
+			}
+			if test.favoriteSeries != "" && itemUserData(t, payload, "season-minimal")["IsFavorite"] != false {
+				t.Error("season-minimal inherited a favorite from old-show")
 			}
 			if test.wantTitle != "" {
 				state, err := store.FindPlaybackState(t.Context(), user.id, "episode")

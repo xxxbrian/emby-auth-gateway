@@ -160,7 +160,7 @@ func TestNextUpUsesRepairedStateWhenResolutionSaveFails(t *testing.T) {
 
 	for _, query := range []string{"SeriesId=show-1&Limit=1", "Limit=1"} {
 		items, total, _ := getPersonalPage(t, server, "/Shows/NextUp?"+query)
-		if ids := mapItemIDs(items); total != 1 || strings.Join(ids, ",") != "ep-10" {
+		if ids := itemIDsFromResponse(items); total != 1 || strings.Join(ids, ",") != "ep-10" {
 			t.Fatalf("NextUp for %q = %v, total %d, want [ep-10], total 1", query, ids, total)
 		}
 	}

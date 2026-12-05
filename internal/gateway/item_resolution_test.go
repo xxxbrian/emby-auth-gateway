@@ -32,11 +32,11 @@ func newPersonalTestServer(t *testing.T, handler http.HandlerFunc, states ...Pla
 	return NewServer(Config{GatewayBasePath: "/emby"}, newPersonalTestStore(t, handler, states...))
 }
 
-func getPersonalPage(t *testing.T, server *Server, path string) ([]map[string]any, int, int) {
+func getPersonalPage(t *testing.T, server *Server, path string) ([]any, int, int) {
 	t.Helper()
 	resp := playbackLifecycleRequest(t, server, http.MethodGet, path, "", http.StatusOK)
 	var body struct {
-		Items            []map[string]any
+		Items            []any
 		TotalRecordCount int
 		StartIndex       int
 	}
@@ -44,14 +44,13 @@ func getPersonalPage(t *testing.T, server *Server, path string) ([]map[string]an
 	return body.Items, body.TotalRecordCount, body.StartIndex
 }
 
-func mapItemIDs(items []map[string]any) []string {
-	ids := make([]string, 0, len(items))
-	for _, item := range items {
-		if id, ok := item["Id"].(string); ok {
-			ids = append(ids, id)
-		}
+func checkPersonalPage(t *testing.T, server *Server, path string, start, wantCount, wantTotal int) {
+	t.Helper()
+	items, total, gotStart := getPersonalPage(t, server, path+strconv.Itoa(start))
+	if gotStart != start || len(items) != wantCount || total != wantTotal {
+		t.Errorf("StartIndex=%d: start=%d items=%v total=%d, want start=%d, %d items, total=%d",
+			start, gotStart, itemIDsFromResponse(items), total, start, wantCount, wantTotal)
 	}
-	return ids
 }
 
 func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, states ...PlaybackState) (*Server, *MemoryStore, func() []int) {
@@ -73,68 +72,24 @@ func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, 
 	}
 }
 
-func TestScopedSeasonProjectionsAndContradictions(t *testing.T) {
-	t.Parallel()
-
-	const path = "/Shows/show-1/Seasons"
-	omittedSeries := map[string]any{"Id": "season-minimal", "Type": "Season", "ChildCount": 3}
-	otherSeries := map[string]any{"Id": "season-other-show", "Type": "Season", "SeriesId": "show-2", "ChildCount": 3}
-	for _, test := range []struct {
-		name, filter, upstream, wantID string
-		items                          []map[string]any
-		states                         []PlaybackState
-	}{
-		{
-			name:   "explicit season route allows omitted SeriesId and excludes contradictions",
-			filter: "IsFavorite=false", upstream: "/emby" + path, wantID: "season-minimal",
-			items: []map[string]any{omittedSeries, otherSeries, {"Id": "wrong-type", "Type": "Movie"}},
-		},
-		{
-			name:   "generic Ids resolution requires independent scope evidence",
-			filter: "IsFavorite=true", upstream: "/emby/Users/backend-user/Items", wantID: "season-with-series",
-			items: []map[string]any{
-				omittedSeries,
-				{"Id": "season-with-series", "Type": "Season", "SeriesId": "show-1", "ChildCount": 3},
-				otherSeries,
-			},
-			states: []PlaybackState{
-				{ItemID: "season-minimal", ItemType: "Season", IsFavorite: true},
-				{ItemID: "season-with-series", ItemType: "Season", IsFavorite: true},
-				{ItemID: "season-other-show", ItemType: "Season", IsFavorite: true},
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != test.upstream {
-					t.Errorf("backend path = %s, want %s", r.URL.Path, test.upstream)
-				}
-				writeTestJSON(w, map[string]any{"Items": test.items, "TotalRecordCount": len(test.items)})
-			}, test.states...)
-			items, total, _ := getPersonalPage(t, server, path+"?"+test.filter)
-			if ids := mapItemIDs(items); !slices.Equal(ids, []string{test.wantID}) || total != 1 {
-				t.Fatalf("items = %v, total = %d, want [%s] and 1", ids, total, test.wantID)
-			}
-		})
-	}
-}
-
 func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T) {
 	t.Parallel()
 
 	var projectionCalls, membershipCalls atomic.Int32
-	catalog := map[string]map[string]any{
-		"alpha":   {"Id": "alpha", "Name": "Alpha", "Type": "Movie", "DateCreated": "2023-01-01T00:00:00Z", "Overview": "Alpha overview"},
-		"bravo":   {"Id": "bravo", "Name": "Bravo", "Type": "Movie", "DateCreated": "2024-01-01T00:00:00Z", "Overview": "Bravo overview"},
-		"charlie": {"Id": "charlie", "Name": "Charlie", "Type": "Movie", "DateCreated": "2022-01-01T00:00:00Z", "Overview": "Charlie overview"},
-		"outside": {"Id": "outside", "Name": "Outside", "Type": "Movie", "DateCreated": "2025-01-01T00:00:00Z", "Overview": "Outside overview"},
+	createdDates := map[string]string{
+		"alpha":   "2023-01-01T00:00:00Z",
+		"bravo":   "2024-01-01T00:00:00Z",
+		"charlie": "2022-01-01T00:00:00Z",
+		"outside": "2025-01-01T00:00:00Z",
+	}
+	states := make([]PlaybackState, 0, len(createdDates))
+	for id := range createdDates {
+		states = append(states, PlaybackState{ItemID: id, ItemType: "Movie", IsFavorite: true})
 	}
 	server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		ids := splitFilterValues([]string{q.Get("Ids")})
 		membership := q.Get("SearchTerm") != ""
-		var fields map[string]bool
 		if membership {
 			membershipCalls.Add(1)
 			if q.Get("Fields") != "" || q.Get("EnableImages") != "false" || q.Get("EnableUserData") != "false" {
@@ -142,37 +97,32 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 			}
 		} else {
 			projectionCalls.Add(1)
-			fields = lowerSet(splitFilterValues(q["Fields"]))
 		}
+		fields := lowerSet(splitFilterValues(q["Fields"]))
 		items := make([]any, 0, len(ids))
 		for _, id := range ids {
 			if membership && id == "outside" {
 				continue
 			}
-			src := catalog[id]
-			row := map[string]any{"Id": src["Id"], "Name": src["Name"], "Type": src["Type"]}
+			row := map[string]any{"Id": id, "Name": id, "Type": "Movie"}
 			if fields["datecreated"] {
-				row["DateCreated"] = src["DateCreated"]
+				row["DateCreated"] = createdDates[id]
 			}
 			if fields["overview"] {
-				row["Overview"] = src["Overview"]
+				row["Overview"] = id + " overview"
 			}
 			items = append(items, row)
 		}
 		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
-	},
-		PlaybackState{ItemID: "alpha", ItemType: "Movie", IsFavorite: true},
-		PlaybackState{ItemID: "bravo", ItemType: "Movie", IsFavorite: true},
-		PlaybackState{ItemID: "charlie", ItemType: "Movie", IsFavorite: true},
-		PlaybackState{ItemID: "outside", ItemType: "Movie", IsFavorite: true},
-	)
+	}, states...)
 
 	items, total, _ := getPersonalPage(t, server,
 		"/Users/gateway-user/Items?Filters=IsFavorite&IncludeItemTypes=Movie&fields=Overview&SearchTerm=match&SortBy=DateCreated&SortOrder=Descending")
-	if ids := mapItemIDs(items); !slices.Equal(ids, []string{"bravo", "alpha", "charlie"}) || total != 3 {
+	if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{"bravo", "alpha", "charlie"}) || total != 3 {
 		t.Fatalf("items = %v, total = %d, want [bravo alpha charlie] and 3", ids, total)
 	}
-	for _, item := range items {
+	for _, value := range items {
+		item := value.(map[string]any)
 		if item["Overview"] == nil || item["Overview"] == "" {
 			t.Errorf("item %v lost original Overview projection", item["Id"])
 		}
@@ -206,9 +156,9 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 		before := len(requestedStarts())
 		items, total, gotStart := getPersonalPage(t, server,
 			"/Users/gateway-user/Items?Filters=IsUnplayed&Recursive=true&StartIndex="+strconv.Itoa(start)+"&Limit=100")
-		ids := mapItemIDs(items)
+		ids := itemIDsFromResponse(items)
 		if gotStart != start || total != int(catalogTotal.Load())-exclusions || len(ids) != 100 || ids[0] != wantFirst || ids[99] != wantLast {
-			t.Fatalf("start=%d: gotStart=%d total=%d len=%d first/last=%v", start, gotStart, total, len(ids), firstLast(ids))
+			t.Fatalf("page at %d: start=%d total=%d ids=%v, want 100 rows from %s through %s", start, gotStart, total, ids, wantFirst, wantLast)
 		}
 		return requestedStarts()[before:]
 	}
@@ -231,6 +181,26 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 	if nextStarts := checkPage(2100, playedCount-1, "movie-2199", "movie-2298"); len(nextStarts) == 0 || nextStarts[0] != 0 {
 		t.Fatalf("backend starts after local fingerprint change = %v, want restart", nextStarts)
 	}
+
+	const searchPath = "/Users/gateway-user/Items?IsUnplayed=true&SearchTerm=movie&Limit=100&StartIndex="
+	t.Run("cursor discovers trailing exclusions", func(t *testing.T) {
+		const unplayedMatches, playedMatches = 310, 10
+		matches := append(slices.Clone(all[playedCount:playedCount+unplayedMatches]), all[:playedMatches]...)
+		server, _, requestedStarts := newPersonalPagingTestServer(t, func() []map[string]any { return matches }, states[:playedMatches]...)
+		checkPersonalPage(t, server, searchPath, 0, 100, unplayedMatches+playedMatches)
+		checkPersonalPage(t, server, searchPath, 300, 10, unplayedMatches)
+		checkPersonalPage(t, server, searchPath, 320, 0, unplayedMatches)
+		if starts := requestedStarts(); !slices.Equal(starts, []int{0, 100, 320}) {
+			t.Errorf("backend starts = %v, want [0 100 320]", starts)
+		}
+	})
+	t.Run("direct skip beyond upstream total", func(t *testing.T) {
+		server, _, requestedStarts := newPersonalPagingTestServer(t, func() []map[string]any { return all[:3] })
+		checkPersonalPage(t, server, searchPath, 10, 0, 3)
+		if starts := requestedStarts(); !slices.Equal(starts, []int{10}) {
+			t.Errorf("backend starts = %v, want [10]", starts)
+		}
+	})
 }
 
 func TestNegativeUnplayedTotalAcrossCursorPages(t *testing.T) {
@@ -250,12 +220,7 @@ func TestNegativeUnplayedTotalAcrossCursorPages(t *testing.T) {
 	server, _, requestedStarts := newPersonalPagingTestServer(t, func() []map[string]any { return catalog }, states...)
 	const path = "/Users/gateway-user/Items?IsUnplayed=true&IncludeItemTypes=Movie,Series&Limit=5&StartIndex="
 	for _, start := range []int{0, 5, 10} {
-		items, total, gotStart := getPersonalPage(t, server, path+strconv.Itoa(start))
-		wantItems := max(movies-start, 0)
-		if gotStart != start || len(items) != wantItems || total != movies {
-			t.Errorf("StartIndex=%d: start=%d items=%v total=%d, want start=%d, %d items, total=%d",
-				start, gotStart, mapItemIDs(items), total, start, wantItems, movies)
-		}
+		checkPersonalPage(t, server, path, start, max(movies-start, 0), movies)
 	}
 	if starts := requestedStarts(); !slices.Equal(starts, []int{0, movies, movies + series}) {
 		t.Errorf("backend starts = %v, want initial fetch and two cursor resumes at [0 5 8]", starts)
@@ -304,22 +269,26 @@ func TestNegativeScanStopsAtFetchBoundOrCancellation(t *testing.T) {
 func TestResumeDistinguishesUpstreamFailureFromEmptyResult(t *testing.T) {
 	t.Parallel()
 
-	var recovered atomic.Bool
+	var calls atomic.Int32
 	store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
-		if !recovered.Load() {
+		switch calls.Add(1) {
+		case 1:
 			http.Error(w, "backend boom", http.StatusInternalServerError)
-			return
+		case 2:
+			writeTestJSON(w, map[string]any{"TotalRecordCount": 0})
+		default:
+			writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
 		}
-		writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
 	}, PlaybackState{ItemID: "missing-1", ItemType: "Movie", PlaybackPositionTicks: 1200})
 	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
 	const path = "/Users/gateway-user/Items/Resume"
-	playbackLifecycleRequest(t, server, http.MethodGet, path, "", http.StatusBadGateway)
-	if state := playbackLifecycleState(t, store, "missing-1"); state.OrphanedAt != nil {
-		t.Fatalf("upstream failure orphaned missing-1: %+v", state)
+	for range 2 {
+		playbackLifecycleRequest(t, server, http.MethodGet, path, "", http.StatusBadGateway)
+		if state := playbackLifecycleState(t, store, "missing-1"); state.OrphanedAt != nil {
+			t.Fatalf("upstream failure orphaned missing-1: %+v", state)
+		}
 	}
-	recovered.Store(true)
 	items, total, _ := getPersonalPage(t, server, path)
 	if len(items) != 0 || total != 0 {
 		t.Fatalf("items = %v, total = %d, want empty page", items, total)
@@ -327,11 +296,4 @@ func TestResumeDistinguishesUpstreamFailureFromEmptyResult(t *testing.T) {
 	if state := playbackLifecycleState(t, store, "missing-1"); state.OrphanedAt == nil {
 		t.Fatalf("complete empty response should orphan missing-1: %+v", state)
 	}
-}
-
-func firstLast(ids []string) []string {
-	if len(ids) <= 2 {
-		return ids
-	}
-	return []string{ids[0], ids[len(ids)-1]}
 }

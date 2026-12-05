@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -251,15 +252,23 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 	for _, entry := range resolvedRaw {
 		item, state := entry.item, entry.state
 		itemType, _ := stringField(item, "Type")
-		rewritten := s.rewriteProxyJSON(ctx, ex.forUpstream(entry.upstream), item)
-		if m, ok := rewritten.(map[string]any); ok {
-			if isPlaybackContainer(itemType) {
-				userData, _ := mapField(m, "UserData")
-				state.Played, _ = boolField(userData, "Played")
+		rewritten, overlayErr := s.rewriteAndOverlayJSON(ctx, ex.forUpstream(entry.upstream), item)
+		item = rewritten.(map[string]any)
+		if isPlaybackContainer(itemType) {
+			if overlayErr != nil {
+				state.Played = false
+				matchesUnplayed := pq.matchesState(state)
+				state.Played = true
+				if pq.matchesState(state) != matchesUnplayed {
+					http.Error(w, "items unavailable", http.StatusInternalServerError)
+					return
+				}
 			}
-			if pq.matchesState(state) {
-				resolved = append(resolved, resolvedPersonalItem{item: m, state: state})
-			}
+			userData, _ := mapField(item, "UserData")
+			state.Played, _ = boolField(userData, "Played")
+		}
+		if pq.matchesState(state) {
+			resolved = append(resolved, resolvedPersonalItem{item: item, state: state})
 		}
 	}
 	resolved, err = s.filterResolvedPersonalItemsWithBackend(ctx, ex, resolved, pq)
@@ -320,17 +329,17 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 	items := []any{}
 	skipped, excluded, backendStart, upstreamTotal := 0, 0, 0, -1
 	estimateFromStates := pq.canEstimateNegativeTotal()
-	usedCursor, leadingRecorded := false, false
+	var usedCursor, leadingRecorded, directSkip bool
 	cursorUpstreamKey, cursorUpstreamTotal, lastUpstreamKey := "", -1, ""
-	resumedTotal := -1
+	knownExcluded := 0
 	var points []negativeScanCheckpoint
 	if pq.page.start > 0 {
 		if cp, upKey, upTotal, ok := s.negativeCursors.lookup(lookupKey, pq.page.start, now); ok {
-			backendStart, skipped, excluded = cp.backendStart, cp.kept, cp.excluded
+			backendStart, skipped, excluded = cp.backendStart, cp.kept, cp.prefixExcluded
 			usedCursor, cursorUpstreamKey, cursorUpstreamTotal = true, upKey, upTotal
-			resumedTotal = cp.reportedTotal
+			knownExcluded, estimateFromStates = cp.knownExcluded, cp.estimateFromStates
 		} else if !canExcludeAnyNegativeItem(states, pq, filterPlayed, filterResumable) {
-			backendStart, skipped = pq.page.start, pq.page.start
+			backendStart, skipped, directSkip = pq.page.start, pq.page.start, true
 		}
 	}
 
@@ -350,7 +359,8 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 		q.Set("StartIndex", strconv.Itoa(backendStart))
 		q.Set("Limit", strconv.Itoa(batchLimit))
 		value, backendStatus, upstream, err := s.fetchBackendJSON(ctx, ex, escapedRel, q.Encode())
-		if err != nil || backendStatus < 200 || backendStatus >= 300 {
+		batch := extractItems(value)
+		if err != nil || backendStatus < 200 || backendStatus >= 300 || batch == nil {
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 			return
 		}
@@ -361,8 +371,7 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 			if !hasTotal || gotTotal != cursorUpstreamTotal || upKey != cursorUpstreamKey {
 				s.negativeCursors.delete(lookupKey)
 				backendStart, skipped, excluded, upstreamTotal = 0, 0, 0, -1
-				resumedTotal = -1
-				estimateFromStates = pq.canEstimateNegativeTotal()
+				knownExcluded, estimateFromStates = 0, pq.canEstimateNegativeTotal()
 				points, leadingRecorded = points[:0], false
 				continue
 			}
@@ -371,8 +380,10 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 		if hasTotal && upstreamTotal < 0 {
 			upstreamTotal = gotTotal
 		}
-		batch := extractItems(value)
 		if len(batch) == 0 {
+			if directSkip && upstreamTotal >= 0 {
+				skipped = min(skipped, upstreamTotal)
+			}
 			break
 		}
 
@@ -394,7 +405,7 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 			id, _ := stringField(item, "Id")
 			var state PlaybackState
 			if stored := byID[id]; stored != nil {
-				outcome, err := s.reconcileReadState(ctx, stored, item, true, now)
+				outcome, err := nb.reconcile(item, stored, PlaybackState.ItemResolutionChangedFrom)
 				if err != nil {
 					http.Error(w, "items unavailable", http.StatusInternalServerError)
 					return
@@ -417,7 +428,11 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 					state.Played = total > 0 && aggregate.PlayedCount >= total
 					if total <= 0 && aggregate.PlayedCount > 0 {
 						if skipped >= pq.page.start {
-							rewritten = nb.rewrite(item)
+							rewritten, err = nb.rewrite(item)
+							if err != nil {
+								http.Error(w, "items unavailable", http.StatusInternalServerError)
+								return
+							}
 							userData, _ := mapField(rewritten, "UserData")
 							state.Played, _ = boolField(userData, "Played")
 						} else if count := s.fetchItemChildCount(ctx, ex, id); count > 0 {
@@ -433,7 +448,7 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 				continue
 			}
 			if !leadingRecorded && skipped == 0 && len(items) == 0 && batchStart+idx > 0 {
-				points = append(points, negativeScanCheckpoint{kept: 0, backendStart: batchStart + idx, excluded: excluded})
+				points = append(points, negativeScanCheckpoint{backendStart: batchStart + idx, prefixExcluded: excluded})
 				leadingRecorded = true
 			}
 			if skipped < pq.page.start {
@@ -441,11 +456,11 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 				continue
 			}
 			if rewritten == nil {
-				rewritten = nb.rewrite(item)
+				rewritten, _ = nb.rewrite(item)
 			}
 			items = append(items, rewritten)
 			if len(items) == limit {
-				points = append(points, negativeScanCheckpoint{kept: skipped + len(items), backendStart: batchStart + idx + 1, excluded: excluded})
+				points = append(points, negativeScanCheckpoint{kept: skipped + len(items), backendStart: batchStart + idx + 1, prefixExcluded: excluded})
 				remaining := batch[idx+1:]
 				hasContainer := slices.ContainsFunc(remaining, func(it map[string]any) bool {
 					t, _ := stringField(it, "Type")
@@ -470,7 +485,7 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 		if len(items) >= limit {
 			break
 		}
-		points = append(points, negativeScanCheckpoint{kept: skipped + len(items), backendStart: backendStart, excluded: excluded})
+		points = append(points, negativeScanCheckpoint{kept: skipped + len(items), backendStart: backendStart, prefixExcluded: excluded})
 		if (upstreamTotal >= 0 && backendStart >= upstreamTotal) || (upstreamTotal < 0 && len(batch) < batchLimit) {
 			break
 		}
@@ -478,19 +493,16 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 
 	total := len(items)
 	if upstreamTotal >= 0 {
-		switch {
-		case resumedTotal >= 0:
-			total = resumedTotal
-		case estimateFromStates:
-			total = estimateNegativeTotal(upstreamTotal, states, pq, filterPlayed || filterResumable)
-		default:
-			total = upstreamTotal - excluded
+		knownExcluded = max(knownExcluded, excluded)
+		total = upstreamTotal - knownExcluded
+		if estimateFromStates {
+			total = min(total, estimateNegativeTotal(upstreamTotal, states, pq, filterPlayed || filterResumable))
 		}
 		total = max(total, skipped+len(items))
 	}
 	if upstreamTotal >= 0 && len(points) > 0 && lastUpstreamKey != "" {
 		for index := range points {
-			points[index].reportedTotal = total
+			points[index].knownExcluded, points[index].estimateFromStates = knownExcluded, estimateFromStates
 		}
 		recordKey := negativeScanCursorKey(session.GatewayUserID, escapedRel, pq, states)
 		s.negativeCursors.record(recordKey, lastUpstreamKey, upstreamTotal, points, time.Now().UTC())
@@ -522,7 +534,7 @@ func episodeContainerMembership(state PlaybackState, seriesIDs, seasonIDs []stri
 }
 
 func applyContainerAggregateDelta(byID map[string]PlaybackAggregate, beforeID, afterID string, beforePlayed, afterPlayed bool) {
-	if beforeID == afterID {
+	if beforeID == afterID && beforePlayed == afterPlayed {
 		return
 	}
 	if beforeID != "" {
@@ -560,8 +572,32 @@ type negativeScanBatch struct {
 	now                           time.Time
 }
 
-func (b *negativeScanBatch) rewrite(item map[string]any) map[string]any {
-	return b.server.rewriteProxyJSON(b.ctx, b.ex.forUpstream(b.upstream), item).(map[string]any)
+func (b *negativeScanBatch) rewrite(item map[string]any) (map[string]any, error) {
+	scoped, inferred := b.pq.scopedSeasonItem(item)
+	ex := b.ex.forUpstream(b.upstream)
+	value, err := b.server.rewriteAndOverlayJSON(b.ctx, ex, scoped)
+	rewritten := value.(map[string]any)
+	if inferred {
+		if original, ok := item["SeriesId"]; ok {
+			rewritten["SeriesId"] = ex.responseRewriter().rewriteJSONValue(original)
+		} else {
+			delete(rewritten, "SeriesId")
+		}
+	}
+	return rewritten, err
+}
+
+func (b *negativeScanBatch) reconcile(item map[string]any, stored *PlaybackState, changed func(PlaybackState, PlaybackState) bool) (resolutionOutcome, error) {
+	before := *stored
+	scoped, _ := b.pq.scopedSeasonItem(item)
+	outcome, err := b.server.reconcileReadStateIf(b.ctx, stored, scoped, true, b.now, changed)
+	if err == nil && b.aggregatesLoaded {
+		beforeMem := episodeContainerMembership(before, b.seriesIDs, b.seasonIDs)
+		afterMem := episodeContainerMembership(*stored, b.seriesIDs, b.seasonIDs)
+		applyContainerAggregateDelta(b.aggregates.Series, beforeMem[0], afterMem[0], before.Played, stored.Played)
+		applyContainerAggregateDelta(b.aggregates.Seasons, beforeMem[1], afterMem[1], before.Played, stored.Played)
+	}
+	return outcome, err
 }
 
 func (b *negativeScanBatch) loadAggregates() error {
@@ -622,38 +658,30 @@ func (b *negativeScanBatch) syncBatchEpisodes(containerType, containerID string,
 			(!isSeries && stored.SeasonID != containerID && seasonID != containerID) {
 			continue
 		}
-		before := *stored
-		beforeMem := episodeContainerMembership(before, b.seriesIDs, b.seasonIDs)
-		after := before
 		if persist {
-			if _, err := b.server.reconcileReadStateIf(b.ctx, stored, item, true, b.now, func(next, prev PlaybackState) bool {
+			if _, err := b.reconcile(item, stored, func(next, prev PlaybackState) bool {
 				return episodeContainerMembership(next, b.seriesIDs, b.seasonIDs) != episodeContainerMembership(prev, b.seriesIDs, b.seasonIDs)
 			}); err != nil {
 				return err
 			}
-			after = *stored
-		} else {
-			reconcileResolvedItem(&after, item, true, b.now)
+			continue
 		}
-		if b.aggregatesLoaded {
-			afterMem := episodeContainerMembership(after, b.seriesIDs, b.seasonIDs)
-			if !persist {
-				for index := range beforeMem {
-					if beforeMem[index] != containerID {
-						beforeMem[index] = ""
-					}
-					if afterMem[index] != containerID {
-						afterMem[index] = ""
-					}
-				}
-			}
-			if persist || isSeries {
-				applyContainerAggregateDelta(b.aggregates.Series, beforeMem[0], afterMem[0], before.Played, after.Played)
-			}
-			if persist || !isSeries {
-				applyContainerAggregateDelta(b.aggregates.Seasons, beforeMem[1], afterMem[1], before.Played, after.Played)
-			}
+		before, after := *stored, *stored
+		scoped, _ := b.pq.scopedSeasonItem(item)
+		reconcileResolvedItem(&after, scoped, true, b.now)
+		byID, index := b.aggregates.Seasons, 1
+		if isSeries {
+			byID, index = b.aggregates.Series, 0
 		}
+		beforeID := episodeContainerMembership(before, b.seriesIDs, b.seasonIDs)[index]
+		afterID := episodeContainerMembership(after, b.seriesIDs, b.seasonIDs)[index]
+		if beforeID != containerID {
+			beforeID = ""
+		}
+		if afterID != containerID {
+			afterID = ""
+		}
+		applyContainerAggregateDelta(byID, beforeID, afterID, before.Played, after.Played)
 	}
 	return nil
 }
@@ -673,7 +701,8 @@ func (b *negativeScanBatch) countPostPageExclusions(remaining []map[string]any) 
 		var state PlaybackState
 		if stored := b.byID[id]; stored != nil {
 			candidate := *stored
-			if reconcileResolvedItem(&candidate, item, true, b.now) == resolutionKeep {
+			scoped, _ := b.pq.scopedSeasonItem(item)
+			if reconcileResolvedItem(&candidate, scoped, true, b.now) == resolutionKeep {
 				state = candidate
 			}
 		}
@@ -727,7 +756,11 @@ func (s *Server) filterResolvedPersonalItemsWithBackend(ctx context.Context, ex 
 		if status < 200 || status >= 300 {
 			return nil, fmt.Errorf("%w: backend status %d", errPersonalUpstream, status)
 		}
-		for _, item := range extractItems(value) {
+		items := extractItems(value)
+		if items == nil {
+			return nil, fmt.Errorf("%w: invalid item list", errPersonalUpstream)
+		}
+		for _, item := range items {
 			if id, _ := stringField(item, "Id"); id != "" {
 				allowed[id] = true
 			}
@@ -806,6 +839,18 @@ func (pq personalQuery) matchesPath(item map[string]any, strict bool) bool {
 
 func (pq personalQuery) matchesResolvedPath(item map[string]any) bool {
 	return pq.matchesPath(item, true)
+}
+
+func (pq personalQuery) scopedSeasonItem(item map[string]any) (map[string]any, bool) {
+	if !pq.routeScoped || pq.pathItemType != "Season" {
+		return item, false
+	}
+	if _, ok := stringField(item, "SeriesId"); ok {
+		return item, false
+	}
+	scoped := maps.Clone(item)
+	scoped["SeriesId"] = pq.pathSeriesID
+	return scoped, true
 }
 
 func estimateNegativeTotal(upstreamTotal int, states []PlaybackState, pq personalQuery, aggregateFilter bool) int {
