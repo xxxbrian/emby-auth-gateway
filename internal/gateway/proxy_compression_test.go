@@ -101,29 +101,34 @@ func TestProxyCompressionRewritesAndBypasses(t *testing.T) {
 	playlist := "#EXTM3U\n#EXT-X-COMMENT:" + strings.Repeat("p", 1200) + "\n#EXTINF:8.0,\nseg-1.ts\n"
 	playlistPayload := strings.Replace(playlist, "seg-1.ts", "http://gateway.test/emby/Videos/item/seg-1.ts?api_key=gateway-token", 1)
 	text := strings.Repeat("plain text line\n", 100)
-	// Eligible bodies compress to the negotiated representation with exact wire
-	// length; untyped responses keep the inferred Content-Type on both variants.
 	for _, test := range []struct {
-		name, rel, contentType, accept, body, wantBody, encoding, vary, wantCT string
+		name, rel, accept, body, wantBody, encoding, vary, wantCT string
+		upstreamTypes                                             []string
 	}{
-		{"json", "/Items/item", "application/json", "gzip", json, jsonPayload, "gzip", "Accept", "application/json"},
-		{"json below threshold", "/Items/item", "application/json", "gzip", small, small + "\n", "", "", "application/json"},
-		{"json at threshold", "/Items/item", "application/json", "gzip", edge, edge + "\n", "gzip", "", "application/json"},
-		{"playlist untyped wildcard", "/Videos/item/master.m3u8", "", "br, *;q=0.5", playlist, playlistPayload, "gzip", "", "text/plain; charset=utf-8"},
-		{"playlist untyped rejected", "/Videos/item/master.m3u8", "", "br, *;q=0", playlist, playlistPayload, "", "", "text/plain; charset=utf-8"},
-		{"text", "/Items/item", "text/plain; charset=utf-8", "gzip", text, text, "gzip", "", "text/plain; charset=utf-8"},
-		{"text no encoding offered", "/Items/item", "text/plain; charset=utf-8", "", text, text, "", "", "text/plain; charset=utf-8"},
+		{"json", "/Items/item", "gzip", json, jsonPayload, "gzip", "Accept", "application/json", []string{"application/json"}},
+		{"json below threshold", "/Items/item", "gzip", small, small + "\n", "", "", "application/json", []string{"application/json"}},
+		{"json at threshold", "/Items/item", "gzip", edge, edge + "\n", "gzip", "", "application/json", []string{"application/json"}},
+		{"playlist untyped wildcard", "/Videos/item/master.m3u8", "br, *;q=0.5", playlist, playlistPayload, "gzip", "", "text/plain; charset=utf-8", nil},
+		{"playlist untyped rejected", "/Videos/item/master.m3u8", "br, *;q=0", playlist, playlistPayload, "", "", "text/plain; charset=utf-8", nil},
+		{"playlist empty type gzip", "/Videos/item/master.m3u8", "gzip", playlist, playlistPayload, "gzip", "", "", []string{""}},
+		{"playlist empty type identity", "/Videos/item/master.m3u8", "", playlist, playlistPayload, "", "", "", []string{""}},
+		{"text", "/Items/item", "gzip", text, text, "gzip", "", "text/plain; charset=utf-8", []string{"text/plain; charset=utf-8"}},
+		{"text no encoding offered", "/Items/item", "", text, text, "", "", "text/plain; charset=utf-8", []string{"text/plain; charset=utf-8"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := compressionServer(t, http.StatusOK, test.contentType, test.body, func(resp *http.Response) {
+			server := compressionServer(t, http.StatusOK, "", test.body, func(resp *http.Response) {
+				for _, contentType := range test.upstreamTypes {
+					resp.Header.Add("Content-Type", contentType)
+				}
 				if test.vary != "" {
 					resp.Header.Set("Vary", test.vary)
 				}
 			})
 			resp, wire := serveCompression(t, server, http.MethodGet, test.rel, test.accept, "")
 			header := resp.Header
-			if resp.StatusCode != http.StatusOK || header.Get("Content-Encoding") != test.encoding || header.Get("Content-Type") != test.wantCT {
-				t.Fatalf("status/encoding/type = %d/%q/%q, want 200/%q/%q", resp.StatusCode, header.Get("Content-Encoding"), header.Get("Content-Type"), test.encoding, test.wantCT)
+			contentTypes := header.Values("Content-Type")
+			if resp.StatusCode != http.StatusOK || header.Get("Content-Encoding") != test.encoding || len(contentTypes) != 1 || contentTypes[0] != test.wantCT {
+				t.Fatalf("status/encoding/type = %d/%q/%q, want 200/%q/[%q]", resp.StatusCode, header.Get("Content-Encoding"), contentTypes, test.encoding, test.wantCT)
 			}
 			got := string(wire)
 			if test.encoding == "gzip" {
@@ -141,16 +146,12 @@ func TestProxyCompressionRewritesAndBypasses(t *testing.T) {
 			if !headerHasToken(header, "Vary", "X-Emby-Token") || (test.vary != "" && !headerHasToken(header, "Vary", test.vary)) {
 				t.Errorf("Vary = %q", header.Get("Vary"))
 			}
-			// Accept-Encoding belongs in Vary only when the negotiation outcome can change the representation.
 			wantNegotiable := len(test.wantBody) >= 1024
 			if got := headerHasToken(header, "Vary", "Accept-Encoding"); got != wantNegotiable {
 				t.Errorf("Vary Accept-Encoding = %v, want %v: %q", got, wantNegotiable, header.Get("Vary"))
 			}
 		})
 	}
-	// Range slices and streaming bodies keep their upstream framing while a slice
-	// spanning the whole entity is promoted to the compressed representation; HEAD
-	// keeps its no-body rules.
 	media := strings.Repeat("media-bytes-", 200)
 	image := "\xff\xd8\xff\xfe" + strings.Repeat("x", 1200) + "\xff\xd9"
 	short := strings.Repeat("range unavailable\n", 100)

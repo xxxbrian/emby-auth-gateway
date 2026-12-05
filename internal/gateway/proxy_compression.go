@@ -151,7 +151,7 @@ func (s *Server) writeRewrittenRepresentation(ex *proxyExchange, resp *http.Resp
 		// Content-Encoding suppresses net/http's type sniffing, so preserve
 		// the type the identity variant would have inferred for an untyped
 		// upstream body: both variants carry one Content-Type.
-		if w.Header().Get("Content-Type") == "" {
+		if _, hasContentType := w.Header()["Content-Type"]; !hasContentType {
 			w.Header().Set("Content-Type", http.DetectContentType(body))
 		}
 	}
