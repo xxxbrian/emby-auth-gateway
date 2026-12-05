@@ -12,6 +12,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // GuardHandler wraps next with a package-owned raw-path guard for composition
@@ -174,14 +176,11 @@ func (s *Server) serveReady(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveDiskAsset(w http.ResponseWriter, r *http.Request, assetPath string, canary bool) {
 	// Host injection is serve-time only: on-disk bytes are never modified.
 	if needsHostInject(assetPath) {
-		data, err := s.readAssetLimited(assetPath, maxInjectFileBytes)
-		if err != nil {
+		body, etag, ok := s.injectedAsset(r, assetPath)
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		host := injectHostForRequest(r, s.fallbackHost)
-		body := rewriteHostPlaceholder(data, host)
-		etag := etagForBytes(body)
 
 		h := w.Header()
 		h.Set("Content-Type", contentTypeFor(assetPath))
@@ -251,27 +250,41 @@ func (s *Server) openAssetFile(assetPath string) (*os.File, error) {
 	return f, nil
 }
 
-func (s *Server) readAssetLimited(assetPath string, limit int64) ([]byte, error) {
+// injectedAsset returns the host-rewritten body and ETag for one injected JS
+// asset. The rewrite is memoised per (host, asset, source version);
+// revalidation and repeated page loads must not re-read and re-hash the file.
+//
+// The version, the size check and the read all come from one opened descriptor,
+// and the version includes the inode and change time, so a replacement that
+// preserves size and mtime is still a miss and never serves a stale strong ETag.
+func (s *Server) injectedAsset(r *http.Request, assetPath string) ([]byte, string, bool) {
+	host := injectHostForRequest(r, s.fallbackHost)
 	f, err := s.openAssetFile(assetPath)
 	if err != nil {
-		return nil, err
+		return nil, "", false
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, err
+	// One Fstat on the opened descriptor supplies both the size guard and the
+	// cache version, so they describe the same bytes the read below returns.
+	// When it fails, serve the descriptor without reuse rather than fail: an
+	// unversioned response is still correct, only uncached.
+	var st unix.Stat_t
+	versioned := unix.Fstat(int(f.Fd()), &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size <= maxInjectFileBytes
+	if version, known := injectVersion(&st, versioned); known {
+		if cached, ok := s.injectCache.lookup(assetPath, host, version); ok {
+			return cached.body, cached.etag, true
+		}
 	}
-	if st.Size() > limit {
-		return nil, fmt.Errorf("file exceeds size limit")
+	data, err := io.ReadAll(io.LimitReader(f, maxInjectFileBytes+1))
+	if err != nil || int64(len(data)) > maxInjectFileBytes {
+		return nil, "", false
 	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, err
+	body := rewriteHostPlaceholder(data, host)
+	etag := etagForBody(body)
+	if version, known := injectVersion(&st, versioned); known {
+		s.injectCache.store(assetPath, host, version, body, etag)
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("file exceeds size limit")
-	}
-	return data, nil
+	return body, etag, true
 }
 
 func etagForFileInfo(st os.FileInfo) string {

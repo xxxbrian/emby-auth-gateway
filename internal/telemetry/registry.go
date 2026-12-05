@@ -18,6 +18,10 @@ const (
 	sessionTTL  = 5 * time.Minute
 	playbackTTL = 90 * time.Second
 
+	// heapSampleInterval reuses one heap reading across the /live frames of
+	// every connected admin tab.
+	heapSampleInterval = time.Second
+
 	// The rings hold only what /live and the history recorder read: the 1s
 	// ring covers the 10s rates plus the 1s peaks of minutes the recorder has
 	// not flushed yet; the 1m ring covers the 15m rates and recorder lag.
@@ -51,6 +55,13 @@ type Registry struct {
 	sessions  map[string]*sessionState
 	playbacks map[string]*playbackState
 	upstream  upstreamState
+
+	// heapMu serializes the heap check-and-refresh as a leaf lock so /live
+	// frames share one reading.
+	heapMu        sync.Mutex
+	heapSampledAt time.Time
+	lastHeap      uint64
+	heapSample    func() uint64
 
 	// stopped hands explicitly stopped playbacks (with their final report)
 	// to the history recorder, so playbacks shorter than one recorder tick
@@ -86,6 +97,7 @@ func New(emitter *observe.Emitter) *Registry {
 		bootID:          bootID,
 		started:         time.Now().UTC(),
 		now:             func() time.Time { return time.Now().UTC() },
+		heapSample:      readHeapBytes,
 		sessions:        make(map[string]*sessionState),
 		playbacks:       make(map[string]*playbackState),
 		stopped:         NewHandoff[Playback](stoppedPlaybackCapacity),
@@ -317,9 +329,8 @@ func (r *Registry) LiveSnapshot() Snapshot {
 	now := r.now()
 	audio := r.TranscodingSnapshot().Aggregate
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
 	goroutines := runtime.NumGoroutine()
+	heap := r.heapBytes(now)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -367,7 +378,7 @@ func (r *Registry) LiveSnapshot() Snapshot {
 		},
 		Runtime: RuntimeStatus{
 			Goroutines: goroutines,
-			HeapBytes:  ms.HeapAlloc,
+			HeapBytes:  heap,
 		},
 		Transcoding: audio,
 	}
@@ -653,6 +664,29 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 // may hold r.mu; the meter uses its own lock.
 func (r *Registry) activeTransferCountLocked() int {
 	return r.meter.ActiveTransferCount()
+}
+
+// heapBytes returns the cached heap reading, refreshed at most once per
+// interval. /live builds a frame per admin tab every 2s; ReadMemStats would
+// stop the world for each of them, so the whole check-and-refresh runs under a
+// leaf lock and waiters reuse the reading the first caller produced.
+func (r *Registry) heapBytes(now time.Time) uint64 {
+	r.heapMu.Lock()
+	defer r.heapMu.Unlock()
+	if !r.heapSampledAt.IsZero() && now.Sub(r.heapSampledAt) < heapSampleInterval {
+		return r.lastHeap
+	}
+	if r.heapSample != nil {
+		r.lastHeap = r.heapSample()
+	}
+	r.heapSampledAt = now
+	return r.lastHeap
+}
+
+func readHeapBytes() uint64 {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
 }
 
 func (r *Registry) expireLocked(now time.Time) {

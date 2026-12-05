@@ -13,7 +13,7 @@ import (
 
 func mediaModeForRequest(r *http.Request, rel string) string {
 	lower := strings.ToLower(rel)
-	if strings.Contains(lower, "/hls/") || strings.HasSuffix(lower, ".m3u8") || strings.HasSuffix(lower, ".ts") {
+	if strings.HasSuffix(lower, ".m3u8") || strings.HasSuffix(lower, ".ts") || hasHLSSegment(lower) {
 		return observe.MediaHLS
 	}
 	if r != nil && strings.TrimSpace(r.Header.Get("Range")) != "" {
@@ -22,15 +22,30 @@ func mediaModeForRequest(r *http.Request, rel string) string {
 	return observe.MediaDirect
 }
 
+// hasHLSSegment matches an exact hls/hls1 path segment. Emby serves fMP4
+// segments as /Videos/{id}/hls1/.../{n}.m4s, which carry no other HLS marker.
+func hasHLSSegment(lowerRel string) bool {
+	for _, segment := range strings.Split(strings.Trim(lowerRel, "/"), "/") {
+		if segment == "hls" || segment == "hls1" {
+			return true
+		}
+	}
+	return false
+}
+
 func mediaItemIDForRequest(rel string) string {
 	parts := strings.Split(strings.Trim(rel, "/"), "/")
 	if len(parts) < 2 {
 		return ""
 	}
-	if strings.EqualFold(parts[0], "Videos") || strings.EqualFold(parts[0], "Items") {
+	// Audio is a media route like Videos/Items; without it every music
+	// transfer ends with an empty item ID and is dropped from attribution.
+	switch {
+	case strings.EqualFold(parts[0], "Videos"), strings.EqualFold(parts[0], "Items"), strings.EqualFold(parts[0], "Audio"):
 		return strings.TrimSpace(parts[1])
+	default:
+		return ""
 	}
-	return ""
 }
 
 type mediaResponse struct {

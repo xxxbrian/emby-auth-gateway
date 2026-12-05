@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +60,225 @@ func subtitleSourceKey(upstream upstreamRequestSnapshot, itemID string, media tr
 	data, _ := json.Marshal([]any{upstream.baseURL, upstream.serverID, upstream.userID, itemID, media.ID, media.Size, media.RunTimeTicks, media.Container, facts})
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// The six scalar fields use the lower bits. A second spelling of a consumed
+// field sets the same bit twice and triggers a sorted replay.
+const (
+	msDefaultSubtitle uint16 = 1 << (6 + iota)
+	msHeaders
+	msStreams
+)
+
+const streamExternalBit uint16 = 1 << 11
+
+// webSubtitleMediaSource reads the consumed MediaSource and Stream fields from
+// the decoded JSON object instead of re-marshalling the source. Parity with the
+// round trip holds on consumed fields only: null leaves value fields as they
+// were, clears pointers, slices and maps, and a wrong type rejects the source.
+// Unconsumed fields such as Level, BitRate and ChannelLayout are skipped.
+// Colliding case spellings replay in ascending order to reproduce the round
+// trip's merge and per-spelling validation.
+func webSubtitleMediaSource(obj map[string]any) (transcode.MediaSource, bool) {
+	var media transcode.MediaSource
+	if !decodeSubtitleObject(obj, &media, applySubtitleMediaSource) || media.ID == "" {
+		return transcode.MediaSource{}, false
+	}
+	return media, true
+}
+
+// decodeSubtitleObject applies one consumed key at a time. A key reached twice
+// (colliding case spellings) resets target and replays every key in ascending
+// order, which is the order json.Marshal emits and therefore the order the old
+// round trip unmarshalled.
+func decodeSubtitleObject[T any](obj map[string]any, target *T, apply func(*T, string, any) (uint16, bool)) bool {
+	initial := *target
+	seen, collision := uint16(0), false
+	for key, value := range obj {
+		bit, ok := apply(target, key, value)
+		if bit != 0 && seen&bit != 0 {
+			collision = true
+		}
+		seen |= bit
+		if !ok {
+			return false
+		}
+	}
+	if !collision {
+		return true
+	}
+	*target = initial
+	for _, key := range slices.Sorted(maps.Keys(obj)) {
+		if _, ok := apply(target, key, obj[key]); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// applySubtitleMediaSource writes one consumed MediaSource key; bit is zero for
+// an unconsumed key.
+func applySubtitleMediaSource(media *transcode.MediaSource, key string, value any) (uint16, bool) {
+	for index, field := range [6]struct {
+		name string
+		dst  any
+	}{{"Id", &media.ID}, {"Name", &media.Name}, {"Container", &media.Container},
+		{"DirectStreamUrl", &media.DirectStreamURL}, {"Size", &media.Size}, {"RunTimeTicks", &media.RunTimeTicks}} {
+		if !strings.EqualFold(key, field.name) {
+			continue
+		}
+		bit := uint16(1) << index
+		if value == nil {
+			return bit, true
+		}
+		switch dst := field.dst.(type) {
+		case *string:
+			text, ok := subtitleNullableString(value)
+			*dst = text
+			return bit, ok
+		case *int64:
+			number, _, ok := subtitleInt(value)
+			*dst = number
+			return bit, ok
+		}
+	}
+	switch {
+	case strings.EqualFold(key, "DefaultSubtitleStreamIndex"):
+		if value == nil {
+			media.DefaultSubtitleStreamIndex = nil
+			return msDefaultSubtitle, true
+		}
+		number, _, ok := subtitleInt(value)
+		if !ok {
+			return msDefaultSubtitle, false
+		}
+		converted := int(number)
+		media.DefaultSubtitleStreamIndex = &converted
+		return msDefaultSubtitle, true
+	case strings.EqualFold(key, "RequiredHttpHeaders"):
+		if value == nil {
+			media.RequiredHTTPHeaders = nil
+			return msHeaders, true
+		}
+		headers, isMap := value.(map[string]any)
+		if !isMap {
+			return msHeaders, false
+		}
+		if media.RequiredHTTPHeaders == nil {
+			media.RequiredHTTPHeaders = make(map[string]string, len(headers))
+		}
+		for name, raw := range headers {
+			text, ok := subtitleNullableString(raw)
+			if !ok {
+				return msHeaders, false
+			}
+			media.RequiredHTTPHeaders[name] = text
+		}
+		return msHeaders, true
+	case strings.EqualFold(key, "MediaStreams"):
+		if value == nil {
+			media.MediaStreams = nil
+			return msStreams, true
+		}
+		streams, isList := value.([]any)
+		if !isList {
+			return msStreams, false
+		}
+		if len(streams) == 0 {
+			media.MediaStreams = []transcode.Stream{}
+			return msStreams, true
+		}
+		reused := media.MediaStreams[:cap(media.MediaStreams)]
+		if missing := len(streams) - len(reused); missing > 0 {
+			reused = append(reused, make([]transcode.Stream, missing)...)
+		}
+		media.MediaStreams = reused[:len(streams)]
+		for index, entry := range streams {
+			if fields, isMap := entry.(map[string]any); entry != nil && (!isMap || !webSubtitleStream(fields, &media.MediaStreams[index])) {
+				return msStreams, false
+			}
+		}
+		return msStreams, true
+	}
+	return 0, true
+}
+
+// subtitleNullableString maps null to empty and rejects every other non-string.
+func subtitleNullableString(value any) (string, bool) {
+	if value == nil {
+		return "", true
+	}
+	text, ok := value.(string)
+	return text, ok
+}
+
+// subtitleInt reads an integer: a string or fraction is an error, and present
+// reports a non-null value so a *int target keeps nil for an explicit null.
+func subtitleInt(value any) (number int64, present, ok bool) {
+	if value == nil {
+		return 0, false, true
+	}
+	if jsonNumber, isNumber := value.(json.Number); isNumber {
+		parsed, err := jsonNumber.Int64()
+		return parsed, true, err == nil
+	}
+	float, isFloat := value.(float64)
+	if !isFloat || float != math.Trunc(float) || float < -1<<53 || float > 1<<53 {
+		return 0, true, false
+	}
+	return int64(float), true, true
+}
+
+// webSubtitleStream fills the stream fields the source key and track builder
+// read; a bad string, integer or bool rejects the whole source.
+func webSubtitleStream(obj map[string]any, stream *transcode.Stream) bool {
+	return decodeSubtitleObject(obj, stream, applySubtitleStream)
+}
+
+// applySubtitleStream writes one consumed stream field. bit is zero for an
+// unconsumed key.
+func applySubtitleStream(stream *transcode.Stream, key string, value any) (uint16, bool) {
+	for index, field := range []struct {
+		name string
+		dst  *string
+	}{{"Type", &stream.Type}, {"Codec", &stream.Codec}, {"Profile", &stream.Profile},
+		{"DeliveryUrl", &stream.DeliveryURL}, {"DeliveryMethod", &stream.DeliveryMethod}} {
+		if !strings.EqualFold(key, field.name) {
+			continue
+		}
+		bit := uint16(1) << index
+		if value == nil {
+			return bit, true
+		}
+		text, ok := subtitleNullableString(value)
+		*field.dst = text
+		return bit, ok
+	}
+	for index, field := range []struct {
+		name string
+		dst  *int
+	}{{"Index", &stream.Index}, {"BitDepth", &stream.BitDepth}, {"Width", &stream.Width},
+		{"Height", &stream.Height}, {"Channels", &stream.Channels}, {"SampleRate", &stream.SampleRate}} {
+		if !strings.EqualFold(key, field.name) {
+			continue
+		}
+		bit := uint16(1) << (5 + index)
+		if value == nil {
+			return bit, true
+		}
+		number, _, ok := subtitleInt(value)
+		*field.dst = int(number)
+		return bit, ok
+	}
+	if !strings.EqualFold(key, "IsExternal") {
+		return 0, true
+	}
+	if value == nil {
+		return streamExternalBit, true
+	}
+	flag, ok := value.(bool)
+	stream.IsExternal = flag
+	return streamExternalBit, ok
 }
 
 // Only deliberate detail/PlaybackInfo requests can probe upstream subtitle
@@ -144,9 +366,8 @@ func (s *Server) prepareWebSubtitleSource(ctx context.Context, rw proxyRewriter,
 	if !ok {
 		return false
 	}
-	data, err := json.Marshal(obj)
-	var media transcode.MediaSource
-	if err != nil || json.Unmarshal(data, &media) != nil || itemID == "" || media.ID == "" {
+	media, ok := webSubtitleMediaSource(obj)
+	if !ok || itemID == "" {
 		obj["MediaStreams"] = filterSubtitleStreams(streams, nil)
 		obj["HasSubtitles"], obj["DefaultSubtitleStreamIndex"] = false, -1
 		return false

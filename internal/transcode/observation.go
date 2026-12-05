@@ -3,7 +3,6 @@ package transcode
 import (
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -128,23 +127,22 @@ func (m *Manager) jobView(j *job, entries map[string]int64) JobView {
 }
 
 func (m *Manager) publishObservation() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.publishObservationWithMetrics(nil)
+}
+
+// publishObservationWithMetrics builds the whole frame once, including the
+// process metrics sampled by observe(). Publishing twice (a frame without
+// metrics, then a patched copy) exposed an intermediate frame with null RSS/CPU.
+func (m *Manager) publishObservationWithMetrics(metrics map[string]processMetrics) {
 	used, reserved, pinned, hits, misses, evictions := m.cache.stats()
+	grouped := m.cache.sizesByJob()
+	m.mu.Lock()
 	o := Observation{BootID: m.cfg.BootID, At: time.Now().UTC(), Aggregate: Aggregate{Enabled: true, FFmpegVersion: m.version, WorkerLimit: m.cfg.Workers, CacheBytes: used, CacheBudgetBytes: m.cfg.CacheBytes, ReservedBytes: reserved, PinnedBytes: pinned, CacheHits: hits, CacheMisses: misses, CacheEvictions: evictions}, Jobs: []JobView{}, Recent: append([]JobView{}, m.recent...)}
-	grouped := map[string]map[string]int64{}
-	for key, size := range m.cache.keys("") {
-		id, index, ok := strings.Cut(key, "/")
-		if !ok {
-			continue
-		}
-		if grouped[id] == nil {
-			grouped[id] = map[string]int64{}
-		}
-		grouped[id][index] = size
-	}
 	for _, j := range sortedJobs(m.jobs) {
 		view := m.jobView(j, grouped[j.id])
+		if metric, ok := metrics[j.id]; ok {
+			view.RSSBytes, view.CPUPercent = metric.RSS, metric.CPU
+		}
 		o.Jobs = append(o.Jobs, view)
 		switch j.state {
 		case "preparing":
@@ -159,6 +157,7 @@ func (m *Manager) publishObservation() {
 			o.Aggregate.Ready++
 		}
 	}
+	m.mu.Unlock()
 	m.observation.Store(&o)
 }
 
@@ -196,15 +195,7 @@ func (m *Manager) observe() {
 				next[pid] = sample
 			}
 			previous = next
-			m.publishObservation()
-			current := m.Snapshot()
-			o := current
-			o.Jobs = append([]JobView(nil), current.Jobs...)
-			for i := range o.Jobs {
-				metric := metrics[o.Jobs[i].ID]
-				o.Jobs[i].RSSBytes, o.Jobs[i].CPUPercent = metric.RSS, metric.CPU
-			}
-			m.observation.Store(&o)
+			m.publishObservationWithMetrics(metrics)
 		}
 	}
 }
