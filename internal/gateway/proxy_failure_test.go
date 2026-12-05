@@ -60,16 +60,17 @@ func TestPreHeaderProxyFailureAuditsSafely(t *testing.T) {
 			server := NewServer(Config{}, store)
 			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items", nil).WithContext(tt.ctx)
 			writer := httptest.NewRecorder()
+			ex := server.testExchange(writer, req, "/Items", &Session{})
 			if !tt.wantAudit {
 				requireAbortHandler(t, func() {
-					server.handlePreHeaderProxyFailure(writer, req, "/Items", &Session{}, tt.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Millisecond})
+					server.handlePreHeaderProxyFailure(ex, tt.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Millisecond})
 				})
 				if len(store.AuditLogs) != 0 || writer.Body.Len() != 0 {
 					t.Fatal("canceled request produced an audit or body")
 				}
 				return
 			}
-			server.handlePreHeaderProxyFailure(writer, req, "/Items", &Session{}, tt.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Millisecond, UpstreamStatus: http.StatusPartialContent})
+			server.handlePreHeaderProxyFailure(ex, tt.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Millisecond, UpstreamStatus: http.StatusPartialContent})
 			if writer.Code != tt.wantStatus || len(store.AuditLogs) != 1 {
 				t.Fatal("pre-header failure response or audit was incorrect")
 			}
@@ -194,16 +195,17 @@ func TestUpgradeProxyFailureUsesStructuredHandler(t *testing.T) {
 			}
 			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/socket", nil).WithContext(ctx)
 			writer := httptest.NewRecorder()
+			ex := server.testExchange(writer, req, "/socket", &Session{})
 			if tt.canceled {
 				requireAbortHandler(t, func() {
-					server.handleUpgradeProxy(writer, req, target, &Session{}, upstreamRequestSnapshot{}, "", "/socket")
+					server.handleUpgradeProxy(ex, target)
 				})
 				if len(store.AuditLogs) != 0 || len(writer.Header()) != 0 || writer.Body.Len() != 0 {
 					t.Fatal("canceled upgrade produced an audit, headers, or body")
 				}
 				return
 			}
-			server.handleUpgradeProxy(writer, req, target, &Session{}, upstreamRequestSnapshot{}, "", "/socket")
+			server.handleUpgradeProxy(ex, target)
 			if writer.Code != tt.wantStatus || len(store.AuditLogs) != 1 {
 				t.Fatal("upgrade failure response or audit was incorrect")
 			}
@@ -231,7 +233,7 @@ func TestUpgradeProxySuppressesFailureAfterSuccessfulHijack(t *testing.T) {
 	writer := &hijackFailureWriter{header: http.Header{}}
 	wrappedWriter := &unwrapOnlyResponseWriter{ResponseWriter: writer}
 
-	server.handleUpgradeProxy(wrappedWriter, req, target, &Session{}, upstreamRequestSnapshot{}, "", "/socket")
+	server.handleUpgradeProxy(server.testExchange(wrappedWriter, req, "/socket", &Session{}), target)
 	if len(store.AuditLogs) != 0 || writer.writeHeaders != 0 || writer.writes != 0 || !writer.hijacked {
 		t.Fatal("post-hijack upgrade failure produced an audit or fallback response")
 	}
@@ -269,7 +271,9 @@ func TestUpgradeProxyRejectsNonSwitchingResponses(t *testing.T) {
 			writer.Header().Set("X-Gateway-Fixture", "gateway")
 			target := &url.URL{Scheme: "http", Host: "backend.test", Path: "/emby/socket"}
 			upstream := upstreamRequestSnapshot{baseURL: "http://backend.test/emby"}
-			server.handleUpgradeProxy(writer, req, target, &Session{}, upstream, "", "/socket")
+			ex := server.testExchange(writer, req, "/socket", &Session{})
+			ex.setUpstream(upstream)
+			server.handleUpgradeProxy(ex, target)
 
 			resp := writer.Result()
 			defer resp.Body.Close()
@@ -370,11 +374,10 @@ func TestCookieMediaBufferedPreHeaderReadFailureCachePolicy(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			server := NewServer(Config{}, NewMemoryStore())
-			ctx := context.WithValue(context.Background(), resourceCookieContextKey{}, resourceRouteMedia)
-			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby"+tt.path, nil).WithContext(ctx)
+			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby"+tt.path, nil)
 			writer := httptest.NewRecorder()
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{tt.contentType}, "Cache-Control": []string{"public"}, "ETag": []string{`"stale"`}, "Vary": []string{"Origin"}}, Body: io.NopCloser(errorMediaReader{err: tt.err}), ContentLength: -1, Request: req}
-			server.writeProxyResponseWithSnapshot(writer, req, tt.path, resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+			server.writeProxyResponse(server.testExchange(writer, req, tt.path, &Session{}), resp, classifyProxyResponse(req, tt.path, resp))
 			if writer.Code != tt.want || writer.Header().Get("Cache-Control") != "private, no-store" || writer.Header().Get("Vary") != "Cookie" || writer.Header().Get("ETag") != "" {
 				t.Fatalf("status/cache/vary/etag = %d/%q/%q/%q", writer.Code, writer.Header().Get("Cache-Control"), writer.Header().Get("Vary"), writer.Header().Get("ETag"))
 			}

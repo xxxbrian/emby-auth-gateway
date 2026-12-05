@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,8 +17,6 @@ const playbackOptionsBodyLimit = 2 << 20
 
 var errPlaybackOption = errors.New("unsupported or conflicting playback option")
 
-type playbackOptionsKey struct{}
-
 type playbackOptions struct {
 	previousID string
 	request    transcode.Request
@@ -33,7 +30,7 @@ type playbackParameters struct {
 	body  map[string][]json.RawMessage
 }
 
-func withPlaybackOptions(r *http.Request) *http.Request {
+func loadPlaybackOptions(r *http.Request) *playbackOptions {
 	var data []byte
 	if r.Method == http.MethodPost && r.Body != nil && r.Body != http.NoBody {
 		original := r.Body
@@ -48,14 +45,14 @@ func withPlaybackOptions(r *http.Request) *http.Request {
 		}
 		r.Body = &playbackReplayBody{Reader: replay, Closer: original}
 		if err != nil || len(data) > playbackOptionsBodyLimit {
-			return r
+			return nil
 		}
 	}
 	options, err := parsePlaybackOptions(r.Method, r.URL.Query(), data)
 	if err != nil {
-		return r
+		return nil
 	}
-	return r.WithContext(context.WithValue(r.Context(), playbackOptionsKey{}, options))
+	return options
 }
 
 type playbackReplayBody struct {

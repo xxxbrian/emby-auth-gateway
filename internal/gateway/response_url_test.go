@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -38,7 +39,7 @@ func TestRewriteMediaReference(t *testing.T) {
 	if absolute != "https://media.example.com/emby/Videos/a/stream?api_key=gateway-token" {
 		t.Fatalf("absolute = %q", absolute)
 	}
-	rewritten := rewriteJSONValueWithSnapshot(map[string]any{"DirectStreamUrl": "https://outside.example.com/file?api_key=backend-token"}, session, testResponseUpstreamSnapshot("https://backend.example.com:443/emby/"), gateway, public, "gateway-server").(map[string]any)
+	rewritten := (proxyRewriter{session: session, upstream: testResponseUpstreamSnapshot("https://backend.example.com:443/emby/"), clientToken: gateway, publicBase: public, serverID: "gateway-server"}).rewriteJSONValue(map[string]any{"DirectStreamUrl": "https://outside.example.com/file?api_key=backend-token"}).(map[string]any)
 	if got := rewritten["DirectStreamUrl"]; got != "" {
 		t.Fatalf("external media field = %q", got)
 	}
@@ -62,7 +63,7 @@ func TestResponseURLRewritesUseCapturedSnapshotAfterRuntimeChange(t *testing.T) 
 	if got := rewriteResponseLocation(input, "/Items/a", session, upstream, gatewayToken, publicBase, "gateway-server"); got != publicBase+want {
 		t.Fatalf("location rewrite = %q", got)
 	}
-	if got := rewriteStringWithSnapshot("backend-token backend-user backend-server", session, upstream, gatewayToken, publicBase, "gateway-server"); got != "gateway-token gateway-user gateway-server" {
+	if got := (proxyRewriter{session: session, upstream: upstream, clientToken: gatewayToken, publicBase: publicBase, serverID: "gateway-server"}).rewriteString("backend-token backend-user backend-server"); got != "gateway-token gateway-user gateway-server" {
 		t.Fatalf("scalar rewrite = %q", got)
 	}
 	if strings.Contains(strings.Join([]string{rewriteMediaReference(input, session, upstream, gatewayToken, publicBase, "gateway-server", false), rewriteM3U8Reference(input, "/Videos/a/master.m3u8", session, upstream, gatewayToken, publicBase, "gateway-server"), rewriteResponseLocation(input, "/Items/a", session, upstream, gatewayToken, publicBase, "gateway-server")}, " "), changedRuntime.baseURL) {
@@ -100,13 +101,17 @@ func TestRewriteResponseLocation(t *testing.T) {
 
 func TestProxyResponseHeadersRewriteLocations(t *testing.T) {
 	session := testSession()
-	dst := make(http.Header)
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{
 		"Location":         []string{"https://backend.example.com/emby/Items/a?api_key=backend-token"},
 		"Content-Location": []string{"/emby/Items/b?api_key=backend-token"},
 	}}
 	req := lifecycleGatewayRequest("/emby/Items/a")
-	commitProxyResponseHeaders(dst, req, resp, proxyResponsePassthrough, "/Items/a", session, testResponseUpstreamSnapshot("https://backend.example.com/emby"), "gateway-token", "https://media.example.com/emby", "gateway-server")
+	writer := httptest.NewRecorder()
+	ex := (&Server{cfg: Config{GatewayServerID: "gateway-server"}}).testExchange(writer, req, "/Items/a", session)
+	ex.clientToken, ex.publicBase, ex.publicBaseSet = "gateway-token", "https://media.example.com/emby", true
+	ex.setUpstream(testResponseUpstreamSnapshot("https://backend.example.com/emby"))
+	commitProxyResponseHeaders(ex, resp, proxyResponsePassthrough)
+	dst := writer.Header()
 	if got := dst.Get("Location"); got != "https://media.example.com/emby/Items/a" {
 		t.Fatalf("Location = %q", got)
 	}
@@ -117,7 +122,7 @@ func TestProxyResponseHeadersRewriteLocations(t *testing.T) {
 
 func TestForeignAliasMediaURLComposesOnceWithGatewayBase(t *testing.T) {
 	session := testSession()
-	value := rewriteJSONValueWithSnapshot(map[string]any{"DirectStreamUrl": "https://cdn.example.com/emby/videos/item/stream?api_key=backend-token"}, session, testResponseUpstreamSnapshot("https://backend.example.com/emby"), "gateway-token", "https://media.example.com/emby", "gateway-server").(map[string]any)
+	value := (proxyRewriter{session: session, upstream: testResponseUpstreamSnapshot("https://backend.example.com/emby"), clientToken: "gateway-token", publicBase: "https://media.example.com/emby", serverID: "gateway-server"}).rewriteJSONValue(map[string]any{"DirectStreamUrl": "https://cdn.example.com/emby/videos/item/stream?api_key=backend-token"}).(map[string]any)
 	media := value["DirectStreamUrl"].(string)
 	composed := "/emby" + media
 	if media != "/videos/item/stream?api_key=gateway-token" || composed != "/emby/videos/item/stream?api_key=gateway-token" || strings.Contains(composed, "/emby/https://") {

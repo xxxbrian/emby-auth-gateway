@@ -22,33 +22,6 @@ const (
 	anonymousImageReadIdleTimeout = proxyResponseHeaderTimeout
 )
 
-func isAnonymousItemImageRoute(r *http.Request, rel string) bool {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		return false
-	}
-	if !canonicalResourceRoute(r, rel) {
-		return false
-	}
-	parts := strings.Split(rel[1:], "/")
-	if len(parts) != 4 && len(parts) != 5 {
-		return false
-	}
-	if !strings.EqualFold(parts[0], "Items") || parts[1] == "" || !strings.EqualFold(parts[2], "Images") || parts[3] == "" {
-		return false
-	}
-	if len(parts) == 5 {
-		if parts[4] == "" {
-			return false
-		}
-		for _, r := range parts[4] {
-			if r < '0' || r > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func hasReservedResourceCookie(r *http.Request) bool {
 	for _, value := range r.Header.Values("Cookie") {
 		for _, part := range strings.Split(value, ";") {
@@ -61,7 +34,8 @@ func hasReservedResourceCookie(r *http.Request) bool {
 	return false
 }
 
-func (s *Server) handleAnonymousItemImage(w http.ResponseWriter, r *http.Request, rel string) {
+func (s *Server) handleAnonymousItemImage(ex *proxyExchange) {
+	w, r, rel := ex.w, ex.r, ex.route.rel
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
 	if !s.acquireAnonymousImageSlot(ctx) {
@@ -112,7 +86,7 @@ func (s *Server) handleAnonymousItemImage(w http.ResponseWriter, r *http.Request
 	}
 	resp.Body = anonymousImageIdleBody{ReadCloser: resp.Body, cancel: cancelUpstream}
 	defer resp.Body.Close()
-	s.writeAnonymousImageResponse(w, r, rel, resp)
+	s.writeAnonymousImageResponse(ex, resp)
 }
 
 type anonymousImageIdleBody struct {
@@ -212,7 +186,8 @@ func copyAnonymousImageRequestHeaders(dst, src http.Header) {
 	}
 }
 
-func (s *Server) writeAnonymousImageResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response) {
+func (s *Server) writeAnonymousImageResponse(ex *proxyExchange, resp *http.Response) {
+	w, r := ex.w, ex.r
 	abortIfAnonymousImageCanceled(w, r.Context())
 	w.Header().Set("Cache-Control", "no-store")
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest && resp.StatusCode != http.StatusNotModified {
@@ -225,10 +200,10 @@ func (s *Server) writeAnonymousImageResponse(w http.ResponseWriter, r *http.Requ
 		w.WriteHeader(http.StatusNotModified)
 		return
 	case http.StatusOK:
-		s.writeAnonymousFullImage(w, r, rel, resp)
+		s.writeAnonymousFullImage(ex, resp)
 		return
 	case http.StatusPartialContent:
-		s.writeAnonymousPartialImage(w, r, rel, resp)
+		s.writeAnonymousPartialImage(ex, resp)
 		return
 	default:
 		w.WriteHeader(resp.StatusCode)
@@ -236,7 +211,8 @@ func (s *Server) writeAnonymousImageResponse(w http.ResponseWriter, r *http.Requ
 	}
 }
 
-func (s *Server) writeAnonymousFullImage(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response) {
+func (s *Server) writeAnonymousFullImage(ex *proxyExchange, resp *http.Response) {
+	w, r := ex.w, ex.r
 	if !isImageContentType(resp.Header.Get("Content-Type")) {
 		writeAnonymousImageError(w, http.StatusBadGateway)
 		return
@@ -299,13 +275,14 @@ func (s *Server) writeAnonymousFullImage(w http.ResponseWriter, r *http.Request,
 	}
 	if err != nil {
 		if r.Context().Err() == nil {
-			s.abortProxyBody(r, rel, nil, err)
+			s.abortProxyBody(ex, err)
 		}
 		panic(http.ErrAbortHandler)
 	}
 }
 
-func (s *Server) writeAnonymousPartialImage(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response) {
+func (s *Server) writeAnonymousPartialImage(ex *proxyExchange, resp *http.Response) {
+	w, r := ex.w, ex.r
 	expectedLength, ok := anonymousContentRangeLength(resp.Header.Get("Content-Range"), resp.ContentLength)
 	if !isImageContentType(resp.Header.Get("Content-Type")) || !ok {
 		writeAnonymousImageError(w, http.StatusBadGateway)
@@ -326,7 +303,7 @@ func (s *Server) writeAnonymousPartialImage(w http.ResponseWriter, r *http.Reque
 	copyAnonymousImageResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(http.StatusPartialContent)
 	// The first byte is re-fed so it is counted as ingress/egress with the rest.
-	s.copyAnonymousImageRangeOrAbort(w, r, rel, io.MultiReader(bytes.NewReader(first[:]), resp.Body), expectedLength)
+	s.copyAnonymousImageRangeOrAbort(ex, io.MultiReader(bytes.NewReader(first[:]), resp.Body), expectedLength)
 }
 
 // copyAnonymousImageRangeOrAbort streams an anonymous image range. Images
@@ -334,13 +311,13 @@ func (s *Server) writeAnonymousPartialImage(w http.ResponseWriter, r *http.Reque
 // non-force reconfigure) and opens no media transfer, but it keeps the
 // expected-length check, aggregate bandwidth counting, the failure audit and
 // the http.ErrAbortHandler semantics of media copies.
-func (s *Server) copyAnonymousImageRangeOrAbort(w http.ResponseWriter, r *http.Request, rel string, src io.Reader, expectedLength int64) {
-	result := copyMediaBody(newCountedWriter(w, s.meter, nil), newCountedReader(src, s.meter, nil), expectedLength)
+func (s *Server) copyAnonymousImageRangeOrAbort(ex *proxyExchange, src io.Reader, expectedLength int64) {
+	result := copyMediaBody(newCountedWriter(ex.w, s.meter, nil), newCountedReader(src, s.meter, nil), expectedLength)
 	if result.Err == nil {
 		return
 	}
-	if r.Context().Err() == nil {
-		s.auditMediaCopyFailure(r, rel, http.StatusPartialContent, nil, result)
+	if ex.r.Context().Err() == nil {
+		s.auditMediaCopyFailure(ex, http.StatusPartialContent, result)
 	}
 	panic(http.ErrAbortHandler)
 }

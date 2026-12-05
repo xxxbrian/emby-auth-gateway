@@ -30,7 +30,7 @@ func TestActiveMediaCopiesTracksInflightCopy(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		server.copyMediaReaderOrAbort(writer, req, "/Videos/item/stream", src, int64(len(src.payload)), http.StatusOK, &Session{})
+		server.copyMediaReaderOrAbort(server.testExchange(writer, req, "/Videos/item/stream", &Session{}), src, int64(len(src.payload)), http.StatusOK)
 	}()
 
 	select {

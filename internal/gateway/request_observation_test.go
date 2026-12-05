@@ -163,8 +163,11 @@ func TestOverlayFailureEmitsReliabilityAndThrottledAudit(t *testing.T) {
 		return map[string]any{"Items": []any{map[string]any{"Id": "item-1", "Type": "Movie", "UserData": map[string]any{}}}}
 	}
 
-	s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, value(), session, upstreamRequestSnapshot{}, "gateway-token", "")
-	s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, value(), session, upstreamRequestSnapshot{}, "gateway-token", "")
+	ex := s.testExchange(httptest.NewRecorder(), r, "/Users/gateway-user/Items", session)
+	ex.clientToken, ex.publicBaseSet = "gateway-token", true
+
+	s.rewriteProxyJSON(r.Context(), ex, value())
+	s.rewriteProxyJSON(r.Context(), ex, value())
 	rel := eventsOf(drainEvents(em), observe.KindReliability)
 	if len(rel) != 2 || rel[0].ErrorKind != observe.ReliabilityOverlay {
 		t.Fatalf("reliability events = %+v", rel)
@@ -185,7 +188,7 @@ func TestOverlayFailureEmitsReliabilityAndThrottledAudit(t *testing.T) {
 		t.Fatalf("overlay audits = %d, want one per interval", n)
 	}
 	s.overlayAuditAt.Store(time.Now().Add(-overlayAuditInterval - time.Second).UnixNano())
-	s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, value(), session, upstreamRequestSnapshot{}, "gateway-token", "")
+	s.rewriteProxyJSON(r.Context(), ex, value())
 	if n := count(); n != 2 {
 		t.Fatalf("overlay audits after interval = %d", n)
 	}
@@ -193,7 +196,9 @@ func TestOverlayFailureEmitsReliabilityAndThrottledAudit(t *testing.T) {
 	// A client that went away is not a gateway failure.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r.WithContext(ctx), value(), session, upstreamRequestSnapshot{}, "gateway-token", "")
+	canceledEx := *ex
+	canceledEx.r = r.WithContext(ctx)
+	s.rewriteProxyJSON(ctx, &canceledEx, value())
 	if rel := eventsOf(drainEvents(em), observe.KindReliability); len(rel) != 1 {
 		t.Fatalf("canceled overlay emitted: %+v", rel)
 	}

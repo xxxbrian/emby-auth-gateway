@@ -8,19 +8,16 @@ import (
 	"time"
 )
 
-func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context, r *http.Request, v any, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) any {
-	rewritten := rewriteJSONValueWithSnapshot(v, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+func (s *Server) rewriteProxyJSON(ctx context.Context, ex *proxyExchange, v any) any {
+	r, session := ex.r, ex.session
+	rewritten := ex.responseRewriter().rewriteJSONValue(v)
 	if session == nil {
 		return rewritten
 	}
-	if filtered, _ := ctx.Value(subtitlesFilteredKey{}).(bool); !filtered && s.isSubtitleWebRequest(r, session) {
-		s.filterWebSubtitles(ctx, r, rewritten, session, upstream, gatewayToken, false)
+	if !ex.subtitlesFiltered && s.isSubtitleWebRequest(r, session) {
+		s.filterWebSubtitles(ctx, ex, rewritten, false)
 	}
-	rel := ""
-	if r != nil {
-		rel, _ = s.relativePath(r.URL.Path)
-	}
-	rawItems := selectResponseBaseItems(v, rel)
+	rawItems := selectResponseBaseItems(v, ex.route)
 	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDsFromBaseItems(rawItems))
 	if err != nil {
 		s.noteOverlayFailure(ctx, r, session, err)
@@ -36,7 +33,7 @@ func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context
 			}
 		}
 	}
-	items := selectResponseBaseItems(rewritten, rel)
+	items := selectResponseBaseItems(rewritten, ex.route)
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	var aggregates PlaybackAggregates
 	if len(seriesIDs)+len(seasonIDs) != 0 {
@@ -45,7 +42,7 @@ func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context
 			s.noteOverlayFailure(ctx, r, session, err)
 			aggregates = PlaybackAggregates{Series: map[string]PlaybackAggregate{}, Seasons: map[string]PlaybackAggregate{}}
 		}
-		s.applyChildCountsToAggregates(ctx, r, session, gatewayToken, items, &aggregates)
+		s.applyChildCountsToAggregates(ctx, r, session, ex.clientToken, items, &aggregates)
 	}
 	s.overlayUserData(items, session, states, aggregates)
 	return rewritten
@@ -135,16 +132,16 @@ func applyAggregateTotal(aggregates *PlaybackAggregates, itemID string, count in
 	}
 }
 
-func selectResponseBaseItems(v any, rel string) []map[string]any {
+func selectResponseBaseItems(v any, route proxyRoute) []map[string]any {
 	var items []map[string]any
 	switch {
-	case isSessionsPath(rel):
+	case route.isSessionsPath():
 		for _, session := range extractItems(v) {
 			if item, ok := mapField(session, "NowPlayingItem"); ok && isBaseItemJSON(item) {
 				items = append(items, item)
 			}
 		}
-	case equalPath(rel, "/Movies/Recommendations"):
+	case route.isRecommendationsPath():
 		for _, group := range extractItems(v) {
 			if value, ok := field(group, "Items"); ok {
 				children, _ := value.([]any)

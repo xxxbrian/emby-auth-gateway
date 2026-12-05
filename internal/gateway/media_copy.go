@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"time"
 )
 
@@ -144,7 +143,7 @@ func classifyMediaCopyOutcome(result mediaCopyResult) mediaCopyOutcome {
 	return mediaCopyOutcomeSuccess
 }
 
-func (s *Server) auditMediaCopyFailure(r *http.Request, rel string, upstreamStatus int, session *Session, result mediaCopyResult) {
+func (s *Server) auditMediaCopyFailure(ex *proxyExchange, upstreamStatus int, result mediaCopyResult) {
 	if result.Direction == mediaDirectionDownstream && !isTimeoutError(result.Err) {
 		return
 	}
@@ -160,20 +159,12 @@ func (s *Server) auditMediaCopyFailure(r *http.Request, rel string, upstreamStat
 	} else if errors.Is(result.Err, errMediaLengthMismatch) {
 		errorKind = "upstream_length_mismatch"
 	}
-	s.audit(r.Context(), AuditLog{
-		GatewayUserID:     sessionGatewayUserID(session),
-		SyntheticUserID:   sessionSyntheticUserID(session),
-		Event:             event,
-		Message:           message,
-		RemoteIP:          s.clientIP(r),
-		Method:            r.Method,
-		Path:              rel,
-		Status:            upstreamStatus,
-		ErrorKind:         errorKind,
-		Direction:         result.Direction,
-		BytesTransferred:  result.BytesWritten,
-		DurationMS:        int(result.Duration.Milliseconds()),
-		UpstreamStatus:    upstreamStatus,
-		ResponseCommitted: true,
-	})
+	entry := ex.auditEntry(event, message, upstreamStatus)
+	entry.ErrorKind = errorKind
+	entry.Direction = result.Direction
+	entry.BytesTransferred = result.BytesWritten
+	entry.DurationMS = int(result.Duration.Milliseconds())
+	entry.UpstreamStatus = upstreamStatus
+	entry.ResponseCommitted = true
+	s.audit(ex.r.Context(), entry)
 }

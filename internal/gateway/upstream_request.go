@@ -70,14 +70,14 @@ func (s *Server) doUpstream(client *http.Client, req *http.Request) (*http.Respo
 	return resp, nil
 }
 
-// refreshAudit names the client request a backend token refresh serves, so
+// refreshAudit names the client exchange a backend token refresh serves, so
 // the refresh outcome is audited against it. when completes the audit
-// message, e.g. "after unauthorized response".
+// message, e.g. "after unauthorized response". path overrides ex.route.rel
+// for derived internal fetches.
 type refreshAudit struct {
-	r       *http.Request
-	rel     string
-	session *Session
-	when    string
+	ex   *proxyExchange
+	when string
+	path string
 }
 
 // refreshAndAudit rotates the shared backend token once
@@ -85,16 +85,16 @@ type refreshAudit struct {
 // when audit is non-nil. ok reports a confirmed, successful refresh; only
 // then is the returned snapshot different from upstream.
 func (s *Server) refreshAndAudit(ctx context.Context, upstream upstreamRequestSnapshot, audit *refreshAudit) (upstreamRequestSnapshot, bool, error) {
-	webSocket := audit != nil && isWebSocketUpgradeRoute(audit.r, audit.rel)
+	webSocket := audit != nil && audit.ex != nil && audit.ex.isWebSocketUpgrade()
 	refreshed, confirmed, err := s.refreshAfterUnauthorized(ctx, upstream, webSocket)
 	if confirmed && err == nil {
-		if audit != nil {
-			s.auditBackendTokenRefresh(audit.r, audit.rel, audit.session, "backend_token_refresh", "backend token refreshed "+audit.when, http.StatusOK)
+		if audit != nil && audit.ex != nil {
+			s.auditBackendTokenRefresh(audit.ex, audit.path, "backend_token_refresh", "backend token refreshed "+audit.when, http.StatusOK)
 		}
 		return refreshed, true, nil
 	}
-	if audit != nil {
-		s.auditBackendTokenRefreshFailure(ctx, audit.r, audit.rel, audit.session, confirmed, err, "backend token refresh failed "+audit.when)
+	if audit != nil && audit.ex != nil {
+		s.auditBackendTokenRefreshFailure(ctx, audit.ex, audit.path, confirmed, err, "backend token refresh failed "+audit.when)
 	}
 	return upstream, false, err
 }

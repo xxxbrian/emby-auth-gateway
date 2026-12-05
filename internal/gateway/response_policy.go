@@ -132,8 +132,10 @@ func connectionNominatedHeaders(h http.Header) map[string]struct{} {
 	return nominated
 }
 
-func commitProxyResponseHeaders(dst http.Header, r *http.Request, resp *http.Response, kind proxyResponseKind, rel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) {
-	cookieRoute := resourceRouteFromContext(r)
+func commitProxyResponseHeaders(ex *proxyExchange, resp *http.Response, kind proxyResponseKind) {
+	dst := ex.w.Header()
+	cookieRoute := ex.route.cookieRoute
+	rw := ex.responseRewriter()
 	dst.Del("Cache-Control")
 	nominated := connectionNominatedHeaders(resp.Header)
 	rewritten := kind.rewritesBody() || resp.Uncompressed
@@ -144,18 +146,18 @@ func commitProxyResponseHeaders(dst http.Header, r *http.Request, resp *http.Res
 		}
 		for _, value := range values {
 			if key == "Location" || key == "Content-Location" {
-				value = rewriteResponseLocation(value, rel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+				value = rw.rewriteResponseLocation(value, ex.route.rel)
 				if value == "" {
 					continue
 				}
-			} else if session != nil {
-				value = rewriteStringWithSnapshot(value, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+			} else if rw.session != nil {
+				value = rw.rewriteString(value)
 			}
 			dst.Add(key, value)
 		}
 	}
 	if kind == proxyResponseScrubbedText && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable &&
-		!shouldIgnoreUnsatisfiedRange(rel, kind, resp) {
+		!shouldIgnoreUnsatisfiedRange(ex.route.rel, kind, resp) {
 		values := resp.Header.Values("Content-Range")
 		if _, hop := nominated["Content-Range"]; !hop && len(values) == 1 && validUnsatisfiedContentRange(values[0]) {
 			dst.Set("Content-Range", values[0])

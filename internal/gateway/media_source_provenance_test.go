@@ -106,22 +106,26 @@ func TestMediaSourceProvenanceCapturesSelectedResponseForBothCopyModes(t *testin
 
 func TestMediaSourceProvenanceMissingEvidenceAndRefresh(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://gateway/emby/Videos/item/stream", nil)
-	if observedMediaSource(req) != "" || observedMediaSource(nil) != "" {
-		t.Fatal("unobserved request gained source")
+	ex := (&Server{}).newProxyExchange(httptest.NewRecorder(), req, resolveRoute(req, "/Videos/item/stream", ""))
+	if ex.mediaSource != "" {
+		t.Fatal("unobserved exchange gained source")
 	}
 	source := testUpstreamSnapshot("https://upstream.invalid/emby")
-	captured := withObservedMediaSource(req, source)
+	ex.setUpstream(source)
+	captured := ex.mediaSource
 	source.token = "refreshed-token"
 	source.identity.DeviceID = "refreshed-device"
-	refreshed := withObservedMediaSource(req, source)
-	if observedMediaSource(captured) == "" || observedMediaSource(captured) != observedMediaSource(refreshed) {
+	ex.setUpstream(source)
+	if captured == "" || captured != ex.mediaSource {
 		t.Fatal("token refresh changed catalog source")
 	}
 	source.userID = "different-user"
-	if observedMediaSource(withObservedMediaSource(req, source)) == observedMediaSource(captured) {
+	ex.setUpstream(source)
+	if ex.mediaSource == captured {
 		t.Fatal("backend identity change did not change source")
 	}
-	if observedMediaSource(withObservedMediaSource(req, upstreamRequestSnapshot{})) != "" {
+	ex.setUpstream(upstreamRequestSnapshot{})
+	if ex.mediaSource != "" {
 		t.Fatal("missing source gained identity")
 	}
 }
@@ -144,7 +148,7 @@ func TestMediaSourceProvenancePlaybackCaptureAndMissingRuntime(t *testing.T) {
 			body := `{"ItemId":"movie-1","Item":{"Id":"movie-1","Name":"A movie","Type":"Movie","RunTimeTicks":12000000000},"PositionTicks":300000000}`
 			req := httptest.NewRequest(http.MethodPost, "http://gateway/emby/Sessions/Playing", bytes.NewBufferString(body))
 			req.Header.Set("Content-Type", "application/json")
-			if err := server.recordPlaybackRequest(req, "/Sessions/Playing", session, ""); err != nil {
+			if err := server.recordPlaybackRequest(server.testExchange(httptest.NewRecorder(), req, "/Sessions/Playing", session)); err != nil {
 				t.Fatal(err)
 			}
 			select {

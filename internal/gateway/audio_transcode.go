@@ -15,11 +15,12 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
-func (s *Server) negotiateAudioResponse(r *http.Request, value any, session *Session, upstream upstreamRequestSnapshot, gatewayToken string) error {
+func (s *Server) negotiateAudioResponse(ex *proxyExchange, value any) error {
+	r, session, upstream, gatewayToken := ex.r, ex.session, ex.upstream, ex.responseToken()
 	if s.cfg.Transcoder == nil || session == nil {
 		return nil
 	}
-	options, _ := r.Context().Value(playbackOptionsKey{}).(*playbackOptions)
+	options := ex.playbackOptions
 	if options == nil || len(options.request.Profile.DirectPlayProfiles)+len(options.request.Profile.TranscodingProfiles) == 0 {
 		return nil
 	}
@@ -55,7 +56,7 @@ func (s *Server) negotiateAudioResponse(r *http.Request, value any, session *Ses
 		return nil
 	}
 	request := options.request
-	if filtered, _ := r.Context().Value(subtitlesFilteredKey{}).(bool); filtered {
+	if ex.subtitlesFiltered {
 		request.SubtitleStreamIndex = media.DefaultSubtitleStreamIndex
 	}
 	plan, err := transcode.Choose(media, request)
@@ -68,7 +69,7 @@ func (s *Server) negotiateAudioResponse(r *http.Request, value any, session *Ses
 		selected["SupportsTranscoding"] = true
 		return nil
 	}
-	itemID, _ := playbackInfoItemID(r.Method, strings.TrimPrefix(r.URL.Path, s.cfg.GatewayBasePath))
+	itemID := ex.route.itemID
 	source := s.audioSource(r, session, upstream, gatewayToken, itemID, media)
 	identity := transcode.Identity{Owner: session.GatewayTokenHash, UserID: session.GatewayUserID, Username: session.GatewayUsername, Device: session.Device, ItemID: itemID}
 	identity.SourceRef = MediaSourceRef(upstream.serverID, upstream.userID)
@@ -96,28 +97,32 @@ func (s *Server) negotiateAudioResponse(r *http.Request, value any, session *Ses
 	return nil
 }
 
-func (s *Server) handleAudioRoute(w http.ResponseWriter, r *http.Request, rel string, session *Session, token string) bool {
+func (s *Server) handleAudioStop(ex *proxyExchange) bool {
+	if s.cfg.Transcoder == nil {
+		return false
+	}
+	id := ex.r.URL.Query().Get("PlaySessionId")
+	if !strings.HasPrefix(id, "eag-") {
+		return false
+	}
+	s.cfg.Transcoder.StopEncoding(ex.session.GatewayTokenHash, id)
+	ex.w.WriteHeader(http.StatusNoContent)
+	return true
+}
+
+func (s *Server) handleAudioStream(ex *proxyExchange) bool {
 	m := s.cfg.Transcoder
-	if r.Method == http.MethodPost && equalPath(rel, "/Videos/ActiveEncodings/Delete") || r.Method == http.MethodDelete && equalPath(rel, "/Videos/ActiveEncodings") {
-		id := r.URL.Query().Get("PlaySessionId")
-		if strings.HasPrefix(id, "eag-") {
-			m.StopEncoding(session.GatewayTokenHash, id)
-			w.WriteHeader(http.StatusNoContent)
-			return true
-		}
+	if m == nil {
 		return false
 	}
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	if len(parts) != 5 || !strings.EqualFold(parts[0], "Videos") || parts[2] != "audio" {
-		return false
-	}
+	w, r, session, token := ex.w, ex.r, ex.session, ex.clientToken
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return true
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	id, file := parts[3], parts[4]
-	if !m.OwnsItem(session.GatewayTokenHash, id, parts[1]) {
+	itemID, id, file := ex.route.itemID, ex.route.segment(3), ex.route.segment(4)
+	if !m.OwnsItem(session.GatewayTokenHash, id, itemID) {
 		http.NotFound(w, r)
 		return true
 	}
@@ -178,7 +183,7 @@ func (s *Server) handleAudioRoute(w http.ResponseWriter, r *http.Request, rel st
 	if container == "ts" {
 		w.Header().Set("Content-Type", "video/mp2t")
 	}
-	s.clearMediaWriteDeadlineNow(w, r, rel, &http.Response{StatusCode: http.StatusOK}, session)
+	s.clearMediaWriteDeadlineNow(ex, &http.Response{StatusCode: http.StatusOK})
 	s.beginMediaCopy()
 	defer s.endMediaCopy()
 	var transfer *telemetry.TransferHandle
@@ -186,7 +191,7 @@ func (s *Server) handleAudioRoute(w http.ResponseWriter, r *http.Request, rel st
 		transfer = s.meter.BeginTransfer(telemetry.TransferMeta{
 			SourceRef: m.SourceRef(session.GatewayTokenHash, id),
 			SessionID: session.GatewayTokenHash, UserID: session.GatewayUserID, Username: session.GatewayUsername,
-			Device: session.Device, ItemID: parts[1], MediaMode: observe.MediaHLS, Method: r.Method,
+			Device: session.Device, ItemID: itemID, MediaMode: observe.MediaHLS, Method: r.Method,
 		})
 		// ServeContent reports no error; a client leaving is not a failure.
 		defer func() { transfer.End(nil) }()
@@ -211,7 +216,8 @@ func writeAudioError(w http.ResponseWriter, err error) {
 	writeJSON(w, status, map[string]string{"error": code, "message": code})
 }
 
-func (s *Server) noteAudioPlayback(rel string, session *Session, details playbackDetails) (string, bool) {
+func (s *Server) noteAudioPlayback(ex *proxyExchange, details playbackDetails) (string, bool) {
+	session := ex.session
 	playID := details.PlaySessionID
 	if s.cfg.Transcoder == nil || !strings.HasPrefix(playID, "eag-") {
 		return "", false
@@ -225,7 +231,7 @@ func (s *Server) noteAudioPlayback(rel string, session *Session, details playbac
 		position = &ticks
 	}
 	s.cfg.Transcoder.NotePlayback(session.GatewayTokenHash, playID, position, details.IsPaused)
-	if equalPath(rel, "/Sessions/Playing/Stopped") {
+	if ex.route.playbackEvent == "stopped" {
 		s.cfg.Transcoder.End(session.GatewayTokenHash, playID)
 		return playID, false
 	}

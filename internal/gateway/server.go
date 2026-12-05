@@ -163,15 +163,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
-	rel, ok := s.relativePath(r.URL.Path)
+	route, ok := s.resolveProxyRoute(r)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
+	ex := s.newProxyExchange(w, r, route)
 	// Credential-accepting routes reject malformed query encoding before any
 	// store operation (path policy, session, audit, etc.).
-	if acceptsClientCredentials(r.Method, rel) {
-		if isAnonymousItemImageRoute(r, rel) {
+	if route.acceptsClientCredentials() {
+		if route.anonymousImage {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		if err := validateRawQuery(r.URL.RawQuery); err != nil {
@@ -179,41 +180,21 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !s.pathPolicyAllows(w, r, rel) {
+	if !s.pathPolicyAllows(ex) {
 		return
 	}
-	if isAnonymousItemImageRoute(r, rel) && !hasAuthControlOccurrence(r) && !hasReservedResourceCookie(r) {
-		s.handleAnonymousItemImage(w, r, rel)
+	if route.stage == routeStagePreProxy {
+		route.handle(s, ex)
 		return
 	}
-
-	switch {
-	case r.Method == http.MethodPost && equalPath(rel, "/Users/AuthenticateByName"):
-		s.handleAuthenticate(w, r)
-	case r.Method == http.MethodGet && equalPath(rel, "/System/Info/Public"):
-		s.handlePublicSystemInfo(w, r)
-	case (r.Method == http.MethodGet || r.Method == http.MethodPost) && equalPath(rel, "/System/Ping"):
-		s.handlePing(w, r)
-	case r.Method == http.MethodPost && equalPath(rel, "/Sessions/Logout"):
-		s.handleLogout(w, r, rel)
-	case r.Method == http.MethodGet && equalPath(rel, "/Users/Public"):
-		s.handlePublicUsers(w, r)
-	case r.Method == http.MethodGet && isSingleUserPath(rel):
-		s.handleCurrentUser(w, r, rel)
-	case r.Method == http.MethodGet && equalPath(rel, "/Branding/Configuration"):
-		s.handleBrandingConfiguration(w, r)
-	case r.Method == http.MethodGet && equalPath(rel, "/Branding/Css.css"):
-		s.handleBrandingCSS(w, r)
-	default:
-		s.handleProxy(w, r, rel)
-	}
+	s.handleProxy(ex)
 }
 
-func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string) {
-	resourceKind := resourceRoute(r, rel)
+func (s *Server) handleProxy(ex *proxyExchange) {
+	w, r, rel := ex.w, ex.r, ex.route.rel
+	resourceKind := ex.route.cookieRoute
 	var originalCacheHeaders http.Header
 	if resourceKind != resourceRouteNone {
-		r = r.WithContext(context.WithValue(r.Context(), resourceCookieContextKey{}, resourceKind))
 		headers := w.Header()
 		originalCacheHeaders = http.Header{
 			"Cache-Control": headers["Cache-Control"],
@@ -224,12 +205,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	gatewayToken := ExtractToken(r)
 	cookieAuthenticated := false
 	if gatewayToken == "" {
-		gatewayToken, _, cookieAuthenticated = resourceCookieToken(r, rel)
+		gatewayToken, _, cookieAuthenticated = resourceCookieTokenForRoute(r, resourceKind)
 	}
 	session, status := s.activeSession(w, r, gatewayToken)
 	if status != http.StatusOK {
 		return
 	}
+	ex.session, ex.clientToken, ex.cookieAuthenticated = session, gatewayToken, cookieAuthenticated
 	if err := s.guardProxyQueryCredentials(r.Context(), r.URL.RawQuery, gatewayToken); err != nil {
 		writeCredentialQueryError(w, err)
 		return
@@ -240,26 +222,31 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 	if resourceKind == resourceRouteNone {
 		applyPersonalizedCachePolicy(headers, resourceRouteNone)
 	}
-	playbackItemID, isPlaybackInfo := playbackInfoItemID(r.Method, rel)
-	if (s.cfg.Subtitles != nil || s.cfg.WebSubtitlesEnabled) && s.handleWebSubtitleRoute(w, r, rel, session) {
+	if ex.route.stage == routeStagePreUser && ex.route.handle(s, ex) {
 		return
 	}
-	if s.cfg.Transcoder != nil && s.handleAudioRoute(w, r, rel, session, gatewayToken) {
+	if ex.route.deniesOtherUser() && ex.route.userID != session.SyntheticUserID {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if ex.route.stage == routeStagePersonal && ex.route.handle(s, ex) {
+		return
+	}
+	if r.Method == http.MethodGet && queryHasPersonalFilter(r.URL.Query()) && !ex.route.isClearlyNonItemEndpoint() {
+		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
+		return
+	}
+	isPlaybackInfo := ex.isPlaybackInfo()
 	if isPlaybackInfo && (s.cfg.Transcoder != nil || s.isSubtitleWebRequest(r, session)) {
-		r = withPlaybackOptions(r)
+		ex.playbackOptions = loadPlaybackOptions(r)
 		if r.Context().Err() != nil {
 			panic(http.ErrAbortHandler)
 		}
 	}
-	guardKey := playbackGuardKey{GatewayTokenHash: session.GatewayTokenHash, ItemID: playbackItemID}
+	guardKey := playbackGuardKey{GatewayTokenHash: session.GatewayTokenHash, ItemID: ex.route.itemID}
 	guardGeneration := uint64(0)
 	if isPlaybackInfo {
 		guardGeneration = s.playbackGuards.snapshot(guardKey)
-	}
-	if s.handlePersonalDataRequest(w, r, rel, session, gatewayToken) {
-		return
 	}
 	runtime, err := s.upstreamAuth.Ensure(r.Context())
 	if err != nil {
@@ -267,33 +254,33 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			panic(http.ErrAbortHandler)
 		}
 		s.emitAuthUnavailable(session)
-		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "backend_auth_failure", Message: "backend authentication failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+		ex.audit(r.Context(), "backend_auth_failure", "backend authentication failed", http.StatusBadGateway)
 		http.Error(w, "backend authentication failed", http.StatusBadGateway)
 		return
 	}
-	upstream, err := s.selectUpstreamSnapshot(r.Context(), runtime, r, rel)
+	webSocketUpgrade := ex.isWebSocketUpgrade()
+	upstream, err := s.selectUpstreamSnapshot(r.Context(), runtime, r.Method, rel, webSocketUpgrade)
 	if err != nil {
 		http.Error(w, "backend authentication failed", http.StatusBadGateway)
 		return
 	}
-	webSocketUpgrade := isWebSocketUpgradeRoute(r, rel)
+	ex.setUpstream(upstream)
 	if webSocketUpgrade {
-		upstream = s.prepareBackendUpgrade(r.Context(), r, rel, session, upstream)
+		upstream = s.prepareBackendUpgrade(r.Context(), ex)
+		ex.setUpstream(upstream)
 	}
-	r = withObservedMediaSource(r, upstream)
-	escapedRel := s.escapedRelativePath(r.URL)
-	proxyURL, err := s.proxyURL(upstream, session, escapedRel, r.URL.RawQuery, gatewayToken)
+	proxyURL, err := ex.proxyURL(upstream)
 	if err != nil {
 		if errors.Is(err, errMalformedQuery) || errors.Is(err, errCredentialConflict) || errors.Is(err, errCredentialStore) {
 			writeCredentialQueryError(w, err)
 			return
 		}
-		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+		ex.audit(r.Context(), "proxy_backend_unavailable", "backend url unavailable", http.StatusBadGateway)
 		http.Error(w, "bad backend url", http.StatusBadGateway)
 		return
 	}
 	if webSocketUpgrade {
-		s.handleUpgradeProxy(w, r, proxyURL, session, upstream, gatewayToken, rel)
+		s.handleUpgradeProxy(ex, proxyURL)
 		return
 	}
 	body, rawBody, replayable, err := s.rewriteRequestBody(r, session, upstream, gatewayToken)
@@ -323,14 +310,14 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		build: func(up upstreamRequestSnapshot, retry bool) (*http.Request, error) {
 			target, reqBody := proxyURL, body
 			if retry || up != initialUpstream {
-				reboundURL, err := s.proxyURL(up, session, escapedRel, r.URL.RawQuery, gatewayToken)
+				reboundURL, err := ex.proxyURL(up)
 				if err != nil {
 					return nil, fmt.Errorf("%w: %w", errUpstreamURL, err)
 				}
 				target = reboundURL
 			}
 			if retry {
-				r = withObservedMediaSource(r, up)
+				ex.setUpstream(up)
 				reqBody = nil
 				if rawBody != nil {
 					reqBody = s.rewriteRequestBodyData(rawBody, session, up, gatewayToken)
@@ -343,7 +330,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			denied = isPlaybackInfo && isConcurrentPlaybackDenial(resp)
 			return denied || !replayable
 		},
-		audit: &refreshAudit{r: r, rel: rel, session: session, when: "after unauthorized response"},
+		audit: ex.refreshAudit("after unauthorized response", ""),
 	}
 	writeCallError := func(err error) {
 		var policyErr *pathPolicyFailure
@@ -356,10 +343,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 					headers[name] = values
 				}
 			}
-			s.writePathPolicyFailure(w, r, rel, policyErr)
+			s.writePathPolicyFailure(ex, policyErr)
 			return
 		}
-		s.writeUpstreamCallError(w, r, rel, session, err)
+		s.writeUpstreamCallError(ex, err)
 	}
 	result, err := s.doUpstreamWithRefresh(r.Context(), upstream, call)
 	if err != nil {
@@ -367,6 +354,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		return
 	}
 	resp, upstream := result.resp, result.upstream
+	ex.setUpstream(upstream)
 	defer resp.Body.Close()
 	kind := classifyProxyResponse(r, rel, resp)
 	// A 206 whose Content-Range spans the whole entity is promoted to 200; a
@@ -380,6 +368,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 			return
 		}
 		resp, upstream = result.resp, result.upstream
+		ex.setUpstream(upstream)
 		defer resp.Body.Close()
 		kind = classifyProxyResponse(r, rel, resp)
 	}
@@ -387,21 +376,22 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		if resourceKind == resourceRouteNone {
 			applyPersonalizedCachePolicy(headers, resourceRouteNone)
 		}
-		s.writeConcurrentPlaybackDenied(w, r, rel, session, guardKey)
+		s.writeConcurrentPlaybackDenied(ex, guardKey)
 		return
 	}
-	if resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusForbidden && ex.route.kind == routeDownload {
 		fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken)
 		if fallbackErr == nil {
 			_ = resp.Body.Close()
 			resp, upstream = fallback.resp, fallback.upstream
+			ex.setUpstream(upstream)
 			defer resp.Body.Close()
 			kind = classifyProxyResponse(r, rel, resp)
 		}
 		var policyErr *pathPolicyFailure
 		switch {
 		case classifyProxyFailure(r.Context(), fallbackErr) == proxyFailureCanceled:
-			s.handlePreHeaderProxyFailure(w, r, rel, session, fallbackErr, proxyFailureDetails{})
+			s.handlePreHeaderProxyFailure(ex, fallbackErr, proxyFailureDetails{})
 			return
 		case errors.As(fallbackErr, &policyErr):
 			writeCallError(fallbackErr)
@@ -412,59 +402,47 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, rel string)
 		applyPersonalizedCachePolicy(headers, resourceRouteNone)
 	}
 	if r.Method != http.MethodHead && resp.StatusCode == http.StatusPartialContent && kind.rewritesBody() && !promoteCompleteRange(resp) {
-		s.writeProxyReadFailure(w, r, rel, session, io.ErrUnexpectedEOF, time.Now(), resp.StatusCode)
+		s.writeProxyReadFailure(ex, io.ErrUnexpectedEOF, time.Now(), resp.StatusCode)
 		return
 	}
 	if isPlaybackInfo && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 		s.playbackGuards.clearIfGeneration(guardKey, guardGeneration)
 	}
 
-	rewriteToken := gatewayToken
-	if cookieAuthenticated {
-		rewriteToken = ""
-	}
-	s.writeProxyResponse(w, r, rel, resp, kind, session, upstream, rewriteToken, s.gatewayBaseForRequest(r))
+	s.writeProxyResponse(ex, resp, kind)
 }
 
 // writeUpstreamCallError answers a proxied request whose upstream call failed
 // before any response.
-func (s *Server) writeUpstreamCallError(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error) {
-	if resourceRouteFromContext(r) == resourceRouteNone {
-		applyPersonalizedCachePolicy(w.Header(), resourceRouteNone)
+func (s *Server) writeUpstreamCallError(ex *proxyExchange, err error) {
+	if ex.route.cookieRoute == resourceRouteNone {
+		applyPersonalizedCachePolicy(ex.w.Header(), resourceRouteNone)
 	}
 	var attemptErr *upstreamAttemptError
 	switch {
 	case errors.As(err, &attemptErr):
-		s.handlePreHeaderProxyFailure(w, r, rel, session, attemptErr.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: attemptErr.elapsed, UpstreamStatus: attemptErr.status})
+		s.handlePreHeaderProxyFailure(ex, attemptErr.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: attemptErr.elapsed, UpstreamStatus: attemptErr.status})
 	case errors.Is(err, errUpstreamURL):
-		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "proxy_backend_unavailable", Message: "backend url unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
-		http.Error(w, "bad backend url", http.StatusBadGateway)
+		ex.audit(ex.r.Context(), "proxy_backend_unavailable", "backend url unavailable", http.StatusBadGateway)
+		http.Error(ex.w, "bad backend url", http.StatusBadGateway)
 	default:
-		http.Error(w, "bad proxy request", http.StatusInternalServerError)
+		http.Error(ex.w, "bad proxy request", http.StatusInternalServerError)
 	}
 }
 
 // errUpstreamURL marks a retry whose upstream URL could not be built.
 var errUpstreamURL = errors.New("backend url unavailable")
 
-func isWebSocketUpgradeRoute(r *http.Request, rel string) bool {
-	return r.Method == http.MethodGet &&
-		(equalPath(rel, "/embywebsocket") || equalPath(rel, "/socket")) &&
-		strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
-		headerHasToken(r.Header, "Connection", "upgrade")
-}
-
-func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, proxyURL *url.URL, session *Session, upstream upstreamRequestSnapshot, gatewayToken, rel string) {
+func (s *Server) handleUpgradeProxy(ex *proxyExchange, proxyURL *url.URL) {
 	started := time.Now()
-	inbound := r
-	r = r.WithContext(withRedirectCredentialTokens(r.Context(), gatewayToken, upstream.token))
-	trackedWriter := &upgradeResponseWriter{ResponseWriter: w}
+	r := ex.r.WithContext(withRedirectCredentialTokens(ex.r.Context(), ex.clientToken, ex.upstream.token))
+	trackedWriter := &upgradeResponseWriter{ResponseWriter: ex.w}
 	proxy := &httputil.ReverseProxy{
-		Transport: &upgradeRetryTransport{base: s.proxyClient.Transport, server: s, original: inbound, session: session, upstream: upstream, gatewayToken: gatewayToken, rel: rel},
+		Transport: &upgradeRetryTransport{base: s.proxyClient.Transport, ex: ex},
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.Out.URL = proxyURL
 			req.Out.Host = proxyURL.Host
-			s.rewriteRequestHeaders(req.Out.Header, upstream)
+			s.rewriteRequestHeaders(req.Out.Header, ex.upstream)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if resp.StatusCode != http.StatusSwitchingProtocols {
@@ -476,7 +454,7 @@ func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, prox
 			if trackedWriter.finalResponse.Load() || trackedWriter.hijacked.Load() {
 				return
 			}
-			s.handlePreHeaderProxyFailure(w, inbound, rel, session, err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Since(started)})
+			s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Since(started)})
 		},
 	}
 	proxy.ServeHTTP(trackedWriter, r)
@@ -484,8 +462,8 @@ func (s *Server) handleUpgradeProxy(w http.ResponseWriter, r *http.Request, prox
 
 // prepareBackendUpgrade is best-effort: a failed validity probe must not block
 // a usable websocket handshake.
-func (s *Server) prepareBackendUpgrade(ctx context.Context, r *http.Request, rel string, session *Session, upstream upstreamRequestSnapshot) upstreamRequestSnapshot {
-	upstream, _, _ = s.refreshAndAudit(ctx, upstream, &refreshAudit{r: r, rel: rel, session: session, when: "before upgrade"})
+func (s *Server) prepareBackendUpgrade(ctx context.Context, ex *proxyExchange) upstreamRequestSnapshot {
+	upstream, _, _ := s.refreshAndAudit(ctx, ex.upstream, ex.refreshAudit("before upgrade", ""))
 	return upstream
 }
 
@@ -581,27 +559,28 @@ func (s *Server) checkPathPolicy(ctx context.Context, method, rel string) *pathP
 	return nil
 }
 
-func (s *Server) pathPolicyAllows(w http.ResponseWriter, r *http.Request, rel string) bool {
-	if failure := s.checkPathPolicy(r.Context(), r.Method, rel); failure != nil {
-		s.writePathPolicyFailure(w, r, rel, failure)
+func (s *Server) pathPolicyAllows(ex *proxyExchange) bool {
+	if failure := s.checkPathPolicy(ex.r.Context(), ex.r.Method, ex.route.rel); failure != nil {
+		s.writePathPolicyFailure(ex, failure)
 		return false
 	}
 	return true
 }
 
-func (s *Server) writePathPolicyFailure(w http.ResponseWriter, r *http.Request, rel string, failure *pathPolicyFailure) {
+func (s *Server) writePathPolicyFailure(ex *proxyExchange, failure *pathPolicyFailure) {
+	ctx := ex.r.Context()
 	if failure.err != nil {
-		s.audit(r.Context(), s.auditForRequest(r, rel, "path_policy_error", "path policy check failed", http.StatusInternalServerError))
-		http.Error(w, "path policy unavailable", http.StatusInternalServerError)
+		s.audit(ctx, ex.pathPolicyAuditEntry(ctx, "path_policy_error", "path policy check failed", http.StatusInternalServerError))
+		http.Error(ex.w, "path policy unavailable", http.StatusInternalServerError)
 		return
 	}
 	message := "path policy denied request"
 	if decision := failure.decision; decision.PolicyID != "" || decision.Reason != "" {
 		message = fmt.Sprintf("path policy denied request: policy=%s reason=%s", decision.PolicyID, decision.Reason)
 	}
-	s.audit(r.Context(), s.auditForRequest(r, rel, "path_denied", message, http.StatusForbidden))
-	w.Header().Set("Cache-Control", "no-store")
-	http.Error(w, "forbidden", http.StatusForbidden)
+	s.audit(ctx, ex.pathPolicyAuditEntry(ctx, "path_denied", message, http.StatusForbidden))
+	ex.w.Header().Set("Cache-Control", "no-store")
+	http.Error(ex.w, "forbidden", http.StatusForbidden)
 }
 
 func validRequestPath(r *http.Request) bool {
@@ -649,9 +628,9 @@ func pathHex(c byte) bool {
 // non-default endpoint; anything else falls back to the default endpoint.
 // A rule whose target endpoint is unavailable falls back to the default
 // endpoint so a stale/misconfigured rule can never break proxying.
-func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRuntime, r *http.Request, rel string) (upstreamRequestSnapshot, error) {
+func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRuntime, method, rel string, webSocket bool) (upstreamRequestSnapshot, error) {
 	transport := routepolicy.TransportHTTP
-	if isWebSocketUpgradeRoute(r, rel) {
+	if webSocket {
 		transport = routepolicy.TransportWebSocket
 	}
 	rules, err := s.store.ListRouteRules(ctx)
@@ -660,7 +639,7 @@ func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRu
 	}
 	endpointKey := ""
 	if len(rules) > 0 {
-		endpointKey = routepolicy.Select(rules, routepolicy.Request{Method: r.Method, Path: rel, Transport: transport})
+		endpointKey = routepolicy.Select(rules, routepolicy.Request{Method: method, Path: rel, Transport: transport})
 		if endpointKey != "" && runtime.Endpoints.EnabledByKey(endpointKey) == nil {
 			// Stale rule: target endpoint is disabled or missing. Fall back to
 			// the default endpoint (audit below via the caller is not required).

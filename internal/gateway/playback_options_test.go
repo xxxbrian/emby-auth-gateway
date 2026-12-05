@@ -16,8 +16,7 @@ import (
 func TestPlaybackOptionsNormalizeQueryAndJSON(t *testing.T) {
 	const body = `{"IsPlayback":"TRUE","EnableDirectStream":"false","AudioStreamIndex":null,"SubtitleStreamIndex":-1,"StartTimeTicks":"9007199254740993","MaxAudioChannels":6,"DeviceProfile":{"MaxStreamingBitrate":"120000000","TranscodingProfiles":[{"Type":"Video","MaxAudioChannels":6}]},"MediaSourceId":"0007","CurrentPlaySessionId":"0015"}`
 	r := httptest.NewRequest(http.MethodPost, "/emby/Items/1/PlaybackInfo?IsPlayback=true&MaxAudioChannels=06&EnableDirectStream=False&SubtitleStreamIndex=-01&AudioStreamIndex=0&StartTimeTicks=9007199254740993", strings.NewReader(body))
-	r = withPlaybackOptions(r)
-	options, _ := r.Context().Value(playbackOptionsKey{}).(*playbackOptions)
+	options := loadPlaybackOptions(r)
 	if options == nil || !options.playback || options.start != 9007199254740993 || options.sourceID != "0007" || options.previousID != "0015" {
 		t.Fatalf("playback options: %+v", options)
 	}
@@ -97,8 +96,7 @@ func TestPlaybackOptionsReplayUnsupportedRequests(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, "/emby/Items/item/PlaybackInfo"+test.query, strings.NewReader(test.body))
-			r = withPlaybackOptions(r)
-			if r.Context().Value(playbackOptionsKey{}) != nil {
+			if loadPlaybackOptions(r) != nil {
 				t.Fatal("unsupported input enabled local negotiation")
 			}
 			got, err := io.ReadAll(r.Body)
@@ -124,7 +122,7 @@ func TestPlaybackOptionsReplayPocketBaseBodyExactlyOnce(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/emby/Items/item/PlaybackInfo?IsPlayback=true", nil)
 	closed := false
 	r.Body = closeTrackingReadCloser{Reader: &resettingPlaybackRequestBody{strings.NewReader(body)}, closed: &closed}
-	r = withPlaybackOptions(r)
+	_ = loadPlaybackOptions(r)
 	got, err := io.ReadAll(r.Body)
 	if err != nil || string(got) != body {
 		t.Fatalf("proxy body duplicated or changed: %q, %v", got, err)
@@ -138,9 +136,9 @@ func TestPlaybackOptionsReplayBodyReadError(t *testing.T) {
 	const body = `{"DeviceProfile":{}}`
 	const prefixLength = 5
 	r := httptest.NewRequest(http.MethodPost, "/emby/Items/item/PlaybackInfo", &recoveringErrorReader{remaining: []byte(body), first: prefixLength})
-	r = withPlaybackOptions(r)
+	options := loadPlaybackOptions(r)
 	got, err := io.ReadAll(r.Body)
-	if err == nil || string(got) != body[:prefixLength] || r.Context().Value(playbackOptionsKey{}) != nil {
+	if err == nil || string(got) != body[:prefixLength] || options != nil {
 		t.Fatalf("request body error was changed: %q, %v", got, err)
 	}
 }

@@ -1,23 +1,6 @@
 package gateway
 
-import (
-	"context"
-	"net/http"
-)
-
-type observedMediaSourceKey struct{}
-
-func withObservedMediaSource(r *http.Request, source upstreamRequestSnapshot) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), observedMediaSourceKey{}, MediaSourceRef(source.serverID, source.userID)))
-}
-
-func observedMediaSource(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	ref, _ := r.Context().Value(observedMediaSourceKey{}).(string)
-	return ref
-}
+import "context"
 
 // localMediaSource reads the pinned source without performing authentication or
 // network requests. It is only used at local playback-report capture, never in

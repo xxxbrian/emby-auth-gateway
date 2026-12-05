@@ -7,15 +7,16 @@ import (
 	"strings"
 )
 
-func rewriteJSONValueWithSnapshot(v any, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) any {
+func (rw proxyRewriter) rewriteJSONValue(v any) any {
+	session, upstream, gatewayToken, publicGatewayBase, gatewayServerID := rw.session, rw.upstream, rw.clientToken, rw.publicBase, rw.serverID
 	switch x := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, v := range x {
 			if raw, ok := v.(string); ok && session != nil && (strings.EqualFold(k, "DirectStreamUrl") || strings.EqualFold(k, "TranscodingUrl")) {
-				out[k] = rewriteMediaReference(raw, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID, false)
+				out[k] = rw.rewriteMediaReference(raw, false)
 			} else {
-				out[k] = rewriteJSONValueWithSnapshot(v, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+				out[k] = rw.rewriteJSONValue(v)
 			}
 			if s, ok := out[k].(string); ok && session != nil {
 				switch strings.ToLower(k) {
@@ -58,42 +59,50 @@ func rewriteJSONValueWithSnapshot(v any, session *Session, upstream upstreamRequ
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = rewriteJSONValueWithSnapshot(item, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+			out[i] = rw.rewriteJSONValue(item)
 		}
 		return out
 	case string:
 		if session == nil {
 			return x
 		}
-		return rewriteStringWithSnapshot(x, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+		return rw.rewriteString(x)
 	default:
 		return v
 	}
 }
 
-func rewriteBytesWithSnapshot(data []byte, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) []byte {
-	if session == nil {
+func (rw proxyRewriter) rewriteBytes(data []byte) []byte {
+	if rw.session == nil {
 		return data
 	}
-	return []byte(rewriteStringWithSnapshot(string(data), session, upstream, gatewayToken, publicGatewayBase, gatewayServerID))
+	return []byte(rw.rewriteString(string(data)))
 }
 
-func rewriteM3U8WithSnapshot(data []byte, rel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) []byte {
-	if session == nil {
+func (rw proxyRewriter) rewriteM3U8(data []byte, rel string) []byte {
+	if rw.session == nil {
 		return data
 	}
-	return rewriteM3U8MediaReferences(data, rel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+	return rewriteM3U8MediaReferences(data, rel, rw.session, rw.upstream, rw.clientToken, rw.publicBase, rw.serverID)
 }
 
-func rewriteStringWithSnapshot(s string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) string {
-	if upstream.token != "" {
-		s = strings.ReplaceAll(s, upstream.token, gatewayToken)
+func (rw proxyRewriter) rewriteMediaReference(value string, absolute bool) string {
+	return rewriteMediaReference(value, rw.session, rw.upstream, rw.clientToken, rw.publicBase, rw.serverID, absolute)
+}
+
+func (rw proxyRewriter) rewriteResponseLocation(value, requestRel string) string {
+	return rewriteResponseLocation(value, requestRel, rw.session, rw.upstream, rw.clientToken, rw.publicBase, rw.serverID)
+}
+
+func (rw proxyRewriter) rewriteString(s string) string {
+	if rw.upstream.token != "" {
+		s = strings.ReplaceAll(s, rw.upstream.token, rw.clientToken)
 	}
-	if upstream.userID != "" {
-		s = strings.ReplaceAll(s, upstream.userID, session.SyntheticUserID)
+	if rw.upstream.userID != "" {
+		s = strings.ReplaceAll(s, rw.upstream.userID, rw.session.SyntheticUserID)
 	}
-	if upstream.serverID != "" {
-		s = strings.ReplaceAll(s, upstream.serverID, gatewayServerID)
+	if rw.upstream.serverID != "" {
+		s = strings.ReplaceAll(s, rw.upstream.serverID, rw.serverID)
 	}
 	return s
 }

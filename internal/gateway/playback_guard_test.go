@@ -245,9 +245,11 @@ func TestPlaybackInfoItemID(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+tt.rel, func(t *testing.T) {
-			item, ok := playbackInfoItemID(tt.method, tt.rel)
+			req := httptest.NewRequest(tt.method, "/emby"+tt.rel, nil)
+			route := resolveRoute(req, tt.rel, "")
+			item, ok := route.itemID, route.kind == routePlaybackInfo
 			if item != tt.item || ok != tt.ok {
-				t.Fatalf("playbackInfoItemID = %q, %v; want %q, %v", item, ok, tt.item, tt.ok)
+				t.Fatalf("resolveRoute PlaybackInfo = %q, %v; want %q, %v", item, ok, tt.item, tt.ok)
 			}
 		})
 	}

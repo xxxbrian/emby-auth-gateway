@@ -41,7 +41,9 @@ func TestSnapshotFailedWebSocketPreflightRetainsOriginalSnapshot(t *testing.T) {
 	upstream := upstreamRequestSnapshot{baseURL: backend.URL + "/emby", serverID: "backend-server", userID: "backend-user", token: "backend-token", identity: backendIdentityForTest("backend-device")}
 	server := NewServer(Config{HTTPClient: backend.Client()}, store)
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/embywebsocket", nil)
-	got := server.prepareBackendUpgrade(context.Background(), req, "/embywebsocket", session, upstream)
+	ex := server.testExchange(httptest.NewRecorder(), req, "/embywebsocket", session)
+	ex.setUpstream(upstream)
+	got := server.prepareBackendUpgrade(context.Background(), ex)
 	if got != upstream {
 		t.Fatalf("preflight snapshot changed on failed refresh: %#v", got)
 	}
@@ -93,7 +95,9 @@ func TestSnapshotUserdataRewriteUsesPayloadSnapshotAfterRefresh(t *testing.T) {
 	// A later runtime must not affect the payload that came from the retry.
 	laterRuntime := upstreamRequestSnapshot{baseURL: "https://later.example/emby", serverID: "later-server", userID: "later-user", token: "later-token", identity: backendIdentityForTest("later-device")}
 	v := map[string]any{"AccessToken": "new-token", "ServerId": "new-server", "UserId": "new-user", "DirectStreamUrl": "https://new.example/emby/Videos/a/stream?api_key=new-token"}
-	got := server.rewriteProxyJSONValueForRequestWithSnapshot(context.Background(), nil, v, session, payloadSnapshot, "gateway-token", "https://gateway.test/emby").(map[string]any)
+	ex := &proxyExchange{server: server, session: session, clientToken: "gateway-token", publicBase: "https://gateway.test/emby", publicBaseSet: true}
+	ex.setUpstream(payloadSnapshot)
+	got := server.rewriteProxyJSON(context.Background(), ex, v).(map[string]any)
 	if got["AccessToken"] != "gateway-token" || got["ServerId"] != "gateway-server" || got["UserId"] != session.SyntheticUserID || strings.Contains(got["DirectStreamUrl"].(string), "new-token") || strings.Contains(got["DirectStreamUrl"].(string), laterRuntime.baseURL) {
 		t.Fatalf("userdata rewrite used wrong snapshot: %#v", got)
 	}

@@ -37,7 +37,8 @@ func classifyProxyFailure(ctx context.Context, err error) proxyFailureClass {
 	return proxyFailureOther
 }
 
-func (s *Server) handlePreHeaderProxyFailure(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error, details proxyFailureDetails) {
+func (s *Server) handlePreHeaderProxyFailure(ex *proxyExchange, err error, details proxyFailureDetails) {
+	w, r := ex.w, ex.r
 	class := classifyProxyFailure(r.Context(), err)
 	if class == proxyFailureCanceled {
 		clear(w.Header())
@@ -49,36 +50,26 @@ func (s *Server) handlePreHeaderProxyFailure(w http.ResponseWriter, r *http.Requ
 		status = http.StatusGatewayTimeout
 		errorKind = "upstream_timeout"
 	}
-	setProxyFailureCachePolicy(w.Header(), r, status)
-	s.audit(r.Context(), AuditLog{
-		GatewayUserID:     sessionGatewayUserID(session),
-		SyntheticUserID:   sessionSyntheticUserID(session),
-		Event:             details.Event,
-		Message:           details.AuditMessage,
-		RemoteIP:          s.clientIP(r),
-		Method:            r.Method,
-		Path:              rel,
-		Status:            status,
-		ErrorKind:         errorKind,
-		Direction:         mediaDirectionUpstream,
-		BytesTransferred:  0,
-		DurationMS:        int(details.Duration.Milliseconds()),
-		UpstreamStatus:    details.UpstreamStatus,
-		ResponseCommitted: false,
-	})
+	setProxyFailureCachePolicy(w.Header(), ex.route.cookieRoute, status)
+	entry := ex.auditEntry(details.Event, details.AuditMessage, status)
+	entry.ErrorKind = errorKind
+	entry.Direction = mediaDirectionUpstream
+	entry.DurationMS = int(details.Duration.Milliseconds())
+	entry.UpstreamStatus = details.UpstreamStatus
+	s.audit(r.Context(), entry)
 	http.Error(w, details.ClientBody, status)
 }
 
-func setProxyFailureCachePolicy(header http.Header, r *http.Request, status int) {
-	if kind := resourceRouteFromContext(r); kind != resourceRouteNone {
+func setProxyFailureCachePolicy(header http.Header, kind resourceRouteKind, status int) {
+	if kind != resourceRouteNone {
 		applyResourceCachePolicy(header, kind, status)
 	} else {
 		header.Set("Cache-Control", "no-store")
 	}
 }
 
-func (s *Server) writeProxyReadFailure(w http.ResponseWriter, r *http.Request, rel string, session *Session, err error, started time.Time, status int) {
-	s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: status})
+func (s *Server) writeProxyReadFailure(ex *proxyExchange, err error, started time.Time, status int) {
+	s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend response read failed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: status})
 }
 
 func isTimeoutError(err error) bool {

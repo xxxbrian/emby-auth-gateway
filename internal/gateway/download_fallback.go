@@ -102,7 +102,7 @@ func (s *Server) tryDownloadDirectStreamFallback(r *http.Request, rel string, se
 			ctx := s.withRedirectPathPolicy(ctx, current.baseURL)
 			return s.newUpstreamRequest(withRedirectCredentialTokens(ctx, gatewayToken, upstream.token, current.token), r.Method, target, nil, r.Header, required, current)
 		},
-		audit: &refreshAudit{r: r, rel: rel, session: session, when: "during download fallback"},
+		audit: &refreshAudit{ex: &proxyExchange{server: s, r: r, route: proxyRoute{rel: rel}, session: session}, when: "during download fallback"},
 	})
 	if err != nil {
 		return upstreamResult{}, err

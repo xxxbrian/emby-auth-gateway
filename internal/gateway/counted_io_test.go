@@ -146,7 +146,7 @@ func TestCopyProxyBodyFailureCountsOneError(t *testing.T) {
 				t.Fatalf("panic=%v want http.ErrAbortHandler", recovered)
 			}
 		}()
-		s.copyProxyBodyOrAbort(w, r, "/test", strings.NewReader("payload"), nil)
+		s.copyProxyBodyOrAbort(s.newProxyExchange(w, r, resolveRoute(r, "/test", "")), strings.NewReader("payload"))
 	}()
 
 	if got := meter.ErrorTotal(); got != 1 {

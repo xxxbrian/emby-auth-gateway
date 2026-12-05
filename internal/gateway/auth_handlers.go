@@ -152,22 +152,24 @@ func parseAuthenticateBody(w http.ResponseWriter, r *http.Request) (authenticate
 	return form, json.Unmarshal(body, &form)
 }
 
-func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, rel string) {
+func (s *Server) handleLogout(ex *proxyExchange) {
+	w, r := ex.w, ex.r
 	token := ExtractToken(r)
 	session, status := s.activeSession(w, r, token)
 	if status != http.StatusOK {
-		s.audit(r.Context(), AuditLog{Event: "logout_failure", Message: "session unavailable", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: status})
+		ex.audit(r.Context(), "logout_failure", "session unavailable", status)
 		return
 	}
+	ex.session = session
 	if err := s.store.RevokeSession(r.Context(), HashToken(token)); err != nil {
-		s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "logout_failure", Message: "session revoke failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusInternalServerError})
+		ex.audit(r.Context(), "logout_failure", "session revoke failed", http.StatusInternalServerError)
 		http.Error(w, "session revoke failed", http.StatusInternalServerError)
 		return
 	}
 	if resourceCookieMatches(r, token) {
 		s.clearResourceCookie(w)
 	}
-	s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "logout_success", Message: "logout succeeded", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusOK})
+	ex.audit(r.Context(), "logout_success", "logout succeeded", http.StatusOK)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -242,9 +244,9 @@ func (s *Server) handleBrandingCSS(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleCurrentUser(w http.ResponseWriter, r *http.Request, rel string) {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	if len(parts) != 2 {
+func (s *Server) handleCurrentUser(ex *proxyExchange) {
+	w, r := ex.w, ex.r
+	if ex.route.userID == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -257,7 +259,7 @@ func (s *Server) handleCurrentUser(w http.ResponseWriter, r *http.Request, rel s
 		writeCredentialQueryError(w, err)
 		return
 	}
-	requestedID := parts[1]
+	requestedID := ex.route.userID
 	if !strings.EqualFold(requestedID, "Me") && requestedID != session.SyntheticUserID {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -381,9 +383,4 @@ func privateUserDTO(username, syntheticID, serverID string) map[string]any {
 		"EnabledDevices":                   []any{},
 	}
 	return userObj
-}
-
-func isSingleUserPath(rel string) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	return len(parts) == 2 && strings.EqualFold(parts[0], "Users") && !strings.EqualFold(parts[1], "Public")
 }

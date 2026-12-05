@@ -5,13 +5,8 @@ import "net/http"
 // upgradeRetryTransport retries exactly one definitive backend 401 before the
 // ReverseProxy takes ownership of a successful upgraded connection.
 type upgradeRetryTransport struct {
-	base         http.RoundTripper
-	server       *Server
-	original     *http.Request
-	session      *Session
-	upstream     upstreamRequestSnapshot
-	gatewayToken string
-	rel          string
+	base http.RoundTripper
+	ex   *proxyExchange
 }
 
 func (t *upgradeRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -23,15 +18,16 @@ func (t *upgradeRetryTransport) RoundTrip(req *http.Request) (*http.Response, er
 	if err != nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
 		return resp, err
 	}
+	ex := t.ex
 	// Refresh must not inherit ReverseProxy's internal trace context. The retry
 	// itself keeps req.Context so its cancellation/tracing remains intact.
-	refreshed, ok, _ := t.server.refreshAndAudit(t.original.Context(), t.upstream, &refreshAudit{r: t.original, rel: t.rel, session: t.session, when: "after upgrade unauthorized response"})
+	refreshed, ok, _ := ex.server.refreshAndAudit(ex.r.Context(), ex.upstream, ex.refreshAudit("after upgrade unauthorized response", ""))
 	if !ok {
 		return resp, nil
 	}
-	t.upstream = refreshed
+	ex.setUpstream(refreshed)
 	_ = resp.Body.Close()
-	retryURL, err := t.server.proxyURL(t.upstream, t.session, t.server.escapedRelativePath(t.original.URL), t.original.URL.RawQuery, t.gatewayToken)
+	retryURL, err := ex.proxyURL(refreshed)
 	if err != nil {
 		return nil, err
 	}
@@ -41,6 +37,6 @@ func (t *upgradeRetryTransport) RoundTrip(req *http.Request) (*http.Response, er
 	retry.URL = retryURL
 	retry.Host = retryURL.Host
 	retry.RequestURI = ""
-	t.server.rewriteRequestHeaders(retry.Header, t.upstream)
+	ex.server.rewriteRequestHeaders(retry.Header, refreshed)
 	return base.RoundTrip(retry)
 }

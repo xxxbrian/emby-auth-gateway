@@ -40,19 +40,8 @@ const (
 	resourceRouteMedia
 )
 
-type resourceCookieContextKey struct{}
-
 func resourceRoute(r *http.Request, rel string) resourceRouteKind {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		return resourceRouteNone
-	}
-	if isWebSocketUpgradeRoute(r, rel) {
-		return resourceRouteNone
-	}
-	if !canonicalResourceRoute(r, rel) {
-		return resourceRouteNone
-	}
-	return resourcePathKind(rel)
+	return resolveRoute(r, rel, "").cookieRoute
 }
 
 func canonicalResourceRoute(r *http.Request, rel string) bool {
@@ -125,7 +114,10 @@ func hasAuthControlOccurrence(r *http.Request) bool {
 }
 
 func resourceCookieToken(r *http.Request, rel string) (string, resourceRouteKind, bool) {
-	kind := resourceRoute(r, rel)
+	return resourceCookieTokenForRoute(r, resourceRoute(r, rel))
+}
+
+func resourceCookieTokenForRoute(r *http.Request, kind resourceRouteKind) (string, resourceRouteKind, bool) {
 	if kind == resourceRouteNone || hasExplicitCredentialInput(r) {
 		return "", resourceRouteNone, false
 	}
@@ -140,11 +132,6 @@ func resourceCookieToken(r *http.Request, rel string) (string, resourceRouteKind
 		token = cookie.Value
 	}
 	return token, kind, token != ""
-}
-
-func resourceRouteFromContext(r *http.Request) resourceRouteKind {
-	kind, _ := r.Context().Value(resourceCookieContextKey{}).(resourceRouteKind)
-	return kind
 }
 
 func isResourceRedirectPath(rel string) bool {

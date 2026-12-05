@@ -17,8 +17,6 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
-type subtitlesFilteredKey struct{}
-
 // This predicate is deliberately narrower than browser detection. Neither a
 // DeviceProfile nor a VTT request opts a native session into subtitle work.
 func (s *Server) isSubtitleWebRequest(r *http.Request, session *Session) bool {
@@ -61,28 +59,15 @@ func subtitleSourceKey(upstream upstreamRequestSnapshot, itemID string, media tr
 	return hex.EncodeToString(sum[:])
 }
 
-// Only deliberate detail/PlaybackInfo requests can probe upstream subtitle
-// delivery. Listing a library merely projects already-ready results.
-func subtitleDetailRequest(r *http.Request, base string) bool {
-	rel := strings.TrimPrefix(r.URL.Path, base)
-	if _, ok := playbackInfoItemID(r.Method, rel); ok {
-		return true
-	}
-	if r.Method != http.MethodGet {
-		return false
-	}
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	return len(parts) == 2 && strings.EqualFold(parts[0], "Items") || len(parts) == 4 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items")
-}
-
-func (s *Server) filterWebSubtitles(ctx context.Context, r *http.Request, value any, session *Session, upstream upstreamRequestSnapshot, token string, playbackResponse bool) {
+func (s *Server) filterWebSubtitles(ctx context.Context, ex *proxyExchange, value any, playbackResponse bool) {
 	// One small deadline bounds all sources in the response, including probes.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	options, _ := r.Context().Value(playbackOptionsKey{}).(*playbackOptions)
-	itemID, isInfo := playbackInfoItemID(r.Method, strings.TrimPrefix(r.URL.Path, s.cfg.GatewayBasePath))
+	r, session, upstream, token := ex.r, ex.session, ex.upstream, ex.responseToken()
+	options := ex.playbackOptions
+	itemID, isInfo := ex.route.itemID, ex.isPlaybackInfo()
 	playID := subtitlePlaybackID(value)
-	probe := subtitleDetailRequest(r, s.cfg.GatewayBasePath)
+	probe := ex.route.isSubtitleDetail(r.Method)
 	if isInfo {
 		probe = probe && options != nil
 	} else {
@@ -286,9 +271,7 @@ func (s *Server) webSubtitleInput(r *http.Request, obj map[string]any, media tra
 		if err != nil {
 			return false
 		}
-		request := r.Clone(ctx)
-		request.Method, request.Body = http.MethodGet, nil
-		current, err := s.selectUpstreamSnapshot(ctx, runtime, request, path)
+		current, err := s.selectUpstreamSnapshot(ctx, runtime, http.MethodGet, path, false)
 		return err == nil && sameSubtitleBinding(current, upstream)
 	}
 	input.Validate = func(ctx context.Context) (string, bool, error) {
@@ -358,9 +341,7 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, original *http.Request, s
 	if err != nil {
 		return nil, "", err
 	}
-	inbound := original.Clone(ctx)
-	inbound.Method, inbound.Body = http.MethodGet, nil
-	upstream, err := s.selectUpstreamSnapshot(ctx, runtime, inbound, u.Path)
+	upstream, err := s.selectUpstreamSnapshot(ctx, runtime, http.MethodGet, u.Path, false)
 	if err != nil || upstream.serverID != captured.serverID || upstream.userID != captured.userID {
 		return nil, "", subtitles.ErrUnavailable
 	}
@@ -397,11 +378,11 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, original *http.Request, s
 	return data, format, nil
 }
 
-func (s *Server) handleWebSubtitleRoute(w http.ResponseWriter, r *http.Request, rel string, session *Session) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	if len(parts) != 5 || !strings.EqualFold(parts[0], "Videos") || parts[2] != "gateway-subtitles" {
+func (s *Server) handleWebSubtitleRoute(ex *proxyExchange) bool {
+	if s.cfg.Subtitles == nil && !s.cfg.WebSubtitlesEnabled {
 		return false
 	}
+	w, r, session := ex.w, ex.r, ex.session
 	if s.cfg.Subtitles == nil || !s.isSubtitleWebRequest(r, session) {
 		http.NotFound(w, r)
 		return true
@@ -410,7 +391,7 @@ func (s *Server) handleWebSubtitleRoute(w http.ResponseWriter, r *http.Request, 
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return true
 	}
-	reader, format, err := s.cfg.Subtitles.Open(r.Context(), session.GatewayTokenHash, parts[1], parts[3])
+	reader, format, err := s.cfg.Subtitles.Open(r.Context(), session.GatewayTokenHash, ex.route.itemID, ex.route.segment(3))
 	if err != nil {
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 			panic(http.ErrAbortHandler)
@@ -419,7 +400,8 @@ func (s *Server) handleWebSubtitleRoute(w http.ResponseWriter, r *http.Request, 
 		return true
 	}
 	defer reader.Close()
-	if parts[4] != "stream."+format {
+	file := ex.route.segment(4)
+	if file != "stream."+format {
 		http.NotFound(w, r)
 		return true
 	}
@@ -429,17 +411,17 @@ func (s *Server) handleWebSubtitleRoute(w http.ResponseWriter, r *http.Request, 
 	if format == "ass" {
 		w.Header().Set("Content-Type", "text/x-ssa; charset=utf-8")
 	}
-	http.ServeContent(newCountedWriter(w, s.meter, nil), r, parts[4], time.Time{}, reader)
+	http.ServeContent(newCountedWriter(w, s.meter, nil), r, file, time.Time{}, reader)
 	return true
 }
 
-func (s *Server) noteWebSubtitlePlayback(r *http.Request, rel string, session *Session, playID string) {
-	if s.cfg.Subtitles == nil || playID == "" || !s.isSubtitleWebRequest(r, session) {
+func (s *Server) noteWebSubtitlePlayback(ex *proxyExchange, playID string) {
+	if s.cfg.Subtitles == nil || playID == "" || !s.isSubtitleWebRequest(ex.r, ex.session) {
 		return
 	}
-	if equalPath(rel, "/Sessions/Playing/Stopped") {
-		s.cfg.Subtitles.End(session.GatewayTokenHash, playID)
+	if ex.route.playbackEvent == "stopped" {
+		s.cfg.Subtitles.End(ex.session.GatewayTokenHash, playID)
 	} else {
-		s.cfg.Subtitles.Touch(session.GatewayTokenHash, playID)
+		s.cfg.Subtitles.Touch(ex.session.GatewayTokenHash, playID)
 	}
 }

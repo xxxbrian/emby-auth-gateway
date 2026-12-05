@@ -77,7 +77,7 @@ func TestMediaBufferServerPlainReaderPathsRemainSynchronous(t *testing.T) {
 	}
 
 	second := httptest.NewRecorder()
-	server.copyMediaReaderOrAbort(second, req, "/Videos/item/stream", bytes.NewBufferString("plain"), 5, http.StatusOK, &Session{})
+	server.copyMediaReaderOrAbort(server.testExchange(second, req, "/Videos/item/stream", &Session{}), bytes.NewBufferString("plain"), 5, http.StatusOK)
 	if second.Body.String() != "plain" {
 		t.Fatalf("plain-reader output=%q", second.Body.String())
 	}
@@ -242,7 +242,7 @@ func TestMediaBufferServerProducerPanicRetiresResources(t *testing.T) {
 				t.Fatalf("panic = %v, want %v", got, http.ErrAbortHandler)
 			}
 		}()
-		server.writeMediaResponseOrAbort(writer, req, "/Videos/item/stream", resp, &Session{})
+		server.writeMediaResponseOrAbort(server.testExchange(writer, req, "/Videos/item/stream", &Session{}), resp)
 	}()
 	assertMediaBufferServerIdle(t, controller)
 	completion, ok := registry.TryCompletion()
