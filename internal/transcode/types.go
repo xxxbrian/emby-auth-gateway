@@ -65,11 +65,12 @@ type MediaSource struct {
 	RequiredHTTPHeaders        map[string]string `json:"RequiredHttpHeaders"`
 }
 
-// Source opens exactly [offset, offset+length). Calls must remain cancellable.
-// The gateway adapter owns credentials and verifies the source version.
+// Source opens exactly [offset, offset+length) and returns the copy's context.
+// The caller closes the body after copy cleanup. The gateway adapter owns
+// credentials and verifies the source version.
 type Source struct {
 	Media MediaSource
-	Open  func(context.Context, int64, int64) (io.ReadCloser, error)
+	Open  func(context.Context, int64, int64) (io.ReadCloser, context.Context, error)
 	Valid func(context.Context) bool
 }
 

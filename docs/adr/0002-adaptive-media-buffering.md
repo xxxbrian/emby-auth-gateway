@@ -240,8 +240,11 @@ remove the copy from the media gate last
 
 Media admission checks the captured generation under a short mutex. It aborts
 before header commitment if reconfiguration has closed admission or advanced
-the generation. Audio opens its upstream source outside the gate and checks
-the generation before handing the body to the caller.
+the generation. Audio opens its upstream source and waits for validation
+outside the gate. It checks the generation before retaining the validator or
+handing off the body. The audio loopback writer uses the admitted copy's
+context to expire its write deadline and joins that callback before source
+cleanup releases the registration.
 
 Force closes admission and cancels the admitted copies. Cancellation wakes
 buffered queue waits, expires the downstream write deadline, and closes the

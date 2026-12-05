@@ -184,6 +184,7 @@ func TestMediaBufferServerGateHeldThroughJoinAuditAndAbort(t *testing.T) {
 		},
 	}
 	body := &mediaBufferServerJoinBody{
+		firstChunk:    "media",
 		optionalRead:  make(chan struct{}),
 		closed:        make(chan struct{}),
 		closeObserved: make(chan struct{}),
@@ -315,6 +316,8 @@ func (b *mediaBufferServerBlockingBody) Close() error {
 }
 
 type mediaBufferServerJoinBody struct {
+	firstChunk    string
+	closes        int
 	step          int
 	optionalRead  chan struct{}
 	closed        chan struct{}
@@ -323,9 +326,9 @@ type mediaBufferServerJoinBody struct {
 }
 
 func (b *mediaBufferServerJoinBody) Read(p []byte) (int, error) {
-	if b.step == 0 {
+	if b.step == 0 && b.firstChunk != "" {
 		b.step++
-		return copy(p, []byte("media")), nil
+		return copy(p, b.firstChunk), nil
 	}
 	close(b.optionalRead)
 	<-b.closed
@@ -335,6 +338,7 @@ func (b *mediaBufferServerJoinBody) Read(p []byte) (int, error) {
 }
 
 func (b *mediaBufferServerJoinBody) Close() error {
+	b.closes++
 	select {
 	case <-b.closed:
 	default:
@@ -347,6 +351,7 @@ type mediaBufferServerFailureWriter struct {
 	header      http.Header
 	readBlocked <-chan struct{}
 	err         error
+	expire      func()
 }
 
 func (w *mediaBufferServerFailureWriter) Header() http.Header {
@@ -361,7 +366,12 @@ func (w *mediaBufferServerFailureWriter) Write([]byte) (int, error) {
 	<-w.readBlocked
 	return 0, w.err
 }
-func (*mediaBufferServerFailureWriter) SetWriteDeadline(time.Time) error { return nil }
+func (w *mediaBufferServerFailureWriter) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() && w.expire != nil {
+		w.expire()
+	}
+	return nil
+}
 
 func assertMediaBufferServerIdle(t *testing.T, controller *mediaBuffer) {
 	t.Helper()

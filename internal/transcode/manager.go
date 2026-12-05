@@ -798,12 +798,28 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Accept-Ranges", "bytes")
 		return
 	}
-	body, err := source.Open(requestCtx, start, end-start+1)
+	body, copyCtx, err := source.Open(requestCtx, start, end-start+1)
 	if err != nil {
+		if requestCtx.Err() != nil {
+			panic(http.ErrAbortHandler)
+		}
 		http.Error(w, "media source unavailable", http.StatusBadGateway)
 		return
 	}
 	defer body.Close()
+	writeDone := make(chan struct{})
+	stopWrite := context.AfterFunc(copyCtx, func() {
+		defer close(writeDone)
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now())
+	})
+	defer func() {
+		if !stopWrite() {
+			<-writeDone
+		}
+	}()
+	if copyCtx.Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -811,7 +827,7 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, source.Media.Size))
 		w.WriteHeader(http.StatusPartialContent)
 	}
-	if _, err = io.CopyN(w, body, end-start+1); err != nil {
+	if _, err = io.CopyN(w, body, end-start+1); err != nil || copyCtx.Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
 }

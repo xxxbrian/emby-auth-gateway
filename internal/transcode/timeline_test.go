@@ -54,11 +54,11 @@ func mp4TimelineFixture(table []byte) []byte {
 func mp4TimelineSource(data []byte) Source {
 	return Source{
 		Media: MediaSource{ID: "source", Container: "mp4", Size: int64(len(data)), RunTimeTicks: 40 * TicksPerSecond},
-		Open: func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
+		Open: func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return io.NopCloser(io.NewSectionReader(bytes.NewReader(data), offset, length)), nil
+			return io.NopCloser(io.NewSectionReader(bytes.NewReader(data), offset, length)), ctx, nil
 		},
 	}
 }
@@ -72,7 +72,7 @@ func TestReadTimelineShortCompositionTable(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		ctts []byte
-		open func(context.Context, int64, int64) (io.ReadCloser, error)
+		open func(context.Context, int64, int64) (io.ReadCloser, context.Context, error)
 	}{
 		{name: "absent table", ctts: entry[:0]},
 		{name: "one byte table", ctts: entry[:1]},
@@ -83,7 +83,9 @@ func TestReadTimelineShortCompositionTable(t *testing.T) {
 		{name: "six byte table", ctts: entry[:6]},
 		{name: "seven byte table", ctts: entry[:7]},
 		{name: "short table from failing source", ctts: entry[:4],
-			open: func(context.Context, int64, int64) (io.ReadCloser, error) { return nil, errors.New("open failed") }},
+			open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
+				return nil, nil, errors.New("open failed")
+			}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			data := mp4TimelineFixture(test.ctts)

@@ -87,6 +87,10 @@ func TestMediaGateBlocksReconfigureWhileCopyActive(t *testing.T) {
 		t.Fatalf("force reconfigure acquired while copy still held: err=%v", res.err)
 	default:
 	}
+	if _, release := server.mediaGate.begin(t.Context(), 0); release != nil {
+		release()
+		t.Fatal("admitted a new copy while force was draining the gate")
+	}
 
 	endCopy()
 
@@ -106,6 +110,7 @@ func TestMediaGateBlocksReconfigureWhileCopyActive(t *testing.T) {
 	}
 
 	res.release(true)
+	res.release(true)
 
 	// After release, non-force reconfigure succeeds.
 	rel, err := server.TryAcquireReconfigure(context.Background(), false)
@@ -113,73 +118,65 @@ func TestMediaGateBlocksReconfigureWhileCopyActive(t *testing.T) {
 		t.Fatalf("TryAcquireReconfigure(context.Background(), false) after drain: %v", err)
 	}
 	rel(false)
+	if generation := server.mediaGate.generation.Load(); generation != 1 {
+		t.Fatalf("generation = %d, want one committed swap", generation)
+	}
 
 	if got := server.ActiveMediaCopies(); got != 0 {
 		t.Fatalf("final ActiveMediaCopies=%d want 0", got)
 	}
 }
 
-func TestForcedReconfigureRejectsAdmissionWhileDraining(t *testing.T) {
-	server := NewServer(Config{}, NewMemoryStore())
-	copyCtx, endCopy := server.mediaGate.begin(context.Background(), 0)
-
-	type acquireResult struct {
-		release func(bool)
-		err     error
-	}
-	acquired := make(chan acquireResult, 1)
-	go func() {
-		rel, err := server.TryAcquireReconfigure(context.Background(), true)
-		acquired <- acquireResult{release: rel, err: err}
-	}()
-	awaitMediaBufferSignal(t, copyCtx.Done())
-	if _, release := server.mediaGate.begin(t.Context(), 0); release != nil {
-		release()
-		t.Fatal("admitted a new copy while force was draining the gate")
-	}
-	endCopy()
-
-	var res acquireResult
-	select {
-	case res = <-acquired:
-	case <-time.After(2 * time.Second):
-		t.Fatal("forced reconfigure did not acquire after copies drained")
-	}
-	if res.err != nil {
-		t.Fatalf("forced reconfigure err=%v", res.err)
-	}
-	res.release(true)
-	res.release(true) // safe to call twice
-	if got := server.ActiveMediaCopies(); got != 0 {
-		t.Fatalf("ActiveMediaCopies=%d want 0", got)
-	}
+func TestForcedReconfigureWaitIsBounded(t *testing.T) {
+	synctest.Test(t, checkForcedReconfigureWaitIsBounded)
 }
 
-func TestForcedReconfigureWaitIsBounded(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		server := NewServer(Config{}, NewMemoryStore())
-		copyCtx, endCopy := server.mediaGate.begin(context.Background(), 0)
-		defer endCopy()
+func checkForcedReconfigureWaitIsBounded(t *testing.T) {
+	server := NewServer(Config{}, NewMemoryStore())
+	copyCtx, endCopy := server.mediaGate.begin(context.Background(), 0)
+	defer endCopy()
 
-		start := time.Now()
-		rel, err := server.TryAcquireReconfigure(t.Context(), true)
-		if rel != nil || !errors.Is(err, ErrActiveMedia) {
-			t.Fatalf("release=%v err=%v want ErrActiveMedia", rel != nil, err)
-		}
-		if elapsed := time.Since(start); elapsed != defaultReconfigureWait || copyCtx.Err() != context.Canceled {
-			t.Fatalf("force waited %s, copy context error = %v", elapsed, copyCtx.Err())
-		}
-	})
+	start := time.Now()
+	rel, err := server.TryAcquireReconfigure(context.Background(), true)
+	if rel != nil || !errors.Is(err, ErrActiveMedia) {
+		t.Fatalf("release=%v err=%v want ErrActiveMedia", rel != nil, err)
+	}
+	if elapsed := time.Since(start); elapsed != defaultReconfigureWait || copyCtx.Err() != context.Canceled {
+		t.Fatalf("force waited %s, copy context error = %v", elapsed, copyCtx.Err())
+	}
 }
 
 func TestForcedReconfigureWaitHonoursCancellation(t *testing.T) {
 	server := NewServer(Config{}, NewMemoryStore())
+	copyCtx, endCopy := server.mediaGate.begin(context.Background(), 0)
+	defer endCopy()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		rel, err := server.TryAcquireReconfigure(ctx, true)
+		if rel != nil {
+			rel(false)
+		}
+		done <- err
+	}()
+	awaitMediaBufferSignal(t, copyCtx.Done())
 	cancel()
-	if release, err := server.TryAcquireReconfigure(ctx, true); release != nil || !errors.Is(err, context.Canceled) {
-		t.Fatalf("release=%v err=%v want context.Canceled", release != nil, err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("forced reconfigure ignored request cancellation")
 	}
+	// The gate is still usable for copies.
+	_, next := server.mediaGate.begin(t.Context(), 0)
+	if next == nil {
+		t.Fatal("canceled force left admission closed")
+	}
+	next()
 }
 
 func TestMediaGateConcurrentCopiesRefuseNonForce(t *testing.T) {

@@ -11,9 +11,9 @@ import (
 func TestMediaSourceProvenanceJobSnapshotOwnershipAndImmutability(t *testing.T) {
 	m := &Manager{ctx: context.Background(), cfg: Config{MaxJobs: 4}, jobs: map[string]*job{}, inputs: map[string]*job{}, cache: &catalog{}}
 	identity := Identity{Owner: "secret-owner", ItemID: "movie", SourceRef: "catalog-a"}
-	source := Source{Open: func(context.Context, int64, int64) (io.ReadCloser, error) {
+	source := Source{Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
 		t.Fatal("observation performed source I/O")
-		return nil, ErrSource
+		return nil, nil, ErrSource
 	}}
 	id, err := m.Create(identity, source, Plan{AudioCodec: "copy"}, 0)
 	if err != nil {

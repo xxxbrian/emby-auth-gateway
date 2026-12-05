@@ -105,15 +105,15 @@ func fileSource(t *testing.T, path string, container string, duration int64) Sou
 	}
 	media := testMedia()
 	media.Container, media.Size, media.RunTimeTicks = container, st.Size(), duration
-	return Source{Media: media, Open: func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
+	return Source{Media: media, Open: func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		f, err := os.Open(path)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return sectionCloser{io.NewSectionReader(f, offset, length), f}, nil
+		return sectionCloser{io.NewSectionReader(f, offset, length), f}, ctx, nil
 	}}
 }
 func ffmpegFixture(t *testing.T, container string) string {

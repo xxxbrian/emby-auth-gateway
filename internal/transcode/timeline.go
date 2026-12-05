@@ -88,7 +88,7 @@ func (r *indexReader) fetch(offset int64, n int) ([]byte, error) {
 		return nil, ErrIndex
 	}
 	r.used += int64(n)
-	body, err := r.source.Open(r.ctx, offset, int64(n))
+	body, _, err := r.source.Open(r.ctx, offset, int64(n))
 	if err != nil {
 		return nil, ErrSource
 	}

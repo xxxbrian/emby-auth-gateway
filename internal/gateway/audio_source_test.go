@@ -14,6 +14,19 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
+type audioBindingStore struct {
+	*MemoryStore
+	loaded chan struct{}
+}
+
+func (s *audioBindingStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*UpstreamRuntime, error) {
+	select {
+	case s.loaded <- struct{}{}:
+	default:
+	}
+	return s.MemoryStore.LoadDefaultUpstreamRuntime(ctx)
+}
+
 func TestAudioSourceRejectsIncompatibleBinding(t *testing.T) {
 	var requests atomic.Int32
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -21,20 +34,22 @@ func TestAudioSourceRejectsIncompatibleBinding(t *testing.T) {
 		http.ServeContent(w, r, "media", time.Time{}, strings.NewReader("01234567"))
 	}))
 	defer backend.Close()
-	store := NewMemoryStore()
-	configureTestUpstream(store, backend.URL+"/emby")
+	store := &audioBindingStore{MemoryStore: NewMemoryStore(), loaded: make(chan struct{}, 10)}
+	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	s := NewServer(Config{}, store)
 	source := testAudioSource(s, backend.URL)
+	store.mu.Lock()
 	changed := store.UpstreamSources["source"]
 	changed.ServerID = "different-server"
 	store.UpstreamSources["source"] = changed
-	body, err := source.Open(t.Context(), 0, 4)
+	store.mu.Unlock()
+	body, _, err := source.Open(t.Context(), 0, 4)
 	if body != nil {
 		_ = body.Close()
 	}
-	if !errors.Is(err, transcode.ErrSource) {
-		t.Fatalf("source change: %v", err)
+	if !errors.Is(err, transcode.ErrSource) || len(store.loaded) == 0 {
+		t.Fatalf("source change = %v, binding loads = %d", err, len(store.loaded))
 	}
 	if requests.Load() != 0 || s.ActiveMediaCopies() != 0 {
 		t.Fatal("stale source I/O or gate ownership remained")
@@ -60,7 +75,7 @@ func TestAudioSourceAllowsCredentialRotation(t *testing.T) {
 	current.AuthGenerationID = "next-generation"
 	current.ClientIdentity.DeviceID = "rotated-device"
 	store.UpstreamSources["source"] = current
-	body, err := source.Open(context.Background(), 2, 4)
+	body, _, err := source.Open(context.Background(), 2, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
