@@ -46,12 +46,11 @@ func rewriteUserPathSegment(escapedPath, fromID, toID string) string {
 	return prefix + route + "/" + url.PathEscape(toID) + rest[len(escapedID):]
 }
 
-func replaceLiteralToken(s, from, to string) (string, bool) {
-	if from == "" || !strings.Contains(s, from) {
-		return s, false
+func (rw proxyRewriter) replaceRequestToken(value string) string {
+	if rw.clientToken == "" {
+		return value
 	}
-	next := strings.ReplaceAll(s, from, to)
-	return next, next != s
+	return strings.ReplaceAll(value, rw.clientToken, rw.upstream.token)
 }
 
 // proxyURL builds the upstream URL for an escaped gateway-relative path and
@@ -61,7 +60,7 @@ func (rw proxyRewriter) proxyURL(escapedRel, rawQuery string) (*url.URL, error) 
 	if err != nil {
 		return nil, errMalformedQuery
 	}
-	rw.rewriteRequestQuery(q, false)
+	rw.rewriteRequestParams(q, false)
 	if rw.session != nil {
 		escapedRel = rewriteUserPathSegment(escapedRel, rw.session.SyntheticUserID, rw.upstream.userID)
 	}
@@ -73,27 +72,20 @@ func (rw proxyRewriter) proxyURL(escapedRel, rawQuery string) (*url.URL, error) 
 	return u, nil
 }
 
-// rewriteRequestQuery rewrites request query or form values in place: strict
-// auth keys and gateway-token values map to the upstream token (including
-// embedded tokens in keys and values when embedToken is true for form bodies),
-// while user and server IDs match only exact values under their known keys.
-func (rw proxyRewriter) rewriteRequestQuery(q url.Values, embedToken bool) bool {
+// rewriteRequestParams rewrites values at their original keys. Form values
+// also allow embedded gateway tokens.
+func (rw proxyRewriter) rewriteRequestParams(q url.Values, embedToken bool) bool {
 	upstream, gatewayToken := rw.upstream, rw.clientToken
 	syntheticID := ""
 	if rw.session != nil {
 		syntheticID = rw.session.SyntheticUserID
 	}
-	type keyRename struct {
-		oldKey, newKey string
-		vals           []string
-	}
 	changed := false
-	var renames []keyRename
 	for key, vals := range q {
 		strictAuth := isStrictQueryAuthKey(key)
 		userKey := isUserIDQueryKey(key)
 		serverKey := isServerIDQueryKey(key)
-		for i, val := range vals {
+		for index, val := range vals {
 			next := val
 			switch {
 			case (strictAuth && strings.TrimSpace(val) != "") || (gatewayToken != "" && val == gatewayToken):
@@ -106,25 +98,49 @@ func (rw proxyRewriter) rewriteRequestQuery(q url.Values, embedToken bool) bool 
 				next = upstream.serverID
 			}
 			if next != val {
-				vals[i] = next
+				vals[index] = next
 				changed = true
 			}
 		}
-		q[key] = vals
-		if embedToken {
-			if nextKey, ok := replaceLiteralToken(key, gatewayToken, upstream.token); ok {
-				renames = append(renames, keyRename{oldKey: key, newKey: nextKey, vals: vals})
+	}
+	return changed
+}
+
+func (rw proxyRewriter) rewriteRequestForm(data []byte) io.Reader {
+	raw := string(data)
+	fields, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil
+	}
+	changed := rw.rewriteRequestParams(fields, true)
+	if rw.clientToken != "" && rw.clientToken != rw.upstream.token {
+		for key := range fields {
+			if strings.Contains(key, rw.clientToken) {
+				return strings.NewReader(rw.renameRequestFormKeys(raw, fields).Encode())
 			}
 		}
 	}
-	for _, r := range renames {
-		delete(q, r.oldKey)
+	if changed {
+		return strings.NewReader(fields.Encode())
 	}
-	for _, r := range renames {
-		q[r.newKey] = append(q[r.newKey], r.vals...)
-		changed = true
+	return bytes.NewReader(data)
+}
+
+// renameRequestFormKeys consumes each parsed value in the original pair order
+// so values from converging keys remain in encounter order.
+func (rw proxyRewriter) renameRequestFormKeys(raw string, fields url.Values) url.Values {
+	renamed := make(url.Values, len(fields))
+	for pair := range strings.SplitSeq(raw, "&") {
+		if pair == "" {
+			continue
+		}
+		encodedKey, _, _ := strings.Cut(pair, "=")
+		key, _ := url.QueryUnescape(encodedKey)
+		values := fields[key]
+		renamed.Add(rw.replaceRequestToken(key), values[0])
+		fields[key] = values[1:]
 	}
-	return changed
+	return renamed
 }
 
 // rewriteRequestBodyData applies the request-side structured rewrite contract.
@@ -141,25 +157,15 @@ func (rw proxyRewriter) rewriteRequestBodyData(contentType string, route proxyRo
 		if !requestBytesNeedScan(data, rw.clientToken, rw.session.SyntheticUserID, rw.serverID, true) {
 			return bytes.NewReader(data)
 		}
-		var value any
-		if err := decodeEmbyJSON(data, &value); err == nil {
-			rewritten, changed := rw.rewriteRequestJSONValue(value, route.isUserObject())
-			if !changed {
-				return bytes.NewReader(data)
-			}
-			if encoded, err := json.Marshal(rewritten); err == nil {
-				return bytes.NewReader(encoded)
-			}
+		if rewritten := rw.rewriteRequestJSON(data, route.isUserObject()); rewritten != nil {
+			return bytes.NewReader(rewritten)
 		}
 	case mediaType == "application/x-www-form-urlencoded":
 		if !formBytesNeedScan(data, rw.clientToken, rw.session.SyntheticUserID, rw.serverID) {
 			return bytes.NewReader(data)
 		}
-		if q, err := url.ParseQuery(string(data)); err == nil {
-			if !rw.rewriteRequestQuery(q, true) {
-				return bytes.NewReader(data)
-			}
-			return strings.NewReader(q.Encode())
+		if body := rw.rewriteRequestForm(data); body != nil {
+			return body
 		}
 	}
 	if rw.clientToken != "" {
@@ -256,76 +262,72 @@ func classifyJSONField(key string) jsonFieldKind {
 	return foldedJSONFields[string(lower[:len(key)])]
 }
 
-func (rw proxyRewriter) rewriteRequestJSONValue(v any, inUserObject bool) (any, bool) {
-	upstream, gatewayToken := rw.upstream, rw.clientToken
-	syntheticID := ""
-	if rw.session != nil {
-		syntheticID = rw.session.SyntheticUserID
+// rewriteRequestJSON replaces string spans in the validated buffer so keys
+// that converge after substitution retain every member in its original order.
+func (rw proxyRewriter) rewriteRequestJSON(data []byte, inUserObject bool) []byte {
+	if !json.Valid(data) {
+		return nil
 	}
-	switch x := v.(type) {
-	case map[string]any:
-		type keyRename struct {
-			oldKey, newKey string
-			val            any
-		}
-		changed := false
-		var renames []keyRename
-		for k, val := range x {
-			kind := classifyJSONField(k)
-			nextVal := val
-			if s, ok := val.(string); ok {
-				if next, replaced := replaceLiteralToken(s, gatewayToken, upstream.token); replaced {
-					x[k], nextVal, changed = next, next, true
-				} else if (kind == jsonFieldUserID || (kind == jsonFieldID && inUserObject)) &&
-					syntheticID != "" && upstream.userID != "" && s == syntheticID && s != upstream.userID {
-					x[k], nextVal, changed = upstream.userID, upstream.userID, true
-				} else if kind == jsonFieldServerID && rw.serverID != "" && upstream.serverID != "" && s == rw.serverID && s != upstream.serverID {
-					x[k], nextVal, changed = upstream.serverID, upstream.serverID, true
+	var rewritten []byte
+	var parents []bool
+	copied := 0
+	kind := jsonFieldOther
+	for index := 0; index < len(data); index++ {
+		switch data[index] {
+		case '{', '[':
+			parents = append(parents, inUserObject)
+			inUserObject = data[index] == '{' && (kind == jsonFieldUserObject || (len(parents) == 1 && inUserObject))
+			kind = jsonFieldOther
+		case '}', ']':
+			inUserObject = parents[len(parents)-1]
+			parents = parents[:len(parents)-1]
+			kind = jsonFieldOther
+		case ',':
+			kind = jsonFieldOther
+		case '"':
+			end := index + 1
+			for data[end] != '"' {
+				if data[end] == '\\' {
+					end++
 				}
-			} else {
-				switch val.(type) {
-				case map[string]any, []any:
-					if next, itemChanged := rw.rewriteRequestJSONValue(val, kind == jsonFieldUserObject); itemChanged {
-						x[k], nextVal, changed = next, next, true
-					}
-				}
+				end++
 			}
-			if nextKey, ok := replaceLiteralToken(k, gatewayToken, upstream.token); ok {
-				renames = append(renames, keyRename{oldKey: k, newKey: nextKey, val: nextVal})
+			end++
+			var value string
+			_ = json.Unmarshal(data[index:end], &value)
+			next := rw.replaceRequestToken(value)
+			if tail := bytes.TrimLeft(data[end:], " \t\r\n"); len(tail) > 0 && tail[0] == ':' {
+				kind = classifyJSONField(value)
+			} else if next == value {
+				next = rw.rewriteRequestJSONID(kind, value, inUserObject)
 			}
-		}
-		for _, r := range renames {
-			delete(x, r.oldKey)
-		}
-		for _, r := range renames {
-			x[r.newKey] = r.val
-			changed = true
-		}
-		return x, changed
-	case []any:
-		changed := false
-		for i, item := range x {
-			if s, ok := item.(string); ok {
-				if next, ok := replaceLiteralToken(s, gatewayToken, upstream.token); ok {
-					x[i] = next
-					changed = true
-				}
-				continue
+			if next != value {
+				encoded, _ := json.Marshal(next)
+				rewritten = append(rewritten, data[copied:index]...)
+				rewritten = append(rewritten, encoded...)
+				copied = end
 			}
-			switch item.(type) {
-			case map[string]any, []any:
-				if next, itemChanged := rw.rewriteRequestJSONValue(item, false); itemChanged {
-					x[i] = next
-					changed = true
-				}
-			}
+			index = end - 1
 		}
-		return x, changed
-	case string:
-		return replaceLiteralToken(x, gatewayToken, upstream.token)
-	default:
-		return v, false
 	}
+	if rewritten == nil {
+		return data
+	}
+	return append(rewritten, data[copied:]...)
+}
+
+func (rw proxyRewriter) rewriteRequestJSONID(kind jsonFieldKind, value string, inUserObject bool) string {
+	if value == "" {
+		return value
+	}
+	upstream := rw.upstream
+	switch {
+	case (kind == jsonFieldUserID || (kind == jsonFieldID && inUserObject)) && value == rw.session.SyntheticUserID && upstream.userID != "":
+		return upstream.userID
+	case kind == jsonFieldServerID && value == rw.serverID && upstream.serverID != "":
+		return upstream.serverID
+	}
+	return value
 }
 
 func (rw proxyRewriter) rewriteResponseJSONString(kind jsonFieldKind, s string) string {

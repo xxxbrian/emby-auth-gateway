@@ -311,16 +311,20 @@ func TestBufferedRequestCredentialRewriteLoopback(t *testing.T) {
 	store.Sessions[session.GatewayTokenHash] = session
 	srv := NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store)
 	for _, tc := range []struct{ ct, in, want string }{
-		{"application/json", `{"UserId":"test","Note":"test \u0067ateway-token","k-gateway-token":"v"}`, `{"Note":"test backend-token","UserId":"backend-user","k-backend-token":"v"}`},
-		{"application/x-www-form-urlencoded", "UserId=test&Note=before+test+gateway-token+after&k-gateway-token=test", "Note=before+test+backend-token+after&UserId=backend-user&k-backend-token=test"},
+		{"application/json", `{"UserId":"test","Note":"test \u0067ateway-token","k-gateway-token-backend-token":"first","k-backend-token-backend-token":"middle","k-backend-token-\u0067ateway-token":"last"}`,
+			`{"UserId":"backend-user","Note":"test backend-token","k-backend-token-backend-token":"first","k-backend-token-backend-token":"middle","k-backend-token-backend-token":"last"}`},
+		{"application/x-www-form-urlencoded", "UserId=test&Note=before+test+gateway-token+after&k-gateway-token-backend-token=first&k-backend-token-backend-token=middle&k-gateway-token-backend-token=test&k-backend-token-%67ateway-token=last",
+			"Note=before+test+backend-token+after&UserId=backend-user&k-backend-token-backend-token=first&k-backend-token-backend-token=middle&k-backend-token-backend-token=test&k-backend-token-backend-token=last"},
 		{"text/plain", "before test gateway-token after", "before test backend-token after"},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/emby/Items/fixture?api_key=gateway-token", strings.NewReader(tc.in))
 		req.Header.Set("Content-Type", tc.ct)
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
-		if got := <-bodies; w.Code != http.StatusNoContent || got != tc.want {
-			t.Fatalf("%s: status=%d body=%q, want 204 %q", tc.ct, w.Code, got, tc.want)
+		if w.Code != http.StatusNoContent {
+			t.Errorf("%s: status = %d, want 204", tc.ct, w.Code)
+		} else if got := <-bodies; got != tc.want {
+			t.Errorf("%s: body = %q, want %q", tc.ct, got, tc.want)
 		}
 	}
 }
