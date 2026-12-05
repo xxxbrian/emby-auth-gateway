@@ -52,28 +52,6 @@ func validateRawQuery(rawQuery string) error {
 	return nil
 }
 
-// acceptsClientCredentials reports routes that accept Emby client credentials
-// (logout and the authenticated proxy catch-all). Anonymous public/login routes
-// return false so their malformed-query behavior stays unchanged.
-func acceptsClientCredentials(method, rel string) bool {
-	switch {
-	case method == http.MethodPost && equalPath(rel, "/Users/AuthenticateByName"):
-		return false
-	case method == http.MethodGet && equalPath(rel, "/System/Info/Public"):
-		return false
-	case (method == http.MethodGet || method == http.MethodPost) && equalPath(rel, "/System/Ping"):
-		return false
-	case method == http.MethodGet && equalPath(rel, "/Users/Public"):
-		return false
-	case method == http.MethodGet && equalPath(rel, "/Branding/Configuration"):
-		return false
-	case method == http.MethodGet && equalPath(rel, "/Branding/Css.css"):
-		return false
-	default:
-		return true
-	}
-}
-
 // guardProxyQueryCredentials applies the generic gateway-shaped token conflict
 // guard. It assumes rawQuery was already validated and must run after the
 // selected session is validated and before any HTTP/WebSocket upstream dial.

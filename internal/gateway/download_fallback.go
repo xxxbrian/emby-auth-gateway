@@ -50,25 +50,14 @@ type embyMediaSourceInfoDTO struct {
 	SupportsDirectStream bool              `json:"SupportsDirectStream"`
 }
 
-func downloadItemID(method, rel string) (string, bool) {
-	if method != http.MethodGet && method != http.MethodHead {
-		return "", false
-	}
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	if len(parts) != 3 || !strings.EqualFold(parts[0], "Items") || strings.TrimSpace(parts[1]) == "" || !strings.EqualFold(parts[2], "Download") {
-		return "", false
-	}
-	return parts[1], true
-}
-
-func (s *Server) tryDownloadDirectStreamFallback(r *http.Request, rel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken string) (upstreamResult, error) {
-	itemID, ok := downloadItemID(r.Method, rel)
-	if !ok {
+func (s *Server) tryDownloadDirectStreamFallback(ex *proxyExchange) (upstreamResult, error) {
+	if ex.route.kind != routeDownload {
 		return upstreamResult{}, errDownloadFallbackUnavailable
 	}
+	r, session, gatewayToken, itemID := ex.r, ex.session, ex.clientToken, ex.route.itemID
 	ctx := r.Context()
 	mediaSourceID := strings.TrimSpace(r.URL.Query().Get("MediaSourceId"))
-	playback, upstream, err := s.fetchDownloadPlaybackInfo(ctx, itemID, mediaSourceID, upstream)
+	playback, upstream, err := s.fetchDownloadPlaybackInfo(ctx, itemID, mediaSourceID, ex.upstream)
 	if err != nil {
 		return upstreamResult{}, err
 	}
@@ -79,7 +68,7 @@ func (s *Server) tryDownloadDirectStreamFallback(r *http.Request, rel string, se
 	if !ok {
 		return upstreamResult{}, errDownloadFallbackUnavailable
 	}
-	reference, err := s.downloadMediaReference(source.DirectStreamURL, itemID, source.ID, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+	reference, err := ex.forUpstream(upstream).rewriter().downloadMediaReference(source.DirectStreamURL, itemID, source.ID)
 	if err != nil {
 		return upstreamResult{}, errDownloadFallbackUnavailable
 	}
@@ -102,7 +91,7 @@ func (s *Server) tryDownloadDirectStreamFallback(r *http.Request, rel string, se
 			ctx := s.withRedirectPathPolicy(ctx, current.baseURL)
 			return s.newUpstreamRequest(withRedirectCredentialTokens(ctx, gatewayToken, upstream.token, current.token), r.Method, target, nil, r.Header, required, current)
 		},
-		audit: &refreshAudit{r: r, rel: rel, session: session, when: "during download fallback"},
+		audit: ex.refreshAudit("during download fallback", ""),
 	})
 	if err != nil {
 		return upstreamResult{}, err
@@ -178,13 +167,13 @@ func selectDownloadMediaSource(sources []embyMediaSourceInfoDTO, requestedID str
 	return embyMediaSourceInfoDTO{}, false
 }
 
-func (s *Server) downloadMediaReference(raw, itemID, mediaSourceID string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) (*url.URL, error) {
-	reference := rewriteMediaReference(raw, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID, false)
+func (rw proxyRewriter) downloadMediaReference(raw, itemID, mediaSourceID string) (*url.URL, error) {
+	reference := rw.rewriteMediaReference(raw, false)
 	parsed, err := url.Parse(reference)
 	if err != nil || parsed.IsAbs() || parsed.Host != "" || parsed.Fragment != "" {
 		return nil, errDownloadFallbackUnavailable
 	}
-	mediaPath, ok := relativeMediaPath(parsed, publicGatewayBase)
+	mediaPath, ok := relativeMediaPath(parsed, rw.publicBase)
 	if !ok || mediaPath != parsed.EscapedPath() || !validRequestPath(&http.Request{URL: parsed}) {
 		return nil, errDownloadFallbackUnavailable
 	}

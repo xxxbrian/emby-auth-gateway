@@ -320,7 +320,9 @@ func TestDownloadFallbackChecksDerivedPathPolicies(t *testing.T) {
 			store.PathPolicies = []PathPolicy{{Method: test.policyMethod, Path: test.policyPath, Action: "deny", Enabled: true}}
 			srv := NewServer(Config{HTTPClient: client}, store)
 			req := httptest.NewRequest(test.clientMethod, "https://gateway.test/emby/Items/fixture/Download", nil)
-			_, err := srv.tryDownloadDirectStreamFallback(req, "/Items/fixture/Download", testSession(), upstreamRequestSnapshot{baseURL: "https://upstream.test", token: "fixture-marker"}, "viewer-marker")
+			ex := srv.testExchange(httptest.NewRecorder(), req, "/Items/fixture/Download", testSession())
+			ex.upstream, ex.clientToken = upstreamRequestSnapshot{baseURL: "https://upstream.test", token: "fixture-marker"}, "viewer-marker"
+			_, err := srv.tryDownloadDirectStreamFallback(ex)
 			if !errors.Is(err, errDownloadFallbackUnavailable) {
 				t.Errorf("fallback error = %v, want %v", err, errDownloadFallbackUnavailable)
 			}
@@ -333,21 +335,25 @@ func TestDownloadFallbackChecksDerivedPathPolicies(t *testing.T) {
 
 func TestDownloadFallbackRebuildsRequestsAfterRefresh(t *testing.T) {
 	t.Parallel()
+	const downloadPath = "/Items/fixture/Download"
 	const playbackPath = "/Items/fixture/PlaybackInfo"
 	const mediaPath = "/Videos/fixture/original clip+notes.mkv"
 	const escapedMediaPath = "/Videos/fixture/original%20clip%2Bnotes.mkv"
-	const stale, fresh = "previous-fixture-marker", "backend-token"
+	const stale, fresh = "backend-token", "refreshed-fixture-marker"
+	wantSource := MediaSourceRef("backend-server", "backend-user")
 	for _, expiredPath := range []string{playbackPath, mediaPath} {
 		t.Run(expiredPath, func(t *testing.T) {
 			store := testStore("https://upstream.test")
-			upstream := testUpstreamSnapshot("https://upstream.test")
-			upstream.token = stale
+			store.Sessions[HashToken("gateway-token")] = testSession()
 			hits := make(map[string]int)
 			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				status, body := http.StatusOK, ""
+				header := make(http.Header)
 				path, token := req.URL.Path, req.Header.Get("X-Emby-Token")
 				hits[path]++
 				switch path {
+				case downloadPath:
+					status = http.StatusForbidden
 				case "/System/Info":
 					if token == stale {
 						status = http.StatusUnauthorized
@@ -355,6 +361,8 @@ func TestDownloadFallbackRebuildsRequestsAfterRefresh(t *testing.T) {
 				case playbackPath:
 					body = `{"MediaSources":[{"Id":"fixture","DirectStreamUrl":"` + escapedMediaPath + `/?reference=` + token + `","SupportsDirectStream":true}]}`
 				case mediaPath:
+					body = "media"
+					header = http.Header{"Content-Type": {"video/mp4"}, "Content-Location": {"/Items/fixture?UserId=replacement-user&reference=" + token}}
 					if got := req.URL.EscapedPath(); got != escapedMediaPath {
 						t.Errorf("media path = %q, want %q", got, escapedMediaPath)
 					}
@@ -367,21 +375,28 @@ func TestDownloadFallbackRebuildsRequestsAfterRefresh(t *testing.T) {
 				if path == expiredPath {
 					if token == stale {
 						status = http.StatusUnauthorized
+						store.mu.Lock()
+						source := store.UpstreamSources["source"]
+						source.BackendToken, source.BackendUserID = fresh, "replacement-user"
+						store.UpstreamSources["source"] = source
+						store.mu.Unlock()
 					} else if token != fresh {
 						t.Errorf("retry token = %q, want %q", token, fresh)
 					}
 				}
-				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+				return &http.Response{StatusCode: status, Header: header, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
 			srv := NewServer(Config{HTTPClient: client}, store)
-			req := httptest.NewRequest(http.MethodGet, "https://gateway.test/emby/Items/fixture/Download", nil)
-			result, err := srv.tryDownloadDirectStreamFallback(req, "/Items/fixture/Download", testSession(), upstream, "viewer-marker")
-			if err != nil {
-				t.Fatal(err)
+			req := httptest.NewRequest(http.MethodGet, "https://gateway.test/emby"+downloadPath+"?api_key=gateway-token", nil)
+			writer := httptest.NewRecorder()
+			ex := srv.testExchange(writer, req, downloadPath, nil)
+			srv.handleProxy(ex)
+			if location := writer.Header().Get("Content-Location"); writer.Code != http.StatusOK || writer.Body.String() != "media" ||
+				location != "https://gateway.test/emby/Items/fixture?UserId=gateway-user&reference=gateway-token" || hits[expiredPath] != 2 || hits["/System/Info"] != 1 {
+				t.Fatalf("fallback = %d %q, location = %q, request counts = %v", writer.Code, writer.Body.String(), location, hits)
 			}
-			defer result.resp.Body.Close()
-			if result.resp.StatusCode != http.StatusOK || result.upstream.token != fresh || hits[expiredPath] != 2 || hits["/System/Info"] != 1 {
-				t.Fatalf("fallback status = %d, request counts = %v", result.resp.StatusCode, hits)
+			if ex.mediaSource != wantSource {
+				t.Errorf("transfer source = %q, want primary %q", ex.mediaSource, wantSource)
 			}
 		})
 	}

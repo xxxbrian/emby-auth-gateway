@@ -14,41 +14,8 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 )
 
-func isPlaybackReportRequest(method, rel string) bool {
-	if method != http.MethodPost {
-		return false
-	}
-	switch {
-	case equalPath(rel, "/Sessions/Playing"):
-		return true
-	case equalPath(rel, "/Sessions/Playing/Progress"):
-		return true
-	case equalPath(rel, "/Sessions/Playing/Stopped"):
-		return true
-	default:
-		return false
-	}
-}
-
-func isPlaybackKeepaliveRequest(method, rel string) bool {
-	return method == http.MethodPost && equalPath(rel, "/Sessions/Playing/Ping")
-}
-
-func isSessionCapabilitiesRequest(method, rel string) bool {
-	if method != http.MethodPost {
-		return false
-	}
-	switch {
-	case equalPath(rel, "/Sessions/Capabilities"):
-		return true
-	case equalPath(rel, "/Sessions/Capabilities/Full"):
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Session, gatewayToken string) error {
+func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
+	r, session := ex.r, ex.session
 	var data []byte
 	if r.Body != nil {
 		var err error
@@ -65,13 +32,13 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 	key := playbackGuardKey{GatewayTokenHash: session.GatewayTokenHash, ItemID: details.ItemID}
 	if active, auditEligible := s.playbackGuards.suppress(key); active {
 		if auditEligible {
-			s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: "playback_report_suppressed", Message: "playback report suppressed after concurrent playback denial", RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusNoContent})
+			ex.audit(r.Context(), "playback_report_suppressed", "playback report suppressed after concurrent playback denial", http.StatusNoContent)
 		}
 		return nil
 	}
-	eventName := playbackEventName(rel)
-	s.noteWebSubtitlePlayback(r, rel, session, details.PlaySessionID)
-	audioPlayID, audioPaused := s.noteAudioPlayback(rel, session, details)
+	eventName := ex.route.playbackEvent
+	s.noteWebSubtitlePlayback(ex, details.PlaySessionID)
+	audioPlayID, audioPaused := s.noteAudioPlayback(ex, details)
 	paused := audioPaused
 	if audioPlayID == "" && details.IsPaused != nil {
 		paused = *details.IsPaused
@@ -106,7 +73,7 @@ func (s *Server) recordPlaybackRequest(r *http.Request, rel string, session *Ses
 			return err
 		}
 		if applyPlaybackReportMetadata(preview, details, now) && (preview.RunTimeTicks <= 0 || playbackStateNeedsMetadata(preview)) {
-			metadata = s.fetchPlaybackStateMetadata(r, session, gatewayToken, details.ItemID)
+			metadata = s.fetchPlaybackStateMetadata(ex, details.ItemID)
 		}
 	}
 	_, err := s.store.UpdatePlaybackState(r.Context(), session.GatewayUserID, details.ItemID, func(state *PlaybackState) {
@@ -435,16 +402,5 @@ func applyStoppedPlaybackState(state *PlaybackState, now time.Time, policy resum
 		state.PlaybackPositionTicks = 0
 		state.PlayedPercentage = floatPtr(100)
 		state.LastPlayedDate = &now
-	}
-}
-
-func playbackEventName(rel string) string {
-	switch {
-	case equalPath(rel, "/Sessions/Playing/Progress"):
-		return "progress"
-	case equalPath(rel, "/Sessions/Playing/Stopped"):
-		return "stopped"
-	default:
-		return "playing"
 	}
 }

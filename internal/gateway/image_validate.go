@@ -11,20 +11,21 @@ import (
 	"time"
 )
 
-func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, commit func()) {
+func (s *Server) writeImageProxyResponse(ex *proxyExchange, resp *http.Response, commit func()) {
+	w, r := ex.w, ex.r
 	var first [imageValidationTailSize]byte
 	readStarted := time.Now()
 	n, err := resp.Body.Read(first[:])
 	if err != nil && err != io.EOF {
-		s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_invalid_image", AuditMessage: "backend image response read failed", ClientBody: "invalid image response", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
+		s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_invalid_image", AuditMessage: "backend image response read failed", ClientBody: "invalid image response", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
 		return
 	}
 	if n == 0 {
 		if err == io.EOF {
-			s.rejectInvalidImageResponse(w, r, rel, session, "backend returned an empty image")
+			s.rejectInvalidImageResponse(ex, "backend returned an empty image")
 			return
 		}
-		s.rejectInvalidImageResponse(w, r, rel, session, "backend returned an invalid image response")
+		s.rejectInvalidImageResponse(ex, "backend returned an invalid image response")
 		return
 	}
 	if s.meter != nil && n > 0 {
@@ -40,7 +41,7 @@ func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if err != io.EOF {
-			s.copyProxyBodyOrAbort(w, r, rel, resp.Body, session)
+			s.copyProxyBodyOrAbort(ex, resp.Body)
 		}
 		return
 	}
@@ -48,17 +49,17 @@ func (s *Server) writeImageProxyResponse(w http.ResponseWriter, r *http.Request,
 	dst := newCountedWriter(w, s.meter, nil)
 	validator := newImageStreamValidator(dst, resp.Header.Get("Content-Type"), resp.ContentLength)
 	if _, writeErr := validator.Write(first[:n]); writeErr != nil {
-		s.abortProxyBody(r, rel, session, writeErr)
+		s.abortProxyBody(ex, writeErr)
 	}
 	// A read error other than EOF already returned above.
 	if err != io.EOF {
 		src := newCountedReader(resp.Body, s.meter, nil)
 		if _, copyErr := io.Copy(validator, src); copyErr != nil {
-			s.abortProxyBody(r, rel, session, copyErr)
+			s.abortProxyBody(ex, copyErr)
 		}
 	}
 	if finishErr := validator.Finish(); finishErr != nil {
-		s.abortProxyBody(r, rel, session, finishErr)
+		s.abortProxyBody(ex, finishErr)
 	}
 }
 
@@ -301,8 +302,8 @@ func (framing *pngImageFraming) consume(chunk []byte) bool {
 	return true
 }
 
-func (s *Server) rejectInvalidImageResponse(w http.ResponseWriter, r *http.Request, rel string, session *Session, message string) {
-	setProxyFailureCachePolicy(w.Header(), r, http.StatusBadGateway)
-	s.audit(r.Context(), AuditLog{GatewayUserID: sessionGatewayUserID(session), SyntheticUserID: sessionSyntheticUserID(session), Event: "proxy_invalid_image", Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
-	http.Error(w, "invalid image response", http.StatusBadGateway)
+func (s *Server) rejectInvalidImageResponse(ex *proxyExchange, message string) {
+	setProxyFailureCachePolicy(ex.w.Header(), ex.route.cookieRoute, http.StatusBadGateway)
+	ex.audit(ex.r.Context(), "proxy_invalid_image", message, http.StatusBadGateway)
+	http.Error(ex.w, "invalid image response", http.StatusBadGateway)
 }

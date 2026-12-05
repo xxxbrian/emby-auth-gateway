@@ -18,7 +18,7 @@ import (
 type audioSourceAccess struct {
 	server        *Server
 	session       Session
-	request       *http.Request
+	publicBase    string
 	upstream      upstreamRequestSnapshot
 	token, itemID string
 	media         transcode.MediaSource
@@ -29,8 +29,9 @@ type audioSourceAccess struct {
 	etag          string
 }
 
-func (s *Server) audioSource(r *http.Request, session *Session, upstream upstreamRequestSnapshot, token, itemID string, media transcode.MediaSource) transcode.Source {
-	access := s.newAudioSourceAccess(r, session, upstream, token, itemID, media)
+func (s *Server) audioSource(ex *proxyExchange, itemID string, media transcode.MediaSource) transcode.Source {
+	r, session, upstream := ex.r, ex.session, ex.upstream
+	access := s.newAudioSourceAccess(ex.responseRewriter(), itemID, media)
 	open := access.open
 	if s.cfg.Subtitles != nil && s.isSubtitleWebRequest(r, session) {
 		// Optional capture consumes exactly what the existing audio worker
@@ -55,11 +56,11 @@ func (s *Server) audioSource(r *http.Request, session *Session, upstream upstrea
 	return transcode.Source{Media: media, Open: open, Valid: access.valid}
 }
 
-func (s *Server) newAudioSourceAccess(r *http.Request, session *Session, upstream upstreamRequestSnapshot, token, itemID string, media transcode.MediaSource) *audioSourceAccess {
-	access := &audioSourceAccess{server: s, session: *session, request: r.Clone(context.Background()), upstream: upstream, token: token, itemID: itemID, media: media, headers: media.RequiredHTTPHeaders}
-	access.request.Body = nil
-	access.reference = rewriteMediaReference(media.DirectStreamURL, session, upstream, token, s.gatewayBaseForRequest(r), s.cfg.GatewayServerID, false)
-	return access
+func (s *Server) newAudioSourceAccess(rw proxyRewriter, itemID string, media transcode.MediaSource) *audioSourceAccess {
+	return &audioSourceAccess{
+		server: s, session: *rw.session, publicBase: rw.publicBase, upstream: rw.upstream, token: rw.clientToken,
+		itemID: itemID, media: media, headers: media.RequiredHTTPHeaders, reference: rw.rewriteMediaReference(media.DirectStreamURL, false),
+	}
 }
 
 func (a *audioSourceAccess) valid(ctx context.Context) bool {
@@ -96,7 +97,8 @@ func (a *audioSourceAccess) refresh(ctx context.Context, upstream upstreamReques
 	if !ok || source.Size != nil && *source.Size != a.media.Size {
 		return upstream, transcode.ErrSource
 	}
-	a.reference = rewriteMediaReference(source.DirectStreamURL, &a.session, upstream, a.token, a.server.gatewayBaseForRequest(a.request), a.server.cfg.GatewayServerID, false)
+	rw := proxyRewriter{session: &a.session, upstream: upstream, clientToken: a.token, publicBase: a.publicBase, serverID: a.server.cfg.GatewayServerID}
+	a.reference = rw.rewriteMediaReference(source.DirectStreamURL, false)
 	a.headers = source.RequiredHTTPHeaders
 	a.revision++
 	return upstream, nil

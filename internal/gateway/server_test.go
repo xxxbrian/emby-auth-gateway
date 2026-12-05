@@ -2068,7 +2068,8 @@ func TestProxyUserDataOverlaySelectsOnlyDirectBaseItems(t *testing.T) {
 	}
 	metadataBefore := mustJSON(t, metadata)
 	root := map[string]any{"Id": "movie-1", "Name": "Movie", "Type": "Movie", "UserData": map[string]any{}, "Metadata": metadata}
-	rewritten := server.rewriteProxyJSONValueForRequestWithSnapshot(context.Background(), nil, root, session, testUpstreamSnapshot("http://backend.invalid/emby"), "token", "http://gateway/emby").(map[string]any)
+	ex := &proxyExchange{server: server, session: session, upstream: testUpstreamSnapshot("http://backend.invalid/emby"), clientToken: "token", publicBase: "http://gateway/emby"}
+	rewritten := server.rewriteProxyJSON(context.Background(), ex, root).(map[string]any)
 	if got := strings.Join(store.batchItemIDs, ","); got != "movie-1" {
 		t.Fatalf("batched item ids = %q, want movie-1", got)
 	}
@@ -2168,7 +2169,9 @@ func TestProxyUserDataOverlaySelectsItemAndItemsWrappers(t *testing.T) {
 		"Item":  map[string]any{"Id": "item-1", "Type": "Movie", "UserData": map[string]any{}, "People": []any{map[string]any{"Id": "person-1", "Type": "Person", "UserData": map[string]any{"Played": true}}}},
 		"Items": []any{map[string]any{"Id": "item-2", "Type": "Episode", "UserData": map[string]any{}, "MediaSources": []any{map[string]any{"Id": "source-1", "Type": "Video", "UserData": map[string]any{"Played": true}}}}},
 	}
-	rewritten := NewServer(Config{}, store).rewriteProxyJSONValueForRequestWithSnapshot(context.Background(), nil, value, session, testUpstreamSnapshot("http://backend.invalid/emby"), "token", "http://gateway/emby").(map[string]any)
+	server := NewServer(Config{}, store)
+	ex := &proxyExchange{server: server, session: session, upstream: testUpstreamSnapshot("http://backend.invalid/emby"), clientToken: "token", publicBase: "http://gateway/emby"}
+	rewritten := server.rewriteProxyJSON(context.Background(), ex, value).(map[string]any)
 	if got := strings.Join(store.batchItemIDs, ","); got != "item-1,item-2" {
 		t.Fatalf("batched item ids = %q, want item-1,item-2", got)
 	}
@@ -2185,12 +2188,13 @@ func TestProxyUserDataOverlaySelectsMediaRootArraysButNotSessions(t *testing.T) 
 	session := testSession()
 	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "movie-1", IsFavorite: true})
 	server := NewServer(Config{}, store)
-	media := server.rewriteProxyJSONValueForRequestWithSnapshot(context.Background(), nil, []any{map[string]any{"Id": "movie-1", "Type": "Movie", "UserData": map[string]any{}}}, session, testUpstreamSnapshot("http://backend.invalid/emby"), "token", "http://gateway/emby").([]any)
+	ex := &proxyExchange{server: server, session: session, upstream: testUpstreamSnapshot("http://backend.invalid/emby"), clientToken: "token", publicBase: "http://gateway/emby"}
+	media := server.rewriteProxyJSON(context.Background(), ex, []any{map[string]any{"Id": "movie-1", "Type": "Movie", "UserData": map[string]any{}}}).([]any)
 	if media[0].(map[string]any)["UserData"].(map[string]any)["IsFavorite"] != true {
 		t.Fatalf("media root array was not overlaid: %#v", media)
 	}
 	sessions := []any{map[string]any{"Id": "session-1", "Name": "Session", "Type": "Session"}}
-	rewritten := server.rewriteProxyJSONValueForRequestWithSnapshot(context.Background(), nil, sessions, session, testUpstreamSnapshot("http://backend.invalid/emby"), "token", "http://gateway/emby").([]any)
+	rewritten := server.rewriteProxyJSON(context.Background(), ex, sessions).([]any)
 	if _, ok := rewritten[0].(map[string]any)["UserData"]; ok {
 		t.Fatalf("session root array was modified: %#v", rewritten)
 	}
@@ -4592,7 +4596,7 @@ func TestBackendAuthRefreshFailureReportingSkipsParentCancellation(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	r := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/System/Info", nil).WithContext(ctx)
-	s.auditBackendTokenRefreshFailure(ctx, r, "/System/Info", session, true, context.Canceled, "refresh failed")
+	s.auditBackendTokenRefreshFailure(ctx, s.testExchange(httptest.NewRecorder(), r, "/System/Info", session), "", true, context.Canceled, "refresh failed")
 	if hasAuditEvent(store, "backend_token_refresh_failure") {
 		t.Fatalf("canceled refresh must not audit auth failure: %#v", store.AuditLogs)
 	}
@@ -4604,7 +4608,7 @@ func TestBackendAuthRefreshFailureReportingSkipsParentCancellation(t *testing.T)
 
 	live := context.Background()
 	r = httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/System/Info", nil)
-	s.auditBackendTokenRefreshFailure(live, r, "/System/Info", session, true, errors.New("refresh failed"), "refresh failed")
+	s.auditBackendTokenRefreshFailure(live, s.testExchange(httptest.NewRecorder(), r, "/System/Info", session), "", true, errors.New("refresh failed"), "refresh failed")
 	if !hasAuditEvent(store, "backend_token_refresh_failure") {
 		t.Fatalf("confirmed live refresh failure was not audited: %#v", store.AuditLogs)
 	}
@@ -4638,7 +4642,9 @@ func TestFetchBackendJSONEmitsConfirmedRefreshFailure(t *testing.T) {
 	session := testSession()
 	r := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Users/gateway-user/Items", nil)
 
-	_, status, _, err := s.fetchBackendJSON(r.Context(), r, "/Users/backend-user/Items", "", session, "gateway-token")
+	ex := s.testExchange(nil, r, "/Users/gateway-user/Items", session)
+	ex.clientToken = "gateway-token"
+	_, status, _, err := s.fetchBackendJSON(r.Context(), ex, "/Users/backend-user/Items", "")
 	if err != nil {
 		t.Fatalf("fetchBackendJSON: %v", err)
 	}

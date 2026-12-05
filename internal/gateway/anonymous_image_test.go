@@ -281,7 +281,7 @@ func TestAnonymousPartialImageAbortsOnTruncationOrReadError(t *testing.T) {
 					t.Fatalf("recover = %#v, want ErrAbortHandler", recovered)
 				}
 			}()
-			server.writeAnonymousPartialImage(recorder, req, "/Items/item/Images/Primary", resp)
+			server.writeAnonymousPartialImage(server.newProxyExchange(recorder, req, resolveRoute(req, "/Items/item/Images/Primary", "")), resp)
 		}()
 	}
 }
@@ -345,7 +345,7 @@ func TestAnonymousImageBodylessResponsesDoNotReadUpstream(t *testing.T) {
 	for _, tc := range cases {
 		recorder := httptest.NewRecorder()
 		req := httptest.NewRequest(tc.method, "http://gateway/emby/Items/item/Images/Primary", nil)
-		server.writeAnonymousImageResponse(recorder, req, "/Items/item/Images/Primary", tc.resp)
+		server.writeAnonymousImageResponse(server.newProxyExchange(recorder, req, resolveRoute(req, "/Items/item/Images/Primary", "")), tc.resp)
 		if recorder.Code != tc.want || recorder.Header().Get("Cache-Control") != "no-store" || recorder.Body.Len() != 0 {
 			t.Fatalf("%s status/cache/body = %d/%q/%q", tc.method, recorder.Code, recorder.Header().Get("Cache-Control"), recorder.Body.Bytes())
 		}
@@ -886,7 +886,7 @@ func TestAnonymousPartialImageAbortsOnExcessLength(t *testing.T) {
 			t.Fatalf("recover = %#v", recovered)
 		}
 	}()
-	server.writeAnonymousPartialImage(recorder, req, "/Items/item/Images/Primary", resp)
+	server.writeAnonymousPartialImage(server.newProxyExchange(recorder, req, resolveRoute(req, "/Items/item/Images/Primary", "")), resp)
 }
 
 func TestImageStreamValidatorAcceptsStdlibGIFAndMinimalWebP(t *testing.T) {
@@ -935,7 +935,7 @@ func TestAnonymousPartialImageBypassesMediaGateAndTransfers(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		server.writeAnonymousPartialImage(recorder, req, "/Items/item/Images/Primary", resp)
+		server.writeAnonymousPartialImage(server.newProxyExchange(recorder, req, resolveRoute(req, "/Items/item/Images/Primary", "")), resp)
 	}()
 	// The first byte is the pre-header probe; the second is read by the body
 	// copy, so once both writes return the range is mid-stream.

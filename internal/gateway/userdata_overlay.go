@@ -2,28 +2,24 @@ package gateway
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
 
-func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context, r *http.Request, v any, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) any {
-	rewritten := rewriteJSONValueWithSnapshot(v, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+func (s *Server) rewriteProxyJSON(ctx context.Context, ex *proxyExchange, v any) any {
+	r, session := ex.r, ex.session
+	rewritten := ex.responseRewriter().rewriteJSONValue(v)
 	if session == nil {
 		return rewritten
 	}
-	if filtered, _ := ctx.Value(subtitlesFilteredKey{}).(bool); !filtered && s.isSubtitleWebRequest(r, session) {
-		s.filterWebSubtitles(ctx, r, rewritten, session, upstream, gatewayToken, false)
+	if !ex.subtitlesFiltered && s.isSubtitleWebRequest(r, session) {
+		s.filterWebSubtitles(ctx, ex, rewritten, false)
 	}
-	rel := ""
-	if r != nil {
-		rel, _ = s.relativePath(r.URL.Path)
-	}
-	rawItems := selectResponseBaseItems(v, rel)
+	rawItems := selectResponseBaseItems(v, ex.route)
 	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDsFromBaseItems(rawItems))
 	if err != nil {
-		s.noteOverlayFailure(ctx, r, session, err)
+		s.noteOverlayFailure(ctx, ex, err)
 		states = nil
 	}
 	now := time.Now().UTC()
@@ -31,27 +27,28 @@ func (s *Server) rewriteProxyJSONValueForRequestWithSnapshot(ctx context.Context
 		id, _ := stringField(item, "Id")
 		if state := states[id]; state != nil {
 			if _, err := s.reconcileReadState(ctx, state, item, true, now); err != nil {
-				s.noteOverlayFailure(ctx, r, session, err)
+				s.noteOverlayFailure(ctx, ex, err)
 				delete(states, id)
 			}
 		}
 	}
-	items := selectResponseBaseItems(rewritten, rel)
+	items := selectResponseBaseItems(rewritten, ex.route)
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	var aggregates PlaybackAggregates
 	if len(seriesIDs)+len(seasonIDs) != 0 {
 		aggregates, err = s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
 		if err != nil {
-			s.noteOverlayFailure(ctx, r, session, err)
+			s.noteOverlayFailure(ctx, ex, err)
 			aggregates = PlaybackAggregates{Series: map[string]PlaybackAggregate{}, Seasons: map[string]PlaybackAggregate{}}
 		}
-		s.applyChildCountsToAggregates(ctx, r, session, gatewayToken, items, &aggregates)
+		s.applyChildCountsToAggregates(ctx, ex, items, &aggregates)
 	}
 	s.overlayUserData(items, session, states, aggregates)
 	return rewritten
 }
 
-func (s *Server) applyChildCountsToAggregates(ctx context.Context, r *http.Request, session *Session, gatewayToken string, items []map[string]any, aggregates *PlaybackAggregates) {
+func (s *Server) applyChildCountsToAggregates(ctx context.Context, ex *proxyExchange, items []map[string]any, aggregates *PlaybackAggregates) {
+	fetch := ex != nil && ex.r != nil
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	var ids, cacheIDs []string
 	keys, explicit := map[string]string{}, map[string]bool{}
@@ -68,7 +65,7 @@ func (s *Server) applyChildCountsToAggregates(ctx context.Context, r *http.Reque
 		for _, id := range group.ids {
 			aggregate := group.byID[id]
 			group.byID[id] = aggregate
-			if !explicit[id] && (r != nil || aggregate.PlayedCount > 0) {
+			if !explicit[id] && (fetch || aggregate.PlayedCount > 0) {
 				keys[id] = episodeCountKey(group.itemType, id)
 				cacheIDs = append(cacheIDs, keys[id])
 				ids = append(ids, id)
@@ -88,13 +85,13 @@ func (s *Server) applyChildCountsToAggregates(ctx context.Context, r *http.Reque
 			applyAggregateTotal(aggregates, id, count.ChildCount)
 			continue
 		}
-		if r != nil && len(missing) < aggregateChildCountLookups {
+		if fetch && len(missing) < aggregateChildCountLookups {
 			missing = append(missing, id)
 		}
 	}
 	toSave := make([]ItemChildCount, 0, len(missing))
 	for _, id := range missing {
-		count := s.fetchItemChildCount(ctx, r, session, gatewayToken, id)
+		count := s.fetchItemChildCount(ctx, ex, id)
 		if count <= 0 {
 			continue
 		}
@@ -106,13 +103,13 @@ func (s *Server) applyChildCountsToAggregates(ctx context.Context, r *http.Reque
 	}
 }
 
-func (s *Server) fetchItemChildCount(ctx context.Context, r *http.Request, session *Session, gatewayToken, itemID string) int {
+func (s *Server) fetchItemChildCount(ctx context.Context, ex *proxyExchange, itemID string) int {
 	q := url.Values{}
 	q.Set("ParentId", itemID)
 	q.Set("Recursive", "true")
 	q.Set("IncludeItemTypes", "Episode")
 	q.Set("Limit", "0")
-	value, status, _, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
+	value, status, _, err := s.fetchBackendJSON(ctx, ex, userItemsPath(ex.session.SyntheticUserID), q.Encode())
 	if err != nil || status < 200 || status >= 300 {
 		return 0
 	}
@@ -135,16 +132,16 @@ func applyAggregateTotal(aggregates *PlaybackAggregates, itemID string, count in
 	}
 }
 
-func selectResponseBaseItems(v any, rel string) []map[string]any {
+func selectResponseBaseItems(v any, route proxyRoute) []map[string]any {
 	var items []map[string]any
 	switch {
-	case isSessionsPath(rel):
+	case equalPath(route.rel, "/Sessions"):
 		for _, session := range extractItems(v) {
 			if item, ok := mapField(session, "NowPlayingItem"); ok && isBaseItemJSON(item) {
 				items = append(items, item)
 			}
 		}
-	case equalPath(rel, "/Movies/Recommendations"):
+	case equalPath(route.rel, "/Movies/Recommendations"):
 		for _, group := range extractItems(v) {
 			if value, ok := field(group, "Items"); ok {
 				children, _ := value.([]any)

@@ -47,7 +47,7 @@ func isProxyTextMediaType(mediaType string) bool {
 	return mediaType == "text" || strings.HasPrefix(mediaType, "text/") || strings.HasSuffix(mediaType, "/xml") || strings.HasSuffix(mediaType, "+xml")
 }
 
-func (s *Server) readScrubbedProxyText(resp *http.Response, session *Session, upstream upstreamRequestSnapshot) ([]byte, error) {
+func (s *Server) readScrubbedProxyText(ex *proxyExchange, resp *http.Response) ([]byte, error) {
 	mediaType, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	charset := strings.ToLower(params["charset"])
 	encoding := strings.TrimSpace(strings.Join(resp.Header.Values("Content-Encoding"), ","))
@@ -66,8 +66,8 @@ func (s *Server) readScrubbedProxyText(resp *http.Response, session *Session, up
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 || resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
 		return nil, errUnsafeProxyText
 	}
-	out := rewriteBytesWithSnapshot(data, session, upstream, "[redacted]", "", s.cfg.GatewayServerID)
-	if upstream.token != "" && textContainsCredential(string(out), upstream.token) {
+	out := ex.rewriterWithToken("[redacted]").rewriteBytes(data)
+	if ex.upstream.token != "" && textContainsCredential(string(out), ex.upstream.token) {
 		return nil, errUnsafeProxyText
 	}
 	return out, nil

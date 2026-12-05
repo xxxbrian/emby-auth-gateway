@@ -67,7 +67,7 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 			h.reads.Add(1)
 			w.Header().Set("ETag", `"source-one"`)
 			http.ServeContent(w, r, "source.mkv", time.Time{}, strings.NewReader("invalid-MKV-data"))
-		case strings.HasSuffix(r.URL.Path, "/PlaybackInfo"):
+		case strings.HasSuffix(r.URL.Path, "/PlaybackInfo"), strings.HasSuffix(r.URL.Path, "/Download"):
 			writeTestJSON(w, map[string]any{"PlaySessionId": "play", "MediaSources": []any{media()}})
 		default:
 			m := media()
@@ -153,7 +153,8 @@ func cachedSubtitleFixture(t *testing.T) (*subtitleHarness, *http.Request, subti
 		t.Fatal(err)
 	}
 	gateway := h.server.Config.Handler.(*Server)
-	in := gateway.webSubtitleInput(httptest.NewRequest("GET", h.server.URL+"/emby/Items/item", nil), original, media, "item", "play", session, upstream, "web-token")
+	rw := proxyRewriter{session: session, upstream: upstream, clientToken: "web-token", publicBase: h.server.URL + "/emby", serverID: gateway.cfg.GatewayServerID}
+	in := gateway.webSubtitleInput(rw, original, media, "item", "play")
 	req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+caption, nil)
 	req.AddCookie(h.cookie)
 	resp := do(t, req)
@@ -313,6 +314,15 @@ func TestWebSubtitlesReadyOnlyAndNativeMetadataIsolation(t *testing.T) {
 	if len(original["MediaStreams"].([]any)) != 4 || h.probes.Load() != before {
 		t.Fatal("shared Web availability changed native metadata or caused work")
 	}
+	downloadReq := mustRequest(t, http.MethodGet, h.server.URL+"/emby/Items/item/Download?api_key=web-token", nil)
+	downloadReq.AddCookie(h.cookie)
+	downloadResp := do(t, downloadReq)
+	defer downloadResp.Body.Close()
+	var download map[string]any
+	decodeJSON(t, downloadResp.Body, &download)
+	if source := download["MediaSources"].([]any)[0].(map[string]any); downloadResp.StatusCode != http.StatusOK || download["HasSubtitles"] != false || len(source["MediaStreams"].([]any)) != 2 {
+		t.Fatalf("download without item metadata = %d %+v", downloadResp.StatusCode, download)
+	}
 	if h.cookieLeak.Load() {
 		t.Fatal("Web context reached origin")
 	}
@@ -415,7 +425,8 @@ func TestSubtitleValidatorDoesNotReuseMissingETag(t *testing.T) {
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	s := NewServer(Config{}, store)
 	media := transcode.MediaSource{ID: "source", Size: 8, Container: "mkv", DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"}
-	in := s.webSubtitleInput(httptest.NewRequest("GET", "http://gateway/emby", nil), map[string]any{"MediaStreams": []any{}}, media, "item", "play", testSession(), testUpstreamSnapshot(backend.URL+"/emby"), "gateway-token")
+	rw := proxyRewriter{session: testSession(), upstream: testUpstreamSnapshot(backend.URL + "/emby"), clientToken: "gateway-token", publicBase: "http://gateway/emby", serverID: s.cfg.GatewayServerID}
+	in := s.webSubtitleInput(rw, map[string]any{"MediaStreams": []any{}}, media, "item", "play")
 	version, strong, err := in.Validate(context.Background())
 	if err != nil || !strong || version != `"first-version"` {
 		t.Fatalf("initial validator: %q %v %v", version, strong, err)

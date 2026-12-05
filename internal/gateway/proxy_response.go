@@ -7,9 +7,10 @@ import (
 	"time"
 )
 
-func (s *Server) writeProxyResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, kind proxyResponseKind, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
+func (s *Server) writeProxyResponse(ex *proxyExchange, resp *http.Response, kind proxyResponseKind) {
+	w, r, rel := ex.w, ex.r, ex.route.rel
 	commit := func() {
-		commitProxyResponseHeaders(w.Header(), r, resp, kind, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+		commitProxyResponseHeaders(ex, resp, kind)
 	}
 	if !responseAllowsBody(r.Method, resp.StatusCode) {
 		commit()
@@ -27,16 +28,16 @@ func (s *Server) writeProxyResponse(w http.ResponseWriter, r *http.Request, rel 
 	}
 
 	if kind == proxyResponseMedia {
-		s.clearMediaWriteDeadlineNow(w, r, rel, resp, session)
+		s.clearMediaWriteDeadlineNow(ex, resp)
 		commit()
-		s.writeMediaResponseOrAbort(w, r, rel, resp, session)
+		s.writeMediaResponseOrAbort(ex, resp)
 		return
 	}
 	if kind == proxyResponseScrubbedText {
 		readStarted := time.Now()
-		data, err := s.readScrubbedProxyText(resp, session, upstream)
+		data, err := s.readScrubbedProxyText(ex, resp)
 		if err != nil {
-			s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend text response could not be safely scrubbed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
+			s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend text response could not be safely scrubbed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
 			return
 		}
 		commit()
@@ -47,14 +48,14 @@ func (s *Server) writeProxyResponse(w http.ResponseWriter, r *http.Request, rel 
 
 	if kind == proxyResponseImage {
 		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && resp.ContentLength == 0 {
-			s.rejectInvalidImageResponse(w, r, rel, session, "backend returned an empty image")
+			s.rejectInvalidImageResponse(ex, "backend returned an empty image")
 			return
 		}
-		s.writeImageProxyResponse(w, r, rel, resp, session, commit)
+		s.writeImageProxyResponse(ex, resp, commit)
 		return
 	}
 	if kind == proxyResponseSniff {
-		s.writeMissingContentTypeResponse(w, r, rel, resp, session, upstream, gatewayToken, publicGatewayBase)
+		s.writeMissingContentTypeResponse(ex, resp)
 		return
 	}
 	if kind.rewritesBody() {
@@ -65,21 +66,22 @@ func (s *Server) writeProxyResponse(w http.ResponseWriter, r *http.Request, rel 
 		}
 		data, err := decodeRewritableBody(resp, limit)
 		if err != nil {
-			s.writeProxyReadFailure(w, r, rel, session, err, readStarted, resp.StatusCode)
+			s.writeProxyReadFailure(ex, err, readStarted, resp.StatusCode)
 			return
 		}
 		if kind != proxyResponseM3U8 && (kind == proxyResponseJSON || looksLikeJSON(data)) &&
-			s.tryWriteProxyJSON(w, r, rel, resp, session, upstream, gatewayToken, publicGatewayBase, data, readStarted) {
+			s.tryWriteProxyJSON(ex, resp, data, readStarted) {
 			return
 		}
 		if s.meter != nil && len(data) > 0 {
 			s.meter.AddIngress(int64(len(data)))
 		}
+		rw := ex.responseRewriter()
 		var out []byte
 		if kind == proxyResponseM3U8 {
-			out = rewriteM3U8WithSnapshot(data, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+			out = rw.rewriteM3U8(data, rel)
 		} else {
-			out = rewriteBytesWithSnapshot(data, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+			out = rw.rewriteBytes(data)
 		}
 		commit()
 		w.WriteHeader(resp.StatusCode)
@@ -90,23 +92,23 @@ func (s *Server) writeProxyResponse(w http.ResponseWriter, r *http.Request, rel 
 	commit()
 	setContentLength(w.Header(), resp.ContentLength)
 	w.WriteHeader(resp.StatusCode)
-	s.copyProxyBodyOrAbort(w, r, rel, resp.Body, session)
+	s.copyProxyBodyOrAbort(ex, resp.Body)
 }
 
-func (s *Server) copyProxyBodyOrAbort(w http.ResponseWriter, r *http.Request, rel string, body io.Reader, session *Session) {
+func (s *Server) copyProxyBodyOrAbort(ex *proxyExchange, body io.Reader) {
 	// Count generic proxied body bytes as live forwarded traffic.
-	dst := newCountedWriter(w, s.meter, nil)
+	dst := newCountedWriter(ex.w, s.meter, nil)
 	src := newCountedReader(body, s.meter, nil)
 	if _, err := io.Copy(dst, src); err != nil {
-		s.abortProxyBody(r, rel, session, err)
+		s.abortProxyBody(ex, err)
 	}
 }
 
-func (s *Server) abortProxyBody(r *http.Request, rel string, session *Session, err error) {
+func (s *Server) abortProxyBody(ex *proxyExchange, err error) {
 	if s.meter != nil {
 		s.meter.NoteError()
 	}
-	s.audit(r.Context(), AuditLog{GatewayUserID: sessionGatewayUserID(session), SyntheticUserID: sessionSyntheticUserID(session), Event: "proxy_read_failed", Message: err.Error(), RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: http.StatusBadGateway})
+	ex.audit(ex.r.Context(), "proxy_read_failed", err.Error(), http.StatusBadGateway)
 	panic(http.ErrAbortHandler)
 }
 

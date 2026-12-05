@@ -11,11 +11,12 @@ import (
 
 const missingContentTypeSniffSize = 512
 
-func (s *Server) writeMissingContentTypeResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
+func (s *Server) writeMissingContentTypeResponse(ex *proxyExchange, resp *http.Response) {
+	w := ex.w
 	started := time.Now()
 	body, decoder, err := proxyBodyReader(resp)
 	if err != nil {
-		s.writeProxyReadFailure(w, r, rel, session, err, started, resp.StatusCode)
+		s.writeProxyReadFailure(ex, err, started, resp.StatusCode)
 		return
 	}
 	if decoder != nil {
@@ -23,30 +24,30 @@ func (s *Server) writeMissingContentTypeResponse(w http.ResponseWriter, r *http.
 	}
 	reader, jsonCandidate, err := sniffMissingContentType(body)
 	if err != nil {
-		s.writeProxyReadFailure(w, r, rel, session, err, started, resp.StatusCode)
+		s.writeProxyReadFailure(ex, err, started, resp.StatusCode)
 		return
 	}
 	if jsonCandidate {
 		data, readErr := readLimited(reader, proxyJSONLimit)
 		if readErr != nil {
-			s.writeProxyReadFailure(w, r, rel, session, readErr, started, resp.StatusCode)
+			s.writeProxyReadFailure(ex, readErr, started, resp.StatusCode)
 			return
 		}
-		if s.tryWriteProxyJSON(w, r, rel, resp, session, upstream, gatewayToken, publicGatewayBase, data, started) {
+		if s.tryWriteProxyJSON(ex, resp, data, started) {
 			return
 		}
 		reader = bufio.NewReader(bytes.NewReader(data))
 	}
 
-	s.clearMediaWriteDeadlineNow(w, r, rel, resp, session)
+	s.clearMediaWriteDeadlineNow(ex, resp)
 	kind, expectedLength := proxyResponseMedia, resp.ContentLength
 	if decoder != nil {
 		kind, expectedLength = proxyResponseRewrittenBytes, -1
 	}
-	commitProxyResponseHeaders(w.Header(), r, resp, kind, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+	commitProxyResponseHeaders(ex, resp, kind)
 	setContentLength(w.Header(), expectedLength)
 	w.WriteHeader(resp.StatusCode)
-	s.copyMediaReaderOrAbort(w, r, rel, reader, expectedLength, resp.StatusCode, session)
+	s.copyMediaReaderOrAbort(ex, reader, expectedLength, resp.StatusCode)
 }
 
 func sniffMissingContentType(body io.Reader) (*bufio.Reader, bool, error) {

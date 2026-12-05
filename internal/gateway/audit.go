@@ -10,10 +10,11 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
-func (s *Server) auditForRequest(r *http.Request, rel, event, message string, status int) AuditLog {
-	entry := AuditLog{Event: event, Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: status}
-	if token := ExtractToken(r); token != "" {
-		if session, err := s.store.FindSessionByTokenHash(r.Context(), HashToken(token)); err == nil && session != nil {
+func (ex *proxyExchange) pathPolicyAuditEntry(ctx context.Context, event, message string, status int) AuditLog {
+	entry := ex.auditEntry(event, message, status)
+	entry.GatewayUserID, entry.SyntheticUserID = "", ""
+	if token := ExtractToken(ex.r); token != "" {
+		if session, err := ex.server.store.FindSessionByTokenHash(ctx, HashToken(token)); err == nil && session != nil {
 			entry.GatewayUserID = session.GatewayUserID
 			entry.SyntheticUserID = session.SyntheticUserID
 		}
@@ -28,18 +29,22 @@ func (s *Server) audit(ctx context.Context, entry AuditLog) {
 	_ = s.store.RecordAudit(ctx, entry)
 }
 
-func (s *Server) auditBackendTokenRefresh(r *http.Request, rel string, session *Session, event, message string, status int) {
-	s.audit(r.Context(), AuditLog{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, Event: event, Message: message, RemoteIP: s.clientIP(r), Method: r.Method, Path: rel, Status: status})
-	s.emitBackendAuthRefresh(session, event, status)
+func (s *Server) auditBackendTokenRefresh(ex *proxyExchange, pathOverride, event, message string, status int) {
+	entry := ex.auditEntry(event, message, status)
+	if pathOverride != "" {
+		entry.Path = pathOverride
+	}
+	s.audit(ex.r.Context(), entry)
+	s.emitBackendAuthRefresh(ex.session, event, status)
 }
 
 // auditBackendTokenRefreshFailure records only confirmed refresh failures from
 // a live parent request. Caller cancellation is not evidence of auth failure.
-func (s *Server) auditBackendTokenRefreshFailure(ctx context.Context, r *http.Request, rel string, session *Session, confirmed bool, err error, message string) {
+func (s *Server) auditBackendTokenRefreshFailure(ctx context.Context, ex *proxyExchange, pathOverride string, confirmed bool, err error, message string) {
 	if !shouldReportBackendAuthRefreshFailure(ctx, confirmed, err) {
 		return
 	}
-	s.auditBackendTokenRefresh(r, rel, session, "backend_token_refresh_failure", message, http.StatusUnauthorized)
+	s.auditBackendTokenRefresh(ex, pathOverride, "backend_token_refresh_failure", message, http.StatusUnauthorized)
 }
 
 func shouldReportBackendAuthRefreshFailure(ctx context.Context, confirmed bool, err error) bool {

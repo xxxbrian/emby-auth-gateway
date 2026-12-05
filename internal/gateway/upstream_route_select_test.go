@@ -49,7 +49,8 @@ func TestSelectUpstreamSnapshotRoutesWebSocketToEndpointKey(t *testing.T) {
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
 
-	snapshot, err := server.selectUpstreamSnapshot(context.Background(), runtime, req, "/socket")
+	route := resolveRoute(req, "/socket", "/socket")
+	snapshot, err := server.selectUpstreamSnapshot(context.Background(), runtime, req.Method, route.rel, route.kind == routeWebSocketUpgrade)
 	if err != nil {
 		t.Fatalf("select snapshot: %v", err)
 	}
@@ -77,7 +78,7 @@ func TestSelectUpstreamSnapshotDefaultsWhenNoRuleMatches(t *testing.T) {
 
 	// Ordinary request to an unrelated path -> default.
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items", nil)
-	snapshot, err := server.selectUpstreamSnapshot(context.Background(), runtime, req, "/Items")
+	snapshot, err := server.selectUpstreamSnapshot(req.Context(), runtime, req.Method, "/Items", false)
 	if err != nil {
 		t.Fatalf("select snapshot: %v", err)
 	}
@@ -145,7 +146,8 @@ func TestSelectUpstreamSnapshotRuleTargetMissingFallsBackToDefault(t *testing.T)
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/socket", nil)
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
-	snapshot, err := server.selectUpstreamSnapshot(context.Background(), runtime, req, "/socket")
+	route := resolveRoute(req, "/socket", "/socket")
+	snapshot, err := server.selectUpstreamSnapshot(context.Background(), runtime, req.Method, route.rel, route.kind == routeWebSocketUpgrade)
 	if err != nil {
 		t.Fatalf("select snapshot: %v", err)
 	}
@@ -451,10 +453,9 @@ func TestRoutedWebSocketRetriesWithRefreshedToken(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "http://routed.test/embywebsocket?api_key=backend-token", nil)
 	request.Header = original.Header.Clone()
 	server.rewriteRequestHeaders(request.Header, upstream)
-	transport := upgradeRetryTransport{
-		base: client.Transport, server: server, original: original, session: testSession(),
-		upstream: upstream, gatewayToken: "gateway-token", rel: "/embywebsocket",
-	}
+	ex := server.testExchange(httptest.NewRecorder(), original, "/embywebsocket", testSession())
+	ex.upstream, ex.clientToken = upstream, "gateway-token"
+	transport := upgradeRetryTransport{base: client.Transport, ex: ex}
 	response, err := transport.RoundTrip(request)
 	if err != nil {
 		t.Fatal(err)

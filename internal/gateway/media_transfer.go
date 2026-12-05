@@ -33,44 +33,46 @@ func mediaItemIDForRequest(rel string) string {
 	return ""
 }
 
-func (s *Server) writeMediaResponseOrAbort(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session) {
+func (s *Server) writeMediaResponseOrAbort(ex *proxyExchange, resp *http.Response) {
+	w := ex.w
 	owner, eligible := resp.Body.(*onceReadCloser)
 	if s.mediaBuffer == nil || !eligible {
 		setContentLength(w.Header(), resp.ContentLength)
 		w.WriteHeader(resp.StatusCode)
-		s.copyMediaReaderOrAbort(w, r, rel, resp.Body, resp.ContentLength, resp.StatusCode, session)
+		s.copyMediaReaderOrAbort(ex, resp.Body, resp.ContentLength, resp.StatusCode)
 		return
 	}
 
 	base := make([]byte, mediaCopyBufferSize)
-	s.copyBufferedMediaResponseOrAbort(w, r, rel, resp, session, owner, base)
+	s.copyBufferedMediaResponseOrAbort(ex, resp, owner, base)
 }
 
-func (s *Server) copyBufferedMediaResponseOrAbort(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, owner *onceReadCloser, base []byte) {
+func (s *Server) copyBufferedMediaResponseOrAbort(ex *proxyExchange, resp *http.Response, owner *onceReadCloser, base []byte) {
 	s.beginMediaCopy()
 	defer s.endMediaCopy()
 
-	result := s.copyBufferedMediaResponse(w, r, rel, resp, session, owner, base)
+	result := s.copyBufferedMediaResponse(ex, resp, owner, base)
 	if result.Err == nil {
 		return
 	}
-	if r.Context().Err() == nil {
+	if ex.r.Context().Err() == nil {
 		if s.mediaBufferHooks != nil && s.mediaBufferHooks.beforeFailureAudit != nil {
 			s.mediaBufferHooks.beforeFailureAudit()
 		}
-		s.auditMediaCopyFailure(r, rel, resp.StatusCode, session, result)
+		s.auditMediaCopyFailure(ex, resp.StatusCode, result)
 	}
 	panic(http.ErrAbortHandler)
 }
 
-func (s *Server) copyBufferedMediaResponse(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, owner *onceReadCloser, base []byte) (result mediaCopyResult) {
+func (s *Server) copyBufferedMediaResponse(ex *proxyExchange, resp *http.Response, owner *onceReadCloser, base []byte) (result mediaCopyResult) {
+	w, r, rel, session := ex.w, ex.r, ex.route.rel, ex.session
 	mediaMode := mediaModeForRequest(r, rel)
 	method := ""
 	if r != nil {
 		method = r.Method
 	}
 
-	request, live := s.registerMediaBufferRequest(rel, session, mediaMode, observedMediaSource(r))
+	request, live := s.registerMediaBufferRequest(rel, session, mediaMode, ex.mediaSource)
 	var handle *telemetry.TransferHandle
 	result = mediaCopyResult{Err: errMediaBufferCopyInvariant, InvariantObserved: true}
 	defer func() { s.finishBufferedMediaResponse(r, request, live, handle, &result) }()
@@ -78,7 +80,7 @@ func (s *Server) copyBufferedMediaResponse(w http.ResponseWriter, r *http.Reques
 	if s.meter != nil {
 		meta := telemetry.TransferMeta{
 			ItemID:    mediaItemIDForRequest(rel),
-			SourceRef: observedMediaSource(r),
+			SourceRef: ex.mediaSource,
 			SessionID: sessionTokenHash(session),
 			UserID:    sessionGatewayUserID(session),
 			Username:  sessionUsername(session),
@@ -184,7 +186,8 @@ func (s *Server) registerMediaBufferRequest(rel string, session *Session, mediaM
 	return request, candidate
 }
 
-func (s *Server) copyMediaReaderOrAbort(w http.ResponseWriter, r *http.Request, rel string, src io.Reader, expectedLength int64, upstreamStatus int, session *Session) {
+func (s *Server) copyMediaReaderOrAbort(ex *proxyExchange, src io.Reader, expectedLength int64, upstreamStatus int) {
+	w, r, rel, session := ex.w, ex.r, ex.route.rel, ex.session
 	// Shared media gate + inflight counter for reconfigure exclusion (not async telemetry).
 	s.beginMediaCopy()
 	defer s.endMediaCopy()
@@ -205,7 +208,7 @@ func (s *Server) copyMediaReaderOrAbort(w http.ResponseWriter, r *http.Request, 
 	if s.meter != nil {
 		handle = s.meter.BeginTransfer(telemetry.TransferMeta{
 			ItemID:    mediaItemIDForRequest(rel),
-			SourceRef: observedMediaSource(r),
+			SourceRef: ex.mediaSource,
 			SessionID: sessionID,
 			UserID:    userID,
 			Username:  username,
@@ -224,7 +227,7 @@ func (s *Server) copyMediaReaderOrAbort(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if r.Context().Err() == nil {
-		s.auditMediaCopyFailure(r, rel, upstreamStatus, session, result)
+		s.auditMediaCopyFailure(ex, upstreamStatus, result)
 	}
 	panic(http.ErrAbortHandler)
 }

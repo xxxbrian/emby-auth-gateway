@@ -20,94 +20,36 @@ import (
 	"time"
 )
 
-// handlePersonalDataRequest serves resume/favorites/latest/next-up style
-// local fusion requests before rule-based endpoint selection. These handlers
-// merge gateway-local user data with upstream metadata, so they deliberately
-// always fetch from the DEFAULT endpoint: under the multi-endpoint model
-// endpoints are CDN/ingress aliases of one Emby server, and any endpoint
-// would return the same library. Fetching from a rule-selected endpoint here
-// could mix libraries if that assumption is ever violated.
-func (s *Server) handlePersonalDataRequest(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string) bool {
-	if s.handleLocalSessionStateRequest(w, r, rel, session, gatewayToken) {
-		return true
-	}
-	if s.handleDisplayPreferences(w, r, rel, session) {
-		return true
-	}
-	if s.handlePersonalStateWrite(w, r, rel, session, gatewayToken) {
-		return true
-	}
-	if r.Method != http.MethodGet {
-		return false
-	}
-	switch {
-	case (isResumePath(rel) || isNextUpPath(rel)) && queryHasPersonalFilter(r.URL.Query(), "Likes", "Dislikes", "IsFavoriteOrLikes"):
-		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
-		return true
-	case isResumePath(rel):
-		s.writeResumeItems(w, r, session, gatewayToken)
-		return true
-	case isNextUpPath(rel):
-		s.writeNextUpItems(w, r, session, gatewayToken)
-		return true
-	case isLatestItemsPath(rel):
-		s.writeLatestItems(w, r, rel, session, gatewayToken)
-		return true
-	case isSessionsPath(rel):
-		s.writeFilteredSessions(w, r, session, gatewayToken)
-		return true
-	case queryHasPersonalFilter(r.URL.Query()) && !isAllowedPersonalItemListPath(rel) && !isClearlyNonItemEndpoint(rel):
-		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
-		return true
-	case isAllowedPersonalItemListPath(rel) && queryHasPersonalFilter(r.URL.Query()):
-		s.writePersonalFilteredItems(w, r, rel, session, gatewayToken)
-		return true
-	default:
-		return false
-	}
-}
+// Personal data handlers (resume/favorites/latest/next-up/sessions) run before
+// rule-based endpoint selection and always fetch metadata from the DEFAULT
+// endpoint: under the multi-endpoint model endpoints are CDN/ingress aliases of
+// one Emby server, so fetching from one default endpoint avoids mixing views.
 
-func (s *Server) handleLocalSessionStateRequest(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string) bool {
-	switch {
-	case isPlaybackReportRequest(r.Method, rel):
-		if err := s.recordPlaybackRequest(r, rel, session, gatewayToken); err != nil {
-			if errors.Is(err, ErrBadRequest) {
-				http.Error(w, "bad request body", http.StatusBadRequest)
-				return true
-			}
-			s.noteUserDataWriteFailure(r, rel, session, err)
-			http.Error(w, "playback state unavailable", http.StatusInternalServerError)
-			return true
+func (s *Server) handlePlaybackReport(ex *proxyExchange) {
+	if err := s.recordPlaybackRequest(ex); err != nil {
+		if errors.Is(err, ErrBadRequest) {
+			http.Error(ex.w, "bad request body", http.StatusBadRequest)
+			return
 		}
-		w.WriteHeader(http.StatusNoContent)
-		return true
-	case isPlaybackKeepaliveRequest(r.Method, rel), isSessionCapabilitiesRequest(r.Method, rel):
-		w.WriteHeader(http.StatusNoContent)
-		return true
-	default:
-		return false
+		s.noteUserDataWriteFailure(ex, err)
+		http.Error(ex.w, "playback state unavailable", http.StatusInternalServerError)
+		return
 	}
+	ex.w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	if len(parts) < 4 || !strings.EqualFold(parts[0], "Users") {
-		return false
-	}
-	if parts[1] != session.SyntheticUserID {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return true
-	}
+func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
+	w, r, session := ex.w, ex.r, ex.session
 	now := time.Now().UTC()
 	updatesPlayed := false
 	writeState := func(itemID string, update func(*PlaybackState)) {
 		state, err := s.stateForItem(r.Context(), session, itemID)
 		if err != nil {
-			s.noteUserDataWriteFailure(r, rel, session, err)
+			s.noteUserDataWriteFailure(ex, err)
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
-		metadata := s.fetchPlaybackStateMetadata(r, session, gatewayToken, itemID)
+		metadata := s.fetchPlaybackStateMetadata(ex, itemID)
 		apply := func(state *PlaybackState) bool {
 			wasContainer := isPlaybackContainer(state.ItemType)
 			itemType, confirmed := applyPlaybackStateEnrichment(state, metadata)
@@ -126,8 +68,8 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 		}
 		valid := !updatesPlayed || apply(state)
 		if valid && updatesPlayed && isPlaybackContainer(state.ItemType) {
-			if err := s.setContainerPlayed(r, session, gatewayToken, *state); err != nil {
-				s.noteUserDataWriteFailure(r, rel, session, err)
+			if err := s.setContainerPlayed(r.Context(), ex, *state); err != nil {
+				s.noteUserDataWriteFailure(ex, err)
 				http.Error(w, "episode state unavailable", http.StatusBadGateway)
 				return
 			}
@@ -141,7 +83,7 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 			})
 		}
 		if err != nil {
-			s.noteUserDataWriteFailure(r, rel, session, err)
+			s.noteUserDataWriteFailure(ex, err)
 			http.Error(w, "user data unavailable", http.StatusInternalServerError)
 			return
 		}
@@ -152,12 +94,11 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, userDataDTO(state))
 	}
 
-	if len(parts) == 4 && strings.EqualFold(parts[2], "PlayedItems") {
-		if r.Method != http.MethodPost && r.Method != http.MethodDelete {
-			return false
-		}
+	itemID := ex.route.itemID
+	switch ex.route.kind {
+	case routePlayedItem:
 		updatesPlayed = true
-		writeState(parts[3], func(state *PlaybackState) {
+		writeState(itemID, func(state *PlaybackState) {
 			state.Played = r.Method == http.MethodPost
 			if state.Played {
 				state.PlayCount++
@@ -169,69 +110,46 @@ func (s *Server) handlePersonalStateWrite(w http.ResponseWriter, r *http.Request
 				state.PlayedPercentage = nil
 			}
 		})
-		return true
-	}
-
-	if len(parts) == 4 && strings.EqualFold(parts[2], "FavoriteItems") {
-		if r.Method != http.MethodPost && r.Method != http.MethodDelete {
-			return false
-		}
-		writeState(parts[3], func(state *PlaybackState) {
+	case routeFavoriteItem:
+		writeState(itemID, func(state *PlaybackState) {
 			state.IsFavorite = r.Method == http.MethodPost
 		})
-		return true
-	}
-
-	if len(parts) == 5 && strings.EqualFold(parts[2], "Items") && strings.EqualFold(parts[4], "Rating") {
-		if r.Method != http.MethodPost && r.Method != http.MethodDelete {
-			return false
-		}
+	case routeItemRating:
 		likes, hasLikes := requestLikes(r)
-		writeState(parts[3], func(state *PlaybackState) {
+		writeState(itemID, func(state *PlaybackState) {
 			if r.Method == http.MethodDelete || !hasLikes {
 				state.Likes = nil
 			} else {
 				state.Likes = &likes
 			}
 		})
-		return true
-	}
-
-	if len(parts) == 5 && strings.EqualFold(parts[2], "Items") && strings.EqualFold(parts[4], "UserData") && r.Method == http.MethodPost {
+	case routeItemUserData:
 		body, err := readJSONBody(r, 2<<20)
 		if err != nil {
 			http.Error(w, "bad request body", http.StatusBadRequest)
 			return true
 		}
 		_, updatesPlayed = boolField(body, "Played")
-		writeState(parts[3], func(state *PlaybackState) {
+		writeState(itemID, func(state *PlaybackState) {
 			applyUserDataBodyToState(body, state, now)
 		})
-		return true
-	}
-
-	if len(parts) == 5 && strings.EqualFold(parts[2], "Items") && strings.EqualFold(parts[4], "HideFromResume") {
-		if r.Method != http.MethodPost {
-			return false
-		}
+	case routeHideFromResume:
 		hide, ok := requestHide(r)
 		if !ok {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return true
 		}
-		writeState(parts[3], func(state *PlaybackState) {
+		writeState(itemID, func(state *PlaybackState) {
 			state.HideFromResume = hide
 		})
-		return true
 	}
-
-	return false
+	return true
 }
 
-func (s *Server) setContainerPlayed(r *http.Request, session *Session, gatewayToken string, container PlaybackState) error {
-	ctx := r.Context()
+func (s *Server) setContainerPlayed(ctx context.Context, ex *proxyExchange, container PlaybackState) error {
+	session := ex.session
 	query := url.Values{"ParentId": {container.ItemID}, "Recursive": {"true"}, "IncludeItemTypes": {"Episode"}}
-	episodes, complete, _, _ := s.fetchCompleteEpisodes(ctx, r, userItemsPath(session.SyntheticUserID), query, session, gatewayToken)
+	episodes, complete, _, _ := s.fetchCompleteEpisodes(ctx, ex, userItemsPath(session.SyntheticUserID), query)
 	if !complete {
 		return errors.New("incomplete container episode list")
 	}
@@ -275,14 +193,9 @@ func (s *Server) setContainerPlayed(r *http.Request, session *Session, gatewayTo
 	return s.store.SetEpisodesPlayed(ctx, session.GatewayUserID, ids, container.Played, resolve)
 }
 
-func (s *Server) handleDisplayPreferences(w http.ResponseWriter, r *http.Request, rel string, session *Session) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "DisplayPreferences") {
-		return false
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		return false
-	}
+func (s *Server) handleDisplayPreferences(ex *proxyExchange) bool {
+	w, r, session := ex.w, ex.r, ex.session
+	parts := ex.route.segments
 	client := r.URL.Query().Get("Client")
 	if client == "" {
 		client = session.Client
@@ -313,7 +226,7 @@ func (s *Server) handleDisplayPreferences(w http.ResponseWriter, r *http.Request
 		return true
 	}
 	if err := s.store.SaveDisplayPreference(r.Context(), DisplayPreference{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, PreferenceID: parts[1], Client: client, PayloadJSON: string(data), UpdatedAt: time.Now().UTC()}); err != nil {
-		s.noteUserDataWriteFailure(r, rel, session, err)
+		s.noteUserDataWriteFailure(ex, err)
 		http.Error(w, "display preferences unavailable", http.StatusInternalServerError)
 		return true
 	}
@@ -321,9 +234,18 @@ func (s *Server) handleDisplayPreferences(w http.ResponseWriter, r *http.Request
 	return true
 }
 
-func (s *Server) writeResumeItems(w http.ResponseWriter, r *http.Request, session *Session, gatewayToken string) {
-	if !pathUserMatches(r.URL.Path, s.cfg.GatewayBasePath, session.SyntheticUserID) {
-		http.Error(w, "forbidden", http.StatusForbidden)
+func (s *Server) handlePersonalFilteredItems(ex *proxyExchange) bool {
+	if !queryHasPersonalFilter(ex.r.URL.Query()) {
+		return false
+	}
+	s.writePersonalFilteredItems(ex)
+	return true
+}
+
+func (s *Server) writeResumeItems(ex *proxyExchange) {
+	w, r, session := ex.w, ex.r, ex.session
+	if queryHasPersonalFilter(r.URL.Query(), "Likes", "Dislikes", "IsFavoriteOrLikes") {
+		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
 		return
 	}
 	resumable := true
@@ -336,7 +258,7 @@ func (s *Server) writeResumeItems(w http.ResponseWriter, r *http.Request, sessio
 		return stateRecency(states[i]).After(stateRecency(states[j]))
 	})
 	ids := playbackStateIDs(states)
-	items, err := s.resolveResumeItems(r.Context(), r, session, gatewayToken, ids)
+	items, err := s.resolveResumeItems(r.Context(), ex, ids)
 	if err != nil {
 		http.Error(w, "resume unavailable", http.StatusInternalServerError)
 		return
@@ -347,39 +269,36 @@ func (s *Server) writeResumeItems(w http.ResponseWriter, r *http.Request, sessio
 	writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": intQuery(r.URL.Query(), "StartIndex", 0)})
 }
 
-func (s *Server) writePersonalFilteredItems(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string) {
-	if !relUserMatches(rel, session.SyntheticUserID) {
+func (s *Server) writePersonalFilteredItems(ex *proxyExchange) {
+	w, r := ex.w, ex.r
+	if ex.route.userID != "" && ex.route.userID != ex.session.SyntheticUserID {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	pq, err := parsePersonalQuery(rel, r.URL.Query())
+	pq, err := parsePersonalQuery(ex.route, r.URL.Query())
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
 	if !pq.matchesState(PlaybackState{}) {
-		s.writePositivePersonalItems(w, r, rel, session, gatewayToken, pq)
+		s.writePositivePersonalItems(ex, pq)
 		return
 	}
-	escapedRel := s.escapedRelativePath(r.URL)
 	if len(pq.filters) > 0 {
-		s.writeNegativePersonalItems(w, r, escapedRel, session, gatewayToken, pq)
+		s.writeNegativePersonalItems(ex, pq)
 		return
 	}
-	value, status, upstream, err := s.fetchBackendJSON(r.Context(), r, escapedRel, pq.backend.Encode(), session, gatewayToken)
+	value, status, upstream, err := s.fetchBackendJSON(r.Context(), ex, ex.route.escapedRel, pq.backend.Encode())
 	if err != nil {
 		http.Error(w, "backend unavailable", http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, status, s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, value, session, upstream, gatewayToken, s.gatewayBaseForRequest(r)))
+	writeJSON(w, status, s.rewriteProxyJSON(r.Context(), ex.forUpstream(upstream), value))
 }
 
-func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string) {
-	if !relUserMatches(rel, session.SyntheticUserID) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	pq, err := parsePersonalQuery(rel, r.URL.Query())
+func (s *Server) writeLatestItems(ex *proxyExchange) {
+	w, r, session := ex.w, ex.r, ex.session
+	pq, err := parsePersonalQuery(ex.route, r.URL.Query())
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -405,10 +324,9 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 	requestLimit := limit
 	status := http.StatusOK
 	items := []any{}
-	escapedRel := s.escapedRelativePath(r.URL)
 	for requestLimit <= latestBackfillLimit {
 		q.Set("Limit", strconv.Itoa(requestLimit))
-		value, backendStatus, upstream, err := s.fetchBackendJSON(r.Context(), r, escapedRel, q.Encode(), session, gatewayToken)
+		value, backendStatus, upstream, err := s.fetchBackendJSON(r.Context(), ex, ex.route.escapedRel, q.Encode())
 		if err != nil {
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 			return
@@ -422,7 +340,7 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 			if id != "" && playedSet[id] {
 				continue
 			}
-			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r)).(map[string]any)
+			rewritten := s.rewriteProxyJSON(r.Context(), ex.forUpstream(upstream), item).(map[string]any)
 			if len(pq.filters) > 0 {
 				data, _ := mapField(rewritten, "UserData")
 				played, _ := boolField(data, "Played")
@@ -444,8 +362,9 @@ func (s *Server) writeLatestItems(w http.ResponseWriter, r *http.Request, rel st
 	writeJSON(w, status, items)
 }
 
-func (s *Server) writeFilteredSessions(w http.ResponseWriter, r *http.Request, session *Session, gatewayToken string) {
-	value, status, upstream, err := s.fetchBackendJSON(r.Context(), r, s.escapedRelativePath(r.URL), r.URL.RawQuery, session, gatewayToken)
+func (s *Server) writeFilteredSessions(ex *proxyExchange) {
+	w, r := ex.w, ex.r
+	value, status, upstream, err := s.fetchBackendJSON(r.Context(), ex, ex.route.escapedRel, r.URL.RawQuery)
 	if err != nil {
 		http.Error(w, "backend unavailable", http.StatusBadGateway)
 		return
@@ -459,10 +378,15 @@ func (s *Server) writeFilteredSessions(w http.ResponseWriter, r *http.Request, s
 		id, _ := stringField(item, "DeviceId")
 		return id == deviceID
 	})
-	writeJSON(w, status, s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, value, session, upstream, gatewayToken, s.gatewayBaseForRequest(r)))
+	writeJSON(w, status, s.rewriteProxyJSON(r.Context(), ex.forUpstream(upstream), value))
 }
 
-func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, session *Session, gatewayToken string) {
+func (s *Server) writeNextUpItems(ex *proxyExchange) {
+	w, r, session := ex.w, ex.r, ex.session
+	if queryHasPersonalFilter(r.URL.Query(), "Likes", "Dislikes", "IsFavoriteOrLikes") {
+		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
+		return
+	}
 	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{IncludeOrphaned: true})
 	if err != nil {
 		http.Error(w, "next up unavailable", http.StatusInternalServerError)
@@ -470,7 +394,7 @@ func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, sessio
 	}
 	seriesID := strings.TrimSpace(r.URL.Query().Get("SeriesId"))
 	if seriesID == "" {
-		states = s.repairIncompleteNextUpStates(r.Context(), r, session, gatewayToken, states)
+		states = s.repairIncompleteNextUpStates(r.Context(), ex, states)
 	}
 	series := recentlyActiveSeries(states)
 	if seriesID != "" {
@@ -485,7 +409,7 @@ func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, sessio
 	now := time.Now().UTC()
 	explicitSeries := seriesID != ""
 	for _, id := range series {
-		episodes, complete, upstream, ok := s.fetchCompleteEpisodes(r.Context(), r, "/Shows/"+url.PathEscape(id)+"/Episodes", episodeQuery, session, gatewayToken)
+		episodes, complete, upstream, ok := s.fetchCompleteEpisodes(r.Context(), ex, "/Shows/"+url.PathEscape(id)+"/Episodes", episodeQuery)
 		if !ok {
 			continue
 		}
@@ -509,7 +433,7 @@ func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, sessio
 			if episodeID == "" || playedByID[episodeID] || !episodeAfter(episode, last) {
 				continue
 			}
-			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, episode, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+			rewritten := s.rewriteProxyJSON(r.Context(), ex.forUpstream(upstream), episode)
 			if item, ok := rewritten.(map[string]any); ok {
 				items = append(items, item)
 			}
@@ -521,16 +445,16 @@ func (s *Server) writeNextUpItems(w http.ResponseWriter, r *http.Request, sessio
 	writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": intQuery(r.URL.Query(), "StartIndex", 0)})
 }
 
-func (s *Server) repairIncompleteNextUpStates(ctx context.Context, r *http.Request, session *Session, gatewayToken string, states []PlaybackState) []PlaybackState {
+func (s *Server) repairIncompleteNextUpStates(ctx context.Context, ex *proxyExchange, states []PlaybackState) []PlaybackState {
 	ids := newestIncompleteActiveItemIDs(states, personalIDBatchLimit)
 	if len(ids) == 0 {
 		return states
 	}
-	q := queryForIDResolution(r.URL.Query(), false)
+	q := queryForIDResolution(ex.r.URL.Query(), false)
 	q.Set("Ids", strings.Join(ids, ","))
 	q.Set("Limit", strconv.Itoa(len(ids)))
 	q.Set("EnableTotalRecordCount", "true")
-	value, status, _, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
+	value, status, _, err := s.fetchBackendJSON(ctx, ex, userItemsPath(ex.session.SyntheticUserID), q.Encode())
 	if err != nil || status < 200 || status >= 300 {
 		return states
 	}
@@ -542,7 +466,7 @@ func (s *Server) repairIncompleteNextUpStates(ctx context.Context, r *http.Reque
 	return s.applyResolvedItemsToStates(ctx, states, items, requested, idResolutionResponseComplete(value, requested, items), time.Now().UTC())
 }
 
-func (s *Server) fetchCompleteEpisodes(ctx context.Context, r *http.Request, path string, baseQuery url.Values, session *Session, gatewayToken string) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
+func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
 	var (
 		all      []map[string]any
 		seen     = map[string]bool{}
@@ -555,7 +479,7 @@ func (s *Server) fetchCompleteEpisodes(ctx context.Context, r *http.Request, pat
 		q.Set("StartIndex", strconv.Itoa(start))
 		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
 		q.Set("EnableTotalRecordCount", "true")
-		value, status, snap, err := s.fetchBackendJSON(ctx, r, path, q.Encode(), session, gatewayToken)
+		value, status, snap, err := s.fetchBackendJSON(ctx, ex, path, q.Encode())
 		if err != nil || status < 200 || status >= 300 {
 			if start == 0 {
 				return nil, false, snap, false
@@ -728,7 +652,8 @@ func nextUpPlayedItemIDs(states []PlaybackState) map[string]bool {
 	}))
 }
 
-func (s *Server) resolveResumeItems(ctx context.Context, r *http.Request, session *Session, gatewayToken string, ids []string) ([]any, error) {
+func (s *Server) resolveResumeItems(ctx context.Context, ex *proxyExchange, ids []string) ([]any, error) {
+	r, session := ex.r, ex.session
 	if len(ids) == 0 {
 		return []any{}, nil
 	}
@@ -743,7 +668,7 @@ func (s *Server) resolveResumeItems(ctx context.Context, r *http.Request, sessio
 		}
 		batchIDs := ids[start:end]
 		requested := setIDResolutionBatch(q, batchIDs)
-		value, status, upstream, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
+		value, status, upstream, err := s.fetchBackendJSON(ctx, ex, userItemsPath(session.SyntheticUserID), q.Encode())
 		if err != nil || status < 200 || status >= 300 {
 			continue
 		}
@@ -766,7 +691,7 @@ func (s *Server) resolveResumeItems(ctx context.Context, r *http.Request, sessio
 			if outcome != resolutionKeep || !state.IsResumable() {
 				continue
 			}
-			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+			rewritten := s.rewriteProxyJSON(ctx, ex.forUpstream(upstream), item)
 			if m, ok := rewritten.(map[string]any); ok {
 				out = append(out, m)
 			}
@@ -870,7 +795,8 @@ func userItemsPath(syntheticID string) string {
 	return "/Users/" + url.PathEscape(syntheticID) + "/Items"
 }
 
-func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, escapedRel, rawQuery string, session *Session, gatewayToken string) (any, int, upstreamRequestSnapshot, error) {
+func (s *Server) fetchBackendJSON(ctx context.Context, ex *proxyExchange, escapedRel, rawQuery string) (any, int, upstreamRequestSnapshot, error) {
+	r, session, gatewayToken := ex.r, ex.session, ex.responseToken()
 	runtime, err := s.upstreamAuth.Ensure(ctx)
 	if err != nil {
 		// Confirmed Ensure failure only; cancellation/deadline must not flip auth state.
@@ -893,7 +819,7 @@ func (s *Server) fetchBackendJSON(ctx context.Context, r *http.Request, escapedR
 			// conditional validator headers must not reach upstream.
 			return s.newUpstreamRequest(ctx, http.MethodGet, u, nil, withoutConditionalHeaders(withoutRangeHeaders(r.Header)), nil, up)
 		},
-		audit: &refreshAudit{r: r, rel: escapedRel, session: session, when: "after unauthorized response"},
+		audit: ex.refreshAudit("after unauthorized response", escapedRel),
 	})
 	if err != nil {
 		return nil, 0, upstreamRequestSnapshot{}, err
@@ -926,8 +852,8 @@ func (s *Server) stateForItem(ctx context.Context, session *Session, itemID stri
 	return nil, err
 }
 
-func (s *Server) fetchPlaybackStateMetadata(r *http.Request, session *Session, gatewayToken, itemID string) map[string]any {
-	value, status, _, err := s.fetchBackendJSON(r.Context(), r, userItemsPath(session.SyntheticUserID)+"/"+url.PathEscape(itemID), "", session, gatewayToken)
+func (s *Server) fetchPlaybackStateMetadata(ex *proxyExchange, itemID string) map[string]any {
+	value, status, _, err := s.fetchBackendJSON(ex.r.Context(), ex, userItemsPath(ex.session.SyntheticUserID)+"/"+url.PathEscape(itemID), "")
 	if err != nil || status < 200 || status >= 300 {
 		return nil
 	}
@@ -1255,38 +1181,6 @@ func queryHasPersonalFilter(q url.Values, names ...string) bool {
 		}
 	}
 	return false
-}
-
-func isResumePath(rel string) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	return len(parts) == 4 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items") && strings.EqualFold(parts[3], "Resume")
-}
-
-func isLatestItemsPath(rel string) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	return len(parts) == 4 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items") && strings.EqualFold(parts[3], "Latest")
-}
-
-func isNextUpPath(rel string) bool {
-	return equalPath(rel, "/Shows/NextUp")
-}
-
-func isSessionsPath(rel string) bool {
-	return equalPath(rel, "/Sessions")
-}
-
-func relUserMatches(rel, syntheticUserID string) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	if len(parts) < 2 || !strings.EqualFold(parts[0], "Users") {
-		return true
-	}
-	return parts[1] == syntheticUserID
-}
-
-func pathUserMatches(requestPath, gatewayBasePath, syntheticUserID string) bool {
-	base := strings.TrimRight(gatewayBasePath, "/")
-	rel := strings.TrimPrefix(requestPath, base)
-	return relUserMatches(rel, syntheticUserID)
 }
 
 func groupResumeItems(items []any) []any {

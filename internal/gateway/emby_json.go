@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -21,7 +20,8 @@ func decodeEmbyJSON(data []byte, target any) error {
 	return nil
 }
 
-func (s *Server) tryWriteProxyJSON(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string, data []byte, started time.Time) bool {
+func (s *Server) tryWriteProxyJSON(ex *proxyExchange, resp *http.Response, data []byte, started time.Time) bool {
+	w, r, session := ex.w, ex.r, ex.session
 	var value any
 	if err := decodeEmbyJSON(data, &value); err != nil {
 		return false
@@ -29,32 +29,32 @@ func (s *Server) tryWriteProxyJSON(w http.ResponseWriter, r *http.Request, rel s
 	oldPlayID := ""
 	if s.isSubtitleWebRequest(r, session) {
 		oldPlayID = subtitlePlaybackID(value)
-		s.filterWebSubtitles(r.Context(), r, value, session, upstream, gatewayToken, true)
-		r = r.WithContext(context.WithValue(r.Context(), subtitlesFilteredKey{}, true))
+		s.filterWebSubtitles(r.Context(), ex, value, true)
+		ex.subtitlesFiltered = true
 	}
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		if err := s.negotiateAudioResponse(r, value, session, upstream, gatewayToken); err != nil {
+		if err := s.negotiateAudioResponse(ex, value); err != nil {
 			writeAudioError(w, err)
 			return true
 		}
 	}
 	if next := subtitlePlaybackID(value); s.cfg.Subtitles != nil && oldPlayID != "" && next != "" && next != oldPlayID {
 		s.cfg.Subtitles.MovePlayback(session.GatewayTokenHash, oldPlayID, next)
-		if options, _ := r.Context().Value(playbackOptionsKey{}).(*playbackOptions); options != nil && options.previousID != "" && options.previousID != next {
+		if options := ex.playbackOptions; options != nil && options.previousID != "" && options.previousID != next {
 			s.cfg.Subtitles.MovePlayback(session.GatewayTokenHash, options.previousID, next)
 		}
 	}
 	if s.meter != nil && len(data) > 0 {
 		s.meter.AddIngress(int64(len(data)))
 	}
-	rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(r.Context(), r, value, session, upstream, gatewayToken, publicGatewayBase)
+	rewritten := s.rewriteProxyJSON(r.Context(), ex, value)
 	payload, err := json.Marshal(rewritten)
 	if err != nil {
-		s.handlePreHeaderProxyFailure(w, r, rel, session, err, proxyFailureDetails{Event: "proxy_rewrite_failed", AuditMessage: "proxy json encode failed", ClientBody: "response encode failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: resp.StatusCode})
+		s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_rewrite_failed", AuditMessage: "proxy json encode failed", ClientBody: "response encode failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: resp.StatusCode})
 		return true
 	}
 	payload = append(payload, '\n')
-	commitProxyResponseHeaders(w.Header(), r, resp, proxyResponseJSON, rel, session, upstream, gatewayToken, publicGatewayBase, s.cfg.GatewayServerID)
+	commitProxyResponseHeaders(ex, resp, proxyResponseJSON)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = countEgressWrite(w, s.meter, nil, payload)

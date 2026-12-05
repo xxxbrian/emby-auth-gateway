@@ -38,10 +38,10 @@ type resolvedPersonalItem struct {
 	state PlaybackState
 }
 
-func parsePersonalQuery(rel string, q url.Values) (personalQuery, error) {
+func parsePersonalQuery(route proxyRoute, q url.Values) (personalQuery, error) {
 	q = resolutionQueryKeys(q)
 	pq := personalQuery{
-		rel:       rel,
+		rel:       route.rel,
 		raw:       q,
 		backend:   cloneQuery(q),
 		start:     intQuery(q, "StartIndex", 0),
@@ -73,7 +73,7 @@ func parsePersonalQuery(rel string, q url.Values) (personalQuery, error) {
 			pq.addFilter(name, value)
 		}
 	}
-	pq.applyPathConstraints(rel)
+	pq.applyPathConstraints(route.segments)
 	return pq, nil
 }
 
@@ -130,8 +130,7 @@ func (pq *personalQuery) addFilter(name string, want bool) {
 	pq.filters = append(pq.filters, personalFilter{name: name, want: want})
 }
 
-func (pq *personalQuery) applyPathConstraints(rel string) {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
+func (pq *personalQuery) applyPathConstraints(parts []string) {
 	if len(parts) == 3 && strings.EqualFold(parts[0], "Shows") && strings.EqualFold(parts[2], "Episodes") {
 		pq.pathSeriesID = parts[1]
 		pq.pathItemType = "Episode"
@@ -186,25 +185,7 @@ func (pq personalQuery) matchesKnownStateStructure(state PlaybackState) bool {
 	return true
 }
 
-func isAllowedPersonalItemListPath(rel string) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	if len(parts) == 0 || parts[0] == "" {
-		return false
-	}
-	if len(parts) == 3 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items") {
-		return true
-	}
-	if len(parts) == 1 && strings.EqualFold(parts[0], "Items") {
-		return true
-	}
-	if len(parts) == 3 && strings.EqualFold(parts[0], "Shows") && (strings.EqualFold(parts[2], "Episodes") || strings.EqualFold(parts[2], "Seasons")) {
-		return true
-	}
-	return false
-}
-
-func isClearlyNonItemEndpoint(rel string) bool {
-	parts := strings.Split(strings.Trim(rel, "/"), "/")
+func isClearlyNonItemEndpoint(parts []string) bool {
 	if len(parts) == 0 || parts[0] == "" {
 		return true
 	}
@@ -219,7 +200,8 @@ func isClearlyNonItemEndpoint(rel string) bool {
 	}
 }
 
-func (s *Server) writePositivePersonalItems(w http.ResponseWriter, r *http.Request, rel string, session *Session, gatewayToken string, pq personalQuery) {
+func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery) {
+	w, r, session := ex.w, ex.r, ex.session
 	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{IncludeOrphaned: true})
 	if err != nil {
 		http.Error(w, "items unavailable", http.StatusInternalServerError)
@@ -249,7 +231,7 @@ func (s *Server) writePositivePersonalItems(w http.ResponseWriter, r *http.Reque
 	}
 	sortStatesForPersonalQuery(candidates, pq)
 	ids := playbackStateIDs(candidates)
-	resolved, err := s.resolvePersonalItemsByID(r.Context(), r, session, gatewayToken, ids, pq)
+	resolved, err := s.resolvePersonalItemsByID(r.Context(), ex, ids, pq)
 	if err != nil {
 		if errors.Is(err, ErrStoreUnavailable) {
 			http.Error(w, "items unavailable", http.StatusInternalServerError)
@@ -258,7 +240,7 @@ func (s *Server) writePositivePersonalItems(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "backend unavailable", http.StatusBadGateway)
 		return
 	}
-	resolved, err = s.filterResolvedPersonalItemsWithBackend(r.Context(), r, session, gatewayToken, resolved, pq)
+	resolved, err = s.filterResolvedPersonalItemsWithBackend(r.Context(), ex, resolved, pq)
 	if err != nil {
 		http.Error(w, "backend unavailable", http.StatusBadGateway)
 		return
@@ -292,7 +274,8 @@ func addPlayedContainerCandidates(states []PlaybackState) []PlaybackState {
 	return states
 }
 
-func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Request, escapedRel string, session *Session, gatewayToken string, pq personalQuery) {
+func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery) {
+	w, r, escapedRel, session := ex.w, ex.r, ex.route.escapedRel, ex.session
 	ctx := r.Context()
 	states, err := s.store.ListPlaybackStates(ctx, session.GatewayUserID, PlaybackStateFilter{IncludeOrphaned: true})
 	if err != nil {
@@ -328,7 +311,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 		q := cloneQuery(pq.backend)
 		q.Set("StartIndex", strconv.Itoa(backendStart))
 		q.Set("Limit", strconv.Itoa(batchLimit))
-		value, backendStatus, upstream, err := s.fetchBackendJSON(ctx, r, escapedRel, q.Encode(), session, gatewayToken)
+		value, backendStatus, upstream, err := s.fetchBackendJSON(ctx, ex, escapedRel, q.Encode())
 		if err != nil {
 			http.Error(w, "backend unavailable", http.StatusBadGateway)
 			return
@@ -386,7 +369,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 		}
 		var aggregates PlaybackAggregates
 		rewrite := func(item map[string]any) any {
-			return s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+			return s.rewriteProxyJSON(ctx, ex.forUpstream(upstream), item)
 		}
 		for _, item := range batch {
 			scanned++
@@ -422,7 +405,7 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 						http.Error(w, "items unavailable", http.StatusInternalServerError)
 						return
 					}
-					s.applyChildCountsToAggregates(ctx, nil, session, gatewayToken, batch, &aggregates)
+					s.applyChildCountsToAggregates(ctx, nil, batch, &aggregates)
 				}
 				if aggregate := aggregateForItem(item, id, aggregates); aggregate != nil && aggregate.KnownItemCount > 0 {
 					total := aggregateEpisodeTotal(item, aggregate)
@@ -466,7 +449,8 @@ func (s *Server) writeNegativePersonalItems(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, status, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": pq.start})
 }
 
-func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, session *Session, gatewayToken string, ids []string, pq personalQuery) ([]resolvedPersonalItem, error) {
+func (s *Server) resolvePersonalItemsByID(ctx context.Context, ex *proxyExchange, ids []string, pq personalQuery) ([]resolvedPersonalItem, error) {
+	session := ex.session
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -485,7 +469,7 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 		}
 		batchIDs := ids[start:end]
 		requested := setIDResolutionBatch(q, batchIDs)
-		value, status, upstream, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
+		value, status, upstream, err := s.fetchBackendJSON(ctx, ex, userItemsPath(session.SyntheticUserID), q.Encode())
 		if err != nil || status < 200 || status >= 300 {
 			if err != nil {
 				return nil, err
@@ -532,7 +516,7 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 	for _, batch := range batches {
 		for _, resolved := range batch.items {
 			item, state := resolved.item, resolved.state
-			rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, batch.upstream, gatewayToken, s.gatewayBaseForRequest(r))
+			rewritten := s.rewriteProxyJSON(ctx, ex.forUpstream(batch.upstream), item)
 			if m, ok := rewritten.(map[string]any); ok {
 				if itemType, _ := stringField(item, "Type"); isPlaybackContainer(itemType) {
 					userData, _ := mapField(m, "UserData")
@@ -547,7 +531,8 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, r *http.Request, 
 	return out, nil
 }
 
-func (s *Server) filterResolvedPersonalItemsWithBackend(ctx context.Context, r *http.Request, session *Session, gatewayToken string, items []resolvedPersonalItem, pq personalQuery) ([]resolvedPersonalItem, error) {
+func (s *Server) filterResolvedPersonalItemsWithBackend(ctx context.Context, ex *proxyExchange, items []resolvedPersonalItem, pq personalQuery) ([]resolvedPersonalItem, error) {
+	session := ex.session
 	if len(items) == 0 || !pq.hasBackendOnlyFilters() {
 		return items, nil
 	}
@@ -568,7 +553,7 @@ func (s *Server) filterResolvedPersonalItemsWithBackend(ctx context.Context, r *
 		}
 		q := queryForBackendIDFilter(pq.backend)
 		q.Set("Ids", strings.Join(ids[start:end], ","))
-		value, status, upstream, err := s.fetchBackendJSON(ctx, r, userItemsPath(session.SyntheticUserID), q.Encode(), session, gatewayToken)
+		value, status, upstream, err := s.fetchBackendJSON(ctx, ex, userItemsPath(session.SyntheticUserID), q.Encode())
 		if err != nil || status < 200 || status >= 300 {
 			if err != nil {
 				return nil, err
@@ -579,7 +564,7 @@ func (s *Server) filterResolvedPersonalItemsWithBackend(ctx context.Context, r *
 			if id, _ := stringField(item, "Id"); id != "" {
 				allowed[id] = true
 				if existing, ok := byID[id]; ok {
-					rewritten := s.rewriteProxyJSONValueForRequestWithSnapshot(ctx, r, item, session, upstream, gatewayToken, s.gatewayBaseForRequest(r))
+					rewritten := s.rewriteProxyJSON(ctx, ex.forUpstream(upstream), item)
 					if m, ok := rewritten.(map[string]any); ok {
 						existing.item = m
 						byID[id] = existing
