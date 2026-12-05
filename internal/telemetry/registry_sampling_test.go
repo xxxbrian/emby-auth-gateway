@@ -47,6 +47,37 @@ func TestHandleAmortizesExpiryWithoutLosingBoundarySemantics(t *testing.T) {
 	}
 }
 
+// A row whose TTL lands exactly on a sweep survives that sweep, so a different
+// playback starting later in the same second must not be counted with it in
+// either peak gauge or in the persisted minute sample.
+func TestGaugesCountOnlyRowsActiveAtTheEvent(t *testing.T) {
+	base := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
+	r := New(nil)
+	r.started = base
+	at := func(d time.Duration) time.Time {
+		now := base.Add(d)
+		r.now = func() time.Time { return now }
+		return now
+	}
+	r.handle(observe.Event{Kind: observe.KindPlayback, At: at(0), SessionID: "a", ItemID: "i", PlaybackEvent: observe.PlaybackPlaying})
+	r.handle(observe.Event{Kind: observe.KindPlayback, At: at(2 * time.Second), SessionID: "b", ItemID: "i", PlaybackEvent: observe.PlaybackPlaying})
+	// Sweep exactly at a's TTL: the strict cutoff keeps the row.
+	r.handle(observe.Event{Kind: observe.KindRequest, At: at(playbackTTL), Outcome: observe.OutcomeOK})
+	// A different playback starts later in the same bucket, so no sweep runs.
+	start := at(playbackTTL + 500*time.Millisecond)
+	r.handle(observe.Event{Kind: observe.KindPlayback, At: start, SessionID: "c", ItemID: "i", PlaybackEvent: observe.PlaybackPlaying})
+	if got := r.sec.sum(start, 1).PlaybacksMax; got != 2 {
+		t.Fatalf("second PlaybacksMax = %d, want 2", got)
+	}
+	if got := r.min.sum(start, 1).PlaybacksMax; got != 2 {
+		t.Fatalf("minute PlaybacksMax = %d, want 2", got)
+	}
+	r.now = func() time.Time { return start.Truncate(time.Minute).Add(2 * time.Minute) }
+	if sample, ok := r.MinuteSample(start); !ok || sample.PlaybacksPeak != 2 {
+		t.Fatalf("minute sample peak = %d ok=%v, want 2", sample.PlaybacksPeak, ok)
+	}
+}
+
 // Concurrent cold and stale callers must share one heap refresh instead of each
 // running ReadMemStats, and the gauge must stay populated.
 func TestHeapSampleSerializesConcurrentRefresh(t *testing.T) {

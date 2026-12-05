@@ -35,6 +35,16 @@ func TestWebSubtitleSourceDecodeMatchesRoundTrip(t *testing.T) {
 		{"non-bool IsExternal", `{"Id":"a","MediaStreams":[{"IsExternal":"true"}]}`},
 		{"null IsExternal", `{"Id":"a","MediaStreams":[{"IsExternal":null}]}`},
 		{"empty id", `{"Id":"","Size":1}`},
+		{"colliding container", `{"Id":"a","Container":"mkv","container":"mp4"}`},
+		{"colliding id empty", `{"Id":"a","id":""}`},
+		{"colliding empty id", `{"Id":"","id":"b"}`},
+		{"colliding size", `{"Id":"a","Size":10,"size":20}`},
+		{"colliding headers merge", `{"Id":"a","RequiredHttpHeaders":{"X-A":"1"},"requiredhttpheaders":{"X-B":"2"}}`},
+		{"colliding headers null clear", `{"Id":"a","RequiredHttpHeaders":{"X-A":"1"},"requiredhttpheaders":null}`},
+		{"colliding malformed alias", `{"Id":"a","Size":10,"size":"bad"}`},
+		{"colliding malformed scalar", `{"Id":"a","Container":"mkv","container":123}`},
+		{"colliding streams template", `{"Id":"a","MediaStreams":[{"Index":0,"Type":"Video","IsExternal":true,"isexternal":"bad"}]}`},
+		{"colliding default null", `{"Id":"a","DefaultSubtitleStreamIndex":2,"defaultsubtitlestreamindex":null}`},
 	}
 	// compare projects the consumed fields into a comparable value.
 	compare := func(m transcode.MediaSource) [9]any {

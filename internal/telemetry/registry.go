@@ -451,18 +451,10 @@ func (r *Registry) handle(ev observe.Event) {
 		r.recordReliabilityLocked(at, ev)
 	}
 
-	// Sample active playback gauge into the current second bucket.
-	active := int64(len(r.playbacks))
-	r.sec.add(at, func(c *counters) {
-		if active > c.PlaybacksMax {
-			c.PlaybacksMax = active
-		}
-	})
-	r.min.add(at, func(c *counters) {
-		if active > c.PlaybacksMax {
-			c.PlaybacksMax = active
-		}
-	})
+	// Sample the active gauge into the current second bucket. The amortised
+	// sweep can leave a row that this event's own TTL has already passed, so
+	// count only rows still active at the event's instant.
+	r.recordActivePlaybacksLocked(at)
 }
 
 // recordRequestLocked counts one finished client request. It is an error
@@ -705,6 +697,28 @@ func readHeapBytes() uint64 {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	return ms.HeapAlloc
+}
+
+// recordActivePlaybacksLocked adds the live playback count to both peak gauges.
+// Caller holds r.mu.
+func (r *Registry) recordActivePlaybacksLocked(at time.Time) {
+	cutoff := at.Add(-playbackTTL)
+	active := int64(0)
+	for _, p := range r.playbacks {
+		if !p.LastSeen.Before(cutoff) {
+			active++
+		}
+	}
+	r.sec.add(at, func(c *counters) {
+		if active > c.PlaybacksMax {
+			c.PlaybacksMax = active
+		}
+	})
+	r.min.add(at, func(c *counters) {
+		if active > c.PlaybacksMax {
+			c.PlaybacksMax = active
+		}
+	})
 }
 
 // expireKeysLocked retires only the session and playback rows this event
