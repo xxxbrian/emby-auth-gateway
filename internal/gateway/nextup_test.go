@@ -140,7 +140,7 @@ func TestNextUpExplicitSeriesRepairsBlankPlayedEpisodeMetadata(t *testing.T) {
 
 func TestNextUpUsesRepairedStateWhenResolutionSaveFails(t *testing.T) {
 	t.Parallel()
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	memory := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/emby/Users/backend-user/Items":
 			if ids := r.URL.Query().Get("Ids"); ids != "ep-9" {
@@ -153,19 +153,15 @@ func TestNextUpUsesRepairedStateWhenResolutionSaveFails(t *testing.T) {
 			t.Errorf("unexpected backend request %s", r.URL.String())
 			http.NotFound(w, r)
 		}
-	}))
-	defer backend.Close()
-
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: errors.New("save failed")}
-	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
-	store.Sessions[HashToken("gateway-token")] = testSession()
-	seedPlayedEpisode(t, store.MemoryStore, 9, false)
+	})
+	seedPlayedEpisode(t, memory, 9, false)
+	store := &faultInjectPlaybackStore{MemoryStore: memory, saveErr: errors.New("save failed")}
 	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
 	for _, query := range []string{"SeriesId=show-1&Limit=1", "Limit=1"} {
-		status, items, total, _ := getPersonalPage(t, server, "/emby/Shows/NextUp?api_key=gateway-token&"+query)
-		if ids := mapItemIDs(items); status != http.StatusOK || total != 1 || strings.Join(ids, ",") != "ep-10" {
-			t.Fatalf("NextUp for %q = %d %v, total %d, want 200 [ep-10], total 1", query, status, ids, total)
+		items, total, _ := getPersonalPage(t, server, "/Shows/NextUp?"+query)
+		if ids := mapItemIDs(items); total != 1 || strings.Join(ids, ",") != "ep-10" {
+			t.Fatalf("NextUp for %q = %v, total %d, want [ep-10], total 1", query, ids, total)
 		}
 	}
 	if store.findCalls != 0 || store.saveCalls != 2 {

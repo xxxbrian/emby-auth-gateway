@@ -9,44 +9,39 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
-func newPersonalTestServer(t *testing.T, handler http.HandlerFunc, states ...PlaybackState) (*Server, *MemoryStore) {
+func newPersonalTestStore(t *testing.T, handler http.HandlerFunc, states ...PlaybackState) *MemoryStore {
 	t.Helper()
 	backend := httptest.NewServer(handler)
 	t.Cleanup(backend.Close)
 	store := testStore(backend.URL + "/emby")
 	session := testSession()
 	store.Sessions[session.GatewayTokenHash] = session
-	for _, st := range states {
-		if st.GatewayUserID == "" {
-			st.GatewayUserID = session.GatewayUserID
-		}
-		if st.SyntheticUserID == "" {
-			st.SyntheticUserID = session.SyntheticUserID
-		}
-		if err := store.SavePlaybackState(t.Context(), st); err != nil {
+	for _, state := range states {
+		state.GatewayUserID, state.SyntheticUserID = session.GatewayUserID, session.SyntheticUserID
+		if err := store.SavePlaybackState(t.Context(), state); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return NewServer(Config{GatewayBasePath: "/emby"}, store), store
+	return store
 }
 
-func getPersonalPage(t *testing.T, server *Server, target string) (int, []map[string]any, int, int) {
+func newPersonalTestServer(t *testing.T, handler http.HandlerFunc, states ...PlaybackState) *Server {
 	t.Helper()
-	resp := httptest.NewRecorder()
-	server.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, target, nil))
-	if resp.Code != http.StatusOK {
-		return resp.Code, nil, 0, 0
-	}
+	return NewServer(Config{GatewayBasePath: "/emby"}, newPersonalTestStore(t, handler, states...))
+}
+
+func getPersonalPage(t *testing.T, server *Server, path string) ([]map[string]any, int, int) {
+	t.Helper()
+	resp := playbackLifecycleRequest(t, server, http.MethodGet, path, "", http.StatusOK)
 	var body struct {
 		Items            []map[string]any
 		TotalRecordCount int
 		StartIndex       int
 	}
 	decodeJSON(t, resp.Body, &body)
-	return resp.Code, body.Items, body.TotalRecordCount, body.StartIndex
+	return body.Items, body.TotalRecordCount, body.StartIndex
 }
 
 func mapItemIDs(items []map[string]any) []string {
@@ -63,7 +58,7 @@ func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, 
 	t.Helper()
 	var startsMu sync.Mutex
 	var starts []int
-	server, store := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+	store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		page := localPageFromQuery(r.URL.Query())
 		startsMu.Lock()
 		starts = append(starts, page.start)
@@ -71,7 +66,7 @@ func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, 
 		items, total := pageSlice(catalog(), page)
 		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
 	}, states...)
-	return server, store, func() []int {
+	return NewServer(Config{GatewayBasePath: "/emby"}, store), store, func() []int {
 		startsMu.Lock()
 		defer startsMu.Unlock()
 		return slices.Clone(starts)
@@ -81,51 +76,48 @@ func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, 
 func TestScopedSeasonProjectionsAndContradictions(t *testing.T) {
 	t.Parallel()
 
-	t.Run("explicit season route allows omitted SeriesId and excludes contradictions", func(t *testing.T) {
-		t.Parallel()
-		server, _ := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/emby/Shows/show-1/Seasons" {
-				t.Errorf("unexpected backend path %s", r.URL.Path)
-			}
-			writeTestJSON(w, map[string]any{
-				"Items": []any{
-					map[string]any{"Id": "season-minimal", "Type": "Season", "ChildCount": 3},
-					map[string]any{"Id": "season-other-show", "Type": "Season", "SeriesId": "show-2", "ChildCount": 3},
-					map[string]any{"Id": "wrong-type", "Type": "Movie"},
-				},
-				"TotalRecordCount": 3,
-			})
-		})
-		code, items, total, _ := getPersonalPage(t, server, "/emby/Shows/show-1/Seasons?api_key=gateway-token&IsFavorite=false")
-		if code != http.StatusOK || !slices.Equal(mapItemIDs(items), []string{"season-minimal"}) || total != 1 {
-			t.Fatalf("status=%d items=%v total=%d, want 200 [season-minimal] total 1", code, mapItemIDs(items), total)
-		}
-	})
-
-	t.Run("generic Ids resolution requires independent scope evidence", func(t *testing.T) {
-		t.Parallel()
-		server, _ := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/emby/Users/backend-user/Items" {
-				t.Errorf("unexpected backend path %s", r.URL.Path)
-			}
-			writeTestJSON(w, map[string]any{
-				"Items": []any{
-					map[string]any{"Id": "season-no-series", "Type": "Season", "ChildCount": 3},
-					map[string]any{"Id": "season-with-series", "Type": "Season", "SeriesId": "show-1", "ChildCount": 3},
-					map[string]any{"Id": "season-other-series", "Type": "Season", "SeriesId": "show-2", "ChildCount": 3},
-				},
-				"TotalRecordCount": 3,
-			})
+	const path = "/Shows/show-1/Seasons"
+	omittedSeries := map[string]any{"Id": "season-minimal", "Type": "Season", "ChildCount": 3}
+	otherSeries := map[string]any{"Id": "season-other-show", "Type": "Season", "SeriesId": "show-2", "ChildCount": 3}
+	for _, test := range []struct {
+		name, filter, upstream, wantID string
+		items                          []map[string]any
+		states                         []PlaybackState
+	}{
+		{
+			name:   "explicit season route allows omitted SeriesId and excludes contradictions",
+			filter: "IsFavorite=false", upstream: "/emby" + path, wantID: "season-minimal",
+			items: []map[string]any{omittedSeries, otherSeries, {"Id": "wrong-type", "Type": "Movie"}},
 		},
-			PlaybackState{ItemID: "season-no-series", ItemType: "Season", IsFavorite: true},
-			PlaybackState{ItemID: "season-with-series", ItemType: "Season", IsFavorite: true},
-			PlaybackState{ItemID: "season-other-series", ItemType: "Season", IsFavorite: true},
-		)
-		code, items, total, _ := getPersonalPage(t, server, "/emby/Shows/show-1/Seasons?api_key=gateway-token&IsFavorite=true")
-		if code != http.StatusOK || !slices.Equal(mapItemIDs(items), []string{"season-with-series"}) || total != 1 {
-			t.Fatalf("status=%d items=%v total=%d, want 200 [season-with-series] total 1", code, mapItemIDs(items), total)
-		}
-	})
+		{
+			name:   "generic Ids resolution requires independent scope evidence",
+			filter: "IsFavorite=true", upstream: "/emby/Users/backend-user/Items", wantID: "season-with-series",
+			items: []map[string]any{
+				omittedSeries,
+				{"Id": "season-with-series", "Type": "Season", "SeriesId": "show-1", "ChildCount": 3},
+				otherSeries,
+			},
+			states: []PlaybackState{
+				{ItemID: "season-minimal", ItemType: "Season", IsFavorite: true},
+				{ItemID: "season-with-series", ItemType: "Season", IsFavorite: true},
+				{ItemID: "season-other-show", ItemType: "Season", IsFavorite: true},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != test.upstream {
+					t.Errorf("backend path = %s, want %s", r.URL.Path, test.upstream)
+				}
+				writeTestJSON(w, map[string]any{"Items": test.items, "TotalRecordCount": len(test.items)})
+			}, test.states...)
+			items, total, _ := getPersonalPage(t, server, path+"?"+test.filter)
+			if ids := mapItemIDs(items); !slices.Equal(ids, []string{test.wantID}) || total != 1 {
+				t.Fatalf("items = %v, total = %d, want [%s] and 1", ids, total, test.wantID)
+			}
+		})
+	}
 }
 
 func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T) {
@@ -138,27 +130,25 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 		"charlie": {"Id": "charlie", "Name": "Charlie", "Type": "Movie", "DateCreated": "2022-01-01T00:00:00Z", "Overview": "Charlie overview"},
 		"outside": {"Id": "outside", "Name": "Outside", "Type": "Movie", "DateCreated": "2025-01-01T00:00:00Z", "Overview": "Outside overview"},
 	}
-	server, _ := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+	server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		ids := splitFilterValues([]string{q.Get("Ids")})
-		if q.Get("SearchTerm") != "" {
+		membership := q.Get("SearchTerm") != ""
+		var fields map[string]bool
+		if membership {
 			membershipCalls.Add(1)
 			if q.Get("Fields") != "" || q.Get("EnableImages") != "false" || q.Get("EnableUserData") != "false" {
 				t.Errorf("membership query not minimized: %s", r.URL.RawQuery)
 			}
-			items := make([]any, 0, len(ids))
-			for _, id := range ids {
-				if id != "outside" {
-					items = append(items, map[string]any{"Id": id, "Name": catalog[id]["Name"], "Type": "Movie"})
-				}
-			}
-			writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
-			return
+		} else {
+			projectionCalls.Add(1)
+			fields = lowerSet(splitFilterValues(q["Fields"]))
 		}
-		projectionCalls.Add(1)
-		fields := lowerSet(splitFilterValues(q["Fields"]))
 		items := make([]any, 0, len(ids))
 		for _, id := range ids {
+			if membership && id == "outside" {
+				continue
+			}
 			src := catalog[id]
 			row := map[string]any{"Id": src["Id"], "Name": src["Name"], "Type": src["Type"]}
 			if fields["datecreated"] {
@@ -177,10 +167,10 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 		PlaybackState{ItemID: "outside", ItemType: "Movie", IsFavorite: true},
 	)
 
-	code, items, total, _ := getPersonalPage(t, server,
-		"/emby/Users/gateway-user/Items?api_key=gateway-token&Filters=IsFavorite&IncludeItemTypes=Movie&fields=Overview&SearchTerm=match&SortBy=DateCreated&SortOrder=Descending")
-	if code != http.StatusOK || !slices.Equal(mapItemIDs(items), []string{"bravo", "alpha", "charlie"}) || total != 3 {
-		t.Fatalf("status=%d items=%v total=%d, want 200 [bravo alpha charlie] total 3", code, mapItemIDs(items), total)
+	items, total, _ := getPersonalPage(t, server,
+		"/Users/gateway-user/Items?Filters=IsFavorite&IncludeItemTypes=Movie&fields=Overview&SearchTerm=match&SortBy=DateCreated&SortOrder=Descending")
+	if ids := mapItemIDs(items); !slices.Equal(ids, []string{"bravo", "alpha", "charlie"}) || total != 3 {
+		t.Fatalf("items = %v, total = %d, want [bravo alpha charlie] and 3", ids, total)
 	}
 	for _, item := range items {
 		if item["Overview"] == nil || item["Overview"] == "" {
@@ -214,11 +204,11 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 	checkPage := func(start, exclusions int, wantFirst, wantLast string) []int {
 		t.Helper()
 		before := len(requestedStarts())
-		code, items, total, gotStart := getPersonalPage(t, server,
-			"/emby/Users/gateway-user/Items?api_key=gateway-token&Filters=IsUnplayed&Recursive=true&StartIndex="+strconv.Itoa(start)+"&Limit=100")
+		items, total, gotStart := getPersonalPage(t, server,
+			"/Users/gateway-user/Items?Filters=IsUnplayed&Recursive=true&StartIndex="+strconv.Itoa(start)+"&Limit=100")
 		ids := mapItemIDs(items)
-		if code != http.StatusOK || gotStart != start || total != int(catalogTotal.Load())-exclusions || len(ids) != 100 || ids[0] != wantFirst || ids[99] != wantLast {
-			t.Fatalf("start=%d: code=%d gotStart=%d total=%d len=%d first/last=%v", start, code, gotStart, total, len(ids), firstLast(ids))
+		if gotStart != start || total != int(catalogTotal.Load())-exclusions || len(ids) != 100 || ids[0] != wantFirst || ids[99] != wantLast {
+			t.Fatalf("start=%d: gotStart=%d total=%d len=%d first/last=%v", start, gotStart, total, len(ids), firstLast(ids))
 		}
 		return requestedStarts()[before:]
 	}
@@ -258,13 +248,13 @@ func TestNegativeUnplayedTotalAcrossCursorPages(t *testing.T) {
 		states[index] = PlaybackState{ItemID: "episode-" + showID, ItemType: "Episode", SeriesID: showID, Played: true}
 	}
 	server, _, requestedStarts := newPersonalPagingTestServer(t, func() []map[string]any { return catalog }, states...)
-	const target = "/emby/Users/gateway-user/Items?api_key=gateway-token&IsUnplayed=true&IncludeItemTypes=Movie,Series&Limit=5&StartIndex="
+	const path = "/Users/gateway-user/Items?IsUnplayed=true&IncludeItemTypes=Movie,Series&Limit=5&StartIndex="
 	for _, start := range []int{0, 5, 10} {
-		code, items, total, gotStart := getPersonalPage(t, server, target+strconv.Itoa(start))
+		items, total, gotStart := getPersonalPage(t, server, path+strconv.Itoa(start))
 		wantItems := max(movies-start, 0)
-		if code != http.StatusOK || gotStart != start || len(items) != wantItems || total != movies {
-			t.Errorf("StartIndex=%d: status=%d start=%d items=%v total=%d, want 200 start=%d %d items total=%d",
-				start, code, gotStart, mapItemIDs(items), total, start, wantItems, movies)
+		if gotStart != start || len(items) != wantItems || total != movies {
+			t.Errorf("StartIndex=%d: start=%d items=%v total=%d, want start=%d, %d items, total=%d",
+				start, gotStart, mapItemIDs(items), total, start, wantItems, movies)
 		}
 	}
 	if starts := requestedStarts(); !slices.Equal(starts, []int{0, movies, movies + series}) {
@@ -288,7 +278,7 @@ func TestNegativeScanStopsAtFetchBoundOrCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var calls atomic.Int32
-			server, _ := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) == test.cancelAfter {
 					cancel()
 					return
@@ -311,72 +301,32 @@ func TestNegativeScanStopsAtFetchBoundOrCancellation(t *testing.T) {
 	}
 }
 
-func TestNegativePageStopsPostPageWritesForOffPageOrphanedEpisode(t *testing.T) {
-	t.Parallel()
-
-	orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeTestJSON(w, map[string]any{
-			"Items": []any{
-				map[string]any{"Id": "movie", "Type": "Movie"},
-				map[string]any{"Id": "show", "Type": "Series", "RecursiveItemCount": 1},
-				map[string]any{"Id": "episode", "Name": "New title", "Type": "Episode", "SeriesId": "show"},
-			},
-			"TotalRecordCount": 3,
-		})
-	}))
-	defer backend.Close()
-
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: ErrStoreUnavailable}
-	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
-	store.Sessions[HashToken("gateway-token")] = testSession()
-	if err := store.SavePlaybackState(t.Context(), PlaybackState{
-		GatewayUserID: "u1", ItemID: "episode", ItemName: "Old title", ItemType: "Episode",
-		SeriesID: "show", Played: true, OrphanedAt: &orphanedAt,
-		Fingerprint: "type=Episode|name=Old title|seriesid=show",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
-	code, items, total, _ := getPersonalPage(t, server, "/emby/Users/gateway-user/Items?api_key=gateway-token&IsPlayed=false&Limit=1")
-	if code != http.StatusOK || store.saveCalls != 0 || !slices.Equal(mapItemIDs(items), []string{"movie"}) || total != 1 {
-		t.Fatalf("code=%d saveCalls=%d items=%v total=%d, want 200 saveCalls=0 [movie] total 1", code, store.saveCalls, mapItemIDs(items), total)
-	}
-}
-
 func TestResumeDistinguishesUpstreamFailureFromEmptyResult(t *testing.T) {
 	t.Parallel()
 
-	t.Run("upstream 500 returns 502 without orphaning", func(t *testing.T) {
-		t.Parallel()
-		server, store := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+	var recovered atomic.Bool
+	store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if !recovered.Load() {
 			http.Error(w, "backend boom", http.StatusInternalServerError)
-		}, PlaybackState{ItemID: "movie-1", ItemType: "Movie", PlaybackPositionTicks: 1200})
+			return
+		}
+		writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
+	}, PlaybackState{ItemID: "missing-1", ItemType: "Movie", PlaybackPositionTicks: 1200})
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
-		code, _, _, _ := getPersonalPage(t, server, "/emby/Users/gateway-user/Items/Resume?api_key=gateway-token")
-		if code != http.StatusBadGateway {
-			t.Fatalf("resume upstream failure status = %d, want 502", code)
-		}
-		if st, err := store.FindPlaybackState(context.Background(), "u1", "movie-1"); err != nil || st.OrphanedAt != nil {
-			t.Fatalf("upstream failure mutated state: %#v err=%v", st, err)
-		}
-	})
-
-	t.Run("successful empty response returns 200 and orphans missing item", func(t *testing.T) {
-		t.Parallel()
-		server, store := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-			writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
-		}, PlaybackState{ItemID: "missing-1", ItemType: "Movie", PlaybackPositionTicks: 1200})
-
-		code, items, total, _ := getPersonalPage(t, server, "/emby/Users/gateway-user/Items/Resume?api_key=gateway-token")
-		if code != http.StatusOK || len(items) != 0 || total != 0 {
-			t.Fatalf("code=%d items=%v total=%d, want empty 200", code, items, total)
-		}
-		if st, err := store.FindPlaybackState(context.Background(), "u1", "missing-1"); err != nil || st.OrphanedAt == nil {
-			t.Fatalf("complete empty response should orphan missing-1: %#v err=%v", st, err)
-		}
-	})
+	const path = "/Users/gateway-user/Items/Resume"
+	playbackLifecycleRequest(t, server, http.MethodGet, path, "", http.StatusBadGateway)
+	if state := playbackLifecycleState(t, store, "missing-1"); state.OrphanedAt != nil {
+		t.Fatalf("upstream failure orphaned missing-1: %+v", state)
+	}
+	recovered.Store(true)
+	items, total, _ := getPersonalPage(t, server, path)
+	if len(items) != 0 || total != 0 {
+		t.Fatalf("items = %v, total = %d, want empty page", items, total)
+	}
+	if state := playbackLifecycleState(t, store, "missing-1"); state.OrphanedAt == nil {
+		t.Fatalf("complete empty response should orphan missing-1: %+v", state)
+	}
 }
 
 func firstLast(ids []string) []string {

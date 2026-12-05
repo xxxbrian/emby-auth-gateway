@@ -510,6 +510,17 @@ func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
 
 func TestNegativePlayedPageSkipsOffPageTitleWrite(t *testing.T) {
 	t.Parallel()
+	checkNegativePlayedPageSkipsOffPageWrite(t, nil)
+}
+
+func TestNegativePageStopsPostPageWritesForOffPageOrphanedEpisode(t *testing.T) {
+	t.Parallel()
+	orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	checkNegativePlayedPageSkipsOffPageWrite(t, &orphanedAt)
+}
+
+func checkNegativePlayedPageSkipsOffPageWrite(t *testing.T, orphanedAt *time.Time) {
+	t.Helper()
 	episode := map[string]any{"Id": "episode", "Name": "New title", "Type": "Episode", "SeriesId": "show"}
 	var requests atomic.Int32
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -524,9 +535,13 @@ func TestNegativePlayedPageSkipsOffPageTitleWrite(t *testing.T) {
 	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: ErrStoreUnavailable}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
+	fingerprint := itemFingerprint(episode)
+	if orphanedAt != nil {
+		fingerprint = "type=Episode|name=Old title|seriesid=show"
+	}
 	if err := store.SavePlaybackState(t.Context(), PlaybackState{
 		GatewayUserID: "u1", ItemID: "episode", ItemName: "Old title", ItemType: "Episode", SeriesID: "show",
-		Played: true, Fingerprint: itemFingerprint(episode),
+		Played: true, Fingerprint: fingerprint, OrphanedAt: orphanedAt,
 	}); err != nil {
 		t.Fatal(err)
 	}
