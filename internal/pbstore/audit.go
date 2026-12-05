@@ -27,6 +27,8 @@ type auditQueue struct {
 	pendingEvents uint64
 	inFlight      uint64
 	rejected      uint64
+	unreported    auditDrops
+	reporting     bool
 	closed        bool
 	drainFinished bool
 	stop          chan struct{}
@@ -38,6 +40,12 @@ type auditQueue struct {
 }
 
 type auditDrops struct{ rejected, failed, abandoned uint64 }
+
+func (d *auditDrops) add(drops auditDrops) {
+	d.rejected += drops.rejected
+	d.failed += drops.failed
+	d.abandoned += drops.abandoned
+}
 
 type auditKey struct {
 	event, ip, path, errorKind, message string
@@ -67,9 +75,11 @@ func (q *auditQueue) enqueue(entry gateway.AuditLog) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
-		q.rejected++
-		if q.drainFinished && q.rejected == 1 {
-			time.AfterFunc(auditFlushInterval, q.reportLateRejections)
+		if q.drainFinished {
+			q.unreported.rejected++
+			q.scheduleDropReportLocked(auditFlushInterval)
+		} else {
+			q.rejected++
 		}
 		return
 	}
@@ -151,8 +161,9 @@ func (q *auditQueue) flush(ctx context.Context) {
 		drops.failed = q.inFlight
 	}
 	q.rejected, q.inFlight = 0, 0
+	q.unreported.add(drops)
+	q.scheduleDropReportLocked(0)
 	q.mu.Unlock()
-	q.reportDrops(drops)
 }
 
 func (q *auditQueue) close(ctx context.Context) {
@@ -179,36 +190,35 @@ func (q *auditQueue) close(ctx context.Context) {
 		return
 	}
 	q.drainFinished = true
-	drops := auditDrops{rejected: q.rejected, abandoned: q.inFlight + q.pendingEvents}
+	q.unreported.add(auditDrops{rejected: q.rejected, abandoned: q.inFlight + q.pendingEvents})
 	q.rejected, q.inFlight, q.pendingEvents = 0, 0, 0
 	q.pending, q.anonymous = nil, nil
+	q.scheduleDropReportLocked(0)
 	q.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	q.reportDrops(drops)
 }
 
-// reportLateRejections retains the reported count until the log call returns
-// so concurrent offers share one scheduled report.
-func (q *auditQueue) reportLateRejections() {
+// scheduleDropReportLocked allows one report in flight while new drops accumulate.
+func (q *auditQueue) scheduleDropReportLocked(delay time.Duration) {
+	if !q.reporting && q.unreported != (auditDrops{}) {
+		q.reporting = true
+		time.AfterFunc(delay, q.deliverDropReport)
+	}
+}
+
+func (q *auditQueue) deliverDropReport() {
 	q.mu.Lock()
-	rejected := q.rejected
+	drops := q.unreported
+	q.unreported = auditDrops{}
 	q.mu.Unlock()
-	q.reportDrops(auditDrops{rejected: rejected})
+	q.report(drops)
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.rejected -= rejected
-	if q.rejected != 0 {
-		time.AfterFunc(auditFlushInterval, q.reportLateRejections)
-	}
-}
-
-func (q *auditQueue) reportDrops(drops auditDrops) {
-	if drops != (auditDrops{}) {
-		q.report(drops)
-	}
+	q.reporting = false
+	q.scheduleDropReportLocked(auditFlushInterval)
 }
 
 func writeAuditBatch(ctx context.Context, db dbx.Builder, entries []gateway.AuditLog) error {
