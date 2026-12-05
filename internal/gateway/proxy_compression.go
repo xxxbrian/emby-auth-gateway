@@ -44,6 +44,9 @@ func gzipCompressPooled(data []byte) []byte {
 	// a reset writer is reusable even if its previous close failed.
 	_, _ = writer.Write(data)
 	_ = writer.Close()
+	// Detach the response buffer before releasing the writer: the pool keeps
+	// the compressor workspace for reuse, not the per-response allocation.
+	writer.Reset(io.Discard)
 	gzipWriterPool.Put(writer)
 	return compressed.Bytes()
 }
@@ -55,26 +58,30 @@ func gzipCompressPooled(data []byte) []byte {
 // the server may send any acceptable representation. x-gzip is the
 // historical alias of gzip (RFC 9110 §8.4.3).
 func acceptsGzipCoding(h http.Header) bool {
-	gzipQ, wildcardQ := -1, -1
+	gzipQ, xGzipQ, wildcardQ := -1, -1, -1
 	for _, value := range h.Values("Accept-Encoding") {
 		for part := range strings.SplitSeq(value, ",") {
 			coding, q := splitCodingEntry(part)
 			switch strings.ToLower(coding) {
-			case "gzip", "x-gzip":
-				if q > gzipQ {
-					gzipQ = q
-				}
+			case "gzip":
+				gzipQ = max(gzipQ, q)
+			case "x-gzip":
+				xGzipQ = max(xGzipQ, q)
 			case "*":
-				if q > wildcardQ {
-					wildcardQ = q
-				}
+				wildcardQ = max(wildcardQ, q)
 			}
 		}
 	}
-	if gzipQ < 0 {
-		gzipQ = wildcardQ
+	// The emitted token is gzip, so its explicit weight rules first. The
+	// x-gzip alias applies only when gzip itself is absent; the wildcard is
+	// the fallback for both.
+	if gzipQ >= 0 {
+		return gzipQ > 0
 	}
-	return gzipQ > 0
+	if xGzipQ >= 0 {
+		return xGzipQ > 0
+	}
+	return wildcardQ > 0
 }
 
 // splitCodingEntry parses one accept-encoding entry into its coding token and
@@ -141,6 +148,12 @@ func (s *Server) writeRewrittenRepresentation(ex *proxyExchange, resp *http.Resp
 	}
 	if compressed {
 		w.Header().Set("Content-Encoding", "gzip")
+		// Content-Encoding suppresses net/http's type sniffing, so preserve
+		// the type the identity variant would have inferred for an untyped
+		// upstream body: both variants carry one Content-Type.
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", http.DetectContentType(body))
+		}
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 	w.WriteHeader(resp.StatusCode)
