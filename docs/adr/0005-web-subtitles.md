@@ -85,6 +85,27 @@ another Web viewer still needs it. A viewer leaving releases only its work;
 a native viewer never keeps Web preparation alive. Lease expiry handles abandoned
 tabs whose final playback report did not arrive.
 
+One subtitle projection reuses the authorization it already verified for that
+request: the session, the upstream runtime and the routing rules are read once
+for all sources and tracks, while each track keeps its own delivery-path policy
+decision. That reuse is scoped to the projection and is never stored on a job,
+a worker, an artifact, a grant or a manager cache. Source reads, worker probes,
+revalidation and actual caption delivery always verify current session state,
+upstream binding and delivery policy, so a rotated or revoked credential or an
+upstream generation change blocks prepared bytes even while the artifact and its
+matching identifiers remain available.
+
+Work that is owed is scheduled rather than requested again. A job refused for
+worker capacity waits in an admission-order queue and starts when a worker is
+released. A track added to a source, or selected after a running pass has
+already projected its priority list, marks the job for one more pass. Only a
+track whose work has not reached a result reports a pending state; when the last
+Web viewer leaves, its stopped tracks report that reason instead of continuing
+to look busy. Language comparison reduces stored and requested forms to their
+primary subtag, so `zh-Hans`, `chi` and `zho` agree, and a mismatch only hides a
+track because `Track.Index` already identifies it. SRT emphasis tags survive
+conversion, while all other markup stays literal.
+
 ### Cache ownership and limits
 
 The runtime retains two separate stores beneath `GATEWAY_SUBTITLE_CACHE_DIR`:
@@ -149,8 +170,9 @@ through a provider; observations cannot schedule source access or preparation.
 The superuser-only `GET /admin/api/v1/subtitles` uses bounded pagination and a
 100 KiB response limit. Admin shows enablement/failure reason, source size,
 workers, managed cache bytes, source reads/cache reuse, per-track mode, output
-bytes/cues, and why a Web choice is hidden. It does not expose source URLs,
-credentials, subtitle text, or cache keys as capabilities.
+bytes/cues, how many tracks the current projection hides and how many of those
+already have a prepared document, and why each Web choice is hidden. It does not
+expose source URLs, credentials, subtitle text, or cache keys as capabilities.
 
 The service still ships as one Go process and the existing Docker image. The
 subtitle reader adds no new executable, daemon, database schema, CGO requirement,
@@ -160,6 +182,8 @@ or FFmpeg dependency beyond the runtime already included for audio conversion.
 
 - Full-file or resumable background scans, operator prewarming, and a shared
   multi-language scan job. There is no setting that enables scanning now.
+- Live preparation of a track while its viewer already has the subtitle menu
+  open, which stays behind the unchanged vendor Web code.
 - MP4 subtitle indexing, embedded ASS recovery, PGS/VobSub conversion, OCR, and
   video/subtitle burn-in.
 - Incremental subtitle windows, partial coverage persistence, live Web-menu

@@ -6,6 +6,7 @@
   import Button from '../../lib/components/ui/Button.svelte';
   import Sheet from '../../lib/components/ui/Sheet.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
+  import Notice from '../../lib/components/ui/Notice.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
@@ -53,6 +54,9 @@
     <Stat label={t('subtitles.ranges')} value={bytes(s?.source_cache_bytes)} sub={t('buffer.of_budget', { budget: bytes(s?.source_cache_budget) })} loading={!s} />
     <Stat label={t('subtitles.read')} value={bytes(s?.source_read_bytes)} sub={t('subtitles.reused', { bytes: bytes(s?.source_hit_bytes) })} loading={!s} />
   </div>
+  {#if s && s.hidden_tracks}
+    <Notice>{t('subtitles.hidden_summary', { hidden: num(s.hidden_tracks), ready: num(s.hidden_ready) })}</Notice>
+  {/if}
 
   <Card title={t('subtitles.sources')} padded={false}>
     {#if !s?.jobs.length}
