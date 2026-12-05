@@ -189,9 +189,17 @@ func TestContainerEpisodeTotalsAndPlayedMembership(t *testing.T) {
 
 	t.Run("episode totals with no history", func(t *testing.T) {
 		body := query(t, "&IncludeItemTypes=Series")
+		showData, _ := mapField(extractItems(body)[0], "UserData")
+		if showData["Played"] != false || showData["UnplayedItemCount"] != nil {
+			t.Errorf("show UserData with no trusted total = %#v", showData)
+		}
+		if err := store.SaveItemChildCount(t.Context(), ItemChildCount{ItemID: episodeCountKey("Series", "show"), ChildCount: 3}); err != nil {
+			t.Fatal(err)
+		}
+		withTotals := extractItems(query(t, "&IncludeItemTypes=Series"))
 		for index, want := range []float64{3, 4} {
-			item := body["Items"].([]any)[index].(map[string]any)
-			userData := item["UserData"].(map[string]any)
+			item := withTotals[index]
+			userData, _ := mapField(item, "UserData")
 			if userData["Played"] != false || userData["UnplayedItemCount"] != want {
 				t.Errorf("%v UserData = %#v, want %v unwatched episodes", item["Id"], userData, want)
 			}
@@ -510,9 +518,13 @@ func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
 			if got := requests.Load(); got != 1 {
 				t.Errorf("upstream requests = %d, want 1", got)
 			}
-			if test.filter == "IsPlayed=true" {
-				server := NewServer(Config{GatewayBasePath: "/emby"}, &failingAggregateStore{store})
-				playbackLifecycleRequest(t, server, http.MethodGet, "/Users/gateway-user/Items?"+test.filter, "", http.StatusInternalServerError)
+			server := NewServer(Config{GatewayBasePath: "/emby"}, &failingAggregateStore{store})
+			playbackLifecycleRequest(t, server, http.MethodGet, "/Users/gateway-user/Items?"+test.filter, "", http.StatusInternalServerError)
+			if test.requestedIDs == "" {
+				items, total, _ := getPersonalPage(t, server, "/Users/gateway-user/Items?IsFavorite=false")
+				if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{"show", "episode"}) || total != 2 {
+					t.Errorf("favorite filter with unavailable aggregates = %v, total = %d, want [show episode], 2", ids, total)
+				}
 			}
 		})
 	}
@@ -612,6 +624,13 @@ func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
 			}
 			if err := store.SaveItemChildCount(t.Context(), ItemChildCount{ItemID: episodeCountKey("Series", lastID), ChildCount: 1}); err != nil {
 				t.Fatal(err)
+			}
+			for _, id := range []string{"2", "3", "4"} {
+				if err := store.SavePlaybackState(t.Context(), PlaybackState{
+					GatewayUserID: "u1", ItemID: "episode-" + id, ItemType: "Episode", SeriesID: id, Played: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 			defer gateway.Close()

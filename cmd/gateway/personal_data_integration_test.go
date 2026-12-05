@@ -394,6 +394,10 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title", wantIDs: []string{"show", "episode"},
 		},
 		{
+			name: "played container first page", target: itemsPath + "?IsPlayed=true&Limit=1", upstream: backendPath, ids: "show,episode",
+			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title", wantIDs: []string{"show"}, wantTotal: 2,
+		},
+		{
 			name: "unplayed container first", target: itemsPath + "?IsPlayed=false", upstream: backendPath,
 			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title",
 		},

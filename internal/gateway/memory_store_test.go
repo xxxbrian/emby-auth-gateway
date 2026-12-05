@@ -311,6 +311,26 @@ func (m *MemoryStore) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUs
 	return states, nil
 }
 
+func (m *MemoryStore) UpdatePlaybackResolutions(ctx context.Context, gatewayUserID string, itemIDs []string, resolve func(*PlaybackState)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range itemIDs {
+		key := playbackStateKey(gatewayUserID, id)
+		if saved := m.PlaybackStates[key]; saved != nil {
+			state := *saved
+			resolve(&state)
+			if state.ItemResolutionChangedFrom(*saved) {
+				state.BoundDisplayNames(*saved)
+				m.PlaybackStates[key] = &state
+			}
+		}
+	}
+	return nil
+}
+
 func (m *MemoryStore) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*PlaybackState) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -396,6 +416,9 @@ func (m *MemoryStore) SaveItemChildCounts(ctx context.Context, counts []ItemChil
 		if count.ItemID == "" || count.ChildCount <= 0 {
 			continue
 		}
+		if m.ItemChildCounts[itemChildCountKey(count.ItemID)].ChildCount == count.ChildCount {
+			continue
+		}
 		if count.UpdatedAt.IsZero() {
 			count.UpdatedAt = now
 		}
@@ -462,7 +485,8 @@ func (m *MemoryStore) ListPlaybackStates(ctx context.Context, gatewayUserID stri
 		if !filter.IncludeOrphaned && state.OrphanedAt != nil {
 			continue
 		}
-		if filter.Played != nil && state.Played != *filter.Played {
+		if filter.Played != nil && state.Played != *filter.Played &&
+			!(filter.IncludeContainerCandidates && (state.ItemType == "" || isPlaybackContainer(state.ItemType))) {
 			continue
 		}
 		if filter.Favorite != nil && state.IsFavorite != *filter.Favorite {
@@ -474,10 +498,10 @@ func (m *MemoryStore) ListPlaybackStates(ctx context.Context, gatewayUserID stri
 				continue
 			}
 		}
-		if filter.SeriesID != "" && state.SeriesID != filter.SeriesID {
+		if filter.SeriesID != "" && state.SeriesID != filter.SeriesID && !(filter.IncludeUnscoped && state.SeriesID == "") {
 			continue
 		}
-		if filter.SeasonID != "" && state.SeasonID != filter.SeasonID {
+		if filter.SeasonID != "" && state.SeasonID != filter.SeasonID && !(filter.IncludeUnscoped && state.SeasonID == "") {
 			continue
 		}
 		copyState := *state

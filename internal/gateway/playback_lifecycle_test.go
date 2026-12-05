@@ -3,6 +3,7 @@ package gateway
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -105,16 +106,18 @@ func TestPlaybackLifecycleWatchedRewatchStaysResumable(t *testing.T) {
 func TestPlaybackLifecycleResumeFiltersResolvedWatchedContainers(t *testing.T) {
 	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/emby/Users/backend-user/Items" || request.URL.Query().Get("Ids") != "series,season,movie" {
+		ids := strings.Split(request.URL.Query().Get("Ids"), ",")
+		if request.URL.Path != "/emby/Users/backend-user/Items" || len(ids) == 0 || ids[0] == "" {
 			t.Errorf("unexpected backend request %s", request.URL)
 			http.NotFound(writer, request)
 			return
 		}
-		writeTestJSON(writer, map[string]any{"TotalRecordCount": 3, "Items": []map[string]any{
+		items := slices.DeleteFunc([]map[string]any{
 			{"Id": "series", "Type": "Series", "RecursiveItemCount": 2},
 			{"Id": "season", "Type": "Season", "SeriesId": "series", "ChildCount": 2},
 			{"Id": "movie", "Type": "Movie"},
-		}})
+		}, func(item map[string]any) bool { return !slices.Contains(ids, item["Id"].(string)) })
+		writeTestJSON(writer, map[string]any{"TotalRecordCount": len(items), "Items": items})
 	}))
 	defer backend.Close()
 	server, store := newPlaybackLifecycleServer()
