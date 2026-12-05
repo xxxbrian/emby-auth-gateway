@@ -182,7 +182,11 @@ func NormalizeUpstreamURL(raw string) (string, error) {
 	if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", fmt.Errorf("%w: upstream URL must be an absolute http(s) URL without userinfo, query, or fragment", ErrInvalidInput)
 	}
-	u.Path = strings.TrimRight(u.Path, "/")
+	escapedPath := u.EscapedPath()
+	if trimmed := strings.TrimRight(escapedPath, "/"); trimmed != escapedPath {
+		u.Path, _ = url.PathUnescape(trimmed)
+		u.RawPath = trimmed
+	}
 	return u.String(), nil
 }
 

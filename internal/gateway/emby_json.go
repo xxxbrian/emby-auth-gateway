@@ -53,11 +53,10 @@ func (s *Server) tryWriteProxyJSON(ex *proxyExchange, resp *http.Response, data 
 		s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_rewrite_failed", AuditMessage: "proxy json encode failed", ClientBody: "response encode failed", FallbackKind: "upstream_read_error", Duration: time.Since(started), UpstreamStatus: resp.StatusCode})
 		return true
 	}
+	payload = append(payload, '\n')
 	commitProxyResponseHeaders(ex, resp, proxyResponseJSON)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
-	if _, err := countEgressWrite(w, s.meter, nil, payload); err == nil {
-		_, _ = countEgressWrite(w, s.meter, nil, []byte{'\n'})
-	}
+	_, _ = countEgressWrite(w, s.meter, nil, payload)
 	return true
 }

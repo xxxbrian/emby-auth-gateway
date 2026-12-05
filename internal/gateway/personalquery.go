@@ -516,9 +516,10 @@ func (s *Server) resolvePersonalItemsByID(ctx context.Context, ex *proxyExchange
 	for _, batch := range batches {
 		for _, resolved := range batch.items {
 			item, state := resolved.item, resolved.state
+			itemType, _ := stringField(item, "Type")
 			rewritten := s.rewriteProxyJSON(ctx, ex.forUpstream(batch.upstream), item)
 			if m, ok := rewritten.(map[string]any); ok {
-				if itemType, _ := stringField(item, "Type"); isPlaybackContainer(itemType) {
+				if isPlaybackContainer(itemType) {
 					userData, _ := mapField(m, "UserData")
 					state.Played, _ = boolField(userData, "Played")
 				}

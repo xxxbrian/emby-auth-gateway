@@ -48,7 +48,8 @@ func TestBackendURLPreservesEscapingAndTrailingSlash(t *testing.T) {
 
 func TestEscapedUpstreamBaseOrdinaryAndDownloadFallbackRegression(t *testing.T) {
 	t.Parallel()
-	const escapedBase = "/viewer/%62ase"
+	const base, escapedBase = "/viewer/base", "/viewer/%62ase"
+	const escapedItem = "%69tem%201"
 	var mu sync.Mutex
 	var recorded []string
 	var latestQuery url.Values
@@ -57,33 +58,33 @@ func TestEscapedUpstreamBaseOrdinaryAndDownloadFallbackRegression(t *testing.T) 
 		mu.Lock()
 		recorded = append(recorded, r.Method+" "+r.URL.EscapedPath())
 		mu.Unlock()
-		switch r.URL.EscapedPath() {
-		case escapedBase + "/web/clip%20notes/":
+		switch strings.TrimSuffix(r.URL.Path, "/") {
+		case base + "/web/clip notes":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"ok":true}`)
-		case escapedBase + "/Users/backend-user/Items/Latest":
+		case base + "/Users/backend-user/Items/Latest":
 			mu.Lock()
 			latestQuery = r.URL.Query()
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `[{"Id":"movie-1","Type":"Movie","Name":"My latest test","ServerId":"backend-server"}]`)
-		case escapedBase + "/Items/item%201/Download":
+		case base + "/Items/item 1/Download":
 			w.Header().Set("Content-Type", "text/plain")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, "download forbidden")
-		case escapedBase + "/Items/item%201/PlaybackInfo":
+		case base + "/Items/item 1/PlaybackInfo":
 			writeTestJSON(w, embyPlaybackInfoResponseDTO{
 				PlaySessionID: "play-session",
 				MediaSources: []embyMediaSourceInfoDTO{{
 					ID: "source-1", Name: "clip", Container: "mkv",
-					DirectStreamURL:    "/Videos/item%201/original%20clip%2Bnotes.mkv?MediaSourceId=source-1&api_key=backend-token",
+					DirectStreamURL:    "/Videos/" + escapedItem + "/original%20clip%2Bnotes.mkv/?MediaSourceId=source-1&api_key=backend-token",
 					SupportsDirectPlay: true, SupportsDirectStream: true,
 				}},
 			})
-		case escapedBase + "/Videos/item%201/original%20clip%2Bnotes.mkv":
+		case base + "/Videos/item 1/original clip+notes.mkv":
 			w.Header().Set("Content-Type", "video/x-matroska")
 			_, _ = io.WriteString(w, "stream-bytes")
-		case escapedBase + "/Items/redirect-denied":
+		case base + "/Items/redirect-denied":
 			w.Header().Set("Location", escapedBase+"/System/Configuration")
 			w.WriteHeader(http.StatusFound)
 		default:
@@ -114,7 +115,7 @@ func TestEscapedUpstreamBaseOrdinaryAndDownloadFallbackRegression(t *testing.T) 
 		t.Fatalf("latest response = %d %s", latestResp.StatusCode, latestBody)
 	}
 
-	dlResp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Items/item%201/Download?MediaSourceId=source-1&api_key=gateway-token", nil))
+	dlResp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Items/"+escapedItem+"/Download?MediaSourceId=source-1&api_key=gateway-token", nil))
 	dlBody, _ := io.ReadAll(dlResp.Body)
 	_ = dlResp.Body.Close()
 	if dlResp.StatusCode != http.StatusOK || string(dlBody) != "stream-bytes" {
@@ -133,13 +134,13 @@ func TestEscapedUpstreamBaseOrdinaryAndDownloadFallbackRegression(t *testing.T) 
 	wantPaths := []string{
 		"GET " + escapedBase + "/web/clip%20notes/",
 		"GET " + escapedBase + "/Users/backend-user/Items/Latest",
-		"GET " + escapedBase + "/Items/item%201/Download",
-		"POST " + escapedBase + "/Items/item%201/PlaybackInfo",
-		"GET " + escapedBase + "/Videos/item%201/original%20clip%2Bnotes.mkv",
+		"GET " + escapedBase + "/Items/" + escapedItem + "/Download",
+		"POST " + escapedBase + "/Items/" + escapedItem + "/PlaybackInfo",
+		"GET " + escapedBase + "/Videos/" + escapedItem + "/original%20clip%2Bnotes.mkv/",
 		"GET " + escapedBase + "/Items/redirect-denied",
 	}
 	if !slices.Equal(recorded, wantPaths) {
-		t.Fatalf("upstream paths =\n%v\nwant\n%v", recorded, wantPaths)
+		t.Errorf("upstream paths =\n%v\nwant\n%v", recorded, wantPaths)
 	}
 	if latestQuery.Get("UserId") != "backend-user" || latestQuery.Get("SearchTerm") != "test" || latestQuery.Get("api_key") != "backend-token" {
 		t.Fatalf("latest query = %v", latestQuery)

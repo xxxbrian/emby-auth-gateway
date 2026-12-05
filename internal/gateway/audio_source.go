@@ -89,7 +89,7 @@ func (a *audioSourceAccess) refresh(ctx context.Context, upstream upstreamReques
 	if revision != a.revision {
 		return upstream, nil
 	}
-	info, upstream, err := a.server.fetchDownloadPlaybackInfo(ctx, a.itemID, a.media.ID, upstream)
+	info, upstream, err := a.server.fetchDownloadPlaybackInfo(ctx, url.PathEscape(a.itemID), a.media.ID, upstream)
 	if err != nil {
 		return upstream, transcode.ErrSource
 	}

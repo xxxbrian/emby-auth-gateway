@@ -57,7 +57,9 @@ func (s *Server) tryDownloadDirectStreamFallback(ex *proxyExchange) (upstreamRes
 	r, gatewayToken, itemID := ex.r, ex.clientToken, ex.route.itemID
 	ctx := r.Context()
 	mediaSourceID := strings.TrimSpace(r.URL.Query().Get("MediaSourceId"))
-	playback, upstream, err := s.fetchDownloadPlaybackInfo(ctx, itemID, mediaSourceID, ex.upstream)
+	_, escapedItemPath, _ := strings.Cut(strings.TrimPrefix(ex.route.escapedRel, "/"), "/")
+	escapedItemID, _, _ := strings.Cut(escapedItemPath, "/")
+	playback, upstream, err := s.fetchDownloadPlaybackInfo(ctx, escapedItemID, mediaSourceID, ex.upstream)
 	if err != nil {
 		return upstreamResult{}, err
 	}
@@ -107,10 +109,14 @@ func (s *Server) tryDownloadDirectStreamFallback(ex *proxyExchange) (upstreamRes
 	return result, nil
 }
 
-func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, itemID, mediaSourceID string, upstream upstreamRequestSnapshot) (embyPlaybackInfoResponseDTO, upstreamRequestSnapshot, error) {
+func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, escapedItemID, mediaSourceID string, upstream upstreamRequestSnapshot) (embyPlaybackInfoResponseDTO, upstreamRequestSnapshot, error) {
 	var playback embyPlaybackInfoResponseDTO
+	itemID, err := url.PathUnescape(escapedItemID)
+	if err != nil {
+		return playback, upstream, err
+	}
 	rel := "/Items/" + itemID + "/PlaybackInfo"
-	escapedRel := "/Items/" + url.PathEscape(itemID) + "/PlaybackInfo"
+	escapedRel := "/Items/" + escapedItemID + "/PlaybackInfo"
 	result, err := s.doUpstreamWithRefresh(ctx, upstream, upstreamCall{
 		build: func(current upstreamRequestSnapshot, _ bool) (*http.Request, error) {
 			decision, err := s.store.CheckPathPolicy(ctx, http.MethodPost, rel)
@@ -181,8 +187,6 @@ func (rw proxyRewriter) downloadMediaReference(raw, itemID, mediaSourceID string
 	if signedSourceID := parsed.Query().Get("MediaSourceId"); signedSourceID != "" && signedSourceID != mediaSourceID {
 		return nil, errDownloadFallbackUnavailable
 	}
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
 	return parsed, nil
 }
 

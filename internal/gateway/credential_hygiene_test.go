@@ -337,8 +337,8 @@ func TestDownloadFallbackRebuildsRequestsAfterRefresh(t *testing.T) {
 	t.Parallel()
 	const downloadPath = "/Items/fixture/Download"
 	const playbackPath = "/Items/fixture/PlaybackInfo"
-	const mediaPath = "/Videos/fixture/original clip+notes.mkv"
-	const escapedMediaPath = "/Videos/fixture/original%20clip%2Bnotes.mkv"
+	const mediaPath = "/Videos/fixture/original clip+notes.mkv/"
+	const escapedMediaPath = "/Videos/fixture/original%20clip%2Bnotes.mkv/"
 	const stale, fresh = "backend-token", "refreshed-fixture-marker"
 	wantSource := MediaSourceRef("backend-server", "backend-user")
 	for _, expiredPath := range []string{playbackPath, mediaPath} {
@@ -359,7 +359,7 @@ func TestDownloadFallbackRebuildsRequestsAfterRefresh(t *testing.T) {
 						status = http.StatusUnauthorized
 					}
 				case playbackPath:
-					body = `{"MediaSources":[{"Id":"fixture","DirectStreamUrl":"` + escapedMediaPath + `/?reference=` + token + `","SupportsDirectStream":true}]}`
+					body = `{"MediaSources":[{"Id":"fixture","DirectStreamUrl":"` + escapedMediaPath + `?reference=` + token + `","SupportsDirectStream":true}]}`
 				case mediaPath:
 					body = "media"
 					header = http.Header{"Content-Type": {"video/mp4"}, "Content-Location": {"/Items/fixture?UserId=replacement-user&reference=" + token}}
