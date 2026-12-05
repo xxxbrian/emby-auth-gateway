@@ -54,9 +54,9 @@ func (s *Server) tryWriteProxyJSON(ex *proxyExchange, resp *http.Response, data 
 		return true
 	}
 	payload = append(payload, '\n')
-	commitProxyResponseHeaders(ex, resp, proxyResponseJSON)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = countEgressWrite(w, s.meter, nil, payload)
+	s.writeRewrittenRepresentation(ex, resp, payload, func() {
+		commitProxyResponseHeaders(ex, resp, proxyResponseJSON)
+		w.Header().Set("Content-Type", "application/json")
+	})
 	return true
 }

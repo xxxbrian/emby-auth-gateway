@@ -16,6 +16,9 @@ func (s *Server) writeProxyResponse(ex *proxyExchange, resp *http.Response, kind
 		commit()
 		status := resp.StatusCode
 		if kind.rewritesBody() {
+			// The representation a GET would send is negotiable even though
+			// HEAD itself carries no body bytes.
+			mergeVaryTokens(w.Header(), "Accept-Encoding")
 			if status == http.StatusPartialContent ||
 				(status == http.StatusRequestedRangeNotSatisfiable && shouldIgnoreUnsatisfiedRange(rel, kind, resp)) {
 				status = http.StatusOK
@@ -40,9 +43,7 @@ func (s *Server) writeProxyResponse(ex *proxyExchange, resp *http.Response, kind
 			s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_read_failed", AuditMessage: "backend text response could not be safely scrubbed", ClientBody: "response read failed", FallbackKind: "upstream_read_error", Duration: time.Since(readStarted), UpstreamStatus: resp.StatusCode})
 			return
 		}
-		commit()
-		w.WriteHeader(resp.StatusCode)
-		_, _ = countEgressWrite(w, s.meter, nil, data)
+		s.writeRewrittenRepresentation(ex, resp, data, commit)
 		return
 	}
 
@@ -87,9 +88,7 @@ func (s *Server) writeProxyResponse(ex *proxyExchange, resp *http.Response, kind
 				return
 			}
 		}
-		commit()
-		w.WriteHeader(resp.StatusCode)
-		_, _ = countEgressWrite(w, s.meter, nil, out)
+		s.writeRewrittenRepresentation(ex, resp, out, commit)
 		return
 	}
 

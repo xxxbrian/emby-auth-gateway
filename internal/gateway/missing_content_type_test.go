@@ -83,7 +83,7 @@ func TestMissingContentTypeJSONAndRawReplay(t *testing.T) {
 				t.Fatal("missing content type response failed")
 			}
 			if tt.json {
-				if !strings.Contains(writer.Body.String(), `"Name":"value"`) || writer.Header().Get("Content-Length") != "" {
+				if !strings.Contains(writer.Body.String(), `"Name":"value"`) || writer.Header().Get("Content-Length") == "" {
 					t.Fatal("valid missing content type json was not rewritten locally")
 				}
 				return
