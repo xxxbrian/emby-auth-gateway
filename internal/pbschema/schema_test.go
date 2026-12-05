@@ -125,6 +125,27 @@ func TestPartialHistorySchemaIsUnsupported(t *testing.T) {
 	}
 }
 
+// v0126PlaybackEvents is the write-only collection dropped in 0.13.3. Its
+// definition is kept here only to build databases that predate the transition.
+func v0126PlaybackEvents(userID string) *core.Collection {
+	collection := base(playbackEventsName)
+	collection.Fields.Add(
+		rel("gateway_user", userID, true),
+		&core.TextField{Name: "synthetic_user_id", Max: 80},
+		&core.TextField{Name: "item_id", Required: true, Max: 80},
+		&core.TextField{Name: "item_name", Max: 255},
+		&core.SelectField{Name: "event", Required: true, Values: []string{"playing", "progress", "stopped"}},
+		&core.NumberField{Name: "playback_position_ticks", OnlyInt: true},
+		&core.BoolField{Name: "played"},
+		&core.NumberField{Name: "played_percentage"},
+		&core.TextField{Name: "remote_ip", Max: 80},
+		&core.DateField{Name: "occurred_at", Required: true},
+		&core.AutodateField{Name: "created", OnCreate: true},
+	)
+	collection.AddIndex("idx_playback_events_gateway_item", false, "gateway_user, item_id", "")
+	return collection
+}
+
 // pre0126App builds the collection layout that predates admin history.
 func pre0126App(t *testing.T) core.App {
 	t.Helper()
@@ -134,7 +155,7 @@ func pre0126App(t *testing.T) core.App {
 	}
 	seedRequiredRows(t, app)
 	deleteCollections(t, app, historyNames...)
-	if err := app.Save(legacyPlaybackEvents("_pb_users_auth_")); err != nil {
+	if err := app.Save(v0126PlaybackEvents("_pb_users_auth_")); err != nil {
 		t.Fatal(err)
 	}
 	return app
@@ -147,7 +168,7 @@ func TestPre0126SchemaPointsAtV0126WithoutWrites(t *testing.T) {
 	if !errors.Is(err, ErrUnsupportedSchema) {
 		t.Fatalf("pre-0.12.6 schema = %v", err)
 	}
-	if msg := err.Error(); !strings.Contains(msg, "predates 0.12.6") || !strings.Contains(msg, "start v0.12.6 once") || !strings.Contains(msg, "then start v0.13.3") {
+	if msg := err.Error(); !strings.Contains(msg, "predates 0.12.6") || !strings.Contains(msg, "start v0.12.6 once") || !strings.Contains(msg, "then v0.13.3 once") || !strings.Contains(msg, "v0.13.4") {
 		t.Fatalf("pre-0.12.6 error does not explain the upgrade path: %v", err)
 	}
 	if fullFingerprint(t, app) != before {
@@ -157,6 +178,40 @@ func TestPre0126SchemaPointsAtV0126WithoutWrites(t *testing.T) {
 		if _, err := app.FindCollectionByNameOrId(name); err == nil {
 			t.Fatalf("Ensure created %s on a pre-0.12.6 database", name)
 		}
+	}
+}
+
+// pre0133App approximates the collection layout of v0.12.6 through v0.13.2:
+// every current collection plus the write-only playback events table. Exact
+// validation of the frozen v0126 database lives in cmd/gateway fixture tests.
+func pre0133App(t *testing.T) core.App {
+	t.Helper()
+	app := testApp(t)
+	if err := Ensure(app); err != nil {
+		t.Fatal(err)
+	}
+	seedRequiredRows(t, app)
+	if err := app.Save(v0126PlaybackEvents("_pb_users_auth_")); err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+func TestPre0133SchemaPointsAtV0133WithoutWrites(t *testing.T) {
+	app := pre0133App(t)
+	before := fullFingerprint(t, app)
+	err := Ensure(app)
+	if !errors.Is(err, ErrUnsupportedSchema) {
+		t.Fatalf("pre-0.13.3 schema = %v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "predates 0.13.3") || !strings.Contains(msg, "start v0.13.3 once") || !strings.Contains(msg, "v0.13.4") {
+		t.Fatalf("pre-0.13.3 error does not explain the upgrade path: %v", err)
+	}
+	if fullFingerprint(t, app) != before {
+		t.Fatal("Ensure changed a pre-0.13.3 database")
+	}
+	if !app.HasTable(playbackEventsName) {
+		t.Fatal("Ensure removed playback events from a refused database")
 	}
 }
 

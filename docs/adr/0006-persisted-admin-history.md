@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted (0.12.6). The schema transition closed in 0.13.0.
-The next transition opens in 0.13.3 and closes in 0.13.4.
+Accepted (0.12.6). The first schema transition closed in 0.13.0.
+The second transition opened in 0.13.3 and closes in 0.13.4.
 
 ## Context
 
@@ -113,6 +113,16 @@ overlay failures remain visible in live reliability counters and audit logs.
 
 Start 0.13.3 once on the existing data directory before starting 0.13.4.
 Keep the pre-upgrade archive to restore the database for an earlier binary.
+
+0.13.4 closes the transition: the upgrade step, the backup dispatch and the
+legacy validation are removed, and the 0.13.3 schema is frozen as the new
+pinned fixture (`cmd/gateway/testdata/v0133`). The fixture is a v0.12.6
+database copy that the v0.13.3 production bootstrap upgraded in its single
+transaction, so the v0126 collection identities carry into the pin. A
+database that still holds `playback_events` was never opened by 0.13.3 and
+is refused with an `ErrUnsupportedSchema` that says to start v0.13.3 once,
+then v0.13.4; it is never written and no backup is taken. Fresh setup and
+exact validation of the current schema are the only successful paths.
 
 ## Consequences
 

@@ -31,11 +31,12 @@ var reservedCollectionNames = append([]string{"users", playbackEventsName}, requ
 
 // historyNames are the admin history collections added in 0.12.6. A database
 // holding every other required collection but none of these was last opened
-// by an older gateway and must pass through v0.12.6 first.
+// by an older gateway and must pass through v0.12.6 and v0.13.3 first.
 var historyNames = []string{"metric_rollups", "playback_sessions", "media_streams"}
 
-// Ensure initializes a pristine database, validates the current schema, or
-// upgrades the exact v0.12.6 schema after taking a PocketBase backup.
+// Ensure initializes a pristine database or validates the current schema.
+// Older application schemas are refused without writing; there is no
+// migration chain (see ADR 0006).
 func Ensure(app core.App) error {
 	snapshot, err := loadCollections(app)
 	if err != nil {
@@ -48,10 +49,10 @@ func Ensure(app core.App) error {
 	switch state {
 	case existingSchema:
 		return validate(app)
-	case v0126Schema:
-		return upgradeV0126(app, snapshot)
+	case pre0133Schema:
+		return fmt.Errorf("%w: database predates 0.13.3; start v0.13.3 once to upgrade it, then start v0.13.4", ErrUnsupportedSchema)
 	case pre0126Schema:
-		return fmt.Errorf("%w: database predates 0.12.6; start v0.12.6 once to upgrade it, then start v0.13.3", ErrUnsupportedSchema)
+		return fmt.Errorf("%w: database predates 0.12.6; start v0.12.6 once, then v0.13.3 once, to upgrade it before starting v0.13.4", ErrUnsupportedSchema)
 	case freshSchema:
 		return initializeFreshSchema(app, core.GenerateDefaultRandomId)
 	default:
@@ -137,7 +138,10 @@ const (
 	unsupportedSchema schemaState = iota
 	freshSchema
 	existingSchema
-	v0126Schema
+	// pre0133Schema has every required collection plus the write-only
+	// playback_events table: a database last opened by v0.12.6 through
+	// v0.13.2, which v0.13.3 upgraded in its single transition step.
+	pre0133Schema
 	// pre0126Schema has every core collection and no history collection: a
 	// database last opened by a gateway older than 0.12.6.
 	pre0126Schema
@@ -208,7 +212,7 @@ func classify(app core.App, snapshot *collectionSnapshot) (schemaState, error) {
 	hasPlaybackEvents := snapshot.byName[playbackEventsName] != nil
 	switch {
 	case present == len(requiredNames) && hasPlaybackEvents:
-		return v0126Schema, nil
+		return pre0133Schema, nil
 	case present == len(requiredNames):
 		return existingSchema, nil
 	case history == 0 && present == len(requiredNames)-len(historyNames) && hasPlaybackEvents:
