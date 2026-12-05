@@ -317,7 +317,7 @@ func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
 			if err != nil {
 				continue
 			}
-			if !m.store.ProtectLive(t.artifact) {
+			if !m.store.Protect(t.artifact, 1) {
 				t.state = "unknown"
 				continue
 			}

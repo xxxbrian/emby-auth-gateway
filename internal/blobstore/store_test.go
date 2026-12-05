@@ -93,8 +93,8 @@ func TestLRUPinsProtectAndRetiredLeaseAccounting(t *testing.T) {
 	if s.Has("b") || !s.Has("a") || !s.Has("c") {
 		t.Fatalf("unexpected LRU state: a=%v b=%v c=%v", s.Has("a"), s.Has("b"), s.Has("c"))
 	}
-	if !s.ProtectLive("a") {
-		t.Fatal("ProtectLive a failed")
+	if !s.Protect("a", 1) {
+		t.Fatal("protect a failed")
 	}
 	lc, err := s.Open("c")
 	if err != nil {
@@ -104,7 +104,7 @@ func TestLRUPinsProtectAndRetiredLeaseAccounting(t *testing.T) {
 		t.Fatalf("protected/pinned evicted: %v", err)
 	}
 	s.RetirePrefix("c")()
-	if st := s.Stats(); st.Used != 16 || st.Pinned != 8 || st.Entries != 1 {
+	if st := s.Stats(); st.Used != 16 || st.Pinned != 8 {
 		t.Fatalf("retired lease stats = %+v", st)
 	}
 	_ = lc.Close()

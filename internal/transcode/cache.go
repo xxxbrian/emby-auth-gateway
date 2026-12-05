@@ -33,10 +33,12 @@ func mapCacheError(err error) error {
 	return err
 }
 
-func (c *catalog) protect(key string, delta int)       { c.Protect(key, delta) }
-func (c *catalog) has(key string) bool                 { return c.Has(key) }
-func (c *catalog) dropPrefix(prefix string)            { c.RetirePrefix(prefix)() }
-func (c *catalog) store(key string, data []byte) error { return mapCacheError(c.Put(key, data)) }
+func (c *catalog) protect(key string, delta int) { c.Protect(key, delta) }
+func (c *catalog) has(key string) bool           { return c.Has(key) }
+func (c *catalog) dropPrefix(prefix string)      { c.RetirePrefix(prefix)() }
+func (c *catalog) store(key string, data []byte) error {
+	return mapCacheError(c.Put(key, data))
+}
 func (c *catalog) open(key string) (*blobstore.Lease, error) {
 	l, err := c.Open(key)
 	if err != nil {
