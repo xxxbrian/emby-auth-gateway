@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-var timingLine = regexp.MustCompile(`^(?:[0-9]{2,}:)?[0-5][0-9]:[0-5][0-9][.,][0-9]{3}\s+-->\s+(?:[0-9]{2,}:)?[0-5][0-9]:[0-5][0-9][.,][0-9]{3}(?:\s.*)?$`)
+var timingLine = regexp.MustCompile(`^((?:[0-9]{2,}:)?[0-5][0-9]:[0-5][0-9][.,][0-9]{3})(\s+-->\s+)((?:[0-9]{2,}:)?[0-5][0-9]:[0-5][0-9][.,][0-9]{3})((?:\s.*)?)$`)
 
 var errEmptyDocument = errors.New("empty subtitle document")
 
@@ -47,11 +47,18 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 		}
 		lines := strings.Split(s, "\n")
 		for i, line := range lines {
-			if timingLine.MatchString(line) && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
+			if !timingLine.MatchString(line) {
+				continue
+			}
+			if i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
 				count++
-				if format == "srt" {
-					lines[i] = strings.ReplaceAll(line, ",", ".")
-				}
+			}
+			if format == "srt" {
+				// WebVTT timing lines use dot decimals; an empty cue still emits
+				// its timing line. Only the two timestamps convert: trailing cue
+				// settings are not timestamps and keep their own characters.
+				parts := timingLine.FindStringSubmatch(line)
+				lines[i] = strings.Replace(parts[1], ",", ".", 1) + parts[2] + strings.Replace(parts[3], ",", ".", 1) + parts[4]
 			}
 		}
 		if count == 0 {
