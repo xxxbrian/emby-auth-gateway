@@ -27,6 +27,21 @@ func (t Timeline) Segment(ticks int64) int {
 	return max(0, min(t.Len()-1, sort.Search(len(t.Cuts), func(i int) bool { return t.Cuts[i] > ticks })-1))
 }
 
+// key returns the index of the keyframe nearest to ticks. Fragments carry one
+// moof per keyframe, so key indices identify fragments across regenerated
+// windows where the enclosing segment number would collapse several fragments
+// into one value.
+func (t Timeline) key(ticks int64) int {
+	if len(t.Keys) == 0 {
+		return 0
+	}
+	i := sort.Search(len(t.Keys), func(i int) bool { return t.Keys[i] >= ticks })
+	if i > 0 && (i == len(t.Keys) || ticks-t.Keys[i-1] <= t.Keys[i]-ticks) {
+		return i - 1
+	}
+	return min(i, len(t.Keys)-1)
+}
+
 func makeTimeline(keys []int64, duration int64) (Timeline, error) {
 	if len(keys) == 0 || len(keys) > maxKeyframes || duration <= 0 || duration > maxDurationTicks {
 		return Timeline{}, ErrIndex
@@ -100,7 +115,7 @@ func (r *indexReader) fetch(offset int64, n int) ([]byte, error) {
 	return b, nil
 }
 
-func ReadTimeline(ctx context.Context, source Source) (timeline Timeline, err error) {
+func ReadTimeline(ctx context.Context, source Source, video Stream) (timeline Timeline, err error) {
 	defer func() {
 		if recover() != nil {
 			timeline, err = Timeline{}, ErrIndex
@@ -112,9 +127,9 @@ func ReadTimeline(ctx context.Context, source Source) (timeline Timeline, err er
 	r := &indexReader{ctx: ctx, source: source, blocks: make(map[int64][]byte)}
 	switch strings.ToLower(source.Media.Container) {
 	case "mkv":
-		return matroskaTimeline(r)
+		return matroskaTimeline(r, video)
 	case "mp4", "mov":
-		return mp4Timeline(r)
+		return mp4Timeline(r, video)
 	default:
 		return Timeline{}, ErrIndex
 	}
@@ -204,7 +219,46 @@ func unsigned(b []byte) (uint64, error) {
 	return v, nil
 }
 
-func matroskaTimeline(r *indexReader) (Timeline, error) {
+// candidateTrack is one video track's position among all of the container's
+// stream entries and its codec, canonicalized the way the negotiation plan
+// spells it.
+type candidateTrack struct {
+	ordinal int
+	codec   string
+}
+
+// selectCandidate picks the video track a conversion copies: the planned
+// stream index first, then the planned codec, and a lone video track stays
+// valid when sparse metadata never knew another track. Anything else is
+// ambiguous and rejected rather than silently keyed on the wrong track.
+func selectCandidate(videos []candidateTrack, planned Stream) int {
+	for i, candidate := range videos {
+		if candidate.ordinal == planned.Index {
+			return i
+		}
+	}
+	for i, candidate := range videos {
+		if strings.EqualFold(candidate.codec, planned.Codec) {
+			return i
+		}
+	}
+	if len(videos) == 1 {
+		return 0
+	}
+	return -1
+}
+
+func matroskaVideoCodec(codecID string) string {
+	switch codecID {
+	case "V_MPEG4/ISO/AVC":
+		return "h264"
+	case "V_MPEGH/ISO/HEVC":
+		return "hevc"
+	}
+	return ""
+}
+
+func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
 	var segment element
 	for offset, n := int64(0), 0; n < 4; n++ {
 		e, err := r.ebml(offset)
@@ -308,11 +362,17 @@ func matroskaTimeline(r *indexReader) (Timeline, error) {
 	if err != nil {
 		return Timeline{}, err
 	}
-	videoTrack := uint64(0)
+	// Entries are numbered in stream order so the planned stream index can pick
+	// its video track. A second video track (often an attached picture) must
+	// not invalidate the whole file, and only copyable codecs are candidates.
+	var videos []candidateTrack
+	var numbers []uint64
+	entries := 0
 	if err = elements(tracks, func(id uint64, b []byte) error {
 		if id != 0xae {
 			return nil
 		}
+		entries++
 		var number, kind uint64
 		var codec string
 		err := elements(b, func(id uint64, b []byte) error {
@@ -330,16 +390,24 @@ func matroskaTimeline(r *indexReader) (Timeline, error) {
 			}
 			return nil
 		})
-		if kind == 1 {
-			if videoTrack != 0 || codec != "V_MPEG4/ISO/AVC" && codec != "V_MPEGH/ISO/HEVC" {
-				return ErrIndex
-			}
-			videoTrack = number
+		if err != nil {
+			return err
 		}
-		return err
-	}); err != nil || videoTrack == 0 {
+		if kind == 1 && number != 0 {
+			if codec = matroskaVideoCodec(codec); codec != "" {
+				videos = append(videos, candidateTrack{ordinal: entries - 1, codec: codec})
+				numbers = append(numbers, number)
+			}
+		}
+		return nil
+	}); err != nil {
 		return Timeline{}, ErrIndex
 	}
+	selected := selectCandidate(videos, planned)
+	if selected < 0 {
+		return Timeline{}, ErrIndex
+	}
+	videoTrack := numbers[selected]
 	cues, err := load(0x1c53bb6b)
 	if err != nil {
 		return Timeline{}, err

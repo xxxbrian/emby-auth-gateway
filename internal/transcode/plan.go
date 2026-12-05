@@ -84,7 +84,7 @@ func Choose(source MediaSource, req Request) (*Plan, error) {
 	}
 	for _, p := range req.Profile.TranscodingProfiles {
 		if p.Type != "Video" || p.Context != "" && p.Context != "Streaming" || p.Protocol != "hls" ||
-			strings.TrimSpace(p.VideoCodec) == "" || strings.TrimSpace(p.AudioCodec) == "" || !copyableVideoProfile(p.VideoCodec, video.Codec) {
+			strings.TrimSpace(p.VideoCodec) == "" || strings.TrimSpace(p.AudioCodec) == "" || !copyableVideoProfile(req.Profile, p.VideoCodec, video.Codec) {
 			continue
 		}
 		container := "mp4"
@@ -120,7 +120,11 @@ func Choose(source MediaSource, req Request) (*Plan, error) {
 		if channels > 2 && channels < 6 {
 			channels = 2
 		}
-		plan := &Plan{Container: container, Video: *video, Audio: *audio, AudioCodec: "copy", AudioChannels: audio.Channels, Reason: "remux_required"}
+		// Codec names compare case-insensitively here, but the decoder table and
+		// packet filters match them verbatim; the plan carries canonical ones.
+		copyVideo, copyAudio := *video, *audio
+		copyVideo.Codec, copyAudio.Codec = strings.ToLower(copyVideo.Codec), strings.ToLower(copyAudio.Codec)
+		plan := &Plan{Container: container, Video: copyVideo, Audio: copyAudio, AudioCodec: "copy", AudioChannels: audio.Channels, Reason: "remux_required"}
 		if !allowed(req.AllowAudioStreamCopy) || !matches(p.AudioCodec, audio.Codec) || channels != audio.Channels || !compatible(req.Profile, outputSource, outputAudio, "VideoAudio", container) {
 			if !includes(p.AudioCodec, "aac") {
 				continue
@@ -146,15 +150,43 @@ func Choose(source MediaSource, req Request) (*Plan, error) {
 	return nil, ErrUnsupported
 }
 
-// copyableVideoProfile permits audio-only conversion to retain an H.264 or
-// HEVC video stream even when Emby's profile lists only codecs it would encode
-// on the server. This path never selects a video encoder; the browser still
-// receives the source video codec verbatim.
-func copyableVideoProfile(profileCodecs, sourceCodec string) bool {
+// copyableVideoProfile permits audio-only conversion to retain an H.264
+// video stream even when Emby's profile lists only codecs it would encode on
+// the server. HEVC additionally needs decode capability somewhere in the
+// device profile: copying it onto an H.264-only device cannot play. This path
+// never selects a video encoder; the browser still receives the source video
+// codec verbatim.
+func copyableVideoProfile(profile Profile, profileCodecs, sourceCodec string) bool {
 	if matches(profileCodecs, sourceCodec) {
 		return true
 	}
-	return strings.EqualFold(sourceCodec, "h264") || strings.EqualFold(sourceCodec, "hevc")
+	if strings.EqualFold(sourceCodec, "h264") {
+		return true
+	}
+	return strings.EqualFold(sourceCodec, "hevc") && profileDecodesCodec(profile, "hevc")
+}
+
+// profileDecodesCodec reports whether the device declares the codec playable
+// anywhere it describes video support: a DirectPlay or transcoding codec list,
+// or a video CodecProfile. An empty codec list is unrestricted in Emby's
+// profile matching and so declares the codec too.
+func profileDecodesCodec(profile Profile, codec string) bool {
+	for _, p := range profile.DirectPlayProfiles {
+		if p.Type == "Video" && matches(p.VideoCodec, codec) {
+			return true
+		}
+	}
+	for _, p := range profile.TranscodingProfiles {
+		if p.Type == "Video" && matches(p.VideoCodec, codec) {
+			return true
+		}
+	}
+	for _, p := range profile.CodecProfiles {
+		if p.Type == "Video" && matches(p.Codec, codec) {
+			return true
+		}
+	}
+	return false
 }
 
 func minPositive(a, b int64) int64 {

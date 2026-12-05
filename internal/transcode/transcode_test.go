@@ -1,7 +1,9 @@
 package transcode
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -75,20 +78,89 @@ func TestChooseAudioCapabilities(t *testing.T) {
 	}
 }
 
-func TestChooseCopiesHEVCWhenHLSProfileListsServerEncoders(t *testing.T) {
-	source := testMedia()
-	source.MediaStreams[0].Codec = "hevc"
-	source.Bitrate = 12_573_135
-	profile := testProfile("2")
-	profile.DirectPlayProfiles[0].VideoCodec = "h264,av1"
-	profile.TranscodingProfiles[0].VideoCodec = "h264,av1"
+func TestChooseCopiesHEVCOnlyWhenTheProfileDecodesIt(t *testing.T) {
+	// Emby's HLS transcoding list names codecs the server would encode, so HEVC
+	// decode support appears elsewhere in the profile: DirectPlay codecs, the
+	// HLS list itself when the browser plays HEVC natively, or a CodecProfile.
+	for _, tc := range []struct {
+		name     string
+		declared bool
+		profile  func(*Profile)
+	}{
+		{name: "hevc absent everywhere", profile: func(p *Profile) {
+			p.DirectPlayProfiles[0].VideoCodec = "h264,av1"
+			p.TranscodingProfiles[0].VideoCodec = "h264,av1"
+		}},
+		{name: "hevc in direct play", declared: true, profile: func(p *Profile) {
+			p.DirectPlayProfiles[0].VideoCodec = "h264,hevc"
+		}},
+		{name: "hevc in the hls list", declared: true, profile: func(p *Profile) {
+			p.DirectPlayProfiles[0].VideoCodec = "h264,av1"
+			p.TranscodingProfiles[0].VideoCodec = "h264,hevc"
+		}},
+		{name: "hevc in a codec profile", declared: true, profile: func(p *Profile) {
+			p.DirectPlayProfiles[0].VideoCodec = "h264,av1"
+			p.TranscodingProfiles[0].VideoCodec = "h264,av1"
+			p.CodecProfiles = []CodecProfile{{Type: "Video", Codec: "hevc"}}
+		}},
+		{name: "hevc only in an audio profile", profile: func(p *Profile) {
+			p.DirectPlayProfiles[0].VideoCodec = "h264,av1"
+			p.TranscodingProfiles[0].VideoCodec = "h264,av1"
+			p.CodecProfiles = []CodecProfile{{Type: "VideoAudio", Codec: "hevc"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := testMedia()
+			source.MediaStreams[0].Codec = "hevc"
+			source.Bitrate = 12_573_135
+			profile := testProfile("2")
+			tc.profile(&profile)
+			plan, err := Choose(source, Request{Profile: profile, MaxStreamingBitrate: 7_000_000})
+			if !tc.declared {
+				if !errors.Is(err, ErrUnsupported) {
+					t.Fatalf("HEVC copy offered to a client without HEVC decode support: plan %+v, err %v", plan, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan == nil || plan.AudioCodec != "aac" || plan.AudioChannels != 2 || plan.Video.Codec != "hevc" {
+				t.Fatalf("expected audio-only HEVC copy plan, got %+v", plan)
+			}
+		})
+	}
+}
 
-	plan, err := Choose(source, Request{Profile: profile, MaxStreamingBitrate: 7_000_000})
+func TestChooseNormalizesCodecCaseAtTheNegotiationBoundary(t *testing.T) {
+	source := testMedia()
+	source.MediaStreams[0].Codec = "H264"
+	source.MediaStreams[1].Codec = "EAC3"
+	plan, err := Choose(source, Request{Profile: testProfile("2")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan == nil || plan.AudioCodec != "aac" || plan.AudioChannels != 2 || !strings.EqualFold(plan.Video.Codec, "hevc") {
-		t.Fatalf("expected audio-only HEVC copy plan, got %+v", plan)
+	if plan == nil || plan.AudioCodec != "aac" {
+		t.Fatalf("unexpected plan %+v", plan)
+	}
+	// Worker packaging and decoder lookup compare these names verbatim.
+	if plan.Video.Codec != "h264" || plan.Audio.Codec != "eac3" {
+		t.Fatalf("plan carries wire codec spellings: %+v", plan)
+	}
+
+	// A compatible-but-limited client still remuxes: the copy path carries the
+	// wire codec verbatim until it reaches the boundary normalization.
+	copyable := testMedia()
+	copyable.MediaStreams[1].Codec = "DTS"
+	copyable.MediaStreams[1].Channels = 2
+	request := Request{Profile: testProfile("2")}
+	request.Profile.TranscodingProfiles[0].AudioCodec = "aac,dts"
+	plan, err = Choose(copyable, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan == nil || plan.AudioCodec != "copy" || plan.Audio.Codec != "dts" {
+		t.Fatalf("copy plan carries wire codec spellings: %+v, %v", plan, err)
 	}
 }
 
@@ -154,7 +226,7 @@ func TestIndexedContainers(t *testing.T) {
 		t.Run(container, func(t *testing.T) {
 			path := ffmpegFixture(t, container)
 			source := fileSource(t, path, container, 40*TicksPerSecond)
-			timeline, err := ReadTimeline(context.Background(), source)
+			timeline, err := ReadTimeline(context.Background(), source, source.Media.MediaStreams[0])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -172,7 +244,7 @@ func TestIndexedContainers(t *testing.T) {
 func TestRealFFmpegWindows(t *testing.T) {
 	path := ffmpegFixture(t, "mkv")
 	source := fileSource(t, path, "mkv", 40*TicksPerSecond)
-	timeline, err := ReadTimeline(context.Background(), source)
+	timeline, err := ReadTimeline(context.Background(), source, source.Media.MediaStreams[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,5 +369,119 @@ func TestSelectedSubtitlesKeepTheirDeliveryContract(t *testing.T) {
 	off := -1
 	if plan, err := Choose(source, Request{Profile: testProfile("2"), SubtitleStreamIndex: &off}); err != nil || plan == nil {
 		t.Fatal("disabled subtitle prevented conversion")
+	}
+}
+
+// fragmentStamp reads one committed segment's moof/mfhd sequence numbers,
+// keyed by the video track's decode time so overlapping windows can be
+// correlated fragment for fragment.
+func fragmentStamps(t *testing.T, data []byte) map[uint64]uint32 {
+	t.Helper()
+	out := map[uint64]uint32{}
+	reader := bytes.NewReader(data)
+	for {
+		kind, _, n, err := readBoxHeader(reader)
+		if err == io.EOF {
+			return out
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(reader, payload); err != nil {
+			t.Fatal(err)
+		}
+		if kind != "moof" {
+			continue
+		}
+		var sequence uint32
+		var decodeTime uint64
+		err = walkBoxes(payload, func(box mp4Box) error {
+			switch box.kind {
+			case "mfhd":
+				if len(box.data) >= 8 {
+					sequence = binary.BigEndian.Uint32(box.data[4:])
+				}
+			case "traf":
+				tfdt, err := child(box.data, "tfdt")
+				if err == nil && len(tfdt) >= 8 {
+					decodeTime = uint64(binary.BigEndian.Uint32(tfdt[4:]))
+					if tfdt[0] == 1 && len(tfdt) >= 12 {
+						decodeTime = binary.BigEndian.Uint64(tfdt[4:])
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if previous, seen := out[decodeTime]; seen {
+			t.Fatalf("decode time %d carried two sequence numbers %d and %d", decodeTime, previous, sequence)
+		}
+		out[decodeTime] = sequence
+	}
+}
+
+func TestFragmentSequenceNumbersIncreaseAcrossMultiFragmentSegments(t *testing.T) {
+	path := ffmpegFixture(t, "mkv")
+	source := fileSource(t, path, "mkv", 40*TicksPerSecond)
+	timeline, err := ReadTimeline(context.Background(), source, source.Media.MediaStreams[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, path) }))
+	defer server.Close()
+	plan, err := Choose(source.Media, Request{Profile: testProfile("2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A 2-second GOP inside 4-second segments produces two moof boxes per
+	// segment; each one must carry its own, increasing sequence number.
+	runs := map[int]map[int]map[uint64]uint32{}
+	for _, start := range []int{0, 1} {
+		cache := &catalog{root: t.TempDir(), budget: 32 << 20, entries: map[string]*artifact{}}
+		err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: start, End: start + 2,
+			Init:   func([]byte, []movieTrack) error { return nil },
+			Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
+			Commit: func(index int, w *cacheWriter) error { return w.commit() },
+		})
+		if err != nil {
+			t.Fatalf("window %d: %v", start, err)
+		}
+		runs[start] = map[int]map[uint64]uint32{}
+		for index := start; index < start+2; index++ {
+			f, err := cache.open(fmt.Sprint(index))
+			if err != nil {
+				t.Fatalf("segment %d: %v", index, err)
+			}
+			data, err := io.ReadAll(f)
+			_ = f.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamps := fragmentStamps(t, data)
+			if len(stamps) < 2 {
+				t.Fatalf("segment %d carries %d fragments, want a multi-fragment segment", index, len(stamps))
+			}
+			sequences := make([]uint32, 0, len(stamps))
+			for _, sequence := range stamps {
+				sequences = append(sequences, sequence)
+			}
+			slices.Sort(sequences)
+			for i := 1; i < len(sequences); i++ {
+				if sequences[i] <= sequences[i-1] {
+					t.Fatalf("segment %d reuses fragment sequence numbers %v", index, sequences)
+				}
+			}
+			runs[start][index] = stamps
+		}
+	}
+	// Regenerated windows overlap: one physical fragment must keep one
+	// sequence number, or a player joining windows sees the numbering rewind.
+	for decodeTime, sequence := range runs[0][1] {
+		if runs[1][1][decodeTime] != sequence {
+			t.Fatalf("fragment at decode time %d changed sequence %d -> %d across windows", decodeTime, sequence, runs[1][1][decodeTime])
+		}
 	}
 }
