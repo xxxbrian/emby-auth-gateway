@@ -181,29 +181,33 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 	for i := range all {
 		all[i] = map[string]any{"Id": "movie-" + strconv.Itoa(i), "Name": "Movie " + strconv.Itoa(i), "Type": "Movie"}
 	}
+	all[0]["Path"] = "/movie-0"
 	states := make([]PlaybackState, playedCount)
 	for i := range playedCount {
 		states[i] = PlaybackState{ItemID: "movie-" + strconv.Itoa(i), ItemType: "Movie", Played: true}
 	}
 	var (
-		startsMu sync.Mutex
-		starts   []int
+		startsMu     sync.Mutex
+		starts       []int
+		catalogTotal atomic.Int32
 	)
-	server, _ := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+	catalogTotal.Store(totalMovies)
+	server, store := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		total := int(catalogTotal.Load())
 		start := intQuery(r.URL.Query(), "StartIndex", 0)
-		limit := intQuery(r.URL.Query(), "Limit", len(all))
+		limit := intQuery(r.URL.Query(), "Limit", total)
 		startsMu.Lock()
 		starts = append(starts, start)
 		startsMu.Unlock()
-		end := min(min(start, len(all))+limit, len(all))
-		out := make([]any, 0, end-min(start, len(all)))
-		for _, item := range all[min(start, len(all)):end] {
+		end := min(min(start, total)+limit, total)
+		out := make([]any, 0, end-min(start, total))
+		for _, item := range all[min(start, total):end] {
 			out = append(out, item)
 		}
-		writeTestJSON(w, map[string]any{"Items": out, "TotalRecordCount": len(all), "StartIndex": start})
+		writeTestJSON(w, map[string]any{"Items": out, "TotalRecordCount": total, "StartIndex": start})
 	}, states...)
 
-	checkPage := func(start int, wantFirst, wantLast string) []int {
+	checkPage := func(start, exclusions int, wantFirst, wantLast string) []int {
 		t.Helper()
 		startsMu.Lock()
 		before := len(starts)
@@ -211,7 +215,7 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 		code, items, total, gotStart := getPersonalPage(t, server,
 			"/emby/Users/gateway-user/Items?api_key=gateway-token&Filters=IsUnplayed&Recursive=true&StartIndex="+strconv.Itoa(start)+"&Limit=100")
 		ids := mapItemIDs(items)
-		if code != http.StatusOK || gotStart != start || total != totalMovies-playedCount || len(ids) != 100 || ids[0] != wantFirst || ids[99] != wantLast {
+		if code != http.StatusOK || gotStart != start || total != int(catalogTotal.Load())-exclusions || len(ids) != 100 || ids[0] != wantFirst || ids[99] != wantLast {
 			t.Fatalf("start=%d: code=%d gotStart=%d total=%d len=%d first/last=%v", start, code, gotStart, total, len(ids), firstLast(ids))
 		}
 		startsMu.Lock()
@@ -219,11 +223,63 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 		return slices.Clone(starts[before:])
 	}
 
-	_ = checkPage(2000, "movie-2100", "movie-2199")
-	if nextStarts := checkPage(2100, "movie-2200", "movie-2299"); !slices.Equal(nextStarts, []int{2200}) {
+	_ = checkPage(2000, playedCount, "movie-2100", "movie-2199")
+	if nextStarts := checkPage(2100, playedCount, "movie-2200", "movie-2299"); !slices.Equal(nextStarts, []int{2200}) {
 		t.Fatalf("subsequent page backend starts = %v, want [2200] via cursor", nextStarts)
 	}
-	_ = checkPage(3000, "movie-3100", "movie-3199")
+	_ = checkPage(3000, playedCount, "movie-3100", "movie-3199")
+
+	catalogTotal.Add(-1)
+	if nextStarts := checkPage(2100, playedCount, "movie-2200", "movie-2299"); len(nextStarts) < 2 || nextStarts[0] != 2200 || nextStarts[1] != 0 {
+		t.Fatalf("backend starts after upstream total change = %v, want cursor probe followed by restart", nextStarts)
+	}
+	if _, err := store.UpdatePlaybackState(t.Context(), "u1", "movie-0", func(state *PlaybackState) {
+		state.Fingerprint = "v1:path=" + identityDigest("/replaced-movie-0") + "&type=movie"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if nextStarts := checkPage(2100, playedCount-1, "movie-2199", "movie-2298"); len(nextStarts) == 0 || nextStarts[0] != 0 {
+		t.Fatalf("backend starts after local fingerprint change = %v, want restart", nextStarts)
+	}
+}
+
+func TestNegativeScanStopsAtFetchBoundOrCancellation(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name        string
+		cancelAfter int32
+		status      int
+		calls       int32
+	}{
+		{name: "short pages", status: http.StatusOK, calls: personalNegativeMaxFetches},
+		{name: "canceled", cancelAfter: 2, status: http.StatusBadGateway, calls: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls atomic.Int32
+			server, _ := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == test.cancelAfter {
+					cancel()
+					return
+				}
+				q := r.URL.Query()
+				if limit := intQuery(q, "Limit", 0); limit <= 0 || limit > personalNegativeMaxBatchLimit {
+					t.Errorf("upstream Limit = %d, want 1 through %d", limit, personalNegativeMaxBatchLimit)
+				}
+				writeTestJSON(w, map[string]any{
+					"Items": []any{map[string]any{"Id": q.Get("StartIndex"), "Type": "Movie"}}, "TotalRecordCount": 6000,
+				})
+			}, PlaybackState{ItemID: "0", ItemType: "Movie", Played: true})
+			resp := httptest.NewRecorder()
+			const target = "/emby/Users/gateway-user/Items?api_key=gateway-token&IsPlayed=false&StartIndex=5000&Limit=1"
+			server.ServeHTTP(resp, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
+			if resp.Code != test.status || calls.Load() != test.calls {
+				t.Errorf("status = %d, fetches = %d, want %d and %d", resp.Code, calls.Load(), test.status, test.calls)
+			}
+		})
+	}
 }
 
 func TestNegativePageStopsPostPageWritesForOffPageOrphanedEpisode(t *testing.T) {

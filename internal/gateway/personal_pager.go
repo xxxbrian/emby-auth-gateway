@@ -191,7 +191,11 @@ func negativeStatesDigest(states []PlaybackState) string {
 				flags |= 1 << i
 			}
 		}
-		sum := sha256.Sum256([]byte(st.ItemID + "\x00" + string([]byte{flags}) + "\x00" + strings.ToLower(st.ItemType) + "\x00" + st.SeriesID + "\x00" + st.SeasonID))
+		identity := st.Fingerprint
+		if !strings.HasPrefix(identity, fingerprintVersion) {
+			identity += "\x00" + st.ItemName
+		}
+		sum := sha256.Sum256([]byte(st.ItemID + "\x00" + string([]byte{flags}) + "\x00" + strings.ToLower(st.ItemType) + "\x00" + st.SeriesID + "\x00" + st.SeasonID + "\x00" + identity))
 		for i := range acc {
 			acc[i] ^= sum[i]
 		}

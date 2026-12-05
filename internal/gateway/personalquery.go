@@ -629,6 +629,16 @@ func (b *negativeScanBatch) syncBatchEpisodes(containerType, containerID string,
 		}
 		if b.aggregatesLoaded {
 			afterMem := episodeContainerMembership(after, b.seriesIDs, b.seasonIDs)
+			if !persist {
+				for index := range beforeMem {
+					if beforeMem[index] != containerID {
+						beforeMem[index] = ""
+					}
+					if afterMem[index] != containerID {
+						afterMem[index] = ""
+					}
+				}
+			}
 			if persist || isSeries {
 				applyContainerAggregateDelta(b.aggregates.Series, beforeMem[0], afterMem[0], before.Played, after.Played)
 			}
