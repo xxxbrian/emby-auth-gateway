@@ -108,7 +108,7 @@ func (s *Server) copyProxyBodyOrAbort(ex *proxyExchange, body io.Reader) {
 func (s *Server) abortProxyBody(ex *proxyExchange, err error) {
 	ctx := ex.r.Context()
 	var writeErr *proxyDownstreamError
-	if classifyProxyFailure(ctx, err) == proxyFailureCanceled || errors.As(err, &writeErr) {
+	if ctx.Err() != nil || errors.As(err, &writeErr) {
 		panic(http.ErrAbortHandler)
 	}
 	if s.meter != nil {
@@ -118,9 +118,7 @@ func (s *Server) abortProxyBody(ex *proxyExchange, err error) {
 	if errors.Is(err, errInvalidImageBody) {
 		message = errInvalidImageBody.Error()
 	}
-	entry := ex.auditEntry("proxy_read_failed", message, http.StatusBadGateway)
-	entry.Path = redactAuditPath(ex.r, entry.Path)
-	s.audit(ctx, entry)
+	ex.audit(ctx, "proxy_read_failed", message, http.StatusBadGateway)
 	panic(http.ErrAbortHandler)
 }
 

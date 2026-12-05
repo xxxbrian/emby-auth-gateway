@@ -295,7 +295,7 @@ func (s *Server) auditLoginFailure(r *http.Request, user *GatewayUser, message s
 		Message:  message,
 		RemoteIP: s.clientIP(r),
 		Method:   r.Method,
-		Path:     redactAuditPath(r, r.URL.Path),
+		Path:     redactAuditPath(r.URL.Path, ExtractToken(r)),
 		Status:   status,
 	}
 	if user != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -12,14 +13,19 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
-func (ex *proxyExchange) pathPolicyAuditEntry(event, message string, status int) AuditLog {
-	entry := ex.auditEntry(event, message, status)
-	entry.Path = redactAuditPath(ex.r, entry.Path)
-	return entry
+func (ex *proxyExchange) redactAuditPath(path string) string {
+	token := ex.clientToken
+	if token == "" && ex.r != nil {
+		token = ExtractToken(ex.r)
+		if token == "" {
+			token, _, _ = resourceCookieToken(ex.r, ex.route.cookieRoute)
+		}
+	}
+	return redactAuditPath(path, token)
 }
 
-func redactAuditPath(r *http.Request, path string) string {
-	if token := ExtractToken(r); token != "" {
+func redactAuditPath(path, token string) string {
+	if token != "" {
 		return strings.ReplaceAll(path, token, "[redacted]")
 	}
 	return path
@@ -49,7 +55,12 @@ func boundedAuditText(value string, limit int) string {
 func (s *Server) auditBackendTokenRefresh(ex *proxyExchange, pathOverride, event, message string, status int) {
 	entry := ex.auditEntry(event, message, status)
 	if pathOverride != "" {
-		entry.Path = pathOverride
+		entry.Path = ex.redactAuditPath(pathOverride)
+		if decoded, err := url.PathUnescape(pathOverride); err == nil && decoded != pathOverride {
+			if redacted := ex.redactAuditPath(decoded); redacted != decoded {
+				entry.Path = redacted
+			}
+		}
 	}
 	s.audit(ex.r.Context(), entry)
 	s.emitBackendAuthRefresh(ex.session, event, status)

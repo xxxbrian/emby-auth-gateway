@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -29,12 +30,12 @@ const nextUpstreamUpdated = `max(strftime('%Y-%m-%d %H:%M:%fZ', 'now'), coalesce
 
 func New(app core.App) *Store {
 	store := &Store{app: app}
-	db, logger := app.NonconcurrentDB(), app.Logger()
+	db := app.NonconcurrentDB()
 	store.audits.write = func(ctx context.Context, entries []gateway.AuditLog) error {
 		return writeAuditBatch(ctx, db, entries)
 	}
-	store.audits.report = func(rejected, failed uint64) {
-		logger.Warn("Gateway audit events dropped", "queue_rejected", rejected, "write_failed", failed)
+	store.audits.report = func(drops auditDrops) {
+		slog.Warn("Gateway audit events dropped", "queue_rejected", drops.rejected, "write_failed", drops.failed, "drain_abandoned", drops.abandoned)
 	}
 	return store
 }

@@ -240,6 +240,7 @@ func (s *Server) writeAnonymousFullImage(ex *proxyExchange, resp *http.Response)
 		writeAnonymousImageReadError(w, err)
 		return
 	}
+	dst := proxyDownstreamWriter{newCountedWriter(w, s.meter, nil)}
 	if buffered {
 		_, validationErr := validator.Write(body)
 		if validationErr == nil {
@@ -259,13 +260,15 @@ func (s *Server) writeAnonymousFullImage(ex *proxyExchange, resp *http.Response)
 		}
 		setContentLength(w.Header(), resp.ContentLength)
 		w.WriteHeader(http.StatusOK)
-		_, _ = countEgressWrite(w, s.meter, nil, body)
+		if _, err := dst.Write(body); err != nil || r.Context().Err() != nil {
+			s.abortProxyBody(ex, err)
+		}
 		return
 	}
 	copyAnonymousImageResponseHeaders(w.Header(), resp.Header)
 	setContentLength(w.Header(), resp.ContentLength)
 	w.WriteHeader(http.StatusOK)
-	validator.dst = proxyDownstreamWriter{newCountedWriter(w, s.meter, nil)}
+	validator.dst = dst
 	n, err := io.Copy(validator, src)
 	if err == nil && n > anonymousImageBodyLimit {
 		err = errInvalidImageBody
@@ -273,11 +276,8 @@ func (s *Server) writeAnonymousFullImage(ex *proxyExchange, resp *http.Response)
 	if err == nil {
 		err = validator.Finish()
 	}
-	if err != nil {
-		if r.Context().Err() == nil {
-			s.abortProxyBody(ex, err)
-		}
-		panic(http.ErrAbortHandler)
+	if err != nil || r.Context().Err() != nil {
+		s.abortProxyBody(ex, err)
 	}
 }
 

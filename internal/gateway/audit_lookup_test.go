@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -11,7 +12,7 @@ import (
 func TestRejectedRequestsSkipAuditLookups(t *testing.T) {
 	t.Parallel()
 	store := &auditLookupStore{countingOpsStore: countingOpsStore{MemoryStore: testStore("http://backend.invalid/emby")}}
-	store.PathPolicies = []PathPolicy{{Method: http.MethodGet, Path: "/Fixture/Denied/*", Action: "deny", Enabled: true}}
+	store.PathPolicies = []PathPolicy{{Method: http.MethodGet, Path: "/Items/*", Action: "deny", Enabled: true}}
 	server := NewServer(Config{}, store)
 	login := func(body, peer string, want int) {
 		t.Helper()
@@ -42,20 +43,34 @@ func TestRejectedRequestsSkipAuditLookups(t *testing.T) {
 	}
 	login(`{"Username":"alice","Pw":"alice-pass"}`, "192.0.2.2:1234", http.StatusOK)
 
-	for range 4 {
-		req := httptest.NewRequest(http.MethodGet, "/emby/Fixture/Denied/fixture-token?api_key=fixture-query", nil)
-		req.Header.Set("X-Emby-Token", "fixture-token")
+	const token = "fixture?token"
+	const rel = "/Items/" + token + "/Images/Primary"
+	const redacted = "/Items/[redacted]/Images/Primary"
+	escaped := url.PathEscape(token)
+	target := "/emby/Items/" + escaped + "/Images/Primary"
+	header := httptest.NewRequest(http.MethodGet, target+"?api_key=fixture-query", nil)
+	query := httptest.NewRequest(http.MethodGet, target+"?api_key="+escaped, nil)
+	cookie := httptest.NewRequest(http.MethodGet, target, nil)
+	header.Header.Set("X-Emby-Token", token)
+	cookie.AddCookie(&http.Cookie{Name: resourceCookieName, Value: token})
+	for source, req := range map[string]*http.Request{"header": header, "query": query, "cookie": cookie} {
+		start := len(store.AuditLogs)
 		reply := httptest.NewRecorder()
 		server.ServeHTTP(reply, req)
 		if reply.Code != http.StatusForbidden || reply.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("denied status/cache = %d/%q, want 403/no-store", reply.Code, reply.Header().Get("Cache-Control"))
+			t.Fatalf("%s denial status/cache = %d/%q, want 403/no-store", source, reply.Code, reply.Header().Get("Cache-Control"))
+		}
+		ex := server.testExchange(reply, req, rel, nil)
+		ex.audit(req.Context(), "backend_auth_failure", "authentication unavailable", http.StatusServiceUnavailable)
+		server.auditBackendTokenRefresh(ex, "/Override/%66"+escaped[1:], "backend_token_refresh", "refreshed", http.StatusOK)
+		for index, want := range []string{redacted, redacted, "/Override/[redacted]"} {
+			if entry := store.AuditLogs[start+index]; entry.Path != want || entry.GatewayUserID != "" {
+				t.Errorf("%s %s audit path/user = %q/%q, want %q/empty", source, entry.Event, entry.Path, entry.GatewayUserID, want)
+			}
 		}
 	}
 	if store.finds != 0 || store.exists != 0 {
 		t.Errorf("policy-denied session lookups = %d/%d, want 0/0", store.finds, store.exists)
-	}
-	if last := store.AuditLogs[len(store.AuditLogs)-1]; last.Path != "/Fixture/Denied/[redacted]" || last.GatewayUserID != "" {
-		t.Errorf("denial audit path/user = %q/%q, want redacted path and empty user", last.Path, last.GatewayUserID)
 	}
 }
 

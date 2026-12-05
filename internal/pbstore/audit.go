@@ -21,21 +21,27 @@ const (
 )
 
 type auditQueue struct {
-	mu        sync.Mutex
-	pending   []queuedAudit
-	anonymous map[auditKey]int
-	rejected  uint64
-	closed    bool
-	stop      chan struct{}
-	done      chan struct{}
-	cancel    context.CancelFunc
+	mu            sync.Mutex
+	pending       []queuedAudit
+	anonymous     map[auditKey]int
+	pendingEvents uint64
+	inFlight      uint64
+	rejected      uint64
+	closed        bool
+	drainFinished bool
+	stop          chan struct{}
+	done          chan struct{}
+	cancel        context.CancelFunc
 
 	write  func(context.Context, []gateway.AuditLog) error
-	report func(rejected, failed uint64)
+	report func(auditDrops)
 }
 
+type auditDrops struct{ rejected, failed, abandoned uint64 }
+
 type auditKey struct {
-	event, ip, path string
+	event, ip, path, errorKind, message string
+	status                              int
 }
 
 type queuedAudit struct {
@@ -62,13 +68,20 @@ func (q *auditQueue) enqueue(entry gateway.AuditLog) {
 	defer q.mu.Unlock()
 	if q.closed {
 		q.rejected++
+		if q.drainFinished && q.rejected == 1 {
+			time.AfterFunc(auditFlushInterval, q.reportLateRejections)
+		}
 		return
 	}
 
-	key := auditKey{event: entry.Event, ip: entry.RemoteIP, path: entry.Path}
+	key := auditKey{
+		event: entry.Event, ip: entry.RemoteIP, path: entry.Path,
+		status: entry.Status, errorKind: entry.ErrorKind, message: entry.Message,
+	}
 	anonymous := entry.GatewayUserID == "" && entry.SyntheticUserID == ""
 	if index, found := q.anonymous[key]; anonymous && found {
 		q.pending[index].count++
+		q.pendingEvents++
 		return
 	}
 	if len(q.pending) >= auditQueueCapacity {
@@ -82,6 +95,7 @@ func (q *auditQueue) enqueue(entry gateway.AuditLog) {
 		q.anonymous[key] = len(q.pending)
 	}
 	q.pending = append(q.pending, queuedAudit{entry: entry, count: 1})
+	q.pendingEvents++
 	if q.done == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		q.cancel, q.stop, q.done = cancel, make(chan struct{}), make(chan struct{})
@@ -107,31 +121,38 @@ func (q *auditQueue) run(ctx context.Context) {
 
 func (q *auditQueue) flush(ctx context.Context) {
 	q.mu.Lock()
-	pending, rejected := q.pending, q.rejected
-	q.pending, q.anonymous, q.rejected = nil, nil, 0
+	pending := q.pending
+	q.pending, q.anonymous = nil, nil
+	q.inFlight, q.pendingEvents = q.pendingEvents, 0
 	q.mu.Unlock()
 
-	var failed uint64
+	var err error
 	if len(pending) != 0 {
 		entries := make([]gateway.AuditLog, 0, len(pending))
-		var count uint64
 		for _, item := range pending {
 			entry := item.entry
 			if item.count > 1 {
 				entry.Message = fmt.Sprintf("%s (x%d)", entry.Message, item.count)
 			}
-			count += item.count
 			entries = append(entries, entry)
 		}
 		writeCtx, cancel := context.WithTimeout(ctx, auditWriteTimeout)
-		if err := q.write(writeCtx, entries); err != nil {
-			failed = count
-		}
+		err = q.write(writeCtx, entries)
 		cancel()
 	}
-	if rejected != 0 || failed != 0 {
-		q.report(rejected, failed)
+
+	q.mu.Lock()
+	if q.drainFinished {
+		q.mu.Unlock()
+		return
 	}
+	drops := auditDrops{rejected: q.rejected}
+	if err != nil {
+		drops.failed = q.inFlight
+	}
+	q.rejected, q.inFlight = 0, 0
+	q.mu.Unlock()
+	q.reportDrops(drops)
 }
 
 func (q *auditQueue) close(ctx context.Context) {
@@ -145,13 +166,48 @@ func (q *auditQueue) close(ctx context.Context) {
 	done, cancel := q.done, q.cancel
 	q.mu.Unlock()
 
-	if done == nil {
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+
+	q.mu.Lock()
+	if q.drainFinished {
+		q.mu.Unlock()
 		return
 	}
-	select {
-	case <-done:
-	case <-ctx.Done():
+	q.drainFinished = true
+	drops := auditDrops{rejected: q.rejected, abandoned: q.inFlight + q.pendingEvents}
+	q.rejected, q.inFlight, q.pendingEvents = 0, 0, 0
+	q.pending, q.anonymous = nil, nil
+	q.mu.Unlock()
+	if cancel != nil {
 		cancel()
+	}
+	q.reportDrops(drops)
+}
+
+// reportLateRejections retains the reported count until the log call returns
+// so concurrent offers share one scheduled report.
+func (q *auditQueue) reportLateRejections() {
+	q.mu.Lock()
+	rejected := q.rejected
+	q.mu.Unlock()
+	q.reportDrops(auditDrops{rejected: rejected})
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.rejected -= rejected
+	if q.rejected != 0 {
+		time.AfterFunc(auditFlushInterval, q.reportLateRejections)
+	}
+}
+
+func (q *auditQueue) reportDrops(drops auditDrops) {
+	if drops != (auditDrops{}) {
+		q.report(drops)
 	}
 }
 
