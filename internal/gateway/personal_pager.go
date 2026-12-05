@@ -68,7 +68,7 @@ func intQueryFold(q url.Values, name string, fallback int) int {
 	return fallback
 }
 
-type negativeScanCheckpoint struct{ kept, backendStart, excluded int }
+type negativeScanCheckpoint struct{ kept, backendStart, excluded, reportedTotal int }
 
 type negativeScanCursorEntry struct {
 	expiresAt     time.Time

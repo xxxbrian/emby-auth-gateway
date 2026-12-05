@@ -59,6 +59,25 @@ func mapItemIDs(items []map[string]any) []string {
 	return ids
 }
 
+func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, states ...PlaybackState) (*Server, *MemoryStore, func() []int) {
+	t.Helper()
+	var startsMu sync.Mutex
+	var starts []int
+	server, store := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		page := localPageFromQuery(r.URL.Query())
+		startsMu.Lock()
+		starts = append(starts, page.start)
+		startsMu.Unlock()
+		items, total := pageSlice(catalog(), page)
+		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
+	}, states...)
+	return server, store, func() []int {
+		startsMu.Lock()
+		defer startsMu.Unlock()
+		return slices.Clone(starts)
+	}
+}
+
 func TestScopedSeasonProjectionsAndContradictions(t *testing.T) {
 	t.Parallel()
 
@@ -186,41 +205,22 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 	for i := range playedCount {
 		states[i] = PlaybackState{ItemID: "movie-" + strconv.Itoa(i), ItemType: "Movie", Played: true}
 	}
-	var (
-		startsMu     sync.Mutex
-		starts       []int
-		catalogTotal atomic.Int32
-	)
+	var catalogTotal atomic.Int32
 	catalogTotal.Store(totalMovies)
-	server, store := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		total := int(catalogTotal.Load())
-		start := intQuery(r.URL.Query(), "StartIndex", 0)
-		limit := intQuery(r.URL.Query(), "Limit", total)
-		startsMu.Lock()
-		starts = append(starts, start)
-		startsMu.Unlock()
-		end := min(min(start, total)+limit, total)
-		out := make([]any, 0, end-min(start, total))
-		for _, item := range all[min(start, total):end] {
-			out = append(out, item)
-		}
-		writeTestJSON(w, map[string]any{"Items": out, "TotalRecordCount": total, "StartIndex": start})
+	server, store, requestedStarts := newPersonalPagingTestServer(t, func() []map[string]any {
+		return all[:catalogTotal.Load()]
 	}, states...)
 
 	checkPage := func(start, exclusions int, wantFirst, wantLast string) []int {
 		t.Helper()
-		startsMu.Lock()
-		before := len(starts)
-		startsMu.Unlock()
+		before := len(requestedStarts())
 		code, items, total, gotStart := getPersonalPage(t, server,
 			"/emby/Users/gateway-user/Items?api_key=gateway-token&Filters=IsUnplayed&Recursive=true&StartIndex="+strconv.Itoa(start)+"&Limit=100")
 		ids := mapItemIDs(items)
 		if code != http.StatusOK || gotStart != start || total != int(catalogTotal.Load())-exclusions || len(ids) != 100 || ids[0] != wantFirst || ids[99] != wantLast {
 			t.Fatalf("start=%d: code=%d gotStart=%d total=%d len=%d first/last=%v", start, code, gotStart, total, len(ids), firstLast(ids))
 		}
-		startsMu.Lock()
-		defer startsMu.Unlock()
-		return slices.Clone(starts[before:])
+		return requestedStarts()[before:]
 	}
 
 	_ = checkPage(2000, playedCount, "movie-2100", "movie-2199")
@@ -240,6 +240,35 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 	}
 	if nextStarts := checkPage(2100, playedCount-1, "movie-2199", "movie-2298"); len(nextStarts) == 0 || nextStarts[0] != 0 {
 		t.Fatalf("backend starts after local fingerprint change = %v, want restart", nextStarts)
+	}
+}
+
+func TestNegativeUnplayedTotalAcrossCursorPages(t *testing.T) {
+	t.Parallel()
+
+	const movies, series = 5, 3
+	catalog := make([]map[string]any, movies+series)
+	states := make([]PlaybackState, series)
+	for index := range movies {
+		catalog[index] = map[string]any{"Id": "movie-" + strconv.Itoa(index), "Type": "Movie"}
+	}
+	for index := range series {
+		showID := "show-" + strconv.Itoa(index)
+		catalog[movies+index] = map[string]any{"Id": showID, "Type": "Series", "RecursiveItemCount": 1}
+		states[index] = PlaybackState{ItemID: "episode-" + showID, ItemType: "Episode", SeriesID: showID, Played: true}
+	}
+	server, _, requestedStarts := newPersonalPagingTestServer(t, func() []map[string]any { return catalog }, states...)
+	const target = "/emby/Users/gateway-user/Items?api_key=gateway-token&IsUnplayed=true&IncludeItemTypes=Movie,Series&Limit=5&StartIndex="
+	for _, start := range []int{0, 5, 10} {
+		code, items, total, gotStart := getPersonalPage(t, server, target+strconv.Itoa(start))
+		wantItems := max(movies-start, 0)
+		if code != http.StatusOK || gotStart != start || len(items) != wantItems || total != movies {
+			t.Errorf("StartIndex=%d: status=%d start=%d items=%v total=%d, want 200 start=%d %d items total=%d",
+				start, code, gotStart, mapItemIDs(items), total, start, wantItems, movies)
+		}
+	}
+	if starts := requestedStarts(); !slices.Equal(starts, []int{0, movies, movies + series}) {
+		t.Errorf("backend starts = %v, want initial fetch and two cursor resumes at [0 5 8]", starts)
 	}
 }
 

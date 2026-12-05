@@ -321,12 +321,14 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 	skipped, excluded, backendStart, upstreamTotal := 0, 0, 0, -1
 	estimateFromStates := pq.canEstimateNegativeTotal()
 	usedCursor, leadingRecorded := false, false
-	cursorUpstreamKey, cursorTotal, lastUpstreamKey := "", -1, ""
+	cursorUpstreamKey, cursorUpstreamTotal, lastUpstreamKey := "", -1, ""
+	resumedTotal := -1
 	var points []negativeScanCheckpoint
 	if pq.page.start > 0 {
 		if cp, upKey, upTotal, ok := s.negativeCursors.lookup(lookupKey, pq.page.start, now); ok {
 			backendStart, skipped, excluded = cp.backendStart, cp.kept, cp.excluded
-			usedCursor, cursorUpstreamKey, cursorTotal = true, upKey, upTotal
+			usedCursor, cursorUpstreamKey, cursorUpstreamTotal = true, upKey, upTotal
+			resumedTotal = cp.reportedTotal
 		} else if !canExcludeAnyNegativeItem(states, pq, filterPlayed, filterResumable) {
 			backendStart, skipped = pq.page.start, pq.page.start
 		}
@@ -356,9 +358,10 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 		gotTotal, hasTotal := totalRecordCount(value)
 		if usedCursor {
 			usedCursor = false
-			if !hasTotal || gotTotal != cursorTotal || upKey != cursorUpstreamKey {
+			if !hasTotal || gotTotal != cursorUpstreamTotal || upKey != cursorUpstreamKey {
 				s.negativeCursors.delete(lookupKey)
 				backendStart, skipped, excluded, upstreamTotal = 0, 0, 0, -1
+				resumedTotal = -1
 				estimateFromStates = pq.canEstimateNegativeTotal()
 				points, leadingRecorded = points[:0], false
 				continue
@@ -473,19 +476,24 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 		}
 	}
 
+	total := len(items)
+	if upstreamTotal >= 0 {
+		switch {
+		case resumedTotal >= 0:
+			total = resumedTotal
+		case estimateFromStates:
+			total = estimateNegativeTotal(upstreamTotal, states, pq, filterPlayed || filterResumable)
+		default:
+			total = upstreamTotal - excluded
+		}
+		total = max(total, skipped+len(items))
+	}
 	if upstreamTotal >= 0 && len(points) > 0 && lastUpstreamKey != "" {
+		for index := range points {
+			points[index].reportedTotal = total
+		}
 		recordKey := negativeScanCursorKey(session.GatewayUserID, escapedRel, pq, states)
 		s.negativeCursors.record(recordKey, lastUpstreamKey, upstreamTotal, points, time.Now().UTC())
-	}
-
-	total := len(items)
-	if upstreamTotal >= 0 && estimateFromStates {
-		total = estimateNegativeTotal(upstreamTotal, states, pq, filterPlayed || filterResumable)
-		if floor := skipped + len(items); total < floor {
-			total = floor
-		}
-	} else if upstreamTotal >= 0 {
-		total = max(upstreamTotal-excluded, skipped+len(items))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": pq.page.start})
 }
