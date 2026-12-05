@@ -6,6 +6,7 @@
   import Button from '../../lib/components/ui/Button.svelte';
   import Sheet from '../../lib/components/ui/Sheet.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
+  import Notice from '../../lib/components/ui/Notice.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
@@ -24,6 +25,9 @@
   let selectedId = $derived(router.route.query.get('source'));
   let selected = $derived<SubtitleJob | undefined>(s?.jobs.find((j) => j.id === selectedId));
 
+  function jobTone(state: string): Tone {
+    return state === 'preparing' ? 'warning' : state === 'queued' ? 'warning' : 'neutral';
+  }
   function readyCount(j: SubtitleJob) {
     return j.tracks.filter((tr) => tr.state === 'ready').length;
   }
@@ -53,6 +57,9 @@
     <Stat label={t('subtitles.ranges')} value={bytes(s?.source_cache_bytes)} sub={t('buffer.of_budget', { budget: bytes(s?.source_cache_budget) })} loading={!s} />
     <Stat label={t('subtitles.read')} value={bytes(s?.source_read_bytes)} sub={t('subtitles.reused', { bytes: bytes(s?.source_hit_bytes) })} loading={!s} />
   </div>
+  {#if s && s.pending_tracks}
+    <Notice>{t('subtitles.pending_summary', { pending: num(s.pending_tracks), ready: num(s.ready_tracks) })}</Notice>
+  {/if}
 
   <Card title={t('subtitles.sources')} padded={false}>
     {#if !s?.jobs.length}
@@ -66,7 +73,7 @@
               <p class="text-xs text-ink-3">{bytes(j.source_size)} · {relative(j.updated_at)}</p>
             </div>
             <div class="flex items-center gap-2">
-              <Badge tone={j.state === 'preparing' ? 'warning' : 'neutral'}>{tx(`subtitles.state.${j.state}`, humanize(j.state))}</Badge>
+              <Badge tone={jobTone(j.state)}>{tx(`subtitles.state.${j.state}`, humanize(j.state))}</Badge>
               <span class="num text-xs text-ink-2">{t('subtitles.ready_n', { ready: readyCount(j), total: j.tracks.length })}</span>
               <span class="num text-xs text-ink-3">{t('subtitles.viewers_n', { n: j.viewers })}</span>
               <Button size="sm" variant="ghost" onclick={() => setQuery({ source: j.id }, { replace: false })} aria-label={t('subtitles.details_for', { name: j.source_name || j.item_id })}>{t('common.details')}</Button>

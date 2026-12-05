@@ -54,6 +54,18 @@ type Input struct {
 	ValidTrack func(context.Context, Track) bool
 }
 
+// Authority answers this projection's authorization questions with checks
+// already performed for the same request, so one response does not repeat the
+// same session, runtime and route lookups for every source and track.
+//
+// A manager never stores it: jobs, workers, source reads and cached grants keep
+// calling Input's own checks, which verify the current session, upstream
+// generation and delivery policy. Callers drop it when the request ends.
+type Authority struct {
+	Valid      func(context.Context) bool
+	ValidTrack func(context.Context, Track) bool
+}
+
 type Selection struct {
 	Playback bool
 	// Recover allows small indexed preparation for an explicitly selected
@@ -63,6 +75,8 @@ type Selection struct {
 	// already-ready artifacts, as required for catalog/list responses.
 	Probe bool
 	Index *int
+	// Authority is optional and valid only for this call.
+	Authority *Authority
 }
 
 type Ready struct {
@@ -100,8 +114,14 @@ type JobView struct {
 }
 
 type Snapshot struct {
-	Enabled           bool      `json:"enabled"`
-	Reason            string    `json:"reason,omitempty"`
+	Enabled bool   `json:"enabled"`
+	Reason  string `json:"reason,omitempty"`
+	// PendingTracks counts tracks still waiting for preparation and
+	// ReadyTracks counts tracks whose artifact is on disk and still current.
+	// Both are derived from the manager's own state, never from one request's
+	// policy decision, so Admin reports readiness rather than authority.
+	PendingTracks     int       `json:"pending_tracks"`
+	ReadyTracks       int       `json:"ready_tracks"`
 	BootID            string    `json:"boot_id"`
 	Workers           int       `json:"workers"`
 	Active            int       `json:"active"`

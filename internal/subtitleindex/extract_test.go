@@ -2,6 +2,7 @@ package subtitleindex
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -29,6 +30,8 @@ type fixtureOptions struct {
 	compressed      bool
 	duplicateCue    bool
 	badCluster      bool
+	// chineseLanguage overrides the Chinese track's language; empty keeps chi.
+	chineseLanguage string
 }
 type sparseFixture struct {
 	size            int64
@@ -115,7 +118,8 @@ func newFixture(o fixtureOptions) *sparseFixture {
 	f.pieces[infoOffset] = info
 	void(infoOffset+int64(len(info)), tracksOffset)
 	// Nonconsecutive TrackNumbers establish that stream index is not track ID.
-	tracks := node(idTracks, trackNode(3, 1, "V_MPEG4/ISO/AVC", "und", false), trackNode(8, 2, "A_AAC", "und", false), trackNode(42, 17, "S_TEXT/UTF8", "chi", o.compressed), trackNode(77, 17, "S_TEXT/UTF8", "eng", false))
+	chinese := trackNode(42, 17, "S_TEXT/UTF8", cmp.Or(o.chineseLanguage, "chi"), o.compressed)
+	tracks := node(idTracks, trackNode(3, 1, "V_MPEG4/ISO/AVC", "und", false), trackNode(8, 2, "A_AAC", "und", false), chinese, trackNode(77, 17, "S_TEXT/UTF8", "eng", false))
 	f.pieces[tracksOffset] = tracks
 	firstCluster := int64(50 << 30)
 	void(tracksOffset+int64(len(tracks)), firstCluster)
@@ -229,6 +233,61 @@ func TestExtractSparse64GiBMultilingualSource(t *testing.T) {
 		t.Fatalf("language switch did not reuse sparse reads: %d", more)
 	}
 	t.Logf("64GiB source,688 cues/language: first read=%d bytes/%d requests; second additional origin bytes=%d", zh.ReadBytes, zh.Requests, f.bytes.Load()-before)
+}
+
+// MKV stores both ISO 639-2 and BCP 47 language forms. mkvmerge writes
+// LanguageIETF (zh-Hans, en-US, pt-BR), and Emby reports the ISO form, so the
+// container check must compare the primary language only. TrackNumber already
+// identifies the track; a mismatch never changes which packets are read.
+// Track.Index locates the track; the language is only a consistency check.
+// Stored and requested forms reduce to a primary subtag so ISO 639 and BCP 47
+// agree, and an unknown on either side (absent, unparseable, or und with or
+// without subtags) is not a mismatch. Language.Parse reports und's primary
+// subtag as en, so an unlabeled track must never be inferred as English.
+func TestExtractComparesOnlyKnownPrimaryLanguages(t *testing.T) {
+	named, unnamed := newFixture(fixtureOptions{chineseLanguage: "zh-Hans"}), newFixture(fixtureOptions{chineseLanguage: "und"})
+	for _, tc := range []struct {
+		name, track, language string
+		ok                    bool
+	}{
+		{"primary subtag", "zh", "zh", true},
+		{"ISO 639-2B", "zh", "chi", true},
+		{"ISO 639-2T", "zh", "zho", true},
+		{"BCP 47 script", "zh", "zh-Hans", true},
+		{"BCP 47 region", "zh", "zh-CN", true},
+		{"mixed case", "zh", "ZH-hans", true},
+		{"missing metadata", "zh", "", true},
+		{"unspecified", "zh", "und", true},
+		{"unspecified with subtag", "zh", "und-Latn", true},
+		{"unparseable", "zh", "x", true},
+		{"unlabeled track", "und", "chi", true},
+		{"unlabeled track, unspecified", "und", "und-Latn", true},
+		{"different ISO form", "zh", "eng", false},
+		{"different BCP 47 form", "zh", "en-US", false},
+		{"different language", "zh", "pt-BR", false},
+		{"different language with subtag", "zh", "es-419", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := named
+			if tc.track == "und" {
+				source = unnamed
+			}
+			result, err := Extract(context.Background(), source.source(), Track{Index: 2, Codec: "subrip", Language: tc.language}, Limits{})
+			if !tc.ok {
+				if !errors.Is(err, ErrIndex) {
+					t.Fatalf("language %q accepted for a %q track: %v", tc.language, tc.track, err)
+				}
+				return
+			}
+			if err != nil || result.Cues != 2 || !bytes.Contains(result.Data, []byte("你好")) {
+				t.Fatalf("%q track with %q: err=%v cues=%d", tc.track, tc.language, err, result.Cues)
+			}
+			// An unknown language does not relax the other track checks.
+			if _, err = Extract(context.Background(), source.source(), Track{Index: 2, Codec: "ass"}, Limits{}); !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("wrong codec accepted: %v", err)
+			}
+		})
+	}
 }
 
 func TestMalformedOrMissingIndexNeverLooksEmpty(t *testing.T) {
@@ -475,4 +534,29 @@ func FuzzMalformedEBML(f *testing.F) {
 		}}
 		_, _ = Extract(context.Background(), source, Track{Index: 0, Codec: "subrip"}, Limits{MaxReadBytes: 1 << 20, MaxRequests: 16, MaxOutputBytes: 4096, MaxCues: 10})
 	})
+}
+
+// SRT formatting survives extraction; every other markup character stays
+// literal so packet text cannot inject WebVTT cue structure.
+func TestExtractedSRTKeepsFormattingTags(t *testing.T) {
+	f := newFixture(fixtureOptions{count: 1, text: "<i>Italic</i> <b>bold</b> <u>under</u> 1 < 2 & 3 > 2 <script>x</script>"})
+	result, err := Extract(context.Background(), f.source(), Track{Index: 2, Codec: "subrip"}, Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(result.Data)
+	for _, want := range []string{"<i>Italic</i>", "<b>bold</b>", "<u>under</u>", "&#"} {
+		if want == "&#" {
+			continue
+		}
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Contains(body, "<script>") || !strings.Contains(body, "&lt;script&gt;") {
+		t.Fatalf("unescaped markup in %q", body)
+	}
+	if !strings.Contains(body, "1 &lt; 2 &amp; 3 &gt; 2") {
+		t.Fatalf("text was not escaped: %q", body)
+	}
 }

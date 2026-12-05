@@ -281,23 +281,18 @@ func applySubtitleStream(stream *transcode.Stream, key string, value any) (uint1
 	return streamExternalBit, ok
 }
 
-// Only deliberate detail/PlaybackInfo requests can probe upstream subtitle
-// delivery. Listing a library merely projects already-ready results.
+// Only a PlaybackInfo negotiation may probe upstream subtitle delivery.
+// Listing a library projects already-ready results, and opening an item detail
+// page fetches no subtitle document on its own.
 func subtitleDetailRequest(method string, route proxyRoute) bool {
-	if route.kind == routePlaybackInfo {
-		return true
-	}
-	if method != http.MethodGet {
-		return false
-	}
-	parts := route.segments
-	return len(parts) == 2 && strings.EqualFold(parts[0], "Items") || len(parts) == 4 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items")
+	return route.kind == routePlaybackInfo
 }
 
 func (s *Server) filterWebSubtitles(ctx context.Context, ex *proxyExchange, value any, playbackResponse bool) {
 	// One small deadline bounds all sources in the response, including probes.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	scope := s.newWebSubtitleScope(ex.session)
 	r, rw := ex.r, ex.responseRewriter()
 	options := ex.playbackOptions
 	var itemID string
@@ -335,7 +330,7 @@ func (s *Server) filterWebSubtitles(ctx context.Context, ex *proxyExchange, valu
 					if !ok {
 						continue
 					}
-					ready := s.prepareWebSubtitleSource(ctx, rw, media, id, playID, probe && i < 4, playbackResponse && isInfo, options)
+					ready := s.prepareWebSubtitleSource(ctx, rw, scope, media, id, playID, probe && i < 4, playbackResponse && isInfo, options)
 					if i == 0 {
 						firstStreams, _ = media["MediaStreams"].([]any)
 					}
@@ -361,7 +356,7 @@ func (s *Server) filterWebSubtitles(ctx context.Context, ex *proxyExchange, valu
 	walk(value, itemID, 0)
 }
 
-func (s *Server) prepareWebSubtitleSource(ctx context.Context, rw proxyRewriter, obj map[string]any, itemID, playID string, probe, info bool, options *playbackOptions) bool {
+func (s *Server) prepareWebSubtitleSource(ctx context.Context, rw proxyRewriter, scope *webSubtitleScope, obj map[string]any, itemID, playID string, probe, info bool, options *playbackOptions) bool {
 	streams, ok := obj["MediaStreams"].([]any)
 	if !ok {
 		return false
@@ -372,7 +367,7 @@ func (s *Server) prepareWebSubtitleSource(ctx context.Context, rw proxyRewriter,
 		obj["HasSubtitles"], obj["DefaultSubtitleStreamIndex"] = false, -1
 		return false
 	}
-	input := s.webSubtitleInput(rw, obj, media, itemID, playID)
+	input, paths := s.webSubtitleInput(rw, obj, media, itemID, playID)
 	selection := subtitles.Selection{Probe: probe, Index: media.DefaultSubtitleStreamIndex, Recover: probe}
 	if options != nil {
 		if options.request.SubtitleStreamIndex != nil {
@@ -384,6 +379,9 @@ func (s *Server) prepareWebSubtitleSource(ctx context.Context, rw proxyRewriter,
 			selection.Recover = false
 		}
 	}
+	// Authority is bound to this call only: a reused answer must never reach a
+	// worker, a job or a grant, which keep their own checks.
+	selection.Authority = s.webSubtitleAuthority(rw, scope, input, paths)
 	var ready []subtitles.Ready
 	if s.cfg.Subtitles != nil {
 		ready = s.cfg.Subtitles.Prepare(ctx, input, selection)
@@ -437,9 +435,15 @@ func filterSubtitleStreams(streams []any, ready map[int]map[string]any) []any {
 	return out
 }
 
-func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media transcode.MediaSource, itemID, playID string) subtitles.Input {
+// webSubtitleInput builds the projection input. Its checks are stored on the
+// job and the grant, so they always verify current authority; the per-call
+// reuse lives in webSubtitleAuthority instead.
+func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media transcode.MediaSource, itemID, playID string) (subtitles.Input, map[int]string) {
 	session, upstream := rw.session, rw.upstream
 	access := s.newAudioSourceAccess(rw, itemID, media)
+	// Every caption source read is bound to the credential generation and
+	// endpoint this projection authorized.
+	access.bound = true
 	if playID == "" {
 		playID = "preview:" + itemID + ":" + media.ID
 	}
@@ -449,21 +453,11 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 	// Cached caption delivery must retain the original upstream binding even
 	// when it needs no source read. Loading runtime state does not authenticate
 	// upstream or perform an origin request, unlike upstreamAuth.Ensure.
-	input.Valid = func(ctx context.Context) bool {
-		if !access.valid(ctx) {
-			return false
-		}
-		runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
-		if err != nil {
-			return false
-		}
-		current, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
-		return err == nil && sameSubtitleBinding(current, upstream)
-	}
+	input.Valid = access.validSubtitle
 	var versionMu sync.Mutex
 	var expectedETag string
 	input.Open = func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
-		body, _, err := access.open(ctx, offset, length)
+		body, _, err := access.openBound(ctx, offset, length)
 		if err != nil {
 			return nil, err
 		}
@@ -499,8 +493,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		if !ok {
 			return false
 		}
-		path := delivery.Path
-		decision, err := s.store.CheckPathPolicy(ctx, http.MethodGet, path)
+		decision, err := s.store.CheckPathPolicy(ctx, http.MethodGet, delivery.Path)
 		if err != nil || !decision.Allowed {
 			return false
 		}
@@ -508,14 +501,14 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		if err != nil {
 			return false
 		}
-		current, err := s.selectUpstreamSnapshot(ctx, runtime, http.MethodGet, path, false)
+		current, err := s.selectUpstreamSnapshot(ctx, runtime, http.MethodGet, delivery.Path, false)
 		return err == nil && sameSubtitleBinding(current, upstream)
 	}
 	input.Validate = func(ctx context.Context) (string, bool, error) {
 		if media.Size <= 0 {
 			return "", false, subtitles.ErrUnavailable
 		}
-		body, _, err := access.open(ctx, 0, min(4096, media.Size))
+		body, _, err := access.openBound(ctx, 0, min(4096, media.Size))
 		if err != nil {
 			return "", false, err
 		}
@@ -544,11 +537,44 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 	input.Fetch = func(ctx context.Context, track subtitles.Track) ([]byte, string, error) {
 		return s.fetchWebSubtitle(ctx, rw, itemID, paths[track.Index])
 	}
-	return input
+	return input, paths
 }
 
+// webSubtitleAuthority answers one projection's authorization with the checks
+// this request already performed. The session and route rules are read once
+// per request; each delivery path still gets its own policy check because the
+// decision is per URL. Nothing returned here is stored by the manager.
+func (s *Server) webSubtitleAuthority(rw proxyRewriter, scope *webSubtitleScope, input subtitles.Input, paths map[int]string) *subtitles.Authority {
+	if s.cfg.Subtitles == nil {
+		return nil
+	}
+	return &subtitles.Authority{
+		Valid: func(ctx context.Context) bool {
+			if scope == nil {
+				return input.Valid(ctx)
+			}
+			return scope.authorized(ctx, rw.upstream)
+		},
+		ValidTrack: func(ctx context.Context, track subtitles.Track) bool {
+			if scope == nil {
+				return input.ValidTrack(ctx, track)
+			}
+			delivery, ok := rw.webSubtitleDeliveryURL(input.ItemID, paths[track.Index])
+			return ok && scope.allowsTrack(ctx, rw.upstream, delivery.Path)
+		},
+	}
+}
+
+// sameSubtitleBinding compares what identifies the upstream origin and
+// account for caption reuse: server, backend user, routed endpoint and its
+// current address, and authentication generation. All of them are part of the
+// authority the bytes were prepared under, so a rotated credential or a
+// delivery path routed to a different endpoint blocks them even though the
+// artifact still exists.
 func sameSubtitleBinding(current, captured upstreamRequestSnapshot) bool {
-	return current.serverID == captured.serverID && current.userID == captured.userID && current.baseURL == captured.baseURL
+	return current.serverID == captured.serverID && current.userID == captured.userID &&
+		current.endpointKey == captured.endpointKey && current.baseURL == captured.baseURL &&
+		current.generation == captured.generation
 }
 
 func (rw proxyRewriter) webSubtitleDeliveryURL(itemID, raw string) (*url.URL, bool) {
@@ -580,7 +606,7 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, rw proxyRewriter, itemID,
 		return nil, "", err
 	}
 	upstream, err := s.selectUpstreamSnapshot(ctx, runtime, http.MethodGet, u.Path, false)
-	if err != nil || upstream.serverID != captured.serverID || upstream.userID != captured.userID {
+	if err != nil || !sameSubtitleBinding(upstream, captured) {
 		return nil, "", subtitles.ErrUnavailable
 	}
 	targetRW := rw

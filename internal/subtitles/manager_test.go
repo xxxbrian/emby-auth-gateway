@@ -432,6 +432,69 @@ func TestStoreOwnershipLockAndPersistenceBounds(t *testing.T) {
 	}
 }
 
+// The last Web viewer leaving must not leave a track advertising preparation
+// that is no longer happening.
+func TestLastViewerLeavingStopsPendingTrackState(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	started := make(chan struct{})
+	in.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, "", ctx.Err()
+	}
+	_ = m.Prepare(context.Background(), in, selected(0))
+	<-started
+	m.End(in.Owner, in.PlaybackID)
+	waitIdle(t, m)
+	view := m.Snapshot().Jobs[0].Tracks[0]
+	if view.State == "probing" || view.State == "extracting" {
+		t.Fatalf("abandoned track still reports work: %#v", view)
+	}
+	if view.Reason != "no_web_viewers" {
+		t.Fatalf("abandoned track reason = %q state=%q", view.Reason, view.State)
+	}
+}
+
+func TestSnapshotCountsPendingAndReadyTracks(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	in.Tracks = []Track{{Index: 0, Codec: "subrip", Language: "eng"}, {Index: 1, Codec: "pgssub", Language: "eng"}}
+	ready := m.Prepare(context.Background(), in, selected(0))
+	if len(ready) != 1 {
+		t.Fatalf("ready = %#v", ready)
+	}
+	waitIdle(t, m)
+	s := m.Snapshot()
+	if s.ReadyTracks != 1 || s.PendingTracks != 1 {
+		t.Fatalf("readiness = ready %d pending %d", s.ReadyTracks, s.PendingTracks)
+	}
+	for _, track := range s.Jobs[0].Tracks {
+		if track.Index == 1 && track.Reason != "unsupported" {
+			t.Fatalf("pending track reason = %q", track.Reason)
+		}
+	}
+	_ = readReady(t, m, in, ready)
+	if s := m.Snapshot(); s.ReadyTracks != 1 || s.PendingTracks != 1 {
+		t.Fatalf("ready track counted as pending: %#v", s)
+	}
+}
+
+// Upstream SRT keeps its emphasis tags in the delivered WebVTT document. Both
+// the indexed and the upstream paths pass through normalizeText, so this
+// asserts the shared behavior rather than one extractor.
+func TestUpstreamSRTKeepsFormattingTags(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	in.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		return []byte("1\n00:00:01,000 --> 00:00:03,000\n<i>Hello</i> & <b>world</b>\n"), "srt", nil
+	}
+	ready := m.Prepare(context.Background(), in, selected(0))
+	if body := readReady(t, m, in, ready); !strings.Contains(body, "<i>Hello</i> & <b>world</b>") {
+		t.Fatalf("formatting was escaped: %q", body)
+	}
+}
+
 func TestTextValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name, format, data string
@@ -823,5 +886,310 @@ func TestReadyTrackAuthorizationRunsOutsideLockAndAppliesToCachedGrants(t *testi
 	}
 	if _, _, err := m.Open(context.Background(), in.Owner, in.ItemID, ready[0].ID); err == nil {
 		t.Fatal("revoked track grant remained readable")
+	}
+}
+
+// A job refused for worker capacity must still run once a worker is released.
+// Before, the refusal was indistinguishable from "no work wanted", so the Web
+// viewer waited forever.
+func TestCapacityDeferredJobRunsWhenAWorkerIsReleased(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	unblock := blockedJob(t, m, input(), selected(0))
+	deferred := input()
+	deferred.Owner, deferred.PlaybackID = "peer", "peer-play"
+	deferred.SourceID, deferred.SourceKey = "deferred-source", "deferred-source-key"
+	var calls atomic.Int32
+	deferred.Fetch = func(context.Context, Track) ([]byte, string, error) { calls.Add(1); return []byte(vtt), "vtt", nil }
+	if got := m.Prepare(context.Background(), deferred, selected(0)); len(got) != 0 || calls.Load() != 0 {
+		t.Fatalf("deferred job ran while the only worker was busy: %#v", got)
+	}
+	// Releasing the worker must start the queued job without a new request.
+	unblock()
+	if got := m.Prepare(context.Background(), deferred, Selection{}); len(got) != 1 {
+		waitIdle(t, m)
+		if got = m.Prepare(context.Background(), deferred, Selection{}); len(got) != 1 {
+			t.Fatalf("deferred job produced no readable caption: %#v", got)
+		}
+	}
+}
+
+// A track selected after a running job has already passed its index must be
+// prepared without waiting for the next probe lifetime.
+func TestLateTrackSelectionIsPickedUpByRunningJob(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	in := input()
+	unblock := blockedJob(t, m, in, selected(0))
+	late := in
+	late.Tracks = append(append([]Track(nil), in.Tracks...), Track{Index: 1, Codec: "subrip", Language: "chi"})
+	late.PlaybackID = "late-play"
+	index := 1
+	// Admit the late selection, then let the blocked pass finish; the follow-up
+	// must prepare the new track without another negotiation.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = m.Prepare(context.Background(), late, Selection{Playback: true, Probe: true, Index: &index})
+	}()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		m.mu.Lock()
+		v := m.jobs[hash(late.SourceKey, late.SourceID)].viewers[viewerKey(late.Owner, late.PlaybackID)]
+		admitted := v != nil && v.selected != nil && *v.selected == index
+		m.mu.Unlock()
+		if admitted {
+			break
+		}
+	}
+	unblock()
+	<-done
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if m.HasActiveWork() {
+			continue
+		}
+		if s := m.Snapshot(); len(s.Jobs) == 1 && s.Jobs[0].Tracks[1].State == "ready" {
+			return
+		}
+	}
+	t.Fatalf("late track was never prepared: %#v", m.Snapshot())
+}
+
+// Prepare must authorize only tracks it can project, and must not repeat the
+// input check after a wait it never performed.
+func TestPrepareAuthorizesReadyTracksOnceAndSkipsRedundantValidation(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	var validations, trackChecks atomic.Int32
+	in.Valid = func(context.Context) bool { validations.Add(1); return true }
+	in.ValidTrack = func(_ context.Context, _ Track) bool { trackChecks.Add(1); return true }
+	ready := m.Prepare(context.Background(), in, selected(0))
+	_ = readReady(t, m, in, ready)
+	waitIdle(t, m)
+	// A second viewer and playback ID keep this call out of the caching path
+	// of an admission that already holds a grant for the same track.
+	projection := in
+	projection.PlaybackID = "projection"
+	validations.Store(0)
+	trackChecks.Store(0)
+	if got := m.Prepare(context.Background(), projection, Selection{}); len(got) != 1 {
+		t.Fatalf("ready projection = %#v", got)
+	}
+	if validations.Load() != 1 || trackChecks.Load() != 1 {
+		t.Fatalf("ready projection authorized %d times and %d tracks", validations.Load(), trackChecks.Load())
+	}
+	// A track that is not ready is never authorized: its delivery path cannot
+	// appear before preparation succeeds anyway.
+	waitIdle(t, m)
+	pending := in
+	pending.Tracks = append(append([]Track(nil), in.Tracks...), Track{Index: 1, Codec: "subrip", Language: "chi"})
+	pending.PlaybackID = "projection"
+	var pendingChecks atomic.Int32
+	pending.ValidTrack = func(ctx context.Context, track Track) bool {
+		if track.Index == 1 {
+			pendingChecks.Add(1)
+			return true
+		}
+		return in.ValidTrack(ctx, track)
+	}
+	pending.Fetch = func(ctx context.Context, track Track) ([]byte, string, error) {
+		if track.Index == 0 {
+			return []byte(vtt), "vtt", nil
+		}
+		<-ctx.Done()
+		return nil, "", ctx.Err()
+	}
+	if got := m.Prepare(context.Background(), pending, Selection{}); len(got) != 1 || got[0].Index != 0 {
+		t.Fatalf("mixed projection = %#v", got)
+	}
+	if pendingChecks.Load() != 0 {
+		t.Fatalf("pending track was authorized %d times", pendingChecks.Load())
+	}
+	m.End(pending.Owner, pending.PlaybackID)
+	waitIdle(t, m)
+}
+
+// blockedJob starts a job whose first fetch blocks until released.
+func blockedJob(t *testing.T, m *Manager, in Input, selection Selection) func() {
+	t.Helper()
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	in.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+			return []byte(vtt), "vtt", nil
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	go m.Prepare(context.Background(), in, selection)
+	<-started
+	return func() { close(release) }
+}
+
+// Retiring a preview must not stop a peer waiting on an ordinary document.
+func TestPreviewAdoptionKeepsPeerDocumentProbe(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	peer := input()
+	peer.PlaybackID = "peer-preview"
+	unblock := blockedJob(t, m, peer, Selection{Probe: true})
+	off := -1
+	actual := peer
+	actual.PlaybackID = "actual-play"
+	_ = m.Prepare(context.Background(), actual, Selection{Playback: true, Index: &off})
+	unblock()
+	waitIdle(t, m)
+	if got := m.Prepare(context.Background(), peer, Selection{}); len(got) != 1 {
+		t.Fatalf("peer lost its prepared document: %#v", got)
+	}
+}
+
+// A ready-only projection must not add tracks or dirty a running job.
+func TestDetailProjectionAddsNoWorkToRunningJob(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	in := input()
+	unblock := blockedJob(t, m, in, selected(0))
+	detail := in
+	detail.PlaybackID = "detail-play"
+	detail.Tracks = append(append([]Track(nil), in.Tracks...), Track{Index: 5, Codec: "subrip", Language: "chi"})
+	if got := m.Prepare(context.Background(), detail, Selection{}); len(got) != 0 {
+		t.Fatalf("detail projection returned %#v", got)
+	}
+	m.mu.Lock()
+	j := m.jobs[hash(detail.SourceKey, detail.SourceID)]
+	_, added := j.tracks[5]
+	dirty := j.dirty
+	m.mu.Unlock()
+	if added || dirty {
+		t.Fatalf("detail projection added work: track=%v dirty=%v", added, dirty)
+	}
+	unblock()
+	waitIdle(t, m)
+}
+
+// A follow-up pass must join the back of the queue, a stopped admission must
+// not start, and an unrelated stop must not refresh an idle job.
+func TestQueueIsFIFOAndStoppedWorkIsPruned(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	first := input()
+	unblock := blockedJob(t, m, first, selected(0))
+	second := input()
+	second.Owner, second.PlaybackID, second.SourceID, second.SourceKey = "b", "b-play", "b-source", "b-key"
+	secondBlocked := make(chan struct{})
+	var once sync.Once
+	second.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+		once.Do(func() { close(secondBlocked) })
+		<-ctx.Done()
+		return nil, "", ctx.Err()
+	}
+	if got := m.Prepare(context.Background(), second, selected(0)); len(got) != 0 {
+		t.Fatalf("second job ran without a worker: %#v", got)
+	}
+	// first owes a follow-up: a track added while its pass is blocked.
+	late := first
+	late.Tracks = append(append([]Track(nil), first.Tracks...), Track{Index: 7, Codec: "subrip", Language: "chi"})
+	m.mu.Lock()
+	j := m.jobs[hash(first.SourceKey, first.SourceID)]
+	j.dirty, j.tracks[7] = true, &trackState{track: late.Tracks[1], state: phaseUnknown}
+	m.mu.Unlock()
+	unblock()
+	<-secondBlocked
+	m.mu.Lock()
+	queue := make([]string, 0, len(m.queue))
+	for _, job := range m.queue {
+		queue = append(queue, job.sourceID)
+	}
+	m.mu.Unlock()
+	if len(queue) != 1 || queue[0] != "source" {
+		t.Fatalf("queue = %v, want the follow-up alone behind the running job", queue)
+	}
+	// A queued job with no admission must not start or linger.
+	stray := &job{key: "g", id: "g", tracks: map[int]*trackState{0: {state: phaseUnknown, track: first.Tracks[0]}}, viewers: map[string]*viewer{}, changed: make(chan struct{})}
+	m.mu.Lock()
+	m.queue = append(m.queue, stray)
+	m.dispatchLocked()
+	running, stillQueued := stray.running, len(m.queue) != 0 && m.queue[len(m.queue)-1] == stray
+	m.mu.Unlock()
+	if running || stillQueued {
+		t.Fatalf("stopped admission survived dispatch: running=%v queued=%v", running, stillQueued)
+	}
+	m.End(second.Owner, second.PlaybackID)
+	waitIdle(t, m)
+}
+
+// A scoped admission failure must not be admitted by the input's own checks.
+func TestScopedAdmissionFailureBlocksProjection(t *testing.T) {
+	m := newManager(t, Config{})
+	in, fetches := input(), 0
+	in.Fetch = func(context.Context, Track) ([]byte, string, error) { fetches++; return []byte(vtt), "vtt", nil }
+	ready := m.Prepare(context.Background(), in, selected(0))
+	_ = readReady(t, m, in, ready)
+	waitIdle(t, m)
+	before := fetches
+	deny := &Authority{Valid: func(context.Context) bool { return false }, ValidTrack: func(context.Context, Track) bool { return true }}
+	if got := m.Prepare(context.Background(), in, Selection{Authority: deny}); got != nil {
+		t.Fatalf("scoped denial still projected %#v", got)
+	}
+	m.End(in.Owner, in.PlaybackID)
+	waitIdle(t, m)
+	if fetches != before || m.HasActiveWork() {
+		t.Fatalf("scoped denial started worker work: fetches %d->%d", before, fetches)
+	}
+}
+
+// Admin reports waiting jobs and must not count an evicted artifact.
+func TestSnapshotReportsQueueAndArtifactTruthfully(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	unblock := blockedJob(t, m, input(), selected(0))
+	queued := input()
+	queued.Owner, queued.PlaybackID, queued.SourceID, queued.SourceKey = "b", "b-play", "b-source", "b-key"
+	queued.Fetch = func(context.Context, Track) ([]byte, string, error) { return []byte(vtt), "vtt", nil }
+	_ = m.Prepare(context.Background(), queued, selected(0))
+	states := map[string]string{}
+	for _, view := range m.Snapshot().Jobs {
+		states[view.SourceID] = view.State
+	}
+	if states[queued.SourceID] != "queued" {
+		t.Fatalf("deferred job state = %q", states[queued.SourceID])
+	}
+	unblock()
+	waitIdle(t, m)
+	m.mu.Lock()
+	for _, j := range m.jobs {
+		for _, t := range j.tracks {
+			if a := m.store.files[t.artifact]; a != nil {
+				delete(m.store.files, t.artifact)
+				m.store.used -= a.size
+			}
+		}
+	}
+	m.mu.Unlock()
+	if s := m.Snapshot(); s.ReadyTracks != 0 {
+		t.Fatalf("evicted artifacts counted ready: %d", s.ReadyTracks)
+	}
+}
+
+// A newly selected track retries a transient source failure; a repeated
+// selection keeps the bounded retry delay.
+func TestNewSelectionRetriesTransientFailure(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	in := input()
+	var fetches atomic.Int32
+	in.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		if fetches.Add(1) == 1 {
+			return nil, "", ErrUnavailable
+		}
+		return []byte(vtt), "vtt", nil
+	}
+	_ = m.Prepare(context.Background(), in, selected(0))
+	waitIdle(t, m)
+	if view := m.Snapshot().Jobs[0].Tracks[0]; view.State != "unavailable" || view.Reason != "upstream_unavailable" {
+		t.Fatalf("transient failure state = %q/%q", view.State, view.Reason)
+	}
+	if got := m.Prepare(context.Background(), in, selected(0)); len(got) != 0 || fetches.Load() != 1 {
+		t.Fatalf("poll retried early: fetches=%d", fetches.Load())
+	}
+	off := -1
+	_ = m.Prepare(context.Background(), in, Selection{Playback: true, Probe: true, Index: &off})
+	if got := m.Prepare(context.Background(), in, selected(0)); len(got) != 1 {
+		t.Fatalf("new selection did not retry: fetches=%d", fetches.Load())
 	}
 }
