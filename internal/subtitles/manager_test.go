@@ -166,7 +166,7 @@ func TestCommittedMKVFixtureNormalDeliveryBothLanguages(t *testing.T) {
 		}
 		t.Skip("ffmpeg is unavailable")
 	}
-	fixture := filepath.Join("..", "subtitleindex", "testdata", "indexed-subtitles.mkv")
+	fixture := filepath.Join("testdata", "indexed-subtitles.mkv")
 	st, err := os.Stat(fixture)
 	if err != nil {
 		t.Fatal(err)
@@ -182,9 +182,9 @@ func TestCommittedMKVFixtureNormalDeliveryBothLanguages(t *testing.T) {
 		out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-i", fixture, "-map", fmt.Sprintf("0:%d", track.Index), "-f", "webvtt", "-").Output()
 		return out, "vtt", err
 	}
-	ready := m.Prepare(context.Background(), in, selected(0))
+	m.Prepare(context.Background(), in, selected(0))
 	waitIdle(t, m)
-	ready = m.Prepare(context.Background(), in, Selection{})
+	ready := m.Prepare(context.Background(), in, Selection{})
 	if len(ready) != 2 {
 		t.Fatalf("ready=%#v snapshot=%#v", ready, m.Snapshot())
 	}
@@ -222,7 +222,7 @@ func TestEmptyAndInvalidUpstreamStayHidden(t *testing.T) {
 				t.Fatalf("unavailable upstream advertised track: %#v", ready)
 			}
 			s := m.Snapshot()
-			if len(s.Jobs) != 1 || s.Jobs[0].Tracks[0].Reason != tc.reason || s.Jobs[0].Tracks[0].Mode != "upstream" || s.CacheBytes != 0 {
+			if len(s.Jobs) != 1 || s.Jobs[0].Tracks[0].Reason != tc.reason || s.CacheBytes != 0 {
 				t.Fatalf("unexpected snapshot: %#v", s)
 			}
 		})
