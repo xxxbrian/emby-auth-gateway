@@ -11,8 +11,9 @@ import (
 	"os"
 	"path"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // GuardHandler wraps next with a package-owned raw-path guard for composition
@@ -263,16 +264,16 @@ func (s *Server) injectedAsset(r *http.Request, assetPath string) ([]byte, strin
 		return nil, "", false
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		return nil, "", false
-	}
-	if st.Size() > maxInjectFileBytes {
-		return nil, "", false
-	}
-	version := injectVersion(st)
-	if cached, ok := s.injectCache.lookup(assetPath, host, version); ok {
-		return cached.body, cached.etag, true
+	// One Fstat on the opened descriptor supplies both the size guard and the
+	// cache version, so they describe the same bytes the read below returns.
+	// When it fails, serve the descriptor without reuse rather than fail: an
+	// unversioned response is still correct, only uncached.
+	var st unix.Stat_t
+	versioned := unix.Fstat(int(f.Fd()), &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size <= maxInjectFileBytes
+	if version, known := injectVersion(&st, versioned); known {
+		if cached, ok := s.injectCache.lookup(assetPath, host, version); ok {
+			return cached.body, cached.etag, true
+		}
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxInjectFileBytes+1))
 	if err != nil || int64(len(data)) > maxInjectFileBytes {
@@ -280,15 +281,10 @@ func (s *Server) injectedAsset(r *http.Request, assetPath string) ([]byte, strin
 	}
 	body := rewriteHostPlaceholder(data, host)
 	etag := etagForBody(body)
-	s.injectCache.store(assetPath, host, version, body, etag)
+	if version, known := injectVersion(&st, versioned); known {
+		s.injectCache.store(assetPath, host, version, body, etag)
+	}
 	return body, etag, true
-}
-
-// injectVersion identifies the bytes behind an opened descriptor. Change time
-// and inode catch an atomic replacement that restores mtime and size; the size
-// and mtime keep the change cheap for the ordinary case.
-func injectVersion(st os.FileInfo) string {
-	return fmt.Sprintf("%d:%d:%d:%d", st.Size(), st.ModTime().UnixNano(), st.Sys().(*syscall.Stat_t).Ctimespec.Nano(), st.Sys().(*syscall.Stat_t).Ino)
 }
 
 func etagForFileInfo(st os.FileInfo) string {

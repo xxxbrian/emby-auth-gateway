@@ -57,9 +57,8 @@ type Registry struct {
 	playbacks map[string]*playbackState
 	upstream  upstreamState
 
-	// lastSweepUnit is the last swept second bucket. heapMu is a leaf lock
-	// serializing the heap check-and-refresh, so concurrent /live frames share
-	// one reading and never nest with r.mu.
+	// lastSweepUnit is the last swept second bucket. heapMu serializes the heap
+	// check-and-refresh as a leaf lock so /live frames share one reading.
 	sweeps        atomic.Uint64
 	lastSweepUnit int64
 	heapMu        sync.Mutex

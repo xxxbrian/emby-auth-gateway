@@ -69,7 +69,7 @@ func TestHostInjectCacheVariantIsolationAndRevalidation(t *testing.T) {
 			t.Fatalf("%s body=%q", tc.host, b)
 		}
 	}
-	if size := s.injectCache.size(); size != 3 {
+	if size, _ := s.injectCache.stats(); size != 3 {
 		t.Fatalf("cache size=%d want 3", size)
 	}
 	etag := one.Header().Get("ETag")
@@ -99,10 +99,10 @@ func TestHostInjectCacheInvalidatesAndStaysBounded(t *testing.T) {
 		if rr := serveInject(s, injectAssetRel, host, ""); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), host) {
 			t.Fatalf("host %q code=%d body=%q", host, rr.Code, rr.Body.String())
 		}
-		if size := s.injectCache.size(); size > hostInjectCacheLimit {
+		if size, _ := s.injectCache.stats(); size > hostInjectCacheLimit {
 			t.Fatalf("cache size=%d limit=%d", size, hostInjectCacheLimit)
-		} else if size == 1 {
-			evicted = true
+		} else {
+			evicted = evicted || size == 1
 		}
 	}
 	if !evicted {
@@ -122,13 +122,13 @@ func TestHostInjectCacheBoundsRetainedBytes(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		if rr := serveInject(s, injectAssetRel, "host"+strconv.Itoa(i)+".example", ""); rr.Code != http.StatusOK {
 			t.Fatalf("host %d code=%d", i, rr.Code)
-		} else if retained := s.injectCache.retained(); retained > hostInjectCacheBytes {
+		} else if _, retained := s.injectCache.stats(); retained > hostInjectCacheBytes {
 			t.Fatalf("retained=%d budget=%d", retained, hostInjectCacheBytes)
 		}
 	}
 	rewrite(t, path, strings.Repeat("x", hostInjectCacheBytes+1), 2*time.Second)
-	if rr := serveInject(s, injectAssetRel, "media.example", ""); rr.Code != http.StatusOK || rr.Body.Len() == 0 || s.injectCache.retained() != 0 {
-		t.Fatalf("large output code=%d len=%d retained=%d", rr.Code, rr.Body.Len(), s.injectCache.retained())
+	if rr := serveInject(s, injectAssetRel, "media.example", ""); rr.Code != http.StatusOK || rr.Body.Len() == 0 || s.injectCache.bytes != 0 {
+		t.Fatalf("large output code=%d len=%d bytes=%d", rr.Code, rr.Body.Len(), s.injectCache.bytes)
 	}
 }
 

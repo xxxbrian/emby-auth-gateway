@@ -2,9 +2,8 @@ package embyweb
 
 import "sync"
 
-// Injected-JS retention is bounded on both axes: a page load touches both
-// injected assets, so a few hosts fit, and a rewritten body may expand well
-// past its source, so the retained bytes are capped independently.
+// Injected-JS retention is bounded on entries and on retained bytes: a
+// rewritten body can expand well past its source.
 const (
 	hostInjectCacheLimit = 32
 	hostInjectCacheBytes = 4 << 20
@@ -68,20 +67,12 @@ func (c *hostInjectCache) store(asset, host, version string, body []byte, etag s
 	}
 }
 
-func (c *hostInjectCache) size() int {
+// stats reports retained variants and their total bytes.
+func (c *hostInjectCache) stats() (entries, bytes int) {
 	if c == nil {
-		return 0
+		return 0, 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.entries)
-}
-
-func (c *hostInjectCache) retained() int {
-	if c == nil {
-		return 0
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.bytes
+	return len(c.entries), c.bytes
 }

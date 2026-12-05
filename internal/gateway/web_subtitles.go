@@ -60,13 +60,11 @@ func subtitleSourceKey(upstream upstreamRequestSnapshot, itemID string, media tr
 	return hex.EncodeToString(sum[:])
 }
 
-// webSubtitleMediaSource reads the MediaSource and Stream fields this package
-// consumes straight from the already-decoded JSON object, replacing a
-// per-source json.Marshal + Unmarshal. Parity with that round trip is kept on
-// the consumed fields only: a null string, header value or stream element reads
-// as a zero value, a non-object header map or non-bool IsExternal rejects the
-// source, and integer fields still reject strings and fractions. Unconsumed
-// fields (Level, BitRate, ChannelLayout, Bitrate, ...) are not validated.
+// webSubtitleMediaSource reads the consumed MediaSource and Stream fields from
+// the decoded JSON object instead of re-marshalling the source. Parity holds on
+// consumed fields only: nulls read as zero values, a wrong-typed string,
+// integer or IsExternal rejects the source, and unconsumed fields (Level,
+// BitRate, ChannelLayout, ...) are not validated.
 func webSubtitleMediaSource(obj map[string]any) (transcode.MediaSource, bool) {
 	var media transcode.MediaSource
 	var ok bool
@@ -181,9 +179,8 @@ func webSubtitleInt(obj map[string]any, name string) (value int64, present, ok b
 	return int64(float), true, true
 }
 
-// webSubtitleStream fills the stream fields the source key and the track builder
-// read. A bad string, integer or bool field rejects the whole source, as the
-// previous whole-MediaSource unmarshal failure did.
+// webSubtitleStream fills the stream fields the source key and track builder
+// read; a bad string, integer or bool rejects the whole source.
 func webSubtitleStream(obj map[string]any, stream *transcode.Stream) bool {
 	var ok bool
 	for _, f := range []struct {
