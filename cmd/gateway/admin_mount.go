@@ -82,7 +82,7 @@ func mountAdmin(
 	app core.App,
 	cfg adminConfig,
 	registry *telemetry.Registry,
-	acquireReconfigure func(ctx context.Context, force bool) (release func(), err error),
+	acquireReconfigure func(ctx context.Context, force bool) (release func(swapped bool), err error),
 	webReady bool,
 	startedAt time.Time,
 	bootID string,

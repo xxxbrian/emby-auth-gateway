@@ -108,16 +108,7 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 	if offset < 0 || length <= 0 || length > a.media.Size-offset {
 		return nil, transcode.ErrSource
 	}
-	// Acquire once per source transfer, before validating its binding. A run
-	// must not hold another read lock while making these requests: Go RWMutex
-	// blocks new readers behind a waiting reconfiguration writer.
-	a.server.beginMediaCopy()
-	ownsGate := true
-	defer func() {
-		if ownsGate {
-			a.server.endMediaCopy()
-		}
-	}()
+	generation := a.server.mediaGate.generation.Load()
 	upstream, err := a.snapshot(ctx)
 	if err != nil {
 		return nil, err
@@ -188,6 +179,15 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		if response.StatusCode == http.StatusOK && offset == 0 && response.ContentLength == a.media.Size {
 			good = true
 		}
+		if !good {
+			_ = response.Body.Close()
+			return nil, transcode.ErrSource
+		}
+		copyCtx, release := a.server.mediaGate.begin(ctx, generation)
+		if release == nil {
+			_ = response.Body.Close()
+			return nil, transcode.ErrSource
+		}
 		a.mu.Lock()
 		etag := response.Header.Get("ETag")
 		if a.etag != "" && etag != "" && a.etag != etag {
@@ -199,10 +199,14 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		a.mu.Unlock()
 		if !good {
 			_ = response.Body.Close()
+			release()
 			return nil, transcode.ErrSource
 		}
-		ownsGate = false
-		return &audioSourceBody{Reader: io.LimitReader(response.Body, length), body: response.Body, release: a.server.endMediaCopy, meter: a.server.meter, etag: etag}, nil
+		stop := context.AfterFunc(copyCtx, func() { _ = response.Body.Close() })
+		return &audioSourceBody{
+			Reader: io.LimitReader(response.Body, length), body: response.Body, meter: a.server.meter, etag: etag,
+			release: func() { stop(); release() },
+		}, nil
 	}
 	return nil, transcode.ErrSource
 }

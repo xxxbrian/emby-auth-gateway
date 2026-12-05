@@ -33,24 +33,57 @@ func mediaItemIDForRequest(rel string) string {
 	return ""
 }
 
-func (s *Server) writeMediaResponseOrAbort(ex *proxyExchange, resp *http.Response) {
-	w := ex.w
-	owner, eligible := resp.Body.(*onceReadCloser)
-	if s.mediaBuffer == nil || !eligible {
-		setContentLength(w.Header(), resp.ContentLength)
-		w.WriteHeader(resp.StatusCode)
-		s.copyMediaReaderOrAbort(ex, resp.Body, resp.ContentLength, resp.StatusCode)
+type mediaResponse struct {
+	response *http.Response
+	reader   io.Reader
+	length   int64
+	kind     proxyResponseKind
+}
+
+func (s *Server) writeMediaResponseOrAbort(ex *proxyExchange, media mediaResponse) {
+	w, resp := ex.w, media.response
+	s.clearMediaWriteDeadlineNow(ex, resp)
+	owner, wrapped := resp.Body.(*onceReadCloser)
+	var base []byte
+	if s.mediaBuffer != nil && wrapped && media.reader == nil {
+		base = make([]byte, mediaCopyBufferSize)
+	}
+
+	ctx, release := s.mediaGate.begin(ex.r.Context(), ex.mediaGeneration)
+	if release == nil {
+		panic(http.ErrAbortHandler)
+	}
+	defer release()
+
+	var synchronousSource *onceReadCloser
+	if wrapped {
+		defer owner.Close()
+		if base == nil {
+			synchronousSource = owner
+		}
+	}
+	defer interruptMediaIO(ctx, w, synchronousSource)()
+	if ctx.Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
+	commitProxyResponseHeaders(ex, resp, media.kind)
+	copyExchange := *ex
+	copyExchange.r = ex.r.WithContext(ctx)
+	if base != nil {
+		s.copyBufferedMediaResponseOrAbort(&copyExchange, resp, owner, base)
 		return
 	}
 
-	base := make([]byte, mediaCopyBufferSize)
-	s.copyBufferedMediaResponseOrAbort(ex, resp, owner, base)
+	src := media.reader
+	if src == nil {
+		src = resp.Body
+	}
+	setContentLength(w.Header(), media.length)
+	w.WriteHeader(resp.StatusCode)
+	s.copyMediaReaderOrAbort(&copyExchange, src, media.length, resp.StatusCode)
 }
 
 func (s *Server) copyBufferedMediaResponseOrAbort(ex *proxyExchange, resp *http.Response, owner *onceReadCloser, base []byte) {
-	s.beginMediaCopy()
-	defer s.endMediaCopy()
-
 	result := s.copyBufferedMediaResponse(ex, resp, owner, base)
 	if result.Err == nil {
 		return
@@ -188,10 +221,6 @@ func (s *Server) registerMediaBufferRequest(rel string, session *Session, mediaM
 
 func (s *Server) copyMediaReaderOrAbort(ex *proxyExchange, src io.Reader, expectedLength int64, upstreamStatus int) {
 	w, r, rel, session := ex.w, ex.r, ex.route.rel, ex.session
-	// Shared media gate + inflight counter for reconfigure exclusion (not async telemetry).
-	s.beginMediaCopy()
-	defer s.endMediaCopy()
-
 	mediaMode := mediaModeForRequest(r, rel)
 	method := ""
 	if r != nil {

@@ -34,7 +34,7 @@ type reauthFixture struct {
 	csrf     string
 }
 
-func newReauthFixture(t *testing.T, acquire func(context.Context, bool) (func(), error)) *reauthFixture {
+func newReauthFixture(t *testing.T, acquire func(context.Context, bool) (func(bool), error)) *reauthFixture {
 	t.Helper()
 	app := newTestApp(t)
 	su := createSuperuser(t, app, "reauth@example.test", "SuperSecret1!")
@@ -266,12 +266,12 @@ func reconfigureBody(url string, force bool) map[string]any {
 func TestReconfigureKeepsTicketWhenRefusedBeforeTheSwap(t *testing.T) {
 	var busy bool
 	var upstream *reconfigureUpstream
-	f := newReauthFixture(t, func(_ context.Context, force bool) (func(), error) {
+	f := newReauthFixture(t, func(_ context.Context, force bool) (func(bool), error) {
 		if busy {
 			return nil, errors.New("active media")
 		}
 		upstream.record(fmt.Sprintf("gate force=%t", force))
-		return func() { upstream.record("release") }, nil
+		return func(swapped bool) { upstream.record(fmt.Sprintf("release swapped=%t", swapped)) }, nil
 	})
 	upstream = newReconfigureUpstream(t, f.app)
 	ticket := f.ticket(t)
@@ -316,7 +316,7 @@ func TestReconfigureKeepsTicketWhenRefusedBeforeTheSwap(t *testing.T) {
 		t.Fatalf("retry code=%d body=%s", rr.Code, rr.Body.String())
 	}
 	// Pre-check (gate+release), probe login, gate+release around the swap, old token logout.
-	want := "[gate force=false release login gate force=false release logout]"
+	want := "[gate force=false release swapped=false login gate force=false release swapped=true logout]"
 	if events := upstream.snapshot(); fmt.Sprint(events) != want {
 		t.Fatalf("events=%v want %s", events, want)
 	}
@@ -347,9 +347,9 @@ func TestInvalidProbeMetadataKeepsReauthTicket(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var swaps int
-			f := newReauthFixture(t, func(context.Context, bool) (func(), error) {
+			f := newReauthFixture(t, func(context.Context, bool) (func(bool), error) {
 				swaps++
-				return func() {}, nil
+				return func(bool) {}, nil
 			})
 			upstream := newReconfigureUpstream(t, f.app)
 			before, err := controlplane.LoadUpstreamState(f.app)

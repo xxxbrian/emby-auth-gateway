@@ -76,10 +76,12 @@ join without a direct identity.
 
 The current buffered copy has one producer goroutine reading the upstream body
 and acquiring either its reusable base or an optional chunk. The consumer drains
-the copy queue and writes downstream. The media gate is held for the complete
-copy, optional controller accounting is mutex-authoritative, and the transfer
-meter uses atomic byte updates with `TransferHandle.End` removing the active
-meter entry. Observability MUST fit those existing ownership boundaries.
+the copy queue and writes downstream. The admission registered with the media
+gate lasts through the complete copy and cleanup. Optional controller accounting
+is mutex-authoritative, and the transfer meter uses atomic byte updates with
+`TransferHandle.End` removing the active meter entry. Observability MUST fit
+those ownership boundaries. Media admission and reconfiguration use the gate
+and active job state independently of observation.
 
 ## Scope And Non-Goals
 

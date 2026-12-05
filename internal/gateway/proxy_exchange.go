@@ -24,6 +24,7 @@ type proxyExchange struct {
 	playbackOptions   *playbackOptions
 	subtitlesFiltered bool
 	mediaSource       string
+	mediaGeneration   uint64
 }
 
 // proxyRewriter carries the immutable identity projection used to rewrite one

@@ -58,7 +58,7 @@ func createSuperuser(t *testing.T, app core.App, email, password string) *core.R
 }
 
 // noMediaGate is a reconfigure gate that never finds active media.
-func noMediaGate(context.Context, bool) (func(), error) { return func() {}, nil }
+func noMediaGate(context.Context, bool) (func(bool), error) { return func(bool) {}, nil }
 
 func buildHandler(t *testing.T, app core.App, sessions *adminauth.Store) http.Handler {
 	t.Helper()

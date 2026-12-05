@@ -49,16 +49,12 @@ func TestMediaBufferServerEnabledAndDisabledResponses(t *testing.T) {
 			if tt.contentLength < 0 && writer.Header().Get("Content-Length") != "" {
 				t.Fatalf("unexpected Content-Length=%q", writer.Header().Get("Content-Length"))
 			}
+			_ = owner.Close()
+			if body.closeCount != 1 {
+				t.Fatalf("source closes=%d", body.closeCount)
+			}
 			if tt.enabled {
-				if body.closeCount != 1 {
-					t.Fatalf("enabled source closes=%d", body.closeCount)
-				}
 				assertMediaBufferServerIdle(t, controller)
-			} else {
-				if body.closeCount != 0 {
-					t.Fatalf("disabled copier closed source %d times", body.closeCount)
-				}
-				_ = owner.Close()
 			}
 		})
 	}
@@ -223,7 +219,7 @@ func TestMediaBufferServerGateHeldThroughJoinAuditAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release()
+	release(false)
 }
 
 func TestMediaBufferServerProducerPanicRetiresResources(t *testing.T) {
@@ -242,7 +238,7 @@ func TestMediaBufferServerProducerPanicRetiresResources(t *testing.T) {
 				t.Fatalf("panic = %v, want %v", got, http.ErrAbortHandler)
 			}
 		}()
-		server.writeMediaResponseOrAbort(server.testExchange(writer, req, "/Videos/item/stream", &Session{}), resp)
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
 	}()
 	assertMediaBufferServerIdle(t, controller)
 	completion, ok := registry.TryCompletion()

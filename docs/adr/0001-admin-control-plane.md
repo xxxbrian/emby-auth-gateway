@@ -122,10 +122,13 @@ media streams, and charts read them from `/history/metrics`. Session liveness
   Order: bind body → validate →
   probe the new upstream → take the media gate → consume the ticket → swap; a
   refused or failed request leaves the ticket usable for the retry. The media
-  gate is held only around the stored-configuration swap, never across the
-  upstream login/probe. Block (409) while active playbacks/transfers unless
-  audited force; force waits for in-flight copies with a bounded (30 s),
-  request-cancellable wait that never blocks new copies, then 409. Reuse setup
+  gate is held during copy drain and the stored-configuration swap. The
+  upstream login and probe run before acquisition. Active copies, audio jobs,
+  or subtitle jobs return 409 unless force is set. Force closes admission,
+  interrupts in-flight copies, and waits up to 30 seconds for copy cleanup.
+  The wait ends early if the admin request is canceled. A successful swap
+  advances the media generation and stale selections abort before sending
+  headers. Playback observation is informational. Reuse setup
   probe/ownership/CAS/cleanup.
 - Audit: mutation success is not rolled back solely because `audit_logs` write
   fails; failures are logged. Force reconfigure returns `audit_warning` in JSON

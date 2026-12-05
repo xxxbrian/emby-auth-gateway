@@ -14,65 +14,27 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
-type audioBindingStore struct {
-	*MemoryStore
-	loaded chan struct{}
-}
-
-func (s *audioBindingStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*UpstreamRuntime, error) {
-	select {
-	case s.loaded <- struct{}{}:
-	default:
-	}
-	return s.MemoryStore.LoadDefaultUpstreamRuntime(ctx)
-}
-
-func TestAudioSourceValidatesBindingUnderReconfigureGate(t *testing.T) {
+func TestAudioSourceRejectsIncompatibleBinding(t *testing.T) {
 	var requests atomic.Int32
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		http.ServeContent(w, r, "media", time.Time{}, strings.NewReader("01234567"))
 	}))
 	defer backend.Close()
-	store := &audioBindingStore{MemoryStore: NewMemoryStore(), loaded: make(chan struct{}, 10)}
-	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
+	store := NewMemoryStore()
+	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	s := NewServer(Config{}, store)
 	source := testAudioSource(s, backend.URL)
-	release, err := s.TryAcquireReconfigure(context.Background(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	started := make(chan struct{})
-	result := make(chan error, 1)
-	go func() {
-		close(started)
-		body, err := source.Open(context.Background(), 0, 4)
-		if body != nil {
-			_ = body.Close()
-		}
-		result <- err
-	}()
-	<-started
-	select {
-	case <-store.loaded:
-		release()
-		t.Fatal("source binding read before acquiring its transfer gate")
-	case <-time.After(20 * time.Millisecond):
-	}
-	store.mu.Lock()
 	changed := store.UpstreamSources["source"]
 	changed.ServerID = "different-server"
 	store.UpstreamSources["source"] = changed
-	store.mu.Unlock()
-	release()
-	select {
-	case err := <-result:
-		if !errors.Is(err, transcode.ErrSource) {
-			t.Fatalf("source change: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("source request did not leave reconfiguration")
+	body, err := source.Open(t.Context(), 0, 4)
+	if body != nil {
+		_ = body.Close()
+	}
+	if !errors.Is(err, transcode.ErrSource) {
+		t.Fatalf("source change: %v", err)
 	}
 	if requests.Load() != 0 || s.ActiveMediaCopies() != 0 {
 		t.Fatal("stale source I/O or gate ownership remained")

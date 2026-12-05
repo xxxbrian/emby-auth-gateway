@@ -174,19 +174,25 @@ func (s *Server) handleAudioStream(ex *proxyExchange) bool {
 			return true
 		}
 	}
+	generation := s.mediaGate.generation.Load()
 	reader, _, err := m.Open(r.Context(), session.GatewayTokenHash, id, index)
 	if err != nil {
 		writeAudioError(w, err)
 		return true
 	}
+	s.clearMediaWriteDeadlineNow(ex, &http.Response{StatusCode: http.StatusOK})
+	ctx, release := s.mediaGate.begin(r.Context(), generation)
+	if release == nil {
+		_ = reader.Close()
+		panic(http.ErrAbortHandler)
+	}
+	defer release()
 	defer reader.Close()
+	defer interruptMediaIO(ctx, w, nil)()
 	w.Header().Set("Content-Type", "video/mp4")
 	if container == "ts" {
 		w.Header().Set("Content-Type", "video/mp2t")
 	}
-	s.clearMediaWriteDeadlineNow(ex, &http.Response{StatusCode: http.StatusOK})
-	s.beginMediaCopy()
-	defer s.endMediaCopy()
 	var transfer *telemetry.TransferHandle
 	if s.meter != nil {
 		transfer = s.meter.BeginTransfer(telemetry.TransferMeta{
@@ -197,7 +203,10 @@ func (s *Server) handleAudioStream(ex *proxyExchange) bool {
 		// ServeContent reports no error; a client leaving is not a failure.
 		defer func() { transfer.End(nil) }()
 	}
-	http.ServeContent(newCountedWriter(w, s.meter, transfer), r, file, time.Time{}, reader)
+	http.ServeContent(newCountedWriter(w, s.meter, transfer), r.WithContext(ctx), file, time.Time{}, reader)
+	if ctx.Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
 	return true
 }
 
