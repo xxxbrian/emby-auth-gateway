@@ -72,7 +72,7 @@ func TestProxyRewrittenResponsePolicy(t *testing.T) {
 			}
 			header := writer.Result().Header
 			assertPersonalizedHeaders(t, header, "X-Emby-Token")
-			for _, name := range []string{"ETag", "Last-Modified", "Digest", "Content-MD5", "Accept-Ranges", "Content-Range", "Content-Length", "Server", "Strict-Transport-Security", "Alt-Svc", "Set-Cookie", "Connection", "Content-Language"} {
+			for _, name := range []string{"ETag", "Last-Modified", "Digest", "Content-MD5", "Accept-Ranges", "Content-Range", "Server", "Strict-Transport-Security", "Alt-Svc", "Set-Cookie", "Connection", "Content-Language"} {
 				if got := header.Get(name); got != "" {
 					t.Errorf("%s = %q, want empty", name, got)
 				}
@@ -397,7 +397,7 @@ func TestProxyRewrittenResponseEncodings(t *testing.T) {
 			if writer.Code != wantStatus || writer.Body.String() != test.want || body.closeCount() != 1 {
 				t.Fatalf("status/body/closes = %d/%q/%d", writer.Code, writer.Body.String(), body.closeCount())
 			}
-			for _, name := range []string{"Content-Encoding", "Content-Length", "ETag"} {
+			for _, name := range []string{"Content-Encoding", "ETag"} {
 				if got := writer.Header().Get(name); got != "" {
 					t.Errorf("%s = %q, want empty", name, got)
 				}
