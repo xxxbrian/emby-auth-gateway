@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
@@ -17,6 +18,15 @@ import (
 const (
 	sessionTTL  = 5 * time.Minute
 	playbackTTL = 90 * time.Second
+
+	// expireInterval bounds the full session/playback sweep. It used to run on
+	// every observe event; a TTL sweep at 1 Hz is exact enough for the 5m/90s
+	// lifetimes and keeps the consumer goroutine off the whole table.
+	expireInterval = time.Second
+
+	// heapSampleInterval reuses one heap reading across the /live frames of
+	// every connected admin tab.
+	heapSampleInterval = time.Second
 
 	// The rings hold only what /live and the history recorder read: the 1s
 	// ring covers the 10s rates plus the 1s peaks of minutes the recorder has
@@ -52,6 +62,13 @@ type Registry struct {
 	playbacks map[string]*playbackState
 	upstream  upstreamState
 
+	// sweeps counts executed expiry sweeps; sampledAt is the last heap sample.
+	sweeps     atomic.Uint64
+	lastSweep  atomic.Int64
+	sampledAt  atomic.Int64
+	lastHeap   atomic.Uint64
+	heapSample func() uint64
+
 	// stopped hands explicitly stopped playbacks (with their final report)
 	// to the history recorder, so playbacks shorter than one recorder tick
 	// and the final position are never lost.
@@ -86,6 +103,7 @@ func New(emitter *observe.Emitter) *Registry {
 		bootID:          bootID,
 		started:         time.Now().UTC(),
 		now:             func() time.Time { return time.Now().UTC() },
+		heapSample:      readHeapBytes,
 		sessions:        make(map[string]*sessionState),
 		playbacks:       make(map[string]*playbackState),
 		stopped:         NewHandoff[Playback](stoppedPlaybackCapacity),
@@ -317,9 +335,8 @@ func (r *Registry) LiveSnapshot() Snapshot {
 	now := r.now()
 	audio := r.TranscodingSnapshot().Aggregate
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
 	goroutines := runtime.NumGoroutine()
+	heap := r.heapBytes()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -367,7 +384,7 @@ func (r *Registry) LiveSnapshot() Snapshot {
 		},
 		Runtime: RuntimeStatus{
 			Goroutines: goroutines,
-			HeapBytes:  ms.HeapAlloc,
+			HeapBytes:  heap,
 		},
 		Transcoding: audio,
 	}
@@ -410,7 +427,7 @@ func (r *Registry) handle(ev observe.Event) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.expireLocked(at)
+	r.expireIfDueLocked(at)
 
 	// Only KindRequest counts requests and errors: one event per client
 	// request with its final status. Upstream attempts, auth refreshes,
@@ -653,6 +670,40 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 // may hold r.mu; the meter uses its own lock.
 func (r *Registry) activeTransferCountLocked() int {
 	return r.meter.ActiveTransferCount()
+}
+
+func (r *Registry) expireIfDueLocked(now time.Time) {
+	last := r.lastSweep.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < expireInterval {
+		return
+	}
+	r.lastSweep.Store(now.UnixNano())
+	r.sweeps.Add(1)
+	r.expireLocked(now)
+}
+
+// heapBytes returns the cached heap reading, refreshed at most once per
+// interval. /live builds a frame per admin tab every 2s; ReadMemStats would
+// stop the world for each of them.
+func (r *Registry) heapBytes() uint64 {
+	now := r.now()
+	last := r.sampledAt.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < heapSampleInterval {
+		return r.lastHeap.Load()
+	}
+	sample := uint64(0)
+	if r.heapSample != nil {
+		sample = r.heapSample()
+	}
+	r.lastHeap.Store(sample)
+	r.sampledAt.Store(now.UnixNano())
+	return sample
+}
+
+func readHeapBytes() uint64 {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
 }
 
 func (r *Registry) expireLocked(now time.Time) {

@@ -174,14 +174,11 @@ func (s *Server) serveReady(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveDiskAsset(w http.ResponseWriter, r *http.Request, assetPath string, canary bool) {
 	// Host injection is serve-time only: on-disk bytes are never modified.
 	if needsHostInject(assetPath) {
-		data, err := s.readAssetLimited(assetPath, maxInjectFileBytes)
-		if err != nil {
+		body, etag, ok := s.injectedAsset(r, assetPath)
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		host := injectHostForRequest(r, s.fallbackHost)
-		body := rewriteHostPlaceholder(data, host)
-		etag := etagForBytes(body)
 
 		h := w.Header()
 		h.Set("Content-Type", contentTypeFor(assetPath))
@@ -251,27 +248,35 @@ func (s *Server) openAssetFile(assetPath string) (*os.File, error) {
 	return f, nil
 }
 
-func (s *Server) readAssetLimited(assetPath string, limit int64) ([]byte, error) {
+// injectedAsset returns the host-rewritten body and ETag for one injected JS
+// asset. The rewrite is memoised per (asset, host, file version): revalidation
+// and repeated page loads must not re-read and re-hash the file.
+func (s *Server) injectedAsset(r *http.Request, assetPath string) ([]byte, string, bool) {
+	host := injectHostForRequest(r, s.fallbackHost)
 	f, err := s.openAssetFile(assetPath)
 	if err != nil {
-		return nil, err
+		return nil, "", false
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil {
-		return nil, err
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, "", false
 	}
-	if st.Size() > limit {
-		return nil, fmt.Errorf("file exceeds size limit")
+	if st.Size() > maxInjectFileBytes {
+		return nil, "", false
 	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, err
+	size, mtime := st.Size(), st.ModTime().UnixNano()
+	if cached, ok := s.injectCache.lookup(assetPath, host, size, mtime); ok {
+		return cached.body, cached.etag, true
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("file exceeds size limit")
+	data, err := io.ReadAll(io.LimitReader(f, maxInjectFileBytes+1))
+	if err != nil || int64(len(data)) > maxInjectFileBytes {
+		return nil, "", false
 	}
-	return data, nil
+	body := rewriteHostPlaceholder(data, host)
+	etag := etagForBody(body)
+	s.injectCache.store(assetPath, host, size, mtime, body, etag)
+	return body, etag, true
 }
 
 func etagForFileInfo(st os.FileInfo) string {

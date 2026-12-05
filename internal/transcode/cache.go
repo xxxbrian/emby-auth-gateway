@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -218,16 +219,28 @@ func (c *catalog) stats() (used, reserved, pinned int64, hits, misses, evictions
 	}
 	return c.used, c.reserved, pinned, c.hits, c.misses, c.evictions
 }
-func (c *catalog) keys(prefix string) map[string]int64 {
+
+// sizesByJob groups retained artifact bytes by job and segment index. It takes
+// the catalog lock itself so observation does not hold the manager lock across
+// an O(entries) copy, which would block Open, serveInput and worker callbacks.
+func (c *catalog) sizesByJob() map[string]map[string]int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := map[string]int64{}
+	grouped := make(map[string]map[string]int64, len(c.entries))
 	for key, a := range c.entries {
-		if len(key) >= len(prefix) && key[:len(prefix)] == prefix && !a.retired {
-			out[key] = a.size
+		if a.retired {
+			continue
 		}
+		id, index, ok := strings.Cut(key, "/")
+		if !ok {
+			continue
+		}
+		if grouped[id] == nil {
+			grouped[id] = map[string]int64{}
+		}
+		grouped[id][index] = a.size
 	}
-	return out
+	return grouped
 }
 func (c *catalog) store(key string, data []byte) error {
 	w, err := c.begin(key)

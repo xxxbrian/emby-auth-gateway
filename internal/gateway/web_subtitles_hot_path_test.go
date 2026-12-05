@@ -1,0 +1,68 @@
+package gateway
+
+import (
+	"encoding/json"
+	"reflect"
+	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
+)
+
+// The per-source json.Marshal + json.Unmarshal existed only to fill
+// transcode.MediaSource. The direct decode must accept, reject and produce
+// exactly what the round trip did on the handler's own json.Number input, or an
+// Emby Web response would change behaviour.
+func TestWebSubtitleSourceDecodeMatchesRoundTrip(t *testing.T) {
+	cases := []struct{ name, raw string }{
+		{"plain", `{"Id":"a","Size":10,"RunTimeTicks":20,"MediaStreams":[]}`},
+		{"explicit null default subtitle", `{"Id":"a","DefaultSubtitleStreamIndex":null}`},
+		{"default subtitle present", `{"Id":"a","DefaultSubtitleStreamIndex":2}`},
+		{"null size and name", `{"Id":"a","Size":null,"Name":null,"Container":null}`},
+		{"lowercase keys", `{"id":"a","size":5}`},
+		{"non-string name", `{"Id":"a","Size":16,"Name":7}`},
+		{"non-string container", `{"Id":"a","Size":16,"Container":["mkv"]}`},
+		{"string stream index", `{"Id":"a","MediaStreams":[{"Index":"0","Type":"Video"}]}`},
+		{"fractional stream index", `{"Id":"a","MediaStreams":[{"Index":1.5}]}`},
+		{"null stream index", `{"Id":"a","MediaStreams":[{"Index":null,"Type":"Video"}]}`},
+		{"subtitles", `{"Id":"a","DefaultSubtitleStreamIndex":2,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"},{"Index":2,"Type":"Subtitle","Codec":"subrip","IsExternal":true}]}`},
+		{"non-object stream", `{"Id":"a","MediaStreams":["junk"]}`},
+		{"streams not a list", `{"Id":"a","MediaStreams":"not-a-list"}`},
+		{"non-string header", `{"Id":"a","RequiredHttpHeaders":{"X-A":1}}`},
+		{"empty id", `{"Id":"","Size":1}`},
+	}
+	// compare projects the fields the subtitle pipeline reads into a comparable
+	// value, so parity is one equality check instead of one per field.
+	compare := func(m transcode.MediaSource) [9]any {
+		var def any
+		if m.DefaultSubtitleStreamIndex != nil {
+			def = *m.DefaultSubtitleStreamIndex
+		}
+		return [9]any{m.ID, m.Name, m.Container, m.DirectStreamURL, m.Size, m.RunTimeTicks, def, m.MediaStreams, m.RequiredHTTPHeaders}
+	}
+	upstream := testUpstreamSnapshot("https://upstream.invalid/emby")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var obj map[string]any
+			if err := decodeEmbyJSON([]byte(tc.raw), &obj); err != nil {
+				t.Fatal(err)
+			}
+			got, gotOK := webSubtitleMediaSource(obj)
+			data, _ := json.Marshal(obj)
+			var want transcode.MediaSource
+			wantOK := json.Unmarshal(data, &want) == nil && want.ID != ""
+			if gotOK != wantOK {
+				t.Fatalf("accept=%v want=%v", gotOK, wantOK)
+			}
+			if !gotOK {
+				return
+			}
+			if !reflect.DeepEqual(compare(got), compare(want)) {
+				t.Fatalf("got %+v want %+v", got, want)
+			}
+			// The source key derived from the decode must match the old one.
+			if left, right := subtitleSourceKey(upstream, "item", got), subtitleSourceKey(upstream, "item", want); left != right {
+				t.Fatalf("source key %q want %q", left, right)
+			}
+		})
+	}
+}

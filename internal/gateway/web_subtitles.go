@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -57,6 +58,138 @@ func subtitleSourceKey(upstream upstreamRequestSnapshot, itemID string, media tr
 	data, _ := json.Marshal([]any{upstream.baseURL, upstream.serverID, upstream.userID, itemID, media.ID, media.Size, media.RunTimeTicks, media.Container, facts})
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// webSubtitleMediaSource reads one MediaSource from an already-decoded JSON
+// object. The per-source json.Marshal + json.Unmarshal existed only to fill
+// transcode.MediaSource; this walks the same fields and reproduces
+// encoding/json's acceptance rules exactly, so a malformed source is rejected
+// and an explicit null still yields a nil pointer.
+func webSubtitleMediaSource(obj map[string]any) (transcode.MediaSource, bool) {
+	var media transcode.MediaSource
+	id, ok := webSubtitleText(obj, "Id")
+	if !ok || id == "" {
+		return transcode.MediaSource{}, false
+	}
+	media.ID = id
+	for name, target := range map[string]*string{
+		"Name": &media.Name, "Container": &media.Container, "DirectStreamUrl": &media.DirectStreamURL,
+	} {
+		text, ok := webSubtitleText(obj, name)
+		if !ok {
+			return transcode.MediaSource{}, false
+		}
+		*target = text
+	}
+	for name, target := range map[string]*int64{"Size": &media.Size, "RunTimeTicks": &media.RunTimeTicks} {
+		number, _, ok := webSubtitleInt(obj, name)
+		if !ok {
+			return transcode.MediaSource{}, false
+		}
+		*target = number
+	}
+	// An explicit null leaves the pointer nil, matching a *int target.
+	if index, present, ok := webSubtitleInt(obj, "DefaultSubtitleStreamIndex"); !ok {
+		return transcode.MediaSource{}, false
+	} else if present {
+		converted := int(index)
+		media.DefaultSubtitleStreamIndex = &converted
+	}
+	if headers, ok := mapField(obj, "RequiredHttpHeaders"); ok {
+		media.RequiredHTTPHeaders = make(map[string]string, len(headers))
+		for key, raw := range headers {
+			value, ok := raw.(string)
+			if !ok {
+				// encoding/json refuses a non-string map value; keep that.
+				return transcode.MediaSource{}, false
+			}
+			media.RequiredHTTPHeaders[key] = value
+		}
+	}
+	if raw, present := obj["MediaStreams"]; present && raw != nil {
+		streams, ok := raw.([]any)
+		if !ok {
+			return transcode.MediaSource{}, false
+		}
+		// A present list decodes to an empty non-nil slice, as the old
+		// unmarshal did; nil stays reserved for an absent or null key.
+		media.MediaStreams = make([]transcode.Stream, 0, len(streams))
+		for _, entry := range streams {
+			stream, ok := entry.(map[string]any)
+			if !ok {
+				// encoding/json refuses a non-object array element; keep that.
+				return transcode.MediaSource{}, false
+			}
+			decoded, ok := webSubtitleStream(stream)
+			if !ok {
+				return transcode.MediaSource{}, false
+			}
+			media.MediaStreams = append(media.MediaStreams, decoded)
+		}
+	}
+	return media, true
+}
+
+// webSubtitleText mirrors a JSON string field: absent and null read as empty,
+// a non-string is a decode error.
+func webSubtitleText(obj map[string]any, name string) (string, bool) {
+	value, ok := field(obj, name)
+	if !ok || value == nil {
+		return "", true
+	}
+	text, ok := value.(string)
+	return text, ok
+}
+
+// webSubtitleInt mirrors an integer field. present reports a non-null value, so
+// a *int target can keep nil for an explicit null. Only integral JSON numbers
+// decode: a string or a fraction is an error, exactly as encoding/json did.
+func webSubtitleInt(obj map[string]any, name string) (value int64, present, ok bool) {
+	raw, found := field(obj, name)
+	if !found || raw == nil {
+		return 0, false, true
+	}
+	switch number := raw.(type) {
+	case json.Number:
+		parsed, err := number.Int64()
+		return parsed, true, err == nil
+	case float64:
+		if number != math.Trunc(number) || number < -1<<53 || number > 1<<53 {
+			return 0, true, false
+		}
+		return int64(number), true, true
+	default:
+		return 0, true, false
+	}
+}
+
+// webSubtitleStream mirrors the unmarshal shape for the fields the source key
+// and the track builder read. Rejecting a bad numeric field matches the old
+// whole-MediaSource unmarshal failure, which the source key depends on.
+func webSubtitleStream(obj map[string]any) (transcode.Stream, bool) {
+	var stream transcode.Stream
+	for name, target := range map[string]*string{
+		"Type": &stream.Type, "Codec": &stream.Codec, "Profile": &stream.Profile,
+		"DeliveryUrl": &stream.DeliveryURL, "DeliveryMethod": &stream.DeliveryMethod,
+	} {
+		text, ok := webSubtitleText(obj, name)
+		if !ok {
+			return transcode.Stream{}, false
+		}
+		*target = text
+	}
+	for name, target := range map[string]*int{
+		"Index": &stream.Index, "BitDepth": &stream.BitDepth, "Width": &stream.Width,
+		"Height": &stream.Height, "Channels": &stream.Channels, "SampleRate": &stream.SampleRate,
+	} {
+		number, _, ok := webSubtitleInt(obj, name)
+		if !ok {
+			return transcode.Stream{}, false
+		}
+		*target = int(number)
+	}
+	stream.IsExternal, _ = boolField(obj, "IsExternal")
+	return stream, true
 }
 
 // Only deliberate detail/PlaybackInfo requests can probe upstream subtitle
@@ -144,9 +277,8 @@ func (s *Server) prepareWebSubtitleSource(ctx context.Context, rw proxyRewriter,
 	if !ok {
 		return false
 	}
-	data, err := json.Marshal(obj)
-	var media transcode.MediaSource
-	if err != nil || json.Unmarshal(data, &media) != nil || itemID == "" || media.ID == "" {
+	media, ok := webSubtitleMediaSource(obj)
+	if !ok || itemID == "" {
 		obj["MediaStreams"] = filterSubtitleStreams(streams, nil)
 		obj["HasSubtitles"], obj["DefaultSubtitleStreamIndex"] = false, -1
 		return false

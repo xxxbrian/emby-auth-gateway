@@ -65,9 +65,10 @@ type Status struct {
 // Server is a read-only Emby Web asset handler backed by a directory on disk.
 type Server struct {
 	status       Status
-	root         string       // absolute assets root when Ready
-	dir          *anchoredDir // root-anchored FD; all serve opens are openat+O_NOFOLLOW
-	fallbackHost string       // host[:port] from PublicBaseURL, may be empty
+	root         string           // absolute assets root when Ready
+	dir          *anchoredDir     // root-anchored FD; all serve opens are openat+O_NOFOLLOW
+	fallbackHost string           // host[:port] from PublicBaseURL, may be empty
+	injectCache  *hostInjectCache // host rewrites of injected JS, memoised per file version
 }
 
 // canaryRelativePaths are the app.emby.media manual-server validation paths,
@@ -180,6 +181,7 @@ func New(cfg Config) (*Server, error) {
 		root:         abs,
 		dir:          dir,
 		fallbackHost: fallbackHost,
+		injectCache:  newHostInjectCache(),
 	}, nil
 }
 

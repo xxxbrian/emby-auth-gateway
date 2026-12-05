@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 )
 
@@ -12,6 +13,25 @@ const (
 	mediaDirectionUpstream   = "upstream"
 	mediaDirectionDownstream = "downstream"
 )
+
+// mediaCopyBufferPool recycles the fixed copy scratch. A buffer is owned by one
+// copy at a time and returns to the pool only after the producer goroutine has
+// joined, so the buffered path's private-base rule still holds.
+var mediaCopyBufferPool = sync.Pool{New: func() any { return new([mediaCopyBufferSize]byte) }}
+
+func acquireMediaCopyBuffer() *[mediaCopyBufferSize]byte {
+	buffer, ok := mediaCopyBufferPool.Get().(*[mediaCopyBufferSize]byte)
+	if !ok || buffer == nil {
+		return new([mediaCopyBufferSize]byte)
+	}
+	return buffer
+}
+
+func releaseMediaCopyBuffer(buffer *[mediaCopyBufferSize]byte) {
+	if buffer != nil {
+		mediaCopyBufferPool.Put(buffer)
+	}
+}
 
 var (
 	errMediaLengthMismatch = errors.New("upstream media length mismatch")
@@ -57,10 +77,11 @@ func copyMediaBody(dst io.Writer, src io.Reader, expectedLength int64) mediaCopy
 		return result
 	}
 
-	buffer := make([]byte, mediaCopyBufferSize)
+	buffer := acquireMediaCopyBuffer()
+	defer releaseMediaCopyBuffer(buffer)
 	emptyReads := 0
 	for {
-		n, readErr := src.Read(buffer)
+		n, readErr := src.Read(buffer[:])
 		if n < 0 || n > len(buffer) {
 			return finish(mediaDirectionUpstream, ErrInvalidMediaRead)
 		}

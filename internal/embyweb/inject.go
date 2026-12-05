@@ -178,7 +178,7 @@ func rewriteHostPlaceholder(data []byte, host string) []byte {
 	return bytes.ReplaceAll(data, injectHostPlaceholder, []byte(host))
 }
 
-func etagForBytes(data []byte) string {
-	sum := sha256.Sum256(data)
+func etagForBody(body []byte) string {
+	sum := sha256.Sum256(body)
 	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
