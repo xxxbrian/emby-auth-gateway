@@ -17,12 +17,13 @@ import (
 )
 
 func TestProxyClientRedirectSameOriginPreservesHeaders(t *testing.T) {
+	const base = "/tenant%2fregion//%62ase"
 	server := NewServer(Config{}, NewMemoryStore())
-	req := httptest.NewRequest(http.MethodGet, "https://EXAMPLE.test/base/video", nil)
-	req = req.WithContext(server.withRedirectPathPolicy(req.Context(), "https://EXAMPLE.test/base"))
+	req := httptest.NewRequest(http.MethodGet, "https://EXAMPLE.test"+base+"/video", nil)
+	req = req.WithContext(server.withRedirectPathPolicy(req.Context(), "https://EXAMPLE.test"+base))
 	req.Header.Set("Authorization", "credential")
 	req.Header.Set("X-Emby-Token", "token")
-	next := httptest.NewRequest(http.MethodGet, "https://example.test/base/next", nil)
+	next := httptest.NewRequest(http.MethodGet, "https://example.test"+base+"/next", nil)
 	next.Header = req.Header.Clone()
 
 	if err := server.proxyClient.CheckRedirect(next, []*http.Request{req}); err != nil {

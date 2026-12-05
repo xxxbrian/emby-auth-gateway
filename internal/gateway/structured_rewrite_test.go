@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,11 +17,12 @@ func TestBackendURLPreservesEscapingAndTrailingSlash(t *testing.T) {
 		name, base, rel, want string
 		wantErr               bool
 	}{
-		{"escaped base", "https://up.test/viewer/%62ase", "/Items/item-1/PlaybackInfo", "/viewer/%62ase/Items/item-1/PlaybackInfo", false},
+		{"escaped base", "https://up.test/viewer//%62ase", "/Items/item-1/PlaybackInfo", "/viewer//%62ase/Items/item-1/PlaybackInfo", false},
 		{"escaped slash in base", "https://up.test/media%2Ftenant/emby", "/Items/item-1/PlaybackInfo", "/media%2Ftenant/emby/Items/item-1/PlaybackInfo", false},
 		{"trailing slash", "https://up.test/viewer/%62ase", "/web/", "/viewer/%62ase/web/", false},
 		{"root slash", "https://up.test/viewer/%62ase", "/", "/viewer/%62ase/", false},
 		{"base trailing slash", "https://up.test/viewer/%62ase/", "/Items/a", "/viewer/%62ase/Items/a", false},
+		{"base without relative path", "https://up.test/viewer//%62ase/", "", "/viewer//%62ase/", false},
 		{"escaped relative", "https://up.test/viewer/%62ase", "/Videos/item-1/original%20clip%2Bnotes.mkv", "/viewer/%62ase/Videos/item-1/original%20clip%2Bnotes.mkv", false},
 		{"empty base path", "https://up.test", "/web/", "/web/", false},
 		{"dotdot contained", "https://up.test/viewer/%62ase", "/../secret", "/viewer/%62ase/secret", false},
@@ -30,17 +30,11 @@ func TestBackendURLPreservesEscapingAndTrailingSlash(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			u, err := backendURL(tc.base, tc.rel)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("backendURL(%q, %q) = %q, want error", tc.base, tc.rel, u)
-				}
-				return
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("backendURL(%q, %q) = %v, %v, want error %t", tc.base, tc.rel, u, err, tc.wantErr)
 			}
-			if err != nil {
-				t.Fatalf("backendURL(%q, %q): %v", tc.base, tc.rel, err)
-			}
-			if got := u.EscapedPath(); got != tc.want {
-				t.Fatalf("EscapedPath() = %q, want %q", got, tc.want)
+			if err == nil && u.EscapedPath() != tc.want {
+				t.Fatalf("EscapedPath() = %q, want %q", u.EscapedPath(), tc.want)
 			}
 		})
 	}
@@ -48,31 +42,22 @@ func TestBackendURLPreservesEscapingAndTrailingSlash(t *testing.T) {
 
 func TestEscapedUpstreamBaseOrdinaryAndDownloadFallbackRegression(t *testing.T) {
 	t.Parallel()
-	const base, escapedBase = "/viewer/base", "/viewer/%62ase"
+	const base = "/tenant%2fregion//%62ase"
 	const escapedItem = "%69tem%201"
-	var mu sync.Mutex
-	var recorded []string
-	var latestQuery url.Values
-
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		recorded = append(recorded, r.Method+" "+r.URL.EscapedPath())
-		mu.Unlock()
-		switch strings.TrimSuffix(r.URL.Path, "/") {
-		case base + "/web/clip notes":
+		switch r.Method + " " + r.URL.EscapedPath() {
+		case "GET " + base + "/web/clip%20notes/":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"ok":true}`)
-		case base + "/Users/backend-user/Items/Latest":
-			mu.Lock()
-			latestQuery = r.URL.Query()
-			mu.Unlock()
+		case "GET " + base + "/Users/backend-user/Items/Latest":
+			if query := r.URL.Query(); query.Get("UserId") != "backend-user" || query.Get("SearchTerm") != "test" || query.Get("api_key") != "backend-token" {
+				t.Errorf("latest query = %v", query)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `[{"Id":"movie-1","Type":"Movie","Name":"My latest test","ServerId":"backend-server"}]`)
-		case base + "/Items/item 1/Download":
-			w.Header().Set("Content-Type", "text/plain")
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, "download forbidden")
-		case base + "/Items/item 1/PlaybackInfo":
+		case "GET " + base + "/Items/" + escapedItem + "/Download":
+			http.Error(w, "download forbidden", http.StatusForbidden)
+		case "POST " + base + "/Items/" + escapedItem + "/PlaybackInfo":
 			writeTestJSON(w, embyPlaybackInfoResponseDTO{
 				PlaySessionID: "play-session",
 				MediaSources: []embyMediaSourceInfoDTO{{
@@ -81,58 +66,50 @@ func TestEscapedUpstreamBaseOrdinaryAndDownloadFallbackRegression(t *testing.T) 
 					SupportsDirectPlay: true, SupportsDirectStream: true,
 				}},
 			})
-		case base + "/Videos/item 1/original clip+notes.mkv":
+		case "GET " + base + "/Videos/" + escapedItem + "/original%20clip%2Bnotes.mkv/":
 			w.Header().Set("Content-Type", "video/x-matroska")
 			_, _ = io.WriteString(w, "stream-bytes")
-		case base + "/Items/redirect-denied":
-			w.Header().Set("Location", escapedBase+"/System/Configuration")
+		case "GET " + base + "/Items/redirect":
+			w.Header().Set("Location", base+r.URL.Query().Get("target"))
 			w.WriteHeader(http.StatusFound)
 		default:
-			http.Error(w, "unexpected path: "+r.URL.EscapedPath(), http.StatusNotFound)
+			t.Errorf("unexpected upstream request %s %s", r.Method, r.URL.EscapedPath())
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer backend.Close()
 
-	store, session := testStore(backend.URL+escapedBase), testSession()
+	store, session := testStore(backend.URL+base), testSession()
 	session.SyntheticUserID = "test"
 	store.Sessions[session.GatewayTokenHash] = session
 	store.PathPolicies = []PathPolicy{{ID: "deny-sys", Method: http.MethodGet, Path: "/System/Configuration", Action: "deny", Enabled: true}}
-	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store))
-	defer gw.Close()
+	gw := NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store)
 	get := func(path string) (int, string) {
-		resp := do(t, mustRequest(t, http.MethodGet, gw.URL+path, nil))
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		return resp.StatusCode, string(body)
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/emby"+path, nil))
+		return rec.Code, rec.Body.String()
 	}
-	if code, _ := get("/emby/web/clip%20notes/?api_key=gateway-token"); code != http.StatusOK {
-		t.Fatalf("ordinary escaped+trailing-slash status = %d, want 200", code)
+	if code, _ := get("/web/clip%20notes/?api_key=gateway-token"); code != http.StatusOK {
+		t.Errorf("ordinary escaped+trailing-slash status = %d, want 200", code)
 	}
-	if code, body := get("/emby/Users/test/Items/Latest?SearchTerm=test&UserId=test&api_key=gateway-token"); code != http.StatusOK || !strings.Contains(body, `"Name":"My latest test"`) || !strings.Contains(body, `"ServerId":"gateway-server"`) {
-		t.Fatalf("latest response = %d %s", code, body)
+	if code, body := get("/Users/test/Items/Latest?SearchTerm=test&UserId=test&api_key=gateway-token"); code != http.StatusOK || !strings.Contains(body, `"Name":"My latest test"`) || !strings.Contains(body, `"ServerId":"gateway-server"`) {
+		t.Errorf("latest response = %d %s", code, body)
 	}
-	if code, body := get("/emby/Items/" + escapedItem + "/Download?MediaSourceId=source-1&api_key=gateway-token"); code != http.StatusOK || body != "stream-bytes" {
-		t.Fatalf("download fallback = %d %q", code, body)
+	if code, body := get("/Items/" + escapedItem + "/Download?MediaSourceId=source-1&api_key=gateway-token"); code != http.StatusOK || body != "stream-bytes" {
+		t.Errorf("download fallback = %d %q", code, body)
 	}
-	if code, _ := get("/emby/Items/redirect-denied?api_key=gateway-token"); code != http.StatusForbidden {
-		t.Fatalf("denied redirect status = %d, want 403", code)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	wantPaths := []string{
-		"GET " + escapedBase + "/web/clip%20notes/",
-		"GET " + escapedBase + "/Users/backend-user/Items/Latest",
-		"GET " + escapedBase + "/Items/" + escapedItem + "/Download",
-		"POST " + escapedBase + "/Items/" + escapedItem + "/PlaybackInfo",
-		"GET " + escapedBase + "/Videos/" + escapedItem + "/original%20clip%2Bnotes.mkv/",
-		"GET " + escapedBase + "/Items/redirect-denied",
-	}
-	if !slices.Equal(recorded, wantPaths) {
-		t.Errorf("upstream paths =\n%v\nwant\n%v", recorded, wantPaths)
-	}
-	if latestQuery.Get("UserId") != "backend-user" || latestQuery.Get("SearchTerm") != "test" || latestQuery.Get("api_key") != "backend-token" {
-		t.Fatalf("latest query = %v", latestQuery)
+	for _, tc := range []struct {
+		target string
+		status int
+	}{
+		{"/web/clip%20notes/", http.StatusOK},
+		{"/System/%43onfiguration", http.StatusForbidden},
+		{"/Items/invalid%2Fpart", http.StatusBadGateway},
+		{"-elsewhere/Items/fixture", http.StatusBadGateway},
+	} {
+		if code, _ := get("/Items/redirect?api_key=gateway-token&target=" + url.QueryEscape(tc.target)); code != tc.status {
+			t.Errorf("redirect to %q = %d, want %d", tc.target, code, tc.status)
+		}
 	}
 }
 
@@ -313,8 +290,11 @@ func TestBufferedRequestCredentialRewriteLoopback(t *testing.T) {
 	for _, tc := range []struct{ ct, in, want string }{
 		{"application/json", `{"UserId":"test","Note":"test \u0067ateway-token","k-gateway-token-backend-token":"first","k-backend-token-backend-token":"middle","k-backend-token-\u0067ateway-token":"last"}`,
 			`{"UserId":"backend-user","Note":"test backend-token","k-backend-token-backend-token":"first","k-backend-token-backend-token":"middle","k-backend-token-backend-token":"last"}`},
-		{"application/x-www-form-urlencoded", "UserId=test&Note=before+test+gateway-token+after&k-gateway-token-backend-token=first&k-backend-token-backend-token=middle&k-gateway-token-backend-token=test&k-backend-token-%67ateway-token=last",
-			"Note=before+test+backend-token+after&UserId=backend-user&k-backend-token-backend-token=first&k-backend-token-backend-token=middle&k-backend-token-backend-token=test&k-backend-token-backend-token=last"},
+		{"application/x-www-form-urlencoded", "userid=test&UserId=other&userid=third", "userid=backend-user&UserId=other&userid=third"},
+		{"application/x-www-form-urlencoded", "UserId=test&Note=before+test+gateway-token+after&k-gateway-token-backend-token=first&userid=other&k-backend-token-backend-token=middle&k-gateway-token-backend-token=test&k-backend-token-%67ateway-token=last",
+			"UserId=backend-user&Note=before+test+backend-token+after&k-backend-token-backend-token=first&userid=other&k-backend-token-backend-token=middle&k-backend-token-backend-token=test&k-backend-token-backend-token=last"},
+		{"application/x-www-form-urlencoded", "flag&Note=before%20after", "flag&Note=before%20after"},
+		{"application/x-www-form-urlencoded", "UserId=test&Note=%zzgateway-token", "UserId=test&Note=%zzbackend-token"},
 		{"text/plain", "before test gateway-token after", "before test backend-token after"},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/emby/Items/fixture?api_key=gateway-token", strings.NewReader(tc.in))

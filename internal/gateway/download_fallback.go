@@ -177,10 +177,12 @@ func (rw proxyRewriter) downloadMediaReference(raw, itemID, mediaSourceID string
 		return nil, errDownloadFallbackUnavailable
 	}
 	mediaPath, ok := relativeMediaPath(parsed, rw.publicBase)
-	if !ok || mediaPath != parsed.EscapedPath() || !validRequestPath(&http.Request{URL: parsed}) {
+	escapedPath := parsed.EscapedPath()
+	decoded, valid := validateEscapedRequestPath(escapedPath)
+	if !ok || mediaPath != escapedPath || !valid {
 		return nil, errDownloadFallbackUnavailable
 	}
-	parts := strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(decoded, "/"), "/")
 	if len(parts) < 3 || parts[1] != itemID {
 		return nil, errDownloadFallbackUnavailable
 	}

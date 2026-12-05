@@ -158,7 +158,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(gatewayVersionHeader, version.Version)
-	if !validRequestPath(r) {
+	if _, ok := validateEscapedRequestPath(r.URL.EscapedPath()); !ok {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
@@ -582,40 +582,36 @@ func (s *Server) writePathPolicyFailure(ex *proxyExchange, failure *pathPolicyFa
 	http.Error(ex.w, "forbidden", http.StatusForbidden)
 }
 
-func validRequestPath(r *http.Request) bool {
-	raw := r.URL.EscapedPath()
-	if raw == "" {
-		raw = r.URL.Path
-	}
+func validateEscapedRequestPath(raw string) (string, bool) {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '\\' || raw[i] == 0 {
-			return false
+			return "", false
 		}
 		if raw[i] == '%' {
 			if i+2 >= len(raw) || !pathHex(raw[i+1]) || !pathHex(raw[i+2]) {
-				return false
+				return "", false
 			}
 			v := strings.ToLower(raw[i+1 : i+3])
 			if v == "2f" || v == "5c" || v == "00" {
-				return false
+				return "", false
 			}
 			i += 2
 		}
 	}
 	decoded, err := url.PathUnescape(raw)
 	if err != nil || strings.ContainsAny(decoded, "\\\x00") {
-		return false
+		return "", false
 	}
 	segments := strings.Split(decoded, "/")
 	for i, segment := range segments {
 		if segment == "." || segment == ".." {
-			return false
+			return "", false
 		}
 		if segment == "" && i != 0 && i != len(segments)-1 {
-			return false
+			return "", false
 		}
 	}
-	return true
+	return decoded, true
 }
 
 func pathHex(c byte) bool {
@@ -706,7 +702,7 @@ func backendURL(base, escapedRel string) (*url.URL, error) {
 		baseURL.Path = "/"
 	}
 	if escapedRel == "" {
-		return baseURL.JoinPath(), nil
+		return baseURL, nil
 	}
 	if _, err := url.PathUnescape(escapedRel); err != nil {
 		return nil, err
@@ -716,7 +712,9 @@ func backendURL(base, escapedRel string) (*url.URL, error) {
 	if trailingSlash && !strings.HasSuffix(cleaned, "/") {
 		cleaned += "/"
 	}
-	return baseURL.JoinPath(cleaned), nil
+	baseURL.RawPath = strings.TrimRight(baseURL.EscapedPath(), "/") + cleaned
+	baseURL.Path, err = url.PathUnescape(baseURL.RawPath)
+	return baseURL, err
 }
 
 func (s *Server) relativePath(requestPath string) (string, bool) {

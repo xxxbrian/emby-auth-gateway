@@ -81,6 +81,7 @@ func TestProxyTextScrubsCredentialsBeforeWriting(t *testing.T) {
 		{name: "text", contentType: "text/plain; charset=utf-8", body: "Reference: " + marker, want: "Reference: [redacted]", status: http.StatusOK, wantStatus: http.StatusOK},
 		{name: "XML", contentType: "application/example+xml", body: "<reference>" + marker + "</reference>", want: "<reference>[redacted]</reference>", status: http.StatusNotFound, wantStatus: http.StatusNotFound},
 		{name: "escaped text", contentType: "text/html", body: "<p>&#102;ixture-marker</p>", status: http.StatusOK, wantStatus: http.StatusBadGateway},
+		{name: "layered entities", contentType: "text/html", body: "<p>&amp;#102;ixture-marker</p>", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "percent escapes", contentType: "text/plain", body: "100% complete. Reference: %66ixture-marker", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "unsupported encoding", contentType: "text/plain", encoding: "br", body: "reference", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "oversize", contentType: "text/plain", body: strings.Repeat("x", proxyJSONLimit+1), status: http.StatusOK, wantStatus: http.StatusBadGateway},

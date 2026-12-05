@@ -21,17 +21,21 @@ func (s *Server) withRedirectPathPolicy(ctx context.Context, baseURL string) con
 			return err
 		}
 		base, err := url.Parse(baseURL)
-		if err != nil || req.URL.Opaque != "" || !sameOrigin(req.URL, base) || !validRequestPath(req) {
+		if err != nil || req.URL.Opaque != "" || !sameOrigin(req.URL, base) {
 			return errInvalidRedirectPath
 		}
-		rel, ok := strings.CutPrefix(req.URL.Path, strings.TrimRight(base.Path, "/"))
+		rel, ok := strings.CutPrefix(req.URL.EscapedPath(), strings.TrimRight(base.EscapedPath(), "/"))
 		if !ok || (rel != "" && !strings.HasPrefix(rel, "/")) {
 			return errInvalidRedirectPath
 		}
 		if rel == "" {
 			rel = "/"
 		}
-		if failure := s.checkPathPolicy(ctx, req.Method, rel); failure != nil {
+		decoded, ok := validateEscapedRequestPath(rel)
+		if !ok {
+			return errInvalidRedirectPath
+		}
+		if failure := s.checkPathPolicy(ctx, req.Method, decoded); failure != nil {
 			return failure
 		}
 		return ctx.Err()

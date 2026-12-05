@@ -89,15 +89,14 @@ func textContainsCredential(text, token string) bool {
 		}
 		hasPercent = strings.IndexByte(entities, '%') >= 0
 	}
-	if !hasPercent {
-		return false
+	if hasPercent {
+		entities = escapedTextByte.ReplaceAllStringFunc(entities, func(escape string) string {
+			value, _ := url.PathUnescape(escape)
+			return value
+		})
+		if strings.Contains(entities, token) {
+			return true
+		}
 	}
-	decoded := escapedTextByte.ReplaceAllStringFunc(entities, func(escape string) string {
-		value, _ := url.PathUnescape(escape)
-		return value
-	})
-	if strings.Contains(decoded, token) {
-		return true
-	}
-	return strings.IndexByte(decoded, '&') >= 0 && strings.Contains(html.UnescapeString(decoded), token)
+	return strings.IndexByte(entities, '&') >= 0 && strings.Contains(html.UnescapeString(entities), token)
 }

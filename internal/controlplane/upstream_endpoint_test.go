@@ -17,10 +17,23 @@ import (
 
 func TestNormalizeUpstreamURLPreservesEscapedBase(t *testing.T) {
 	t.Parallel()
-	for _, want := range []string{"https://upstream.test/viewer/%62ase", "https://upstream.test/tenant%2f"} {
+	paths := make(chan string, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.EscapedPath()
+		_, _ = w.Write([]byte(`{"Id":"fixture"}`))
+	}))
+	defer upstream.Close()
+	for _, prefix := range []string{"/tenant%2fregion//%62ase", "/tenant%2f"} {
+		want := upstream.URL + prefix
 		got, err := NormalizeUpstreamURL(want + "/")
 		if err != nil || got != want {
-			t.Errorf("NormalizeUpstreamURL(%q) = %q, %v, want %q", want+"/", got, err, want)
+			t.Fatalf("NormalizeUpstreamURL(%q) = %q, %v, want %q", want+"/", got, err, want)
+		}
+		if _, _, _, err := probeUpstreamPublic(t.Context(), upstream.Client(), upstreamProbeRequest{baseURL: got}); err != nil {
+			t.Fatal(err)
+		}
+		if path := <-paths; path != prefix+"/System/Info/Public" {
+			t.Errorf("upstream probe path = %q, want %q", path, prefix+"/System/Info/Public")
 		}
 	}
 }

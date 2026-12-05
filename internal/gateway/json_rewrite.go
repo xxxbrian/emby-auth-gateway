@@ -113,23 +113,19 @@ func (rw proxyRewriter) rewriteRequestForm(data []byte) io.Reader {
 		return nil
 	}
 	changed := rw.rewriteRequestParams(fields, true)
-	if rw.clientToken != "" && rw.clientToken != rw.upstream.token {
+	if !changed && rw.clientToken != "" && rw.clientToken != rw.upstream.token {
 		for key := range fields {
 			if strings.Contains(key, rw.clientToken) {
-				return strings.NewReader(rw.renameRequestFormKeys(raw, fields).Encode())
+				changed = true
+				break
 			}
 		}
 	}
-	if changed {
-		return strings.NewReader(fields.Encode())
+	if !changed {
+		return bytes.NewReader(data)
 	}
-	return bytes.NewReader(data)
-}
-
-// renameRequestFormKeys consumes each parsed value in the original pair order
-// so values from converging keys remain in encounter order.
-func (rw proxyRewriter) renameRequestFormKeys(raw string, fields url.Values) url.Values {
-	renamed := make(url.Values, len(fields))
+	var out strings.Builder
+	out.Grow(len(raw))
 	for pair := range strings.SplitSeq(raw, "&") {
 		if pair == "" {
 			continue
@@ -137,10 +133,15 @@ func (rw proxyRewriter) renameRequestFormKeys(raw string, fields url.Values) url
 		encodedKey, _, _ := strings.Cut(pair, "=")
 		key, _ := url.QueryUnescape(encodedKey)
 		values := fields[key]
-		renamed.Add(rw.replaceRequestToken(key), values[0])
+		if out.Len() > 0 {
+			out.WriteByte('&')
+		}
+		out.WriteString(url.QueryEscape(rw.replaceRequestToken(key)))
+		out.WriteByte('=')
+		out.WriteString(url.QueryEscape(values[0]))
 		fields[key] = values[1:]
 	}
-	return renamed
+	return strings.NewReader(out.String())
 }
 
 // rewriteRequestBodyData applies the request-side structured rewrite contract.
