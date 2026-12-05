@@ -36,7 +36,7 @@ type Manager struct {
 	cancel      context.CancelFunc
 	mu          sync.Mutex
 	jobs        map[string]*job
-	inputs      map[string]*job
+	inputs      map[string]*runClaim
 	queue       []*job
 	queueWake   chan struct{}
 	probes      chan struct{}
@@ -59,7 +59,7 @@ type prepareAttempt struct {
 
 type job struct {
 	playbackID, replacement string
-	id, inputKey            string
+	id                      string
 	identity                Identity
 	source                  Source
 	plan                    Plan
@@ -73,13 +73,12 @@ type job struct {
 	changed                 chan struct{}
 	demands                 map[int]*demand
 	nextDemand              uint64
-	queued, running, closed bool
+	queued, closed          bool
 	state, failure          string
 	terminalFailure         string
 	transientFailures       int
 	retryAfter              time.Time
-	runCtx                  context.Context
-	runCancel               context.CancelCauseFunc
+	run                     *runClaim
 	waitingHorizon          bool
 	retireOnStop            bool
 	stopRequested           bool
@@ -158,7 +157,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 
 func startManager(ctx context.Context, cfg Config, root string, lock *os.File, version string, decoders map[string]bool, deps runtimeDeps) (*Manager, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	m := &Manager{cfg: cfg, deps: deps, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, inputs: map[string]*job{}, queueWake: make(chan struct{}, 1), probes: make(chan struct{}, cfg.Workers), cache: &catalog{root: root, budget: cfg.CacheBytes, entries: map[string]*artifact{}}, lock: lock, version: version, decoders: decoders}
+	m := &Manager{cfg: cfg, deps: deps, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, inputs: map[string]*runClaim{}, queueWake: make(chan struct{}, 1), probes: make(chan struct{}, cfg.Workers), cache: &catalog{root: root, budget: cfg.CacheBytes, entries: map[string]*artifact{}}, lock: lock, version: version, decoders: decoders}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		cancel()
@@ -307,15 +306,14 @@ func (m *Manager) Create(identity Identity, source Source, plan Plan, start int6
 	}
 	id := "eag-" + token()
 	ctx, cancel := context.WithCancel(m.ctx)
-	j := &job{id: id, inputKey: token(), identity: identity, source: source, plan: plan, initial: start, ctx: ctx, cancel: cancel, changed: make(chan struct{}), demands: map[int]*demand{}, state: "ready", runNext: -1, runLastServed: -1, created: now, lastUse: now}
+	j := &job{id: id, identity: identity, source: source, plan: plan, initial: start, ctx: ctx, cancel: cancel, changed: make(chan struct{}), demands: map[int]*demand{}, state: "ready", runNext: -1, runLastServed: -1, created: now, lastUse: now}
 	m.jobs[id] = j
 	j.playbackID = id
-	m.inputs[j.inputKey] = j
 	return id, nil
 }
 
 func (m *Manager) isIdleLocked(j *job) bool {
-	return !j.closed && !j.running && !j.queued && !j.preparing && len(j.demands) == 0
+	return !j.closed && j.run == nil && !j.queued && !j.preparing && len(j.demands) == 0
 }
 
 func (m *Manager) jobExpiredLocked(j *job, now time.Time) bool {
@@ -521,6 +519,7 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 	}
 	j.lastUse = m.now()
 	if reader, size, ok := m.tryServeCachedLocked(j, index); ok {
+		j.stopRequested = false
 		m.mu.Unlock()
 		return reader, size, nil
 	}
@@ -555,21 +554,21 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 			return nil, 0, ErrNotFound
 		}
 		j.lastUse = m.now()
-		if reader, size, ok := m.tryServeCachedLocked(j, index); ok {
-			m.mu.Unlock()
-			return reader, size, nil
-		}
 		if d.err != nil {
 			err := d.err
 			m.mu.Unlock()
 			return nil, 0, err
+		}
+		if reader, size, ok := m.tryServeCachedLocked(j, index); ok {
+			m.mu.Unlock()
+			return reader, size, nil
 		}
 		if j.terminalFailure != "" {
 			err := codeError(j.terminalFailure)
 			m.mu.Unlock()
 			return nil, 0, err
 		}
-		if j.running {
+		if j.run != nil {
 			if index >= 0 && index >= j.runCursor && index < j.runCursor+lookaheadSegments {
 				j.requested = j.timeline.Cuts[index]
 			}
@@ -595,8 +594,7 @@ func (m *Manager) tryServeCachedLocked(j *job, index int) (io.ReadSeekCloser, in
 			return nil, 0, false
 		}
 		data := j.init
-		j.stopRequested = false
-		if j.running && j.runLastServed < j.runStart {
+		if j.run != nil && j.runLastServed < j.runStart {
 			j.runLastServed = j.runStart
 			m.updateRunHorizonLocked(j)
 		}
@@ -606,8 +604,7 @@ func (m *Manager) tryServeCachedLocked(j *job, index int) (io.ReadSeekCloser, in
 	if err != nil {
 		return nil, 0, false
 	}
-	j.stopRequested = false
-	if j.running && index >= j.runStart && index < j.runCursor+lookaheadSegments {
+	if j.run != nil && index >= j.runStart && index < j.runCursor+lookaheadSegments {
 		if index > j.runLastServed {
 			j.runLastServed = index
 		}
@@ -640,12 +637,19 @@ func (m *Manager) StopEncoding(owner, id string) bool {
 	stopTimer(&j.preemptTimer)
 	stopTimer(&j.retryTimer)
 	m.dequeueRemoveLocked(j)
-	if j.runCancel != nil {
-		j.runCancel(context.Canceled)
+	if j.run != nil {
+		j.run.cancel(context.Canceled)
 	}
-	j.failure, j.terminalFailure, j.transientFailures, j.retryAfter, j.stopRequested = "", "", 0, time.Time{}, true
-	if !j.running && !j.preparing {
-		j.state = "ready"
+	for _, demand := range j.demands {
+		demand.err = context.Canceled
+	}
+	clear(j.demands)
+	j.stopRequested = true
+	if j.terminalFailure == "" {
+		j.failure, j.transientFailures, j.retryAfter = "", 0, time.Time{}
+		if j.run == nil && !j.preparing {
+			j.state = "ready"
+		}
 	}
 	j.lastUse = m.now()
 	changed(j)
@@ -689,8 +693,18 @@ func (m *Manager) RetireOnStop(owner, id, itemID string) {
 // transitions to a different play session (marked on PlaybackInfo or starting
 // direct play/direct stream while an older local plan is idle).
 func (m *Manager) RetireSuperseded(owner, itemID, activeID string, directPlayStart bool) {
+	activeID = strings.TrimSpace(activeID)
+	if activeID == "" {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if strings.HasPrefix(activeID, "eag-") {
+		active, err := m.get(owner, activeID)
+		if err != nil || active.identity.ItemID != itemID {
+			return
+		}
+	}
 	for _, j := range m.jobs {
 		if j.identity.Owner != owner || j.identity.ItemID != itemID || j.id == activeID {
 			continue
@@ -724,7 +738,6 @@ func (m *Manager) end(j *job) {
 	j.generation++
 	changed(j)
 	delete(m.jobs, j.id)
-	delete(m.inputs, j.inputKey)
 	m.cache.dropPrefix(j.id + "/")
 	m.recent = append(m.recent, m.jobView(j, nil))
 	if len(m.recent) > 100 {
@@ -801,8 +814,11 @@ func (m *Manager) NotePlayback(owner, id string, position *int64, paused *bool) 
 func (m *Manager) HasActiveWork() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(m.inputs) > 0 {
+		return true
+	}
 	for _, j := range m.jobs {
-		if j.running || j.preparing || j.queued {
+		if j.preparing || j.queued {
 			return true
 		}
 	}
@@ -813,6 +829,7 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		m.wg.Wait()
 		return nil
 	}
 	m.closed = true
@@ -839,18 +856,16 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/input/")
 	m.mu.Lock()
-	j := m.inputs[key]
-	if j == nil || j.closed || !j.running {
+	claim := m.inputs[key]
+	if claim == nil || claim.ctx.Err() != nil {
 		m.mu.Unlock()
 		http.NotFound(w, r)
 		return
 	}
-	source := j.source
-	ctx := j.runCtx
-	if ctx == nil {
-		ctx = j.ctx
-	}
+	claim.inputHandlers.Add(1)
 	m.mu.Unlock()
+	defer claim.inputHandlers.Done()
+	source := claim.job.source
 	start, end := int64(0), source.Media.Size-1
 	partial := false
 	if raw := r.Header.Get("Range"); raw != "" {
@@ -885,7 +900,7 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 		partial = true
 	}
 	requestCtx, cancel := context.WithCancel(r.Context())
-	stop := context.AfterFunc(ctx, cancel)
+	stop := context.AfterFunc(claim.ctx, cancel)
 	defer func() { stop(); cancel() }()
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))

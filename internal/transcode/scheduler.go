@@ -7,17 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 )
 
 const (
-	lookaheadSegments    = 4
-	defaultPreemptDelay  = 100 * time.Millisecond
-	defaultParkDelay     = 15 * time.Second
-	defaultUnpreparedTTL = 2 * time.Minute
-	maxTransientFailures = 3
-	baseRetryBackoff     = 250 * time.Millisecond
-	maxRetryBackoff      = 2 * time.Second
+	lookaheadSegments      = 4
+	defaultPreemptDelay    = 100 * time.Millisecond
+	defaultParkDelay       = 15 * time.Second
+	defaultUnpreparedTTL   = 2 * time.Minute
+	retryCooldownThreshold = 3
+	baseRetryBackoff       = 250 * time.Millisecond
+	maxRetryBackoff        = 2 * time.Second
 )
 
 // errTrackMismatch classifies an init-segment track change as a deterministic
@@ -36,10 +37,13 @@ type runtimeDeps struct {
 }
 
 type runClaim struct {
-	start      int
-	generation uint64
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
+	job           *job
+	start         int
+	generation    uint64
+	ctx           context.Context
+	cancel        context.CancelCauseFunc
+	inputKey      string
+	inputHandlers sync.WaitGroup
 }
 
 func defaultRuntimeDeps(cfg Config) runtimeDeps {
@@ -62,10 +66,10 @@ func defaultMaxJobsPerOwner(maxJobs int) int {
 	return min(4, max(2, maxJobs/2))
 }
 func defaultRetryBackoff(failures int) time.Duration {
-	if failures <= 1 {
-		return baseRetryBackoff
+	if failures >= retryCooldownThreshold {
+		return maxRetryBackoff
 	}
-	return min(baseRetryBackoff<<min(failures-1, 4), maxRetryBackoff)
+	return baseRetryBackoff << max(0, failures-1)
 }
 func isTerminalError(err error) bool {
 	return errors.Is(err, ErrIndex) || errors.Is(err, ErrUnsupported) || errors.Is(err, errTrackMismatch)
@@ -90,22 +94,19 @@ func (m *Manager) signalQueue() {
 }
 
 // recordFailureLocked applies deterministic vs bounded transient failure state under m.mu.
-func (m *Manager) recordFailureLocked(j *job, err error) bool {
+func (m *Manager) recordFailureLocked(j *job, err error) {
 	j.failure = errorCode(err)
-	if !isTerminalError(err) {
-		j.transientFailures++
-		if j.transientFailures < maxTransientFailures {
-			j.state, j.retryAfter = "ready", m.now().Add(m.deps.retryBackoff(j.transientFailures))
-			return false
-		}
+	if isTerminalError(err) {
+		j.terminalFailure, j.state = j.failure, "failed"
+		return
 	}
-	j.terminalFailure, j.state = j.failure, "failed"
-	return true
+	j.transientFailures = min(j.transientFailures+1, retryCooldownThreshold)
+	j.state, j.retryAfter = "ready", m.now().Add(m.deps.retryBackoff(j.transientFailures))
 }
 
 // enqueueLocked appends j to the bounded FIFO queue if it has live work.
 func (m *Manager) enqueueLocked(j *job) {
-	if j.closed || j.queued || j.running || !j.everPrepared || j.terminalFailure != "" || m.selectStartLocked(j) < 0 {
+	if j.closed || j.queued || j.run != nil || !j.everPrepared || j.terminalFailure != "" || m.selectStartLocked(j) < 0 {
 		return
 	}
 	stopTimer(&j.retryTimer)
@@ -121,7 +122,7 @@ func (m *Manager) enqueueLocked(j *job) {
 
 // scheduleLocked enqueues j immediately or once its transient retry backoff elapses.
 func (m *Manager) scheduleLocked(j *job) {
-	if j.closed || j.queued || j.running || !j.everPrepared || j.terminalFailure != "" || m.selectStartLocked(j) < 0 {
+	if j.closed || j.queued || j.run != nil || !j.everPrepared || j.terminalFailure != "" || m.selectStartLocked(j) < 0 {
 		return
 	}
 	now := m.now()
@@ -244,7 +245,7 @@ func (m *Manager) updateRunHorizonLocked(j *job) {
 	j.preemptTimer = time.AfterFunc(m.deps.preemptDelay, func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if j.closed || !j.running || j.generation != gen {
+		if j.closed || j.run == nil || j.generation != gen {
 			return
 		}
 		j.preemptTimer = nil
@@ -255,24 +256,20 @@ func (m *Manager) updateRunHorizonLocked(j *job) {
 }
 
 func shouldPreempt(j *job, inWindow, outOfWindow bool, desired int) bool {
-	if !j.running || j.closed || inWindow {
+	if j.run == nil || j.closed || j.run.ctx.Err() != nil || inWindow {
 		return false
 	}
-	if outOfWindow {
-		return true
-	}
-	return !j.waitingHorizon && ((j.runLastServed < j.runStart && desired <= j.runCursor) || (j.runNext >= 0 && j.runNext >= desired))
+	return outOfWindow || (j.runLastServed < j.runStart && desired <= j.runCursor) ||
+		(j.runNext >= 0 && j.runNext >= desired)
 }
 
 func (m *Manager) preemptRunLocked(j *job) {
 	stopTimer(&j.preemptTimer)
-	if !j.running || j.closed {
+	if j.run == nil || j.closed {
 		return
 	}
 	j.generation++
-	if j.runCancel != nil {
-		j.runCancel(context.Canceled)
-	}
+	j.run.cancel(context.Canceled)
 	changed(j)
 }
 
@@ -287,7 +284,7 @@ func (m *Manager) onDemandRemovedLocked(j *job) {
 		}
 		return
 	}
-	if j.running {
+	if j.run != nil {
 		m.updateRunHorizonLocked(j)
 	}
 }
@@ -295,17 +292,17 @@ func (m *Manager) onDemandRemovedLocked(j *job) {
 func (m *Manager) worker() {
 	defer m.wg.Done()
 	for {
-		j, claim := m.claimNextRun()
-		if j == nil {
+		claim := m.claimNextRun()
+		if claim == nil {
 			return
 		}
-		m.runJob(j, claim)
+		m.runJob(claim)
 	}
 }
 
 // claimNextRun pops the next queued job and transitions it directly to running
 // under one lock acquisition so stop/end/preemption never observe a gap.
-func (m *Manager) claimNextRun() (*job, runClaim) {
+func (m *Manager) claimNextRun() *runClaim {
 	for {
 		m.mu.Lock()
 		for len(m.queue) > 0 {
@@ -317,7 +314,7 @@ func (m *Manager) claimNextRun() (*job, runClaim) {
 			if len(m.queue) > 0 {
 				m.signalQueue()
 			}
-			if j.closed || !j.everPrepared || j.terminalFailure != "" || j.running {
+			if j.closed || !j.everPrepared || j.terminalFailure != "" || j.run != nil {
 				continue
 			}
 			start := m.selectStartLocked(j)
@@ -328,7 +325,9 @@ func (m *Manager) claimNextRun() (*job, runClaim) {
 			now := m.now()
 			runCtx, runCancel := context.WithCancelCause(j.ctx)
 			j.generation++
-			j.running, j.waitingHorizon, j.runCtx, j.runCancel = true, false, runCtx, runCancel
+			claim := &runClaim{job: j, start: start, generation: j.generation, ctx: runCtx, cancel: runCancel, inputKey: token()}
+			j.run, j.waitingHorizon = claim, false
+			m.inputs[claim.inputKey] = claim
 			j.runStart, j.runCursor, j.runNext, j.runLastServed = start, start, start, -1
 			j.runHorizon = min(j.timeline.Len(), start+lookaheadSegments)
 			j.state, j.failure, j.runs = "producing", "", j.runs+1
@@ -339,24 +338,23 @@ func (m *Manager) claimNextRun() (*job, runClaim) {
 			stopTimer(&j.preemptTimer)
 			stopTimer(&j.retryTimer)
 			changed(j)
-			claim := runClaim{start: start, generation: j.generation, ctx: runCtx, cancel: runCancel}
 			m.mu.Unlock()
-			return j, claim
+			return claim
 		}
 		closed := m.closed
 		m.mu.Unlock()
 		if closed {
-			return nil, runClaim{}
+			return nil
 		}
 		select {
 		case <-m.ctx.Done():
-			return nil, runClaim{}
+			return nil
 		case <-m.queueWake:
 		}
 	}
 }
 
-func (m *Manager) allowSegment(j *job, claim runClaim, next int, stallTimer *time.Timer) error {
+func (m *Manager) allowSegment(j *job, claim *runClaim, next int, stallTimer *time.Timer) error {
 	if next < claim.start {
 		return nil
 	}
@@ -377,15 +375,13 @@ func (m *Manager) allowSegment(j *job, claim runClaim, next int, stallTimer *tim
 		j.runNext = -1
 		inWindow, outOfWindow, horizon := m.demandWindowLocked(j)
 		j.runHorizon = horizon
-		if !inWindow && outOfWindow {
+		obsolete := !inWindow && (outOfWindow || j.runLastServed < j.runStart)
+		yieldToPeer := len(m.queue) > 0 && (!inWindow || next > claim.start)
+		if obsolete || yieldToPeer {
 			m.mu.Unlock()
 			return errWindowReady
 		}
 		if next < horizon && m.hasUncachedInHorizonLocked(j, next, horizon) {
-			if !inWindow && len(m.queue) > 0 {
-				m.mu.Unlock()
-				return errWindowReady
-			}
 			if j.waitingHorizon {
 				j.waitingHorizon, j.runActiveSince = false, m.now()
 			}
@@ -396,7 +392,7 @@ func (m *Manager) allowSegment(j *job, claim runClaim, next int, stallTimer *tim
 			m.mu.Unlock()
 			return nil
 		}
-		if len(m.queue) > 0 || (j.paused != nil && *j.paused && !inWindow) || m.deps.parkDelay <= 0 {
+		if (j.paused != nil && *j.paused && !inWindow) || m.deps.parkDelay <= 0 {
 			m.mu.Unlock()
 			return errWindowReady
 		}
@@ -422,11 +418,12 @@ func (m *Manager) allowSegment(j *job, claim runClaim, next int, stallTimer *tim
 	}
 }
 
-func (m *Manager) runJob(j *job, claim runClaim) {
+func (m *Manager) runJob(claim *runClaim) {
+	j := claim.job
 	stallTimer := time.AfterFunc(m.cfg.WorkTimeout, func() { claim.cancel(context.DeadlineExceeded) })
 	valid := func() bool { return !j.closed && j.generation == claim.generation }
 	err := m.deps.run(claim.ctx, runSpec{
-		Input: m.inputBase + j.inputKey, Plan: j.plan, Timeline: j.timeline, Start: claim.start, End: j.timeline.Len(),
+		Input: m.inputBase + claim.inputKey, Plan: j.plan, Timeline: j.timeline, Start: claim.start, End: j.timeline.Len(),
 		Allow: func(next int) error { return m.allowSegment(j, claim, next, stallTimer) },
 		Started: func(pid int) {
 			m.mu.Lock()
@@ -501,30 +498,31 @@ func (m *Manager) runJob(j *job, claim runClaim) {
 	claim.cancel(nil)
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	runStart, runReach := j.runStart, max(j.runHorizon, j.runCursor+1)
-	j.running, j.waitingHorizon, j.runCtx, j.runCancel, j.runNext, j.pid = false, false, nil, nil, -1, 0
+	runReach := max(j.runHorizon, j.runCursor+1)
 	stopTimer(&j.preemptTimer)
+	m.mu.Unlock()
+	claim.inputHandlers.Wait()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.inputs, claim.inputKey)
+	j.run, j.waitingHorizon, j.runNext, j.pid = nil, false, -1, 0
 	if j.closed {
 		return
 	}
-	if err == nil || errors.Is(err, context.Canceled) {
+	if j.generation != claim.generation || err == nil || errors.Is(err, context.Canceled) {
 		j.state = "ready"
-		changed(j)
-		m.scheduleLocked(j)
-		return
-	}
-	if !isTerminalError(err) {
-		for idx, d := range j.demands {
-			if idx == -1 || (idx >= runStart && idx < runReach) {
-				d.err = err
-				delete(j.demands, idx)
+	} else {
+		m.recordFailureLocked(j, err)
+		if j.terminalFailure == "" {
+			for idx, d := range j.demands {
+				if idx == -1 || (idx >= claim.start && idx < runReach) {
+					d.err = err
+					delete(j.demands, idx)
+				}
 			}
 		}
 	}
-	terminal := m.recordFailureLocked(j, err)
 	changed(j)
-	if !terminal {
-		m.scheduleLocked(j)
-	}
+	m.scheduleLocked(j)
 }

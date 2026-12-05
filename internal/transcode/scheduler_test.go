@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -73,6 +74,9 @@ func newFakeManager(t *testing.T, cfg Config, deps runtimeDeps) *Manager {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
+	if err := m.server.Close(); err != nil {
+		t.Fatal(err)
+	}
 	return m
 }
 
@@ -133,41 +137,26 @@ func newFFmpegFixtureManager(t *testing.T, cfg Config, wrap func(Source) Source)
 	return m, source, *plan
 }
 
-func TestManagerPerOwnerCapPreservesPeerCapacity(t *testing.T) {
-	m, source, plan := newFFmpegFixtureManager(t, Config{Workers: 1, MaxJobs: 4, CacheBytes: 16 << 20}, nil)
-	for range 6 {
-		if _, err := m.Create(Identity{Owner: "owner-a", ItemID: "item"}, source, plan, 0); err != nil {
-			t.Fatalf("owner-a Create failed: %v", err)
-		}
-	}
-	if _, err := m.Create(Identity{Owner: "owner-b", ItemID: "item"}, source, plan, 0); err != nil {
-		t.Fatalf("owner-b Create starved by owner-a: %v", err)
-	}
-}
-
 func TestSchedulerPerOwnerEvictionProtectsBusyAndUnpreparedTTL(t *testing.T) {
 	var mu sync.Mutex
 	clock := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
 	advance := func(d time.Duration) { mu.Lock(); clock = clock.Add(d); mu.Unlock() }
 
-	runStarted, releaseRun := make(chan struct{}, 4), make(chan struct{})
+	runStarted := make(chan struct{}, 2)
 	m := newFakeManager(t, Config{Workers: 2, MaxJobs: 4, IdleTTL: time.Hour}, runtimeDeps{
-		now: now, unpreparedTTL: 2 * time.Minute, maxJobsPerOwner: 2,
+		now: now, unpreparedTTL: 2 * time.Minute,
 		run: func(ctx context.Context, spec runSpec) error {
-			select {
-			case runStarted <- struct{}{}:
-			default:
-			}
-			select {
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			case <-releaseRun:
-				return emitFakeSegment(spec, spec.Start)
-			}
+			runStarted <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
 		},
 	})
 
+	for range 3 {
+		mustCreateJob(t, m, "owner-a", "churn")
+		advance(time.Second)
+	}
 	id1 := mustCreateJob(t, m, "owner-a", "i1")
 	advance(time.Second)
 	id2 := mustCreateJob(t, m, "owner-a", "i2")
@@ -186,27 +175,19 @@ func TestSchedulerPerOwnerEvictionProtectsBusyAndUnpreparedTTL(t *testing.T) {
 	}
 
 	id4 := mustCreateJob(t, m, "owner-a", "i4")
-	waitCtx, cancelWait := context.WithCancel(context.Background())
+	waitCtx, cancelWait := context.WithCancel(t.Context())
 	defer cancelWait()
-	var wg sync.WaitGroup
-	for _, id := range []string{id2, id4} {
-		wg.Add(1)
-		go func(jobID string) {
-			defer wg.Done()
-			if f, _, _ := m.Open(waitCtx, "owner-a", jobID, 0); f != nil {
-				_ = f.Close()
-			}
-		}(id)
-	}
+	wait2 := openAsync(waitCtx, m, "owner-a", id2, 0)
+	wait4 := openAsync(waitCtx, m, "owner-a", id4, 0)
 	<-runStarted
 	<-runStarted
 	if _, err := m.Create(Identity{Owner: "owner-a", ItemID: "i5"}, fakeSource(1024), fakePlan(), 0); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("busy owner Create = %v, want ErrCapacity", err)
 	}
 	mustCreateJob(t, m, "owner-b", "peer")
-	close(releaseRun)
 	cancelWait()
-	wg.Wait()
+	<-wait2
+	<-wait4
 }
 
 func openAsync(ctx context.Context, m *Manager, owner, id string, index int) <-chan error {
@@ -222,54 +203,37 @@ func openAsync(ctx context.Context, m *Manager, owner, id string, index int) <-c
 }
 
 func TestSchedulerEndedQueuedJobsDoNotExhaustCapacity(t *testing.T) {
-	started, release := make(chan struct{}, 1), make(chan struct{})
-	m := newFakeManager(t, Config{Workers: 1, MaxJobs: 3}, runtimeDeps{
-		maxJobsPerOwner: 3,
-		run: func(ctx context.Context, spec runSpec) error {
-			select {
-			case started <- struct{}{}:
-			default:
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		m := newFakeManager(t, Config{MaxJobs: 3}, runtimeDeps{
+			run: func(ctx context.Context, spec runSpec) error {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+					return emitFakeSegment(spec, spec.Start)
+				}
+			},
+		})
+		waitBlocker := openAsync(t.Context(), m, "blocker", mustCreateJob(t, m, "blocker", "item"), 0)
+		synctest.Wait()
+		for range 6 {
+			id := mustCreateJob(t, m, "churn", "item")
+			done := openAsync(t.Context(), m, "churn", id, 0)
+			synctest.Wait()
+			if !m.jobs[id].queued || !m.End("churn", id) {
+				t.Fatal("churn job was not queued and ended")
 			}
-			select {
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			case <-release:
-				return emitFakeSegment(spec, spec.Start)
+			if err := <-done; !errors.Is(err, ErrNotFound) {
+				t.Fatalf("ended job err = %v, want ErrNotFound", err)
 			}
-		},
+		}
+		close(release)
+		mustOpenSeg(t, t.Context(), m, "live", mustCreateJob(t, m, "live", "item"), 0)
+		if err := <-waitBlocker; err != nil {
+			t.Fatalf("blocker: %v", err)
+		}
 	})
-	blocker := mustCreateJob(t, m, "owner-1", "item")
-	waitBlocker := openAsync(context.Background(), m, "owner-1", blocker, 0)
-	<-started
-
-	for i := range 6 {
-		owner := fmt.Sprintf("churn-%d", i)
-		id := mustCreateJob(t, m, owner, "item")
-		done := openAsync(context.Background(), m, owner, id, 0)
-		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-			m.mu.Lock()
-			queued := m.jobs[id] != nil && m.jobs[id].queued
-			m.mu.Unlock()
-			if queued {
-				break
-			}
-		}
-		if !m.End(owner, id) {
-			t.Fatalf("churn end %d returned false", i)
-		}
-		if err := <-done; !errors.Is(err, ErrNotFound) {
-			t.Fatalf("ended job error = %v, want ErrNotFound", err)
-		}
-	}
-	live := mustCreateJob(t, m, "live", "item")
-	liveDone := openAsync(context.Background(), m, "live", live, 0)
-	close(release)
-	if err := <-waitBlocker; err != nil {
-		t.Fatalf("blocker: %v", err)
-	}
-	if err := <-liveDone; err != nil {
-		t.Fatalf("live job failed after queued churn: %v", err)
-	}
 }
 
 func TestManagerAdjacentDemandReusesSingleProducerRun(t *testing.T) {
@@ -288,131 +252,281 @@ func TestManagerAdjacentDemandReusesSingleProducerRun(t *testing.T) {
 }
 
 func TestSchedulerBackpressureAndPeerSlotYield(t *testing.T) {
-	parkedAt4 := make(chan struct{}, 1)
-	var runs atomic.Int32
-	m := newFakeManager(t, Config{Workers: 1, MaxJobs: 4}, runtimeDeps{
-		parkDelay: 30 * time.Second,
-		run: func(ctx context.Context, spec runSpec) error {
-			runs.Add(1)
-			for i := spec.Start; i < spec.End; i++ {
-				if i == 4 {
-					select {
-					case parkedAt4 <- struct{}{}:
-					default:
+	synctest.Test(t, func(t *testing.T) {
+		boundary := make(chan struct{})
+		m := newFakeManager(t, Config{}, runtimeDeps{
+			parkDelay: 30 * time.Second,
+			run: func(ctx context.Context, spec runSpec) error {
+				for index := spec.Start; index < spec.End; index++ {
+					if spec.Start == 0 && index == 5 {
+						select {
+						case <-boundary:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					if err := emitFakeSegment(spec, index); err != nil {
+						return err
 					}
 				}
-				if err := emitFakeSegment(spec, i); err != nil {
-					return err
-				}
+				return nil
+			},
+		})
+		ownerJob, peerJob := mustCreateJob(t, m, "owner", "item"), mustCreateJob(t, m, "peer", "item")
+		mustOpenSeg(t, t.Context(), m, "owner", ownerJob, 0)
+		synctest.Wait()
+		if m.cache.has(ownerJob + "/4") {
+			t.Error("produced past lookahead without new demand")
+		}
+		mustOpenSeg(t, t.Context(), m, "owner", ownerJob, 4)
+		if runs := m.jobs[ownerJob].runs; runs != 1 {
+			t.Fatalf("adjacent demand used %d runs, want 1", runs)
+		}
+		ownerDone := openAsync(t.Context(), m, "owner", ownerJob, 5)
+		peerDone := openAsync(t.Context(), m, "peer", peerJob, 0)
+		synctest.Wait()
+		close(boundary)
+		for _, done := range []<-chan error{peerDone, ownerDone} {
+			if err := <-done; err != nil {
+				t.Fatal(err)
 			}
-			return nil
-		},
+		}
+		synctest.Wait()
+		if runs := m.jobs[ownerJob].runs; runs != 2 {
+			t.Fatalf("contested boundary used %d owner runs, want yield and resume", runs)
+		}
 	})
-	idA, idB := mustCreateJob(t, m, "owner-a", "item"), mustCreateJob(t, m, "owner-b", "item")
-	mustOpenSeg(t, context.Background(), m, "owner-a", idA, 0)
-	<-parkedAt4
-	mustOpenSeg(t, context.Background(), m, "owner-a", idA, 1)
-	mustOpenSeg(t, context.Background(), m, "owner-a", idA, 4)
-	if got := runs.Load(); got != 1 {
-		t.Fatalf("adjacent demand restarted producer: runs=%d, want 1", got)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	mustOpenSeg(t, ctx, m, "owner-b", idB, 0)
 }
 
-func TestSchedulerPreemptsOnSeekAndLossOfDemand(t *testing.T) {
-	run1Started, run1Exited, run2Started := make(chan int, 2), make(chan struct{}), make(chan int, 2)
-	var active, runCount atomic.Int32
-	var badOverlap atomic.Bool
-
-	m := newFakeManager(t, Config{Workers: 1, MaxJobs: 4}, runtimeDeps{
-		preemptDelay: 0, parkDelay: 5 * time.Second,
-		run: func(ctx context.Context, spec runSpec) error {
-			if active.Add(1) > 1 {
-				badOverlap.Store(true)
-			}
-			defer active.Add(-1)
-			if runCount.Add(1) == 1 {
-				run1Started <- spec.Start
-				<-ctx.Done()
-				if w, err := spec.Writer(spec.Start); err == nil && w != nil {
-					w.abort()
-					badOverlap.Store(true)
+func TestSchedulerJoinsInputBeforeNextRunAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inputs, finish := make(chan string, 2), make(chan struct{})
+		m := newFakeManager(t, Config{}, runtimeDeps{
+			run: func(ctx context.Context, spec runSpec) error {
+				inputs <- spec.Input
+				if spec.Start == 0 {
+					select {
+					case <-finish:
+						return emitFakeSegment(spec, 0)
+					case <-ctx.Done():
+					}
 				}
-				close(run1Exited)
-				return context.Cause(ctx)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		closing := make(chan chan struct{}, 1)
+		source := fakeSource(1)
+		source.Open = func(ctx context.Context, _, _ int64) (io.ReadCloser, context.Context, error) {
+			return sectionCloser{strings.NewReader("x"), closeFunc(func() error {
+				release := make(chan struct{})
+				closing <- release
+				<-release
+				return nil
+			})}, ctx, nil
+		}
+		id, err := m.Create(Identity{Owner: "owner", ItemID: "item"}, source, fakePlan(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blockClose := func(input string) func() {
+			go m.serveInput(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, input, nil))
+			release := <-closing
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			return unblock
+		}
+		first := openAsync(t.Context(), m, "owner", id, 0)
+		oldInput := <-inputs
+		unblockOld := blockClose(oldInput)
+		close(finish)
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		openAsync(t.Context(), m, "owner", id, 1)
+		synctest.Wait()
+		if len(inputs) != 0 {
+			t.Error("next run began while the previous input was closing")
+		}
+		unblockOld()
+		newInput := <-inputs
+		recorder := httptest.NewRecorder()
+		m.serveInput(recorder, httptest.NewRequest(http.MethodHead, oldInput, nil))
+		if recorder.Code != http.StatusNotFound || oldInput == newInput {
+			t.Errorf("old input status = %d, reused URL = %t", recorder.Code, oldInput == newInput)
+		}
+		unblockNew := blockClose(newInput)
+		closed := make(chan error, 1)
+		go func() { closed <- m.Close() }()
+		synctest.Wait()
+		if len(closed) != 0 {
+			t.Error("Close returned while input was closing")
+		}
+		unblockNew()
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestSchedulerDiscardsSupersededRunResult(t *testing.T) {
+	returnError, started := make(chan struct{}), make(chan context.Context, 1)
+	var runs atomic.Int32
+	m := newFakeManager(t, Config{}, runtimeDeps{
+		run: func(ctx context.Context, spec runSpec) error {
+			if runs.Add(1) == 1 {
+				started <- ctx
+				select {
+				case <-returnError:
+					return ErrIndex
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
-			run2Started <- spec.Start
 			return emitFakeSegment(spec, spec.Start)
 		},
 	})
 	id := mustCreateJob(t, m, "owner", "item")
-	ctx0, cancel0 := context.WithCancel(context.Background())
-	done0 := openAsync(ctx0, m, "owner", id, 0)
-	if start := <-run1Started; start != 0 {
-		t.Fatalf("run 1 start = %d, want 0", start)
-	}
-	done12 := openAsync(context.Background(), m, "owner", id, 12)
-	select {
-	case <-run1Exited:
-		t.Fatal("preempted while in-window waiter 0 was still active")
-	case <-time.After(30 * time.Millisecond):
-	}
-	cancel0()
-	if err := <-done0; !errors.Is(err, context.Canceled) {
-		t.Fatalf("waiter 0 = %v, want context.Canceled", err)
-	}
-	<-run1Exited
-	if start := <-run2Started; start != 12 {
-		t.Fatalf("run 2 start = %d, want 12", start)
-	}
-	if err := <-done12; err != nil || badOverlap.Load() {
-		t.Fatalf("seek 12 err=%v overlap=%v", err, badOverlap.Load())
-	}
-
-	// Loss of all demand before commit must also preempt promptly.
-	id2 := mustCreateJob(t, m, "owner", "item2")
-	runCount.Store(0)
-	run1Exited = make(chan struct{})
-	ctxAbandon, cancelAbandon := context.WithCancel(context.Background())
-	abandoned := openAsync(ctxAbandon, m, "owner", id2, 0)
-	<-run1Started
-	cancelAbandon()
-	<-abandoned
-	select {
-	case <-run1Exited:
-	case <-time.After(2 * time.Second):
-		t.Fatal("abandoned run was not preempted")
+	done := openAsync(t.Context(), m, "owner", id, 0)
+	runCtx := <-started
+	m.mu.Lock()
+	close(returnError)
+	<-runCtx.Done()
+	m.preemptRunLocked(m.jobs[id])
+	m.mu.Unlock()
+	if err := <-done; err != nil || runs.Load() != 2 {
+		t.Fatalf("live demand err = %v, runs = %d, want success from replacement", err, runs.Load())
 	}
 }
 
-func TestSchedulerTransientRecoveryBoundsAndTerminalErrors(t *testing.T) {
-	t.Run("transient recovery and consecutive cap", func(t *testing.T) {
-		var attempts atomic.Int32
-		m := newFakeManager(t, Config{Workers: 1, MaxJobs: 4}, runtimeDeps{
-			parkDelay: 0,
+func TestSchedulerPreemptsOnSeekAndLossOfDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		firstRun := make(chan context.Context, 1)
+		staleWriter := make(chan error, 1)
+		seek := make(chan int, 1)
+		atBoundary, release := make(chan struct{}), make(chan struct{})
+		m := newFakeManager(t, Config{}, runtimeDeps{
+			preemptDelay: defaultPreemptDelay, parkDelay: 30 * time.Second,
 			run: func(ctx context.Context, spec runSpec) error {
-				if attempts.Add(1) == 2 {
-					return emitFakeSegment(spec, spec.Start)
+				switch spec.Start {
+				case 0:
+					firstRun <- ctx
+					<-ctx.Done()
+					writer, err := spec.Writer(spec.Start)
+					if writer != nil {
+						writer.abort()
+					}
+					staleWriter <- err
+					return ctx.Err()
+				case 1:
+					close(atBoundary)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				default:
+					seek <- spec.Start
 				}
-				return ErrWorker
+				return emitFakeSegment(spec, spec.Start)
 			},
 		})
 		id := mustCreateJob(t, m, "owner", "item")
-		if _, _, err := m.Open(context.Background(), "owner", id, 0); !errors.Is(err, ErrWorker) {
-			t.Fatalf("attempt 1 = %v, want ErrWorker", err)
+		ctx, cancel := context.WithCancel(t.Context())
+		waiter := openAsync(ctx, m, "owner", id, 0)
+		runCtx := <-firstRun
+		seeking := openAsync(t.Context(), m, "owner", id, 12)
+		time.Sleep(2 * defaultPreemptDelay)
+		if runCtx.Err() != nil {
+			t.Fatal("seek preempted an active in-window waiter")
 		}
-		mustOpenSeg(t, context.Background(), m, "owner", id, 0)
-		for i := range maxTransientFailures {
-			if _, _, err := m.Open(context.Background(), "owner", id, 5); !errors.Is(err, ErrWorker) {
-				t.Fatalf("failure %d = %v, want ErrWorker", i+1, err)
+		cancel()
+		if err := <-waiter; !errors.Is(err, context.Canceled) {
+			t.Fatalf("original waiter err = %v, want cancellation", err)
+		}
+		if err := <-staleWriter; !errors.Is(err, context.Canceled) {
+			t.Fatalf("obsolete writer err = %v, want cancellation", err)
+		}
+		if start, err := <-seek, <-seeking; start != 12 || err != nil {
+			t.Fatalf("seek started at %d and returned %v", start, err)
+		}
+
+		abandonCtx, abandon := context.WithCancel(t.Context())
+		abandoned := openAsync(abandonCtx, m, "owner", id, 1)
+		<-atBoundary
+		abandon()
+		if err := <-abandoned; !errors.Is(err, context.Canceled) {
+			t.Fatalf("abandoned waiter err = %v, want cancellation", err)
+		}
+		close(release)
+		time.Sleep(2 * defaultPreemptDelay)
+		synctest.Wait()
+		if m.HasActiveWork() {
+			t.Fatal("unserved run parked after its only demand canceled")
+		}
+	})
+}
+
+func TestSchedulerStopCancelsExistingDemandBeforeReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		var attempts atomic.Int32
+		m := newFakeManager(t, Config{}, runtimeDeps{
+			run: func(ctx context.Context, spec runSpec) error {
+				if attempts.Add(1) == 1 {
+					close(started)
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return emitFakeSegment(spec, spec.Start)
+			},
+		})
+		id := mustCreateJob(t, m, "owner", "item")
+		waiter := openAsync(t.Context(), m, "owner", id, 0)
+		<-started
+		m.StopEncoding("owner", id)
+		synctest.Wait()
+		next := mustCreateJob(t, m, "owner", "item")
+		m.LinkReplacement("owner", id, next)
+		if err := <-waiter; !errors.Is(err, context.Canceled) || attempts.Load() != 1 {
+			t.Errorf("pre-stop demand err = %v, runs = %d, want cancellation without restart", err, attempts.Load())
+		}
+		if m.OwnsItem("owner", id, "item") || !m.OwnsItem("owner", next, "item") {
+			t.Fatal("linking after the stop did not retire only the previous encoding")
+		}
+	})
+}
+
+func TestSchedulerTransientRecoveryBoundsAndTerminalErrors(t *testing.T) {
+	t.Run("transient cooldown and recovery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var attempts atomic.Int32
+			m := newFakeManager(t, Config{}, runtimeDeps{
+				retryBackoff: defaultRetryBackoff,
+				run: func(ctx context.Context, spec runSpec) error {
+					if attempts.Add(1) <= retryCooldownThreshold {
+						return ErrWorker
+					}
+					return emitFakeSegment(spec, spec.Start)
+				},
+			})
+			id := mustCreateJob(t, m, "owner", "item")
+			for failure := range retryCooldownThreshold {
+				if _, _, err := m.Open(t.Context(), "owner", id, 0); !errors.Is(err, ErrWorker) {
+					t.Fatalf("failure %d = %v, want ErrWorker", failure+1, err)
+				}
 			}
-		}
-		before := attempts.Load()
-		if _, _, err := m.Open(context.Background(), "owner", id, 5); !errors.Is(err, ErrWorker) || attempts.Load() != before {
-			t.Fatalf("post-budget err=%v attempts=%d->%d", err, before, attempts.Load())
-		}
+			recovery := openAsync(t.Context(), m, "owner", id, 0)
+			time.Sleep(maxRetryBackoff - time.Millisecond)
+			synctest.Wait()
+			if len(recovery) != 0 || attempts.Load() != retryCooldownThreshold {
+				t.Errorf("demand completed before cooldown, attempts = %d", attempts.Load())
+			}
+			time.Sleep(time.Millisecond)
+			if err := <-recovery; err != nil || attempts.Load() != retryCooldownThreshold+1 {
+				t.Fatalf("after cooldown err = %v, attempts = %d, want recovery", err, attempts.Load())
+			}
+		})
 	})
 
 	for _, tc := range []struct {
@@ -433,6 +547,7 @@ func TestSchedulerTransientRecoveryBoundsAndTerminalErrors(t *testing.T) {
 				if _, _, err := m.Open(context.Background(), "owner", id, 0); !errors.Is(err, tc.want) {
 					t.Fatalf("got %v, want %v", err, tc.want)
 				}
+				m.StopEncoding("owner", id)
 			}
 			if attempts.Load() != 1 {
 				t.Fatalf("deterministic failure retried: attempts=%d", attempts.Load())
@@ -486,7 +601,7 @@ func TestServeInputChunksLargeRangeAndClosesEachChunk(t *testing.T) {
 			}, ctx, nil
 		},
 	}
-	m := &Manager{inputs: map[string]*job{"k": {source: source, ctx: context.Background(), running: true}}}
+	m := &Manager{inputs: map[string]*runClaim{"k": {job: &job{source: source}, ctx: t.Context()}}}
 	rec := httptest.NewRecorder()
 	m.serveInput(rec, httptest.NewRequest(http.MethodGet, "/input/k", nil))
 	if rec.Code != http.StatusOK || int64(rec.Body.Len()) != total || len(lengths) != 3 || lengths[0] != 1<<20 || lengths[1] != 2<<20 || lengths[2] != 512 || overlapped.Load() || active.Load() != 0 {

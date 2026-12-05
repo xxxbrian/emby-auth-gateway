@@ -277,12 +277,25 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 	jobA2, _ := playA["PlaySessionId"].(string)
 	jobB, _ := playB["PlaySessionId"].(string)
 	_, _ = postInfo("AudioStreamIndex=2&CurrentPlaySessionId=" + jobA2 + "&api_key=token-a")
-	startReq := mustRequest(t, http.MethodPost, gw.URL+"/emby/Sessions/Playing?api_key=token-a", strings.NewReader(`{"ItemId":"item-1","PlaySessionId":"upstream-play","PlayMethod":"DirectPlay"}`))
-	startReq.Header.Set("Content-Type", "application/json")
-	resp = do(t, startReq)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent || manager2.OwnsItem(ownerA.GatewayTokenHash, jobA2, "item-1") || !manager2.OwnsItem(ownerB.GatewayTokenHash, jobB, "item-1") {
-		t.Fatalf("direct-play start status=%d aOwned=%v bOwned=%v", resp.StatusCode, manager2.OwnsItem(ownerA.GatewayTokenHash, jobA2, "item-1"), manager2.OwnsItem(ownerB.GatewayTokenHash, jobB, "item-1"))
+	report := func(suffix, body string) {
+		t.Helper()
+		req := mustRequest(t, http.MethodPost, gw.URL+"/emby/Sessions/Playing"+suffix+"?api_key=token-a", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp := do(t, req)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("playback report %q status = %d", suffix, resp.StatusCode)
+		}
+	}
+	report("/Progress", `{"ItemId":"item-1"}`)
+	report("", `{"ItemId":"item-1","PlayMethod":"DirectPlay"}`)
+	report("/Progress", `{"ItemId":"item-1","PlaySessionId":"`+jobB+`"}`)
+	if !manager2.OwnsItem(ownerA.GatewayTokenHash, jobA2, "item-1") {
+		t.Error("playback report without a valid transition retired the current encoding")
+	}
+	report("", `{"ItemId":"item-1","PlaySessionId":"upstream-play","PlayMethod":"DirectPlay"}`)
+	if manager2.OwnsItem(ownerA.GatewayTokenHash, jobA2, "item-1") || !manager2.OwnsItem(ownerB.GatewayTokenHash, jobB, "item-1") {
+		t.Fatalf("direct-play start aOwned=%v bOwned=%v", manager2.OwnsItem(ownerA.GatewayTokenHash, jobA2, "item-1"), manager2.OwnsItem(ownerB.GatewayTokenHash, jobB, "item-1"))
 	}
 
 	_, playA3 := postInfo("AudioStreamIndex=1&api_key=token-a")

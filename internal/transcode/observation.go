@@ -98,7 +98,7 @@ func (m *Manager) jobView(j *job, entries map[string]int64) JobView {
 	}
 	view.PlaybackID = j.playbackID
 	view.SourceRef = j.identity.SourceRef
-	if j.running && !j.waitingHorizon && j.produced > j.runStartTicks {
+	if j.run != nil && !j.waitingHorizon && j.produced > j.runStartTicks {
 		active := j.runActiveDuration
 		if !j.runActiveSince.IsZero() {
 			if delta := m.now().Sub(j.runActiveSince); delta > 0 {

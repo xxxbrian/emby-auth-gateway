@@ -117,7 +117,8 @@ Each negotiated output has a distinct stream ID used in Emby URLs. A replacement
 retains the logical playback ID. The old output retires once both the
 replacement is linked and stop-encoding arrives, in either order. A stop
 without a replacement leaves the old address available for later demand.
-Serving or registering new segment demand on that plan clears its pending stop.
+Stop-encoding cancels existing segment waits. Only a new segment request
+admitted after the stop can resume the plan and clear its pending stop.
 
 Every published segment belongs to a plan and has a known source-time interval.
 Runs may publish only while they own the corresponding production generation.
@@ -222,7 +223,8 @@ Bound both the number and lifetime of retained sessions and outstanding demands.
 | Requested segment is being produced | Join its bounded wait; do not launch duplicate work |
 | Demand is near the current run | Reuse the active producer, sliding the bounded lookahead horizon forward |
 | Demand jumps outside the produced range | Preempt obsolete work (debounced) once no in-window waiter remains, then start at the new random-access point |
-| Pause or no new demand | Apply pipe backpressure at the lookahead limit and release the worker for queued peers, explicit pause, or expiry of the idle grace period |
+| A peer is queued | Yield at a segment boundary and requeue remaining demand. A new run may first produce its starting segment |
+| Pause or no new demand | Apply pipe backpressure at the lookahead limit and release the worker for explicit pause or expiry of the idle grace period |
 | All waiters cancel before satisfaction | Preempt the abandoned run promptly after a short debounce |
 | Resume after parking | Use retained segments and restart only when more output is needed |
 | Seek to an evicted range | Regenerate the required interval using the same timeline |
@@ -243,22 +245,26 @@ Publish complete files atomically and discard unfinished trailing output.
 
 FFmpeg runs use task-owned contexts, not manifest/segment request contexts.
 The Go owner drains bounded progress/error streams, requests termination, and
-waits for exit, with a bounded forced-termination path. A stall watchdog enforces
-`WorkTimeout` per active progress step (resetting on progress and pausing while
-parked at the lookahead horizon). Transient worker, source, capacity, and stall
-errors fail only the affected current demands and allow bounded backoff recovery
-(resetting on progress); deterministic index, unsupported-media, and output
-track-mismatch errors are immediately terminal. The idle grace bounds both the
-worker slot lease and the lifetime of an upstream read parked at the horizon.
+waits for exit, with a bounded forced-termination path. Each run has its own
+loopback input URL. The manager cancels input and joins admitted handlers before
+releasing the worker, and applies results only for the current run generation.
+A stall watchdog enforces `WorkTimeout` per active progress step. It resets on
+progress and pauses at the lookahead horizon. Transient worker, source,
+capacity, and stall errors fail only the affected current demands. Later demand
+can retry after backoff, capped at a two-second cooldown after consecutive
+failures and reset on progress. Deterministic index, unsupported-media, and
+output track-mismatch errors are immediately terminal. The idle grace bounds
+both the worker slot lease and the lifetime of an upstream read parked at the
+horizon.
 
 Handle the verified stop-encoding route locally for local plans. Stopping an old
 encoding run is distinct from ending playback or deleting a negotiated replacement
 plan. This distinction is required by the client's audio-change sequence; direct-play
 and fallback transitions mark the prior plan for retirement on stop-encoding or
-when the new play session starts. Gateway logout and committed session revocation
-or deletion retire only that owner's jobs immediately. Every stop and segment
-operation remains scoped to the authenticated user's playback; one user's stop
-or retirement cannot end another user's worker.
+when a start or progress report identifies a different play session.
+Gateway logout and committed session revocation or deletion retire only that
+owner's jobs immediately. Every stop and segment operation remains scoped to
+the authenticated user's playback.
 
 Worker completion and generated-media position never mark an item watched.
 UserData continues to reflect client playback reports through the existing local

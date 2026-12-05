@@ -50,7 +50,7 @@ func TestServeInputInterruptsBlockedWrite(t *testing.T) {
 		source := Source{Media: MediaSource{Size: int64(len(media))}, Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
 			return sectionCloser{strings.NewReader(media), writer}, copyCtx, nil
 		}}
-		manager := &Manager{inputs: map[string]*job{"key": {source: source, ctx: t.Context(), running: true}}}
+		manager := &Manager{inputs: map[string]*runClaim{"key": {job: &job{source: source}, ctx: t.Context()}}}
 		outcome := make(chan any, 1)
 		go func() {
 			defer func() { outcome <- recover() }()
