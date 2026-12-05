@@ -28,8 +28,13 @@ func (s *Server) tryWriteProxyJSON(ex *proxyExchange, resp *http.Response, data 
 	}
 	oldPlayID := ""
 	if s.isSubtitleWebRequest(r, session) {
-		oldPlayID = subtitlePlaybackID(value)
-		s.filterWebSubtitles(r.Context(), ex, value, true)
+		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			oldPlayID = subtitlePlaybackID(value)
+			s.filterWebSubtitles(r.Context(), ex, value, true)
+		}
+		// Error responses skip filtering without reopening the fallback pass:
+		// they carry no playable media, and probing their subtitle delivery
+		// upstream would rewrite the error body for nothing.
 		ex.subtitlesFiltered = true
 	}
 	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
