@@ -62,28 +62,23 @@ func subtitleSourceKey(upstream upstreamRequestSnapshot, itemID string, media tr
 	return hex.EncodeToString(sum[:])
 }
 
-// Consumed-key bits for the single-pass subtitle decoder. A colliding spelling
-// sets the same bit twice, which triggers a sorted replay.
-// Collision bits: every consumed scalar shares one bit, because two spellings
-// of any scalar field must replay in key order. The remaining keys need their
-// own bit because they merge or replace rather than overwrite.
+// The six scalar fields use the lower bits. A second spelling of a consumed
+// field sets the same bit twice and triggers a sorted replay.
 const (
-	msScalar uint16 = 1 << iota
-	msDefaultSubtitle
+	msDefaultSubtitle uint16 = 1 << (6 + iota)
 	msHeaders
 	msStreams
 )
 
-// streamScalarBit marks a stream field that overwrites on replay.
-const streamScalarBit uint16 = 1
+const streamExternalBit uint16 = 1 << 11
 
 // webSubtitleMediaSource reads the consumed MediaSource and Stream fields from
 // the decoded JSON object instead of re-marshalling the source. Parity with the
-// round trip holds on consumed fields only: nulls read as zero values, a
-// wrong-typed consumed field rejects the source, and unconsumed fields (Level,
-// BitRate, ChannelLayout, ...) are not validated. A payload carrying colliding
-// case spellings replays its keys in ascending order, reproducing the round
-// trip's last-key-wins merge and per-spelling validation.
+// round trip holds on consumed fields only: null leaves value fields as they
+// were, clears pointers, slices and maps, and a wrong type rejects the source.
+// Unconsumed fields such as Level, BitRate and ChannelLayout are skipped.
+// Colliding case spellings replay in ascending order to reproduce the round
+// trip's merge and per-spelling validation.
 func webSubtitleMediaSource(obj map[string]any) (transcode.MediaSource, bool) {
 	var media transcode.MediaSource
 	if !decodeSubtitleObject(obj, &media, applySubtitleMediaSource) || media.ID == "" {
@@ -97,6 +92,7 @@ func webSubtitleMediaSource(obj map[string]any) (transcode.MediaSource, bool) {
 // order, which is the order json.Marshal emits and therefore the order the old
 // round trip unmarshalled.
 func decodeSubtitleObject[T any](obj map[string]any, target *T, apply func(*T, string, any) (uint16, bool)) bool {
+	initial := *target
 	seen, collision := uint16(0), false
 	for key, value := range obj {
 		bit, ok := apply(target, key, value)
@@ -111,8 +107,7 @@ func decodeSubtitleObject[T any](obj map[string]any, target *T, apply func(*T, s
 	if !collision {
 		return true
 	}
-	var zero T
-	*target = zero
+	*target = initial
 	for _, key := range slices.Sorted(maps.Keys(obj)) {
 		if _, ok := apply(target, key, obj[key]); !ok {
 			return false
@@ -124,23 +119,27 @@ func decodeSubtitleObject[T any](obj map[string]any, target *T, apply func(*T, s
 // applySubtitleMediaSource writes one consumed MediaSource key; bit is zero for
 // an unconsumed key.
 func applySubtitleMediaSource(media *transcode.MediaSource, key string, value any) (uint16, bool) {
-	for _, f := range [6]struct {
+	for index, field := range [6]struct {
 		name string
 		dst  any
 	}{{"Id", &media.ID}, {"Name", &media.Name}, {"Container", &media.Container},
 		{"DirectStreamUrl", &media.DirectStreamURL}, {"Size", &media.Size}, {"RunTimeTicks", &media.RunTimeTicks}} {
-		if !strings.EqualFold(key, f.name) {
+		if !strings.EqualFold(key, field.name) {
 			continue
 		}
-		switch dst := f.dst.(type) {
+		bit := uint16(1) << index
+		if value == nil {
+			return bit, true
+		}
+		switch dst := field.dst.(type) {
 		case *string:
 			text, ok := subtitleNullableString(value)
 			*dst = text
-			return msScalar, ok
+			return bit, ok
 		case *int64:
 			number, _, ok := subtitleInt(value)
 			*dst = number
-			return msScalar, ok
+			return bit, ok
 		}
 	}
 	switch {
@@ -185,15 +184,20 @@ func applySubtitleMediaSource(media *transcode.MediaSource, key string, value an
 		if !isList {
 			return msStreams, false
 		}
-		decoded := make([]transcode.Stream, 0, len(streams))
-		for _, entry := range streams {
-			var stream transcode.Stream
-			if fields, isMap := entry.(map[string]any); entry != nil && (!isMap || !webSubtitleStream(fields, &stream)) {
+		if len(streams) == 0 {
+			media.MediaStreams = []transcode.Stream{}
+			return msStreams, true
+		}
+		reused := media.MediaStreams[:cap(media.MediaStreams)]
+		if missing := len(streams) - len(reused); missing > 0 {
+			reused = append(reused, make([]transcode.Stream, missing)...)
+		}
+		media.MediaStreams = reused[:len(streams)]
+		for index, entry := range streams {
+			if fields, isMap := entry.(map[string]any); entry != nil && (!isMap || !webSubtitleStream(fields, &media.MediaStreams[index])) {
 				return msStreams, false
 			}
-			decoded = append(decoded, stream)
 		}
-		media.MediaStreams = decoded
 		return msStreams, true
 	}
 	return 0, true
@@ -234,40 +238,47 @@ func webSubtitleStream(obj map[string]any, stream *transcode.Stream) bool {
 // applySubtitleStream writes one consumed stream field. bit is zero for an
 // unconsumed key.
 func applySubtitleStream(stream *transcode.Stream, key string, value any) (uint16, bool) {
-	for _, f := range []struct {
+	for index, field := range []struct {
 		name string
 		dst  *string
 	}{{"Type", &stream.Type}, {"Codec", &stream.Codec}, {"Profile", &stream.Profile},
 		{"DeliveryUrl", &stream.DeliveryURL}, {"DeliveryMethod", &stream.DeliveryMethod}} {
-		if !strings.EqualFold(key, f.name) {
+		if !strings.EqualFold(key, field.name) {
 			continue
 		}
+		bit := uint16(1) << index
+		if value == nil {
+			return bit, true
+		}
 		text, ok := subtitleNullableString(value)
-		*f.dst = text
-		return streamScalarBit, ok
+		*field.dst = text
+		return bit, ok
 	}
-	for _, f := range []struct {
+	for index, field := range []struct {
 		name string
 		dst  *int
 	}{{"Index", &stream.Index}, {"BitDepth", &stream.BitDepth}, {"Width", &stream.Width},
 		{"Height", &stream.Height}, {"Channels", &stream.Channels}, {"SampleRate", &stream.SampleRate}} {
-		if !strings.EqualFold(key, f.name) {
+		if !strings.EqualFold(key, field.name) {
 			continue
 		}
+		bit := uint16(1) << (5 + index)
+		if value == nil {
+			return bit, true
+		}
 		number, _, ok := subtitleInt(value)
-		*f.dst = int(number)
-		return streamScalarBit, ok
+		*field.dst = int(number)
+		return bit, ok
 	}
 	if !strings.EqualFold(key, "IsExternal") {
 		return 0, true
 	}
 	if value == nil {
-		stream.IsExternal = false
-		return streamScalarBit, true
+		return streamExternalBit, true
 	}
 	flag, ok := value.(bool)
 	stream.IsExternal = flag
-	return streamScalarBit, ok
+	return streamExternalBit, ok
 }
 
 // Only deliberate detail/PlaybackInfo requests can probe upstream subtitle

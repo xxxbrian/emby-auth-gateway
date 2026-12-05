@@ -39,11 +39,15 @@ func TestWebSubtitleSourceDecodeMatchesRoundTrip(t *testing.T) {
 		{"colliding id empty", `{"Id":"a","id":""}`},
 		{"colliding empty id", `{"Id":"","id":"b"}`},
 		{"colliding size", `{"Id":"a","Size":10,"size":20}`},
+		{"null scalar aliases preserve values", `{"Id":"a","id":null,"Size":10,"size":null,"Container":"mkv","container":null}`},
 		{"colliding headers merge", `{"Id":"a","RequiredHttpHeaders":{"X-A":"1"},"requiredhttpheaders":{"X-B":"2"}}`},
 		{"colliding headers null clear", `{"Id":"a","RequiredHttpHeaders":{"X-A":"1"},"requiredhttpheaders":null}`},
 		{"colliding malformed alias", `{"Id":"a","Size":10,"size":"bad"}`},
 		{"colliding malformed scalar", `{"Id":"a","Container":"mkv","container":123}`},
 		{"colliding streams template", `{"Id":"a","MediaStreams":[{"Index":0,"Type":"Video","IsExternal":true,"isexternal":"bad"}]}`},
+		{"overlapping streams preserve earlier fields", `{"Id":"a","MediaStreams":[{"Index":3,"Type":"Subtitle","IsExternal":true},{"Index":4,"Codec":"subrip"}],"mediastreams":[{"Codec":"ass","Index":null,"IsExternal":null,"isexternal":null},null]}`},
+		{"later streams reuse entries after truncation", `{"Id":"a","MEDIASTREAMS":[{"Index":3},{"Index":4}],"MediaStreams":[null],"mediastreams":[null,{"Codec":"ass"},null]}`},
+		{"empty streams discard previous entries", `{"Id":"a","MEDIASTREAMS":[{"Index":3}],"MediaStreams":[],"mediastreams":[null]}`},
 		{"colliding default null", `{"Id":"a","DefaultSubtitleStreamIndex":2,"defaultsubtitlestreamindex":null}`},
 	}
 	// compare projects the consumed fields into a comparable value.

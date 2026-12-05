@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
@@ -57,10 +56,8 @@ type Registry struct {
 	playbacks map[string]*playbackState
 	upstream  upstreamState
 
-	// lastSweepUnit is the last swept second bucket. heapMu serializes the heap
-	// check-and-refresh as a leaf lock so /live frames share one reading.
-	sweeps        atomic.Uint64
-	lastSweepUnit int64
+	// heapMu serializes the heap check-and-refresh as a leaf lock so /live
+	// frames share one reading.
 	heapMu        sync.Mutex
 	heapSampledAt time.Time
 	lastHeap      uint64
@@ -424,11 +421,7 @@ func (r *Registry) handle(ev observe.Event) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// The sweep is amortised to one per second bucket, so it can lag a key past
-	// its TTL. Retiring the event's own keys first keeps per-key lifecycle, the
-	// active gauge and the stopped-playback handoff identical to a sweep per event.
-	r.expireKeysLocked(at, ev)
-	r.expireBucketLocked(at)
+	r.expireLocked(at)
 
 	// Only KindRequest counts requests and errors: one event per client
 	// request with its final status. Upstream attempts, auth refreshes,
@@ -451,10 +444,18 @@ func (r *Registry) handle(ev observe.Event) {
 		r.recordReliabilityLocked(at, ev)
 	}
 
-	// Sample the active gauge into the current second bucket. The amortised
-	// sweep can leave a row that this event's own TTL has already passed, so
-	// count only rows still active at the event's instant.
-	r.recordActivePlaybacksLocked(at)
+	// Sample active playback gauge into the current second bucket.
+	active := int64(len(r.playbacks))
+	r.sec.add(at, func(c *counters) {
+		if active > c.PlaybacksMax {
+			c.PlaybacksMax = active
+		}
+	})
+	r.min.add(at, func(c *counters) {
+		if active > c.PlaybacksMax {
+			c.PlaybacksMax = active
+		}
+	})
 }
 
 // recordRequestLocked counts one finished client request. It is an error
@@ -665,17 +666,6 @@ func (r *Registry) activeTransferCountLocked() int {
 	return r.meter.ActiveTransferCount()
 }
 
-// expireBucketLocked sweeps at most once per second bucket. It amortises the
-// full session/playback table walk that used to run on every observe event, and
-// it runs before the gauge so PlaybacksMax never counts a retired row.
-func (r *Registry) expireBucketLocked(now time.Time) {
-	if unit := now.Unix(); r.lastSweepUnit != unit {
-		r.lastSweepUnit = unit
-		r.sweeps.Add(1)
-		r.expireLocked(now)
-	}
-}
-
 // heapBytes returns the cached heap reading, refreshed at most once per
 // interval. /live builds a frame per admin tab every 2s; ReadMemStats would
 // stop the world for each of them, so the whole check-and-refresh runs under a
@@ -697,44 +687,6 @@ func readHeapBytes() uint64 {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	return ms.HeapAlloc
-}
-
-// recordActivePlaybacksLocked adds the live playback count to both peak gauges.
-// Caller holds r.mu.
-func (r *Registry) recordActivePlaybacksLocked(at time.Time) {
-	cutoff := at.Add(-playbackTTL)
-	active := int64(0)
-	for _, p := range r.playbacks {
-		if !p.LastSeen.Before(cutoff) {
-			active++
-		}
-	}
-	r.sec.add(at, func(c *counters) {
-		if active > c.PlaybacksMax {
-			c.PlaybacksMax = active
-		}
-	})
-	r.min.add(at, func(c *counters) {
-		if active > c.PlaybacksMax {
-			c.PlaybacksMax = active
-		}
-	})
-}
-
-// expireKeysLocked retires only the session and playback rows this event
-// addresses, using the same cutoffs as the full sweep. It keeps expiry exact
-// at the boundary without walking either map.
-func (r *Registry) expireKeysLocked(now time.Time, ev observe.Event) {
-	if ev.SessionID != "" {
-		if s := r.sessions[ev.SessionID]; s != nil && s.LastSeen.Before(now.Add(-sessionTTL)) {
-			delete(r.sessions, ev.SessionID)
-		}
-	}
-	if key := playbackKey(ev); key != "" {
-		if p := r.playbacks[key]; p != nil && p.LastSeen.Before(now.Add(-playbackTTL)) {
-			delete(r.playbacks, key)
-		}
-	}
 }
 
 func (r *Registry) expireLocked(now time.Time) {
