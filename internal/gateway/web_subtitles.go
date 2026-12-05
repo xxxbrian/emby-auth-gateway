@@ -78,10 +78,12 @@ func (s *Server) filterWebSubtitles(ctx context.Context, ex *proxyExchange, valu
 	defer cancel()
 	r, rw := ex.r, ex.responseRewriter()
 	options := ex.playbackOptions
-	itemID, isInfo := ex.route.itemID, ex.isPlaybackInfo()
+	var itemID string
+	isInfo := ex.isPlaybackInfo()
 	playID := subtitlePlaybackID(value)
 	probe := subtitleDetailRequest(r.Method, ex.route)
 	if isInfo {
+		itemID = ex.route.itemID
 		probe = probe && options != nil
 	} else {
 		index, err := playbackStreamIndex(playbackParameters{query: r.URL.Query()}, "SubtitleStreamIndex", -1)

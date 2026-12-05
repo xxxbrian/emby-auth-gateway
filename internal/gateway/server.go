@@ -383,8 +383,7 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 		fallback, fallbackErr := s.tryDownloadDirectStreamFallback(ex)
 		if fallbackErr == nil {
 			_ = resp.Body.Close()
-			resp, upstream = fallback.resp, fallback.upstream
-			ex.setUpstream(upstream)
+			resp, ex.upstream = fallback.resp, fallback.upstream
 			defer resp.Body.Close()
 			kind = classifyProxyResponse(r, rel, resp)
 		}

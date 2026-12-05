@@ -102,12 +102,11 @@ func TestProxyResponseHeadersRewriteLocations(t *testing.T) {
 		"Content-Location": []string{"/emby/Items/b?api_key=backend-token"},
 	}}
 	req := lifecycleGatewayRequest("/emby/Items/a")
-	writer := httptest.NewRecorder()
-	ex := (&Server{cfg: Config{GatewayServerID: "gateway-server"}}).testExchange(writer, req, "/Items/a", session)
-	ex.clientToken, ex.publicBase = "gateway-token", "https://media.example.com/emby"
-	ex.setUpstream(testResponseUpstreamSnapshot("https://backend.example.com/emby"))
+	server := &Server{cfg: Config{GatewayServerID: "gateway-server", PublicBaseURL: "https://media.example.com/emby"}}
+	ex := server.testExchange(httptest.NewRecorder(), req, "/Items/a", session)
+	ex.upstream, ex.clientToken = testResponseUpstreamSnapshot("https://backend.example.com/emby"), "gateway-token"
 	commitProxyResponseHeaders(ex, resp, proxyResponsePassthrough)
-	dst := writer.Header()
+	dst := ex.w.Header()
 	if got := dst.Get("Location"); got != "https://media.example.com/emby/Items/a" {
 		t.Fatalf("Location = %q", got)
 	}
@@ -134,8 +133,7 @@ func TestSameOriginMediaBaseVariants(t *testing.T) {
 		{"https://backend.example.com/emby", "https://backend.example.com/embyfoo/Videos/a/stream", "https://backend.example.com/embyfoo/Videos/a/stream"},
 	}
 	for _, tt := range cases {
-		rw := testResponseRewriter(tt.base)
-		if got := rw.rewriteMediaReference(tt.in, false); got != tt.want {
+		if got := testResponseRewriter(tt.base).rewriteMediaReference(tt.in, false); got != tt.want {
 			t.Fatalf("base=%q input=%q got=%q want=%q", tt.base, tt.in, got, tt.want)
 		}
 	}
@@ -209,8 +207,7 @@ func TestConfiguredOriginResolverForNonMediaHLSAndLocations(t *testing.T) {
 		}
 	}
 	noMatch := "https://backend.example.com/embyfoo/Items/a"
-	rw := testResponseRewriter("https://backend.example.com/emby")
-	if got := rw.rewriteResponseLocation(noMatch, "/Items/a"); got != noMatch {
+	if got := testResponseRewriter("https://backend.example.com/emby").rewriteResponseLocation(noMatch, "/Items/a"); got != noMatch {
 		t.Fatalf("prefix confusion location = %q", got)
 	}
 }
@@ -251,8 +248,7 @@ func TestSpecializedReferenceDecodedTokenAndNetworkPathSafety(t *testing.T) {
 }
 
 func TestRewriteOwnedQueryDoesNotMatchEmptySources(t *testing.T) {
-	rw := testResponseRewriter("")
-	rw.upstream = upstreamRequestSnapshot{}
+	rw := proxyRewriter{session: testSession(), clientToken: "gateway-token", serverID: "gateway-server"}
 	if got, ok := rw.rewriteOwnedQuery("foo=&UserId=&ServerId=", false); !ok || got != "foo=&UserId=&ServerId=" {
 		t.Fatalf("empty sources rewrote query to %q", got)
 	}
@@ -320,10 +316,8 @@ func TestCookieResponseRewriteDoesNotExposeGatewayToken(t *testing.T) {
 }
 
 func testResponseRewriter(baseURL string) proxyRewriter {
-	return proxyRewriter{
-		session: testSession(), upstream: testResponseUpstreamSnapshot(baseURL),
-		clientToken: "gateway-token", publicBase: "https://media.example.com/emby", serverID: "gateway-server",
-	}
+	return proxyRewriter{session: testSession(), upstream: testResponseUpstreamSnapshot(baseURL),
+		clientToken: "gateway-token", publicBase: "https://media.example.com/emby", serverID: "gateway-server"}
 }
 
 func testResponseUpstreamSnapshot(baseURL string) upstreamRequestSnapshot {

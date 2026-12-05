@@ -427,15 +427,12 @@ func gzipFixture(t *testing.T, data string) string {
 }
 
 func (s *Server) testExchange(w http.ResponseWriter, r *http.Request, rel string, session *Session) *proxyExchange {
-	ex := s.newProxyExchange(w, r, resolveRoute(r, rel, rel))
-	ex.session = session
-	return ex
+	return &proxyExchange{server: s, w: w, r: r, route: resolveRoute(r, rel, rel), session: session}
 }
 
 func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
 	ex := s.testExchange(w, r, rel, session)
 	ex.route.cookieRoute = resourceRouteNone
-	ex.clientToken, ex.publicBase = gatewayToken, publicGatewayBase
-	ex.setUpstream(upstream)
+	ex.upstream, ex.clientToken, ex.publicBase = upstream, gatewayToken, publicGatewayBase
 	s.writeProxyResponse(ex, resp, classifyProxyResponse(r, rel, resp))
 }

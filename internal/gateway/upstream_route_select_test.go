@@ -78,8 +78,7 @@ func TestSelectUpstreamSnapshotDefaultsWhenNoRuleMatches(t *testing.T) {
 
 	// Ordinary request to an unrelated path -> default.
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items", nil)
-	route := resolveRoute(req, "/Items", "/Items")
-	snapshot, err := server.selectUpstreamSnapshot(context.Background(), runtime, req.Method, route.rel, route.kind == routeWebSocketUpgrade)
+	snapshot, err := server.selectUpstreamSnapshot(req.Context(), runtime, req.Method, "/Items", false)
 	if err != nil {
 		t.Fatalf("select snapshot: %v", err)
 	}
@@ -454,10 +453,8 @@ func TestRoutedWebSocketRetriesWithRefreshedToken(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "http://routed.test/embywebsocket?api_key=backend-token", nil)
 	request.Header = original.Header.Clone()
 	server.rewriteRequestHeaders(request.Header, upstream)
-	ex := server.newProxyExchange(httptest.NewRecorder(), original, resolveRoute(original, "/embywebsocket", "/embywebsocket"))
-	ex.session = testSession()
-	ex.clientToken = "gateway-token"
-	ex.setUpstream(upstream)
+	ex := server.testExchange(httptest.NewRecorder(), original, "/embywebsocket", testSession())
+	ex.upstream, ex.clientToken = upstream, "gateway-token"
 	transport := upgradeRetryTransport{base: client.Transport, ex: ex}
 	response, err := transport.RoundTrip(request)
 	if err != nil {

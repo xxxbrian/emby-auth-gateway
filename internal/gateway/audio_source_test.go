@@ -110,9 +110,7 @@ func TestAudioSourceAllowsCredentialRotation(t *testing.T) {
 }
 
 func testAudioSource(s *Server, origin string) transcode.Source {
-	r := httptest.NewRequest(http.MethodGet, "http://gateway/emby", nil)
-	ex := s.testExchange(nil, r, "/", testSession())
-	ex.setUpstream(testUpstreamSnapshot(origin + "/emby"))
-	ex.clientToken = "gateway-token"
+	ex := s.testExchange(nil, httptest.NewRequest(http.MethodGet, "http://gateway/emby", nil), "/", testSession())
+	ex.upstream, ex.clientToken = testUpstreamSnapshot(origin+"/emby"), "gateway-token"
 	return s.audioSource(ex, "item", transcode.MediaSource{ID: "source", Size: 8, DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"})
 }

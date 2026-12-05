@@ -67,7 +67,7 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 			h.reads.Add(1)
 			w.Header().Set("ETag", `"source-one"`)
 			http.ServeContent(w, r, "source.mkv", time.Time{}, strings.NewReader("invalid-MKV-data"))
-		case strings.HasSuffix(r.URL.Path, "/PlaybackInfo"):
+		case strings.HasSuffix(r.URL.Path, "/PlaybackInfo"), strings.HasSuffix(r.URL.Path, "/Download"):
 			writeTestJSON(w, map[string]any{"PlaySessionId": "play", "MediaSources": []any{media()}})
 		default:
 			m := media()
@@ -313,6 +313,15 @@ func TestWebSubtitlesReadyOnlyAndNativeMetadataIsolation(t *testing.T) {
 	original := h.info(t, "native-token", h.cookie, "")
 	if len(original["MediaStreams"].([]any)) != 4 || h.probes.Load() != before {
 		t.Fatal("shared Web availability changed native metadata or caused work")
+	}
+	downloadReq := mustRequest(t, http.MethodGet, h.server.URL+"/emby/Items/item/Download?api_key=web-token", nil)
+	downloadReq.AddCookie(h.cookie)
+	downloadResp := do(t, downloadReq)
+	defer downloadResp.Body.Close()
+	var download map[string]any
+	decodeJSON(t, downloadResp.Body, &download)
+	if source := download["MediaSources"].([]any)[0].(map[string]any); downloadResp.StatusCode != http.StatusOK || download["HasSubtitles"] != false || len(source["MediaStreams"].([]any)) != 2 {
+		t.Fatalf("download without item metadata = %d %+v", downloadResp.StatusCode, download)
 	}
 	if h.cookieLeak.Load() {
 		t.Fatal("Web context reached origin")

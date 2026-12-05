@@ -164,8 +164,6 @@ func TestOverlayFailureEmitsReliabilityAndThrottledAudit(t *testing.T) {
 	}
 
 	ex := s.testExchange(httptest.NewRecorder(), r, "/Users/gateway-user/Items", session)
-	ex.clientToken = "gateway-token"
-
 	s.rewriteProxyJSON(r.Context(), ex, value())
 	s.rewriteProxyJSON(r.Context(), ex, value())
 	rel := eventsOf(drainEvents(em), observe.KindReliability)
@@ -196,9 +194,8 @@ func TestOverlayFailureEmitsReliabilityAndThrottledAudit(t *testing.T) {
 	// A client that went away is not a gateway failure.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	canceledEx := *ex
-	canceledEx.r = r.WithContext(ctx)
-	s.rewriteProxyJSON(ctx, &canceledEx, value())
+	ex.r = r.WithContext(ctx)
+	s.rewriteProxyJSON(ctx, ex, value())
 	if rel := eventsOf(drainEvents(em), observe.KindReliability); len(rel) != 1 {
 		t.Fatalf("canceled overlay emitted: %+v", rel)
 	}

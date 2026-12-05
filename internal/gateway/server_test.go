@@ -2068,8 +2068,7 @@ func TestProxyUserDataOverlaySelectsOnlyDirectBaseItems(t *testing.T) {
 	}
 	metadataBefore := mustJSON(t, metadata)
 	root := map[string]any{"Id": "movie-1", "Name": "Movie", "Type": "Movie", "UserData": map[string]any{}, "Metadata": metadata}
-	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby"}
-	ex.setUpstream(testUpstreamSnapshot("http://backend.invalid/emby"))
+	ex := &proxyExchange{server: server, session: session, upstream: testUpstreamSnapshot("http://backend.invalid/emby"), clientToken: "token", publicBase: "http://gateway/emby"}
 	rewritten := server.rewriteProxyJSON(context.Background(), ex, root).(map[string]any)
 	if got := strings.Join(store.batchItemIDs, ","); got != "movie-1" {
 		t.Fatalf("batched item ids = %q, want movie-1", got)
@@ -2171,8 +2170,7 @@ func TestProxyUserDataOverlaySelectsItemAndItemsWrappers(t *testing.T) {
 		"Items": []any{map[string]any{"Id": "item-2", "Type": "Episode", "UserData": map[string]any{}, "MediaSources": []any{map[string]any{"Id": "source-1", "Type": "Video", "UserData": map[string]any{"Played": true}}}}},
 	}
 	server := NewServer(Config{}, store)
-	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby"}
-	ex.setUpstream(testUpstreamSnapshot("http://backend.invalid/emby"))
+	ex := &proxyExchange{server: server, session: session, upstream: testUpstreamSnapshot("http://backend.invalid/emby"), clientToken: "token", publicBase: "http://gateway/emby"}
 	rewritten := server.rewriteProxyJSON(context.Background(), ex, value).(map[string]any)
 	if got := strings.Join(store.batchItemIDs, ","); got != "item-1,item-2" {
 		t.Fatalf("batched item ids = %q, want item-1,item-2", got)
@@ -2190,8 +2188,7 @@ func TestProxyUserDataOverlaySelectsMediaRootArraysButNotSessions(t *testing.T) 
 	session := testSession()
 	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "movie-1", IsFavorite: true})
 	server := NewServer(Config{}, store)
-	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby"}
-	ex.setUpstream(testUpstreamSnapshot("http://backend.invalid/emby"))
+	ex := &proxyExchange{server: server, session: session, upstream: testUpstreamSnapshot("http://backend.invalid/emby"), clientToken: "token", publicBase: "http://gateway/emby"}
 	media := server.rewriteProxyJSON(context.Background(), ex, []any{map[string]any{"Id": "movie-1", "Type": "Movie", "UserData": map[string]any{}}}).([]any)
 	if media[0].(map[string]any)["UserData"].(map[string]any)["IsFavorite"] != true {
 		t.Fatalf("media root array was not overlaid: %#v", media)
