@@ -89,7 +89,7 @@ func (a *audioSourceAccess) refresh(ctx context.Context, upstream upstreamReques
 	if revision != a.revision {
 		return upstream, nil
 	}
-	info, upstream, err := a.server.fetchDownloadPlaybackInfo(ctx, a.itemID, a.media.ID, upstream)
+	info, upstream, err := a.server.fetchDownloadPlaybackInfo(ctx, url.PathEscape(a.itemID), a.media.ID, upstream)
 	if err != nil {
 		return upstream, transcode.ErrSource
 	}
@@ -135,7 +135,8 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		if err != nil || !decision.Allowed {
 			return nil, nil, transcode.ErrSource
 		}
-		target, err := a.server.proxyURL(upstream, &a.session, parsed.EscapedPath(), parsed.RawQuery, a.token)
+		rw := proxyRewriter{session: &a.session, upstream: upstream, clientToken: a.token, publicBase: a.publicBase, serverID: a.server.cfg.GatewayServerID}
+		target, err := rw.proxyURL(parsed.EscapedPath(), parsed.RawQuery)
 		if err != nil {
 			return nil, nil, transcode.ErrSource
 		}

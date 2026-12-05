@@ -345,7 +345,7 @@ func (rw proxyRewriter) webSubtitleDeliveryURL(itemID, raw string) (*url.URL, bo
 // Fetch only an owned delivery path using the existing routing/auth/policy
 // stack. Unrecognized external URLs never create a new generic fetch proxy.
 func (s *Server) fetchWebSubtitle(ctx context.Context, rw proxyRewriter, itemID, raw string) ([]byte, string, error) {
-	session, captured, token := rw.session, rw.upstream, rw.clientToken
+	captured, token := rw.upstream, rw.clientToken
 	u, ok := rw.webSubtitleDeliveryURL(itemID, raw)
 	if !ok {
 		return nil, "", subtitles.ErrUnavailable
@@ -362,7 +362,9 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, rw proxyRewriter, itemID,
 	if err != nil || upstream.serverID != captured.serverID || upstream.userID != captured.userID {
 		return nil, "", subtitles.ErrUnavailable
 	}
-	target, err := s.proxyURL(upstream, session, u.EscapedPath(), u.RawQuery, token)
+	targetRW := rw
+	targetRW.upstream = upstream
+	target, err := targetRW.proxyURL(u.EscapedPath(), u.RawQuery)
 	if err != nil {
 		return nil, "", err
 	}

@@ -35,7 +35,7 @@ func hasReservedResourceCookie(r *http.Request) bool {
 }
 
 func (s *Server) handleAnonymousItemImage(ex *proxyExchange) {
-	w, r, rel := ex.w, ex.r, ex.route.rel
+	w, r := ex.w, ex.r
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
 	if !s.acquireAnonymousImageSlot(ctx) {
@@ -56,14 +56,9 @@ func (s *Server) handleAnonymousItemImage(ex *proxyExchange) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	u, err := backendURL(origin.BaseURL, rel)
+	upstreamURL, err := backendURL(origin.BaseURL, ex.route.escapedRel)
 	if err != nil {
 		http.Error(w, "anonymous image service unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	upstreamURL, err := url.Parse(u)
-	if err != nil {
-		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
 	upstreamURL.RawQuery = query

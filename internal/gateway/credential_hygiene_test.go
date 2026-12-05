@@ -81,6 +81,7 @@ func TestProxyTextScrubsCredentialsBeforeWriting(t *testing.T) {
 		{name: "text", contentType: "text/plain; charset=utf-8", body: "Reference: " + marker, want: "Reference: [redacted]", status: http.StatusOK, wantStatus: http.StatusOK},
 		{name: "XML", contentType: "application/example+xml", body: "<reference>" + marker + "</reference>", want: "<reference>[redacted]</reference>", status: http.StatusNotFound, wantStatus: http.StatusNotFound},
 		{name: "escaped text", contentType: "text/html", body: "<p>&#102;ixture-marker</p>", status: http.StatusOK, wantStatus: http.StatusBadGateway},
+		{name: "layered entities", contentType: "text/html", body: "<p>&amp;#102;ixture-marker</p>", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "percent escapes", contentType: "text/plain", body: "100% complete. Reference: %66ixture-marker", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "unsupported encoding", contentType: "text/plain", encoding: "br", body: "reference", status: http.StatusOK, wantStatus: http.StatusBadGateway},
 		{name: "oversize", contentType: "text/plain", body: strings.Repeat("x", proxyJSONLimit+1), status: http.StatusOK, wantStatus: http.StatusBadGateway},
@@ -337,8 +338,8 @@ func TestDownloadFallbackRebuildsRequestsAfterRefresh(t *testing.T) {
 	t.Parallel()
 	const downloadPath = "/Items/fixture/Download"
 	const playbackPath = "/Items/fixture/PlaybackInfo"
-	const mediaPath = "/Videos/fixture/original clip+notes.mkv"
-	const escapedMediaPath = "/Videos/fixture/original%20clip%2Bnotes.mkv"
+	const mediaPath = "/Videos/fixture/original clip+notes.mkv/"
+	const escapedMediaPath = "/Videos/fixture/original%20clip%2Bnotes.mkv/"
 	const stale, fresh = "backend-token", "refreshed-fixture-marker"
 	wantSource := MediaSourceRef("backend-server", "backend-user")
 	for _, expiredPath := range []string{playbackPath, mediaPath} {
@@ -359,7 +360,7 @@ func TestDownloadFallbackRebuildsRequestsAfterRefresh(t *testing.T) {
 						status = http.StatusUnauthorized
 					}
 				case playbackPath:
-					body = `{"MediaSources":[{"Id":"fixture","DirectStreamUrl":"` + escapedMediaPath + `/?reference=` + token + `","SupportsDirectStream":true}]}`
+					body = `{"MediaSources":[{"Id":"fixture","DirectStreamUrl":"` + escapedMediaPath + `?reference=` + token + `","SupportsDirectStream":true}]}`
 				case mediaPath:
 					body = "media"
 					header = http.Header{"Content-Type": {"video/mp4"}, "Content-Location": {"/Items/fixture?UserId=replacement-user&reference=" + token}}

@@ -38,7 +38,7 @@ func (s *Server) probeUpstreamPublic(ctx context.Context, runtime *UpstreamRunti
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, publicInfoProbeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return publicInfoMetadata{}, errors.New("public upstream probe unavailable")
 	}

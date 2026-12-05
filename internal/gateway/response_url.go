@@ -240,9 +240,9 @@ func (rw proxyRewriter) rewriteOwnedQuery(raw string, appendGatewayToken bool) (
 		switch {
 		case upstream.token != "" && decoded == upstream.token:
 			part = key + "=" + url.QueryEscape(gatewayToken)
-		case upstream.userID != "" && decoded == upstream.userID:
+		case isUserIDQueryKey(decodedKey) && session != nil && upstream.userID != "" && decoded == upstream.userID:
 			part = key + "=" + url.QueryEscape(session.SyntheticUserID)
-		case upstream.serverID != "" && decoded == upstream.serverID:
+		case isServerIDQueryKey(decodedKey) && upstream.serverID != "" && decoded == upstream.serverID:
 			part = key + "=" + url.QueryEscape(gatewayServerID)
 		}
 		out = append(out, part)
@@ -282,6 +282,7 @@ func (rw proxyRewriter) rewriteM3U8(data []byte, playlistRel string) []byte {
 			value := strings.TrimSuffix(strings.TrimPrefix(match, `URI="`), `"`)
 			return `URI="` + rw.rewriteM3U8Reference(value, playlistRel) + `"`
 		})
+		lines[i] = rw.scrubJSONString(lines[i])
 	}
 	return []byte(strings.Join(lines, newline))
 }
@@ -303,6 +304,7 @@ func (rw proxyRewriter) rewriteM3U8Reference(value, playlistRel string) string {
 			return rw.rewriteMediaReference(value, true)
 		}
 		if pathValue, ok := rw.configuredOriginSuffix(u); ok {
+			pathValue = rw.rewriteResponseUserPath(pathValue)
 			query, ok := rw.rewriteOwnedQuery(u.RawQuery, true)
 			if !ok {
 				return ""
@@ -316,12 +318,20 @@ func (rw proxyRewriter) rewriteM3U8Reference(value, playlistRel string) string {
 	if resolved == "" {
 		return safeOutput(value, upstream.token)
 	}
+	resolved = rw.rewriteResponseUserPath(resolved)
 	query, ok := rw.rewriteOwnedQuery(u.RawQuery, true)
 	if !ok {
 		return ""
 	}
 	u.RawQuery = query
 	return safeOutput(strings.TrimRight(publicGatewayBase, "/")+resolved+queryAndFragment(u), upstream.token)
+}
+
+func (rw proxyRewriter) rewriteResponseUserPath(escapedPath string) string {
+	if rw.session == nil {
+		return escapedPath
+	}
+	return rewriteUserPathSegment(escapedPath, rw.upstream.userID, rw.session.SyntheticUserID)
 }
 
 func resolveRelativePath(reference, requestRel, publicGatewayBase string) string {
@@ -339,7 +349,11 @@ func resolveRelativePath(reference, requestRel, publicGatewayBase string) string
 		}
 		return reference
 	}
-	return path.Join(path.Dir(requestRel), reference)
+	joined := path.Join(path.Dir(requestRel), reference)
+	if strings.HasSuffix(reference, "/") && !strings.HasSuffix(joined, "/") {
+		joined += "/"
+	}
+	return joined
 }
 
 func (rw proxyRewriter) rewriteResponseLocation(value, requestRel string) string {
@@ -362,6 +376,7 @@ func (rw proxyRewriter) rewriteResponseLocation(value, requestRel string) string
 		if resolved == "" {
 			return ""
 		}
+		resolved = rw.rewriteResponseUserPath(resolved)
 		query, ok := rw.rewriteOwnedQuery(u.RawQuery, isResourceRedirectPath(resolved))
 		if !ok {
 			return ""
@@ -373,6 +388,7 @@ func (rw proxyRewriter) rewriteResponseLocation(value, requestRel string) string
 		return rw.rewriteMediaReference(value, true)
 	}
 	if pathValue, ok := rw.configuredOriginSuffix(u); ok {
+		pathValue = rw.rewriteResponseUserPath(pathValue)
 		query, ok := rw.rewriteOwnedQuery(u.RawQuery, isResourceRedirectPath(pathValue))
 		if !ok {
 			return ""

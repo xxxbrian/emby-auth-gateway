@@ -146,12 +146,16 @@ func commitProxyResponseHeaders(ex *proxyExchange, resp *http.Response, kind pro
 		}
 		for _, value := range values {
 			if key == "Location" || key == "Content-Location" {
-				value = rw.rewriteResponseLocation(value, ex.route.rel)
+				value = rw.rewriteResponseLocation(value, ex.route.escapedRel)
 				if value == "" {
 					continue
 				}
 			} else if rw.session != nil {
-				value = rw.rewriteString(value)
+				var ok bool
+				value, ok = rw.scrubHeaderValue(value)
+				if !ok {
+					continue
+				}
 			}
 			dst.Add(key, value)
 		}

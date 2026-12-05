@@ -112,7 +112,7 @@ func TestGatewayKeepsOrdinaryRequestsOnHTTP(t *testing.T) {
 				if req.Header.Get("Connection") != "" || req.Header.Get("Upgrade") != "" || req.Header.Get("X-Emby-Token") != "backend-token" {
 					t.Error("ordinary upstream request must carry mapped auth and omit upgrade headers")
 				}
-				body := newLifecycleCloseBody(`{"Fixture":"backend-token backend-user backend-server"}`, nil)
+				body := newLifecycleCloseBody(`{"AccessToken":"backend-token","UserId":"backend-user","ServerId":"backend-server","Fixture":"backend-token backend-user backend-server"}`, nil)
 				return lifecycleResponse(http.StatusOK, "application/json", body), nil
 			})
 			server := NewServer(Config{HTTPClient: &http.Client{Transport: transport}, GatewayServerID: "gateway-server"}, store)
@@ -125,7 +125,7 @@ func TestGatewayKeepsOrdinaryRequestsOnHTTP(t *testing.T) {
 			if hits != 1 || writer.Code != http.StatusOK {
 				t.Fatalf("upstream requests = %d, status = %d, want one request and 200", hits, writer.Code)
 			}
-			if got, want := strings.TrimSpace(writer.Body.String()), `{"Fixture":"gateway-token gateway-user gateway-server"}`; got != want {
+			if got, want := strings.TrimSpace(writer.Body.String()), `{"AccessToken":"gateway-token","Fixture":"[redacted] backend-user backend-server","ServerId":"gateway-server","UserId":"gateway-user"}`; got != want {
 				t.Errorf("response payload = %q, want %q", got, want)
 			}
 		})

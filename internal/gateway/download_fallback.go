@@ -54,10 +54,12 @@ func (s *Server) tryDownloadDirectStreamFallback(ex *proxyExchange) (upstreamRes
 	if ex.route.kind != routeDownload {
 		return upstreamResult{}, errDownloadFallbackUnavailable
 	}
-	r, session, gatewayToken, itemID := ex.r, ex.session, ex.clientToken, ex.route.itemID
+	r, gatewayToken, itemID := ex.r, ex.clientToken, ex.route.itemID
 	ctx := r.Context()
 	mediaSourceID := strings.TrimSpace(r.URL.Query().Get("MediaSourceId"))
-	playback, upstream, err := s.fetchDownloadPlaybackInfo(ctx, itemID, mediaSourceID, ex.upstream)
+	_, escapedItemPath, _ := strings.Cut(strings.TrimPrefix(ex.route.escapedRel, "/"), "/")
+	escapedItemID, _, _ := strings.Cut(escapedItemPath, "/")
+	playback, upstream, err := s.fetchDownloadPlaybackInfo(ctx, escapedItemID, mediaSourceID, ex.upstream)
 	if err != nil {
 		return upstreamResult{}, err
 	}
@@ -84,7 +86,7 @@ func (s *Server) tryDownloadDirectStreamFallback(ex *proxyExchange) (upstreamRes
 			if err != nil || !decision.Allowed {
 				return nil, errDownloadFallbackUnavailable
 			}
-			target, err := s.proxyURL(current, session, reference.EscapedPath(), reference.RawQuery, gatewayToken)
+			target, err := ex.rewriterFor(current).proxyURL(reference.EscapedPath(), reference.RawQuery)
 			if err != nil {
 				return nil, err
 			}
@@ -107,9 +109,14 @@ func (s *Server) tryDownloadDirectStreamFallback(ex *proxyExchange) (upstreamRes
 	return result, nil
 }
 
-func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, itemID, mediaSourceID string, upstream upstreamRequestSnapshot) (embyPlaybackInfoResponseDTO, upstreamRequestSnapshot, error) {
+func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, escapedItemID, mediaSourceID string, upstream upstreamRequestSnapshot) (embyPlaybackInfoResponseDTO, upstreamRequestSnapshot, error) {
 	var playback embyPlaybackInfoResponseDTO
+	itemID, err := url.PathUnescape(escapedItemID)
+	if err != nil {
+		return playback, upstream, err
+	}
 	rel := "/Items/" + itemID + "/PlaybackInfo"
+	escapedRel := "/Items/" + escapedItemID + "/PlaybackInfo"
 	result, err := s.doUpstreamWithRefresh(ctx, upstream, upstreamCall{
 		build: func(current upstreamRequestSnapshot, _ bool) (*http.Request, error) {
 			decision, err := s.store.CheckPathPolicy(ctx, http.MethodPost, rel)
@@ -123,11 +130,7 @@ func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, itemID, mediaSou
 			if err != nil {
 				return nil, err
 			}
-			rawTarget, err := backendURL(current.baseURL, rel)
-			if err != nil {
-				return nil, err
-			}
-			target, err := url.Parse(rawTarget)
+			target, err := backendURL(current.baseURL, escapedRel)
 			if err != nil {
 				return nil, err
 			}
@@ -174,18 +177,18 @@ func (rw proxyRewriter) downloadMediaReference(raw, itemID, mediaSourceID string
 		return nil, errDownloadFallbackUnavailable
 	}
 	mediaPath, ok := relativeMediaPath(parsed, rw.publicBase)
-	if !ok || mediaPath != parsed.EscapedPath() || !validRequestPath(&http.Request{URL: parsed}) {
+	escapedPath := parsed.EscapedPath()
+	decoded, valid := validateEscapedRequestPath(escapedPath)
+	if !ok || mediaPath != escapedPath || !valid {
 		return nil, errDownloadFallbackUnavailable
 	}
-	parts := strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(decoded, "/"), "/")
 	if len(parts) < 3 || parts[1] != itemID {
 		return nil, errDownloadFallbackUnavailable
 	}
 	if signedSourceID := parsed.Query().Get("MediaSourceId"); signedSourceID != "" && signedSourceID != mediaSourceID {
 		return nil, errDownloadFallbackUnavailable
 	}
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
 	return parsed, nil
 }
 

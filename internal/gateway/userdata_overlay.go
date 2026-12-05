@@ -9,21 +9,20 @@ import (
 
 func (s *Server) rewriteProxyJSON(ctx context.Context, ex *proxyExchange, v any) any {
 	r, session := ex.r, ex.session
-	rewritten := ex.responseRewriter().rewriteJSONValue(v)
 	if session == nil {
-		return rewritten
+		return ex.responseRewriter().rewriteJSONValue(v)
 	}
 	if !ex.subtitlesFiltered && s.isSubtitleWebRequest(r, session) {
-		s.filterWebSubtitles(ctx, ex, rewritten, false)
+		s.filterWebSubtitles(ctx, ex, v, false)
 	}
-	rawItems := selectResponseBaseItems(v, ex.route)
-	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDsFromBaseItems(rawItems))
+	items := selectResponseBaseItems(v, ex.route)
+	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, itemIDsFromBaseItems(items))
 	if err != nil {
 		s.noteOverlayFailure(ctx, ex, err)
 		states = nil
 	}
 	now := time.Now().UTC()
-	for _, item := range rawItems {
+	for _, item := range items {
 		id, _ := stringField(item, "Id")
 		if state := states[id]; state != nil {
 			if _, err := s.reconcileReadState(ctx, state, item, true, now); err != nil {
@@ -32,7 +31,7 @@ func (s *Server) rewriteProxyJSON(ctx context.Context, ex *proxyExchange, v any)
 			}
 		}
 	}
-	items := selectResponseBaseItems(rewritten, ex.route)
+	v = ex.responseRewriter().rewriteJSONValue(v)
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	var aggregates PlaybackAggregates
 	if len(seriesIDs)+len(seasonIDs) != 0 {
@@ -41,15 +40,14 @@ func (s *Server) rewriteProxyJSON(ctx context.Context, ex *proxyExchange, v any)
 			s.noteOverlayFailure(ctx, ex, err)
 			aggregates = PlaybackAggregates{Series: map[string]PlaybackAggregate{}, Seasons: map[string]PlaybackAggregate{}}
 		}
-		s.applyChildCountsToAggregates(ctx, ex, items, &aggregates)
+		s.applyChildCountsToAggregates(ctx, ex, items, seriesIDs, seasonIDs, &aggregates)
 	}
 	s.overlayUserData(items, session, states, aggregates)
-	return rewritten
+	return v
 }
 
-func (s *Server) applyChildCountsToAggregates(ctx context.Context, ex *proxyExchange, items []map[string]any, aggregates *PlaybackAggregates) {
+func (s *Server) applyChildCountsToAggregates(ctx context.Context, ex *proxyExchange, items []map[string]any, seriesIDs, seasonIDs []string, aggregates *PlaybackAggregates) {
 	fetch := ex != nil && ex.r != nil
-	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	var ids, cacheIDs []string
 	keys, explicit := map[string]string{}, map[string]bool{}
 	for _, item := range items {

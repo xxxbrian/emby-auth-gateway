@@ -176,6 +176,10 @@ func resolveRoute(r *http.Request, rel, escapedRel string) proxyRoute {
 	return route
 }
 
+func (rt proxyRoute) isUserObject() bool {
+	return len(rt.segments) == 2 && strings.EqualFold(rt.segments[0], "Users") && rt.userID != ""
+}
+
 func methodAllowed(method, allowed string) bool {
 	if allowed == "" {
 		return true

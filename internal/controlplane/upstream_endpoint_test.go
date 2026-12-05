@@ -15,6 +15,29 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 )
 
+func TestNormalizeUpstreamURLPreservesEscapedBase(t *testing.T) {
+	t.Parallel()
+	paths := make(chan string, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.EscapedPath()
+		_, _ = w.Write([]byte(`{"Id":"fixture"}`))
+	}))
+	defer upstream.Close()
+	for _, prefix := range []string{"/tenant%2fregion//%62ase", "/tenant%2f"} {
+		want := upstream.URL + prefix
+		got, err := NormalizeUpstreamURL(want + "/")
+		if err != nil || got != want {
+			t.Fatalf("NormalizeUpstreamURL(%q) = %q, %v, want %q", want+"/", got, err, want)
+		}
+		if _, _, _, err := probeUpstreamPublic(t.Context(), upstream.Client(), upstreamProbeRequest{baseURL: got}); err != nil {
+			t.Fatal(err)
+		}
+		if path := <-paths; path != prefix+"/System/Info/Public" {
+			t.Errorf("upstream probe path = %q, want %q", path, prefix+"/System/Info/Public")
+		}
+	}
+}
+
 // seedEndpointTestApp creates a test app with the canonical schema and seeds a
 // default source plus one enabled default endpoint (as fresh setup would).
 func seedEndpointTestApp(t *testing.T) *tests.TestApp {

@@ -66,21 +66,37 @@ func (s *Server) readScrubbedProxyText(ex *proxyExchange, resp *http.Response) (
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 || resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
 		return nil, errUnsafeProxyText
 	}
-	out := ex.rewriterWithToken("[redacted]").rewriteBytes(data)
-	if ex.upstream.token != "" && textContainsCredential(string(out), ex.upstream.token) {
-		return nil, errUnsafeProxyText
-	}
-	return out, nil
+	return ex.responseRewriter().scrubCredentialBytes(data)
 }
 
 func textContainsCredential(text, token string) bool {
-	entities := html.UnescapeString(text)
-	if strings.Contains(text, token) || strings.Contains(entities, token) {
+	if token == "" {
+		return false
+	}
+	if strings.Contains(text, token) {
 		return true
 	}
-	decoded := escapedTextByte.ReplaceAllStringFunc(entities, func(escape string) string {
-		value, _ := url.PathUnescape(escape)
-		return value
-	})
-	return strings.Contains(decoded, token) || strings.Contains(html.UnescapeString(decoded), token)
+	hasEntity := strings.IndexByte(text, '&') >= 0
+	hasPercent := strings.IndexByte(text, '%') >= 0
+	if !hasEntity && !hasPercent {
+		return false
+	}
+	entities := text
+	if hasEntity {
+		entities = html.UnescapeString(text)
+		if strings.Contains(entities, token) {
+			return true
+		}
+		hasPercent = strings.IndexByte(entities, '%') >= 0
+	}
+	if hasPercent {
+		entities = escapedTextByte.ReplaceAllStringFunc(entities, func(escape string) string {
+			value, _ := url.PathUnescape(escape)
+			return value
+		})
+		if strings.Contains(entities, token) {
+			return true
+		}
+	}
+	return strings.IndexByte(entities, '&') >= 0 && strings.Contains(html.UnescapeString(entities), token)
 }

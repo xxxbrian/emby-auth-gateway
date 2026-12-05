@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/url"
 )
@@ -79,12 +80,40 @@ func (ex *proxyExchange) responseRewriter() proxyRewriter {
 	return ex.rewriterWithToken(ex.responseToken())
 }
 
+func (ex *proxyExchange) rewriterFor(up upstreamRequestSnapshot) proxyRewriter {
+	rw := ex.rewriter()
+	rw.upstream = up
+	return rw
+}
+
+func (ex *proxyExchange) responseRewriterFor(up upstreamRequestSnapshot) proxyRewriter {
+	rw := ex.responseRewriter()
+	rw.upstream = up
+	return rw
+}
+
 func (ex *proxyExchange) rewriterWithToken(token string) proxyRewriter {
 	return proxyRewriter{session: ex.session, upstream: ex.upstream, clientToken: token, publicBase: ex.publicGatewayBase(), serverID: ex.server.cfg.GatewayServerID}
 }
 
 func (ex *proxyExchange) proxyURL(up upstreamRequestSnapshot) (*url.URL, error) {
-	return ex.server.proxyURL(up, ex.session, ex.route.escapedRel, ex.r.URL.RawQuery, ex.clientToken)
+	return ex.rewriterFor(up).proxyURL(ex.route.escapedRel, ex.r.URL.RawQuery)
+}
+
+func (ex *proxyExchange) rewriteRequestBody() (io.Reader, []byte, bool, error) {
+	r := ex.r
+	if r.Body == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return nil, nil, true, nil
+	}
+	contentType := r.Header.Get("Content-Type")
+	if !isRewriteableContentType(contentType) {
+		return r.Body, nil, false, nil
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(nilResponseWriter{}, r.Body, 10<<20))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return ex.rewriter().rewriteRequestBodyData(contentType, ex.route, data), data, true, nil
 }
 
 func (ex *proxyExchange) refreshAudit(when, pathOverride string) *refreshAudit {
