@@ -21,48 +21,47 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 		return stateRecency(states[i]).After(stateRecency(states[j]))
 	})
 	requestQuery := resolutionQueryKeys(r.URL.Query())
-	resolved, err := s.resolveItemsByID(r.Context(), ex, itemResolutionRequest{
-		ids:              playbackStateIDs(states),
-		query:            requestQuery,
-		includeScope:     true,
-		learnChildCounts: true,
+	page := localPageFromQuery(r.URL.Query())
+	byID := playbackStatesByID(states)
+	seenSeries := map[string]bool{}
+	resolved, remaining, err := s.resolveCandidatePage(r.Context(), ex, page, itemResolutionRequest{
+		ids:          playbackStateIDs(states),
+		query:        requestQuery,
+		includeScope: true,
+		preloaded:    byID,
 		match: func(item map[string]any) bool {
 			return itemMatchesResolutionQuery(item, requestQuery)
 		},
+	}, func(entries []resolvedItem) ([]resolvedItem, error) {
+		grouped := entries[:0]
+		for _, entry := range entries {
+			seriesID, _ := stringField(entry.item, "SeriesId")
+			if !entry.state.IsResumable() || (seriesID != "" && seenSeries[seriesID]) {
+				continue
+			}
+			seenSeries[seriesID] = true
+			grouped = append(grouped, entry)
+		}
+		return grouped, nil
 	})
 	if err != nil {
 		writePersonalError(w, "resume unavailable", err)
 		return
 	}
-	items := make([]any, 0, len(resolved))
-	for _, entry := range resolved {
-		if !entry.state.IsResumable() {
-			continue
-		}
-		rewritten := s.rewriteProxyJSON(r.Context(), ex.forUpstream(entry.upstream), entry.item)
-		if m, ok := rewritten.(map[string]any); ok {
-			items = append(items, m)
+	paged, total := pageSlice(resolved, page)
+	for _, id := range remaining {
+		seriesID := byID[id].SeriesID
+		if seriesID == "" || !seenSeries[seriesID] {
+			total++
+			seenSeries[seriesID] = true
 		}
 	}
-	items = groupResumeItems(items)
-	page := localPageFromQuery(r.URL.Query())
-	paged, total := pageSlice(items, page)
-	writeJSON(w, http.StatusOK, map[string]any{"Items": paged, "TotalRecordCount": total, "StartIndex": page.start})
-}
-
-func groupResumeItems(items []any) []any {
-	grouped := make([]any, 0, len(items))
-	seenSeries := map[string]bool{}
-	for _, item := range items {
-		if m, ok := item.(map[string]any); ok {
-			if seriesID, _ := stringField(m, "SeriesId"); seriesID != "" {
-				if seenSeries[seriesID] {
-					continue
-				}
-				seenSeries[seriesID] = true
-			}
-		}
-		grouped = append(grouped, item)
+	counts := newPageChildCounts()
+	aggregates, err := s.personalPageAggregates(r.Context(), ex, paged, counts, true)
+	if err != nil {
+		s.noteOverlayFailure(r.Context(), ex)
 	}
-	return grouped
+	counts.save(r.Context(), s.store)
+	items := s.rewritePersonalPage(r.Context(), ex, paged, aggregates)
+	writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
 }

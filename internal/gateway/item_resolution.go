@@ -34,21 +34,20 @@ const (
 
 type resolvedItem struct {
 	item     map[string]any
-	state    PlaybackState
+	state    *PlaybackState
 	upstream upstreamRequestSnapshot
+	outcome  resolutionOutcome
 }
 
 type itemResolutionRequest struct {
-	ids              []string
-	query            url.Values
-	includeScope     bool
-	sortBy           []string
-	match            func(map[string]any) bool
-	learnChildCounts bool
-	// preloaded, when non-nil, reconciles caller-owned states by ID instead of
-	// loading each state from the store.
-	preloaded     map[string]*PlaybackState
-	failSoftStore bool
+	ids                 []string
+	query               url.Values
+	includeScope        bool
+	sortBy              []string
+	match               func(map[string]any) bool
+	preloaded           map[string]*PlaybackState
+	aggregateMembership bool
+	failSoftStore       bool
 }
 
 // resolveItemsByID batch-fetches requested item IDs from upstream, enforces
@@ -64,7 +63,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 	if len(req.sortBy) > 0 {
 		appendResolutionFields(q, req.sortBy)
 	}
-	out := make([]resolvedItem, 0, len(req.ids))
+	entries := make([]resolvedItem, 0, len(req.ids))
 	now := time.Now().UTC()
 	for batchIDs := range slices.Chunk(req.ids, personalIDBatchLimit) {
 		if err := ctx.Err(); err != nil {
@@ -82,9 +81,6 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 		if items == nil {
 			return nil, fmt.Errorf("%w: invalid item list", errPersonalUpstream)
 		}
-		if req.learnChildCounts {
-			learnChildCountsFromItems(ctx, s.store, session, items)
-		}
 		byID := resolvedItemsByID(items)
 		orphanMissing := !hasLibraryScope(q) && idResolutionResponseComplete(value, requested, items)
 		for _, id := range batchIDs {
@@ -95,44 +91,23 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 			if ok && req.match != nil && !req.match(item) {
 				continue
 			}
-			var state *PlaybackState
-			if req.preloaded != nil {
-				state = req.preloaded[id]
-				if state == nil {
-					continue
-				}
-				state.SyntheticUserID = session.SyntheticUserID
-			} else {
-				found, err := s.store.FindPlaybackState(ctx, session.GatewayUserID, id)
-				if err != nil && !errors.Is(err, ErrNotFound) {
-					return nil, fmt.Errorf("%w: load playback state: %w", ErrStoreUnavailable, err)
-				}
-				if err == nil && found == nil {
-					return nil, fmt.Errorf("%w: find playback state returned nil", ErrStoreUnavailable)
-				}
-				if found != nil {
-					found.SyntheticUserID = session.SyntheticUserID
-					state = found
-				}
-			}
-			if state != nil {
-				outcome, err := s.reconcileReadState(ctx, state, item, ok, now)
-				if err != nil && !req.failSoftStore {
-					return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
-				}
-				if outcome != resolutionKeep {
-					continue
-				}
-			} else {
-				state = &PlaybackState{ItemID: id, SyntheticUserID: session.SyntheticUserID}
-			}
-			if !ok {
-				continue
-			}
-			out = append(out, resolvedItem{item: item, state: *state, upstream: upstream})
+			entries = append(entries, resolvedItem{item: item, state: req.preloaded[id], upstream: upstream})
 		}
 	}
-	return out, nil
+	if err := s.reconcileReadStates(ctx, session, entries, now, PlaybackState.ItemResolutionChangedFrom); err != nil {
+		if !req.failSoftStore {
+			return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
+		}
+		previewUncommittedResolutions(entries, now)
+	}
+	entries = slices.DeleteFunc(entries, func(entry resolvedItem) bool { return entry.item == nil || entry.outcome != resolutionKeep })
+	for index := range entries {
+		if entries[index].state == nil {
+			id, _ := stringField(entries[index].item, "Id")
+			entries[index].state = &PlaybackState{ItemID: id, SyntheticUserID: session.SyntheticUserID}
+		}
+	}
+	return entries, nil
 }
 
 func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bool, now time.Time) resolutionOutcome {
@@ -156,36 +131,70 @@ func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bo
 		return resolutionUnconfirmed
 	}
 	state.OrphanedAt = nil
-	state.LastSeenAt = &now
+	if state.LastSeenAt == nil || state.LastSeenAt.Before(now) {
+		state.LastSeenAt = &now
+	}
 	mergeItemMetadata(state, item)
 	return resolutionKeep
 }
 
-func (s *Server) reconcileReadState(ctx context.Context, state *PlaybackState, item map[string]any, present bool, now time.Time) (resolutionOutcome, error) {
-	return s.reconcileReadStateIf(ctx, state, item, present, now, PlaybackState.ItemResolutionChangedFrom)
-}
-
-func (s *Server) reconcileReadStateIf(ctx context.Context, state *PlaybackState, item map[string]any, present bool, now time.Time, changed func(PlaybackState, PlaybackState) bool) (resolutionOutcome, error) {
-	preview := *state
-	outcome := reconcileResolvedItem(&preview, item, present, now)
-	if !changed(preview, *state) {
-		return outcome, nil
-	}
-	*state = preview
-	var persistedOutcome resolutionOutcome
-	current, err := s.store.UpdatePlaybackState(ctx, state.GatewayUserID, state.ItemID, func(current *PlaybackState) {
-		resolved := *current
-		persistedOutcome = reconcileResolvedItem(&resolved, item, present, now)
-		if changed(resolved, *current) {
-			resolved.SyntheticUserID = cmp.Or(resolved.SyntheticUserID, state.SyntheticUserID)
-			*current = resolved
+func (s *Server) reconcileReadStates(ctx context.Context, session *Session, entries []resolvedItem, now time.Time, changed func(PlaybackState, PlaybackState) bool) error {
+	var ids []string
+	pending := map[string]*resolvedItem{}
+	for index := range entries {
+		entry := &entries[index]
+		if entry.state == nil {
+			entry.outcome = resolutionKeep
+			continue
 		}
+		preview := *entry.state
+		entry.outcome = reconcileResolvedItem(&preview, entry.item, entry.item != nil, now)
+		if changed(preview, *entry.state) {
+			entry.outcome = resolutionUnconfirmed
+			if pending[preview.ItemID] == nil {
+				ids = append(ids, preview.ItemID)
+			}
+			pending[preview.ItemID] = entry
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	persisted := make(map[string]resolvedItem, len(ids))
+	err := s.store.UpdatePlaybackResolutions(ctx, session.GatewayUserID, ids, func(current *PlaybackState) {
+		entry := pending[current.ItemID]
+		next := *current
+		outcome := reconcileResolvedItem(&next, entry.item, entry.item != nil, now)
+		if changed(next, *current) {
+			next.SyntheticUserID = cmp.Or(next.SyntheticUserID, session.SyntheticUserID)
+			next.BoundDisplayNames(*current)
+			*current = next
+		}
+		persisted[current.ItemID] = resolvedItem{state: current, outcome: outcome}
 	})
 	if err != nil {
-		return outcome, err
+		return err
 	}
-	*state = *current
-	return persistedOutcome, nil
+	for index := range entries {
+		entry := &entries[index]
+		if entry.state != nil {
+			if result, ok := persisted[entry.state.ItemID]; ok {
+				*entry.state, entry.outcome = *result.state, result.outcome
+			} else if pending[entry.state.ItemID] != nil {
+				*entry.state, entry.outcome = PlaybackState{ItemID: entry.state.ItemID}, resolutionUnconfirmed
+			}
+		}
+	}
+	return nil
+}
+
+func previewUncommittedResolutions(entries []resolvedItem, now time.Time) {
+	for index := range entries {
+		entry := &entries[index]
+		if entry.state != nil && entry.outcome == resolutionUnconfirmed {
+			entry.outcome = reconcileResolvedItem(entry.state, entry.item, entry.item != nil, now)
+		}
+	}
 }
 
 func uniqueRequestedItemIDs(items []map[string]any, requested map[string]bool) map[string]bool {

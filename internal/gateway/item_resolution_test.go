@@ -6,9 +6,11 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func newPersonalTestStore(t *testing.T, handler http.HandlerFunc, states ...PlaybackState) *MemoryStore {
@@ -129,6 +131,57 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 	}
 	if projectionCalls.Load() != 1 || membershipCalls.Load() != 1 {
 		t.Fatalf("projectionCalls=%d membershipCalls=%d, want 1 and 1", projectionCalls.Load(), membershipCalls.Load())
+	}
+}
+
+func TestPersonalLocalPageBackfillsWithinResolutionWindow(t *testing.T) {
+	t.Parallel()
+	for _, endpoint := range []string{"/Items?IsFavorite=true&", "/Items/Resume?"} {
+		t.Run(endpoint, func(t *testing.T) {
+			t.Parallel()
+			var requested atomic.Int32
+			states := make([]PlaybackState, personalIDBatchLimit+20)
+			seenAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+			for index := range states {
+				states[index] = PlaybackState{
+					ItemID: strconv.Itoa(index), ItemType: "Movie", ItemName: "Stored title", Fingerprint: "v1:type=movie",
+					PlaybackPositionTicks: 10, IsFavorite: true, LastSeenAt: &seenAt, UpdatedAt: seenAt.Add(-time.Duration(index) * time.Second),
+				}
+			}
+			store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				if query.Get("ParentId") != "library" || query.Get("Recursive") != "true" {
+					t.Errorf("missing library scope: %s", r.URL)
+				}
+				var matched []map[string]any
+				for id := range strings.SplitSeq(query.Get("Ids"), ",") {
+					requested.Add(1)
+					switch id {
+					case "0":
+					case "2":
+						matched = append(matched, map[string]any{"Id": id, "Type": "Episode"})
+					default:
+						matched = append(matched, map[string]any{"Id": id, "Type": "Movie", "Name": "Current title"})
+					}
+				}
+				writeTestJSON(w, map[string]any{"Items": matched, "TotalRecordCount": len(matched)})
+			}, states...)
+			server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+			page, total, start := getPersonalPage(t, server,
+				"/Users/gateway-user"+endpoint+"ParentId=library&Recursive=true&StartIndex=1&Limit=2")
+			if ids := itemIDsFromResponse(page); !slices.Equal(ids, []string{"3", "4"}) || total != len(states)-2 || start != 1 {
+				t.Errorf("page = %v, total = %d, start = %d, want [3 4], %d, 1", ids, total, start, len(states)-2)
+			}
+			if count := requested.Load(); count < 5 || count > 8 {
+				t.Errorf("resolved %d ids, want the window and backfill for two exclusions", count)
+			}
+			for _, original := range []PlaybackState{states[0], states[len(states)-1]} {
+				after, err := store.FindPlaybackState(t.Context(), "u1", original.ItemID)
+				if err != nil || after.OrphanedAt != nil || after.ItemName != original.ItemName || !after.LastSeenAt.Equal(seenAt) {
+					t.Errorf("out-of-scope row %s was modified: %+v, err = %v", original.ItemID, after, err)
+				}
+			}
+		})
 	}
 }
 

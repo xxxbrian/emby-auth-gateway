@@ -33,7 +33,9 @@ func (s *Server) writeNextUpItems(ex *proxyExchange) {
 	if maxSeries > 0 && len(series) > maxSeries {
 		series = series[:maxSeries]
 	}
-	items := make([]any, 0, len(series))
+	items := make([]resolvedItem, 0, len(series))
+	var countItems []map[string]any
+	byID := playbackStatesByID(states)
 	episodeQuery := queryForIDResolution(query, false)
 	now := time.Now().UTC()
 	explicitSeries := seriesID != ""
@@ -43,12 +45,12 @@ func (s *Server) writeNextUpItems(ex *proxyExchange) {
 			continue
 		}
 		if complete && len(episodes) > 0 {
-			_ = s.store.SaveItemChildCount(ctx, ItemChildCount{ItemID: episodeCountKey("Series", id), ChildCount: len(episodes)})
+			countItems = append(countItems, map[string]any{"Id": id, "Type": "Series", "RecursiveItemCount": len(episodes)})
 		}
 		sort.SliceStable(episodes, func(i, j int) bool {
 			return episodeOrderLess(episodes[i], episodes[j])
 		})
-		s.reconcileNextUpEpisodes(ctx, states, episodes, now)
+		s.reconcileNextUpEpisodes(ctx, session, byID, episodes, now)
 		if !complete {
 			continue
 		}
@@ -62,16 +64,16 @@ func (s *Server) writeNextUpItems(ex *proxyExchange) {
 			if episodeID == "" || playedByID[episodeID] || !episodeAfter(episode, last) {
 				continue
 			}
-			rewritten := s.rewriteProxyJSON(ctx, ex.forUpstream(upstream), episode)
-			if item, ok := rewritten.(map[string]any); ok {
-				items = append(items, item)
-			}
+			items = append(items, resolvedItem{item: episode, state: byID[episodeID], upstream: upstream})
 			break
 		}
 	}
+	learnChildCountsFromItems(ctx, s.store, session, countItems)
 	page := localPageFromQuery(query)
 	paged, total := pageSlice(items, page)
-	writeJSON(w, http.StatusOK, map[string]any{"Items": paged, "TotalRecordCount": total, "StartIndex": page.start})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"Items": s.rewritePersonalPage(ctx, ex, paged, PlaybackAggregates{}), "TotalRecordCount": total, "StartIndex": page.start,
+	})
 }
 
 func (s *Server) repairIncompleteNextUpStates(ctx context.Context, ex *proxyExchange, states []PlaybackState) {
@@ -79,25 +81,24 @@ func (s *Server) repairIncompleteNextUpStates(ctx context.Context, ex *proxyExch
 	if len(ids) == 0 {
 		return
 	}
-	preloaded := make(map[string]*PlaybackState, len(states))
-	for index := range states {
-		preloaded[states[index].ItemID] = &states[index]
-	}
 	_, _ = s.resolveItemsByID(ctx, ex, itemResolutionRequest{
 		ids:           ids,
 		query:         ex.r.URL.Query(),
-		preloaded:     preloaded,
+		preloaded:     playbackStatesByID(states),
 		failSoftStore: true,
 	})
 }
 
-func (s *Server) reconcileNextUpEpisodes(ctx context.Context, states []PlaybackState, episodes []map[string]any, now time.Time) {
-	byID := resolvedItemsByID(episodes)
-	for index := range states {
-		state := &states[index]
-		if item, ok := byID[state.ItemID]; ok {
-			_, _ = s.reconcileReadState(ctx, state, item, true, now)
+func (s *Server) reconcileNextUpEpisodes(ctx context.Context, session *Session, states map[string]*PlaybackState, episodes []map[string]any, now time.Time) {
+	var entries []resolvedItem
+	for _, item := range episodes {
+		id, _ := stringField(item, "Id")
+		if state := states[id]; state != nil {
+			entries = append(entries, resolvedItem{item: item, state: state})
 		}
+	}
+	if err := s.reconcileReadStates(ctx, session, entries, now, PlaybackState.ItemResolutionChangedFrom); err != nil {
+		previewUncommittedResolutions(entries, now)
 	}
 }
 

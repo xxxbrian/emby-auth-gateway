@@ -6,10 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
@@ -428,57 +429,58 @@ func (s *Store) FindPlaybackState(ctx context.Context, gatewayUserID, itemID str
 }
 
 func (s *Store) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*gateway.PlaybackState, error) {
-	if len(itemIDs) == 0 {
-		return map[string]*gateway.PlaybackState{}, nil
-	}
 	states := map[string]*gateway.PlaybackState{}
-	for start := 0; start < len(itemIDs); start += playbackStateItemIDBatchLimit {
-		end := start + playbackStateItemIDBatchLimit
-		if end > len(itemIDs) {
-			end = len(itemIDs)
-		}
-		batchStates, err := s.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, itemIDs[start:end])
+	for ids := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
+		batchStates, err := s.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, ids)
 		if err != nil {
 			return nil, err
 		}
-		for id, state := range batchStates {
-			states[id] = state
-		}
+		maps.Copy(states, batchStates)
 	}
 	return states, nil
 }
 
 func (s *Store) listPlaybackStatesByItemIDBatch(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*gateway.PlaybackState, error) {
-	filterParts := make([]string, 0, len(itemIDs))
-	params := dbx.Params{"gatewayUserID": gatewayUserID}
-	for i, itemID := range itemIDs {
-		if itemID == "" {
-			continue
-		}
-		name := fmt.Sprintf("itemID%d", i)
-		filterParts = append(filterParts, "item_id = {:"+name+"}")
-		params[name] = itemID
-	}
-	if len(filterParts) == 0 {
-		return map[string]*gateway.PlaybackState{}, nil
-	}
-	records, err := s.app.FindRecordsByFilter(
-		"user_item_data",
-		"gateway_user = {:gatewayUserID} && ("+strings.Join(filterParts, " || ")+")",
-		"",
-		0,
-		0,
-		params,
-	)
+	query := s.playbackStatesQuery(ctx, gatewayUserID).AndWhere(stringIDsIn("item_id", itemIDs))
+	rows, err := readPlaybackStates(query)
 	if err != nil {
 		return nil, err
 	}
-	states := make(map[string]*gateway.PlaybackState, len(records))
-	for _, record := range records {
-		state := playbackStateFromRecord(record)
-		states[state.ItemID] = state
+	states := make(map[string]*gateway.PlaybackState, len(rows))
+	for index := range rows {
+		states[rows[index].ItemID] = &rows[index]
 	}
 	return states, nil
+}
+
+func (s *Store) UpdatePlaybackResolutions(ctx context.Context, gatewayUserID string, itemIDs []string, resolve func(*gateway.PlaybackState)) error {
+	if err := ctx.Err(); err != nil || len(itemIDs) == 0 {
+		return err
+	}
+	return s.app.RunInTransaction(func(tx core.App) error {
+		store := New(tx)
+		for batch := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
+			states, err := store.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, batch)
+			if err != nil {
+				return err
+			}
+			for _, id := range batch {
+				state := states[id]
+				if state == nil {
+					continue
+				}
+				before := *state
+				resolve(state)
+				if state.ItemResolutionChangedFrom(before) {
+					state.BoundDisplayNames(before)
+					if err := store.updatePlaybackResolution(ctx, playbackResolutionParams(*state)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return ctx.Err()
+	})
 }
 
 func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*gateway.PlaybackState) error) error {
@@ -554,47 +556,29 @@ func (s *Store) ListPlaybackAggregates(ctx context.Context, gatewayUserID string
 	return aggregates, nil
 }
 
-// addPlaybackAggregatesBy aggregates the user's non-orphaned rows whose
-// field (series_id or season_id) is one of ids. It queries in batches so the
-// (gateway_user, field) index serves each lookup and the filter stays within
-// SQLite expression limits.
 func (s *Store) addPlaybackAggregatesBy(ctx context.Context, gatewayUserID, field string, ids []string, into map[string]gateway.PlaybackAggregate) error {
-	set := stringSet(ids)
-	unique := make([]string, 0, len(set))
-	for id := range set {
-		unique = append(unique, id)
-	}
-	sort.Strings(unique)
-	for start := 0; start < len(unique); start += playbackStateItemIDBatchLimit {
-		if err := ctx.Err(); err != nil {
+	for batch := range slices.Chunk(slices.Sorted(maps.Keys(stringSet(ids))), playbackStateItemIDBatchLimit) {
+		var rows []struct {
+			ItemID       string
+			KnownCount   int
+			PlayedCount  int
+			LastPlayed   types.DateTime
+			LastActivity types.DateTime
+		}
+		query := s.app.ConcurrentDB().Select(field+" AS item_id", "COUNT(*) AS known_count",
+			"SUM(CASE WHEN played THEN 1 ELSE 0 END) AS played_count", "MAX(last_played_date) AS last_played",
+			"MAX(MAX(updated, last_played_date)) AS last_activity").From("user_item_data").
+			Where(dbx.HashExp{"gateway_user": gatewayUserID, "orphaned_at": ""}).
+			AndWhere(dbx.NewExp("LOWER(item_type) IN ('', 'episode')")).
+			AndWhere(stringIDsIn(field, batch)).GroupBy(field).WithContext(ctx)
+		if err := query.All(&rows); err != nil {
 			return err
 		}
-		batch := unique[start:min(start+playbackStateItemIDBatchLimit, len(unique))]
-		filterParts := make([]string, 0, len(batch))
-		params := dbx.Params{"gatewayUserID": gatewayUserID}
-		for i, id := range batch {
-			name := fmt.Sprintf("id%d", i)
-			filterParts = append(filterParts, field+" = {:"+name+"}")
-			params[name] = id
-		}
-		records, err := s.app.FindRecordsByFilter(
-			"user_item_data",
-			"gateway_user = {:gatewayUserID} && ("+strings.Join(filterParts, " || ")+")",
-			"",
-			0,
-			0,
-			params,
-		)
-		if err != nil {
-			return err
-		}
-		for _, record := range records {
-			state := playbackStateFromRecord(record)
-			if state.OrphanedAt != nil {
-				continue
+		for _, row := range rows {
+			into[row.ItemID] = gateway.PlaybackAggregate{
+				KnownItemCount: row.KnownCount, PlayedCount: row.PlayedCount,
+				LastPlayedDate: optionalDate(row.LastPlayed), LastActivityDate: optionalDate(row.LastActivity),
 			}
-			key := record.GetString(field)
-			into[key] = gateway.AddPlaybackAggregate(into[key], *state)
 		}
 	}
 	return nil
@@ -602,54 +586,19 @@ func (s *Store) addPlaybackAggregatesBy(ctx context.Context, gatewayUserID, fiel
 
 func (s *Store) ListItemChildCounts(ctx context.Context, itemIDs []string) (map[string]gateway.ItemChildCount, error) {
 	counts := map[string]gateway.ItemChildCount{}
-	if len(itemIDs) == 0 {
-		return counts, nil
-	}
-	for start := 0; start < len(itemIDs); start += playbackStateItemIDBatchLimit {
-		end := start + playbackStateItemIDBatchLimit
-		if end > len(itemIDs) {
-			end = len(itemIDs)
+	for batch := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
+		var rows []struct {
+			ItemID     string
+			ChildCount int
+			Updated    types.DateTime
 		}
-		batch, err := s.listItemChildCountBatch(ctx, itemIDs[start:end])
-		if err != nil {
+		if err := s.app.ConcurrentDB().Select("item_id", "child_count", "updated").From("item_child_counts").
+			Where(stringIDsIn("item_id", batch)).WithContext(ctx).All(&rows); err != nil {
 			return nil, err
 		}
-		for itemID, count := range batch {
-			counts[itemID] = count
+		for _, row := range rows {
+			counts[row.ItemID] = gateway.ItemChildCount{ItemID: row.ItemID, ChildCount: row.ChildCount, UpdatedAt: row.Updated.Time()}
 		}
-	}
-	return counts, nil
-}
-
-func (s *Store) listItemChildCountBatch(ctx context.Context, itemIDs []string) (map[string]gateway.ItemChildCount, error) {
-	filterParts := make([]string, 0, len(itemIDs))
-	params := dbx.Params{}
-	for i, itemID := range itemIDs {
-		if itemID == "" {
-			continue
-		}
-		name := fmt.Sprintf("itemID%d", i)
-		filterParts = append(filterParts, "item_id = {:"+name+"}")
-		params[name] = itemID
-	}
-	if len(filterParts) == 0 {
-		return map[string]gateway.ItemChildCount{}, nil
-	}
-	records, err := s.app.FindRecordsByFilter(
-		"item_child_counts",
-		strings.Join(filterParts, " || "),
-		"",
-		0,
-		0,
-		params,
-	)
-	if err != nil {
-		return nil, err
-	}
-	counts := make(map[string]gateway.ItemChildCount, len(records))
-	for _, record := range records {
-		count := itemChildCountFromRecord(record)
-		counts[count.ItemID] = count
 	}
 	return counts, nil
 }
@@ -659,7 +608,6 @@ func (s *Store) SaveItemChildCount(ctx context.Context, count gateway.ItemChildC
 }
 
 func (s *Store) SaveItemChildCounts(ctx context.Context, counts []gateway.ItemChildCount) error {
-	// Dedupe by ItemID (last wins) while filtering invalid entries.
 	deduped := make([]gateway.ItemChildCount, 0, len(counts))
 	indexByItemID := map[string]int{}
 	for _, count := range counts {
@@ -673,155 +621,130 @@ func (s *Store) SaveItemChildCounts(ctx context.Context, counts []gateway.ItemCh
 		indexByItemID[count.ItemID] = len(deduped)
 		deduped = append(deduped, count)
 	}
-	if len(deduped) == 0 {
-		return nil
-	}
-
-	itemIDs := make([]string, len(deduped))
-	for i, count := range deduped {
-		itemIDs[i] = count.ItemID
-	}
-	existing, err := s.findItemChildCountRecords(ctx, itemIDs)
-	if err != nil {
+	if err := ctx.Err(); err != nil || len(deduped) == 0 {
 		return err
 	}
 
 	// Best-effort per entry: one failure must not prevent later valid counts
 	// from being written (matches pre-batch independent SaveItemChildCount calls).
-	var collection *core.Collection
 	var firstErr error
-	for _, count := range deduped {
-		if err := s.upsertItemChildCount(ctx, count, existing, &collection); err != nil && firstErr == nil {
-			firstErr = err
+	if err := s.app.RunInTransaction(func(tx core.App) error {
+		now := time.Now().UTC().Format(types.DefaultDateLayout)
+		query := tx.DB().NewQuery(`INSERT INTO item_child_counts (id, item_id, child_count, created, updated)
+			VALUES ({:id}, {:itemID}, {:count}, {:now}, {:now})
+			ON CONFLICT (item_id) DO UPDATE SET child_count = excluded.child_count, updated = excluded.updated
+			WHERE item_child_counts.child_count <> excluded.child_count`).WithContext(ctx)
+		for _, count := range deduped {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var err error
+			if utf8.RuneCountInString(count.ItemID) > 80 {
+				err = errors.New("item_child_counts.item_id exceeds 80 characters")
+			} else {
+				_, err = query.Bind(dbx.Params{"id": core.GenerateDefaultRandomId(), "itemID": count.ItemID, "count": count.ChildCount, "now": now}).Execute()
+			}
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
+		return ctx.Err()
+	}); err != nil {
+		return err
 	}
 	return firstErr
 }
 
-func (s *Store) upsertItemChildCount(ctx context.Context, count gateway.ItemChildCount, existing map[string]*core.Record, collection **core.Collection) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	record := existing[count.ItemID]
-	if record == nil {
-		if *collection == nil {
-			c, err := s.app.FindCollectionByNameOrId("item_child_counts")
-			if err != nil {
-				return err
-			}
-			*collection = c
-		}
-		record = core.NewRecord(*collection)
-		record.Set("item_id", count.ItemID)
-	}
-	record.Set("child_count", count.ChildCount)
-	if err := s.app.Save(record); err != nil {
-		if record.IsNew() && isUniqueConstraintError(err) {
-			// Concurrent create: reload and update the winner row.
-			records, loadErr := s.app.FindRecordsByFilter(
-				"item_child_counts",
-				"item_id = {:itemID}",
-				"",
-				1,
-				0,
-				dbx.Params{"itemID": count.ItemID},
-			)
-			if loadErr != nil {
-				return loadErr
-			}
-			if len(records) == 0 {
-				return err
-			}
-			record = records[0]
-			record.Set("child_count", count.ChildCount)
-			return s.app.Save(record)
-		}
-		return err
-	}
-	existing[count.ItemID] = record
-	return nil
-}
-
-func (s *Store) findItemChildCountRecords(ctx context.Context, itemIDs []string) (map[string]*core.Record, error) {
-	recordsByItemID := map[string]*core.Record{}
-	if len(itemIDs) == 0 {
-		return recordsByItemID, nil
-	}
-	for start := 0; start < len(itemIDs); start += playbackStateItemIDBatchLimit {
-		end := start + playbackStateItemIDBatchLimit
-		if end > len(itemIDs) {
-			end = len(itemIDs)
-		}
-		filterParts := make([]string, 0, end-start)
-		params := dbx.Params{}
-		for i, itemID := range itemIDs[start:end] {
-			if itemID == "" {
-				continue
-			}
-			name := fmt.Sprintf("itemID%d", i)
-			filterParts = append(filterParts, "item_id = {:"+name+"}")
-			params[name] = itemID
-		}
-		if len(filterParts) == 0 {
-			continue
-		}
-		records, err := s.app.FindRecordsByFilter(
-			"item_child_counts",
-			strings.Join(filterParts, " || "),
-			"",
-			0,
-			0,
-			params,
-		)
-		if err != nil {
-			return nil, err
-		}
-		for _, record := range records {
-			recordsByItemID[record.GetString("item_id")] = record
+func stringIDsIn(field string, ids []string) dbx.Expression {
+	values := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			values = append(values, id)
 		}
 	}
-	return recordsByItemID, nil
+	return dbx.In(field, values...)
 }
 
 func (s *Store) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter gateway.PlaybackStateFilter) ([]gateway.PlaybackState, error) {
-	records, err := s.app.FindRecordsByFilter(
-		"user_item_data",
-		"gateway_user = {:gatewayUserID}",
-		"-updated",
-		0,
-		0,
-		dbx.Params{"gatewayUserID": gatewayUserID},
-	)
-	if err != nil {
+	query := s.playbackStatesQuery(ctx, gatewayUserID)
+	if !filter.IncludeOrphaned {
+		query.AndWhere(dbx.HashExp{"orphaned_at": ""})
+	}
+	if filter.Played != nil {
+		var played dbx.Expression = dbx.HashExp{"played": *filter.Played}
+		if filter.IncludeContainerCandidates {
+			played = dbx.Or(played, dbx.NewExp("LOWER(item_type) IN ('', 'series', 'season')"))
+		}
+		query.AndWhere(played)
+	}
+	if filter.Favorite != nil {
+		query.AndWhere(dbx.HashExp{"is_favorite": *filter.Favorite})
+	}
+	if filter.Resumable != nil {
+		query.AndWhere(dbx.NewExp(`(playback_position_ticks > 0 AND NOT hide_from_resume
+			AND NOT (played AND LOWER(item_type) IN ('series', 'season'))) = {:resumable}`, dbx.Params{"resumable": *filter.Resumable}))
+	}
+	for _, scope := range [...]struct{ field, id string }{{"series_id", filter.SeriesID}, {"season_id", filter.SeasonID}} {
+		if scope.id == "" {
+			continue
+		}
+		ids := []any{scope.id}
+		if filter.IncludeUnscoped {
+			ids = append(ids, "")
+		}
+		query.AndWhere(dbx.In(scope.field, ids...))
+	}
+	return readPlaybackStates(query.OrderBy("updated DESC", "id DESC"))
+}
+
+func (s *Store) playbackStatesQuery(ctx context.Context, gatewayUserID string) *dbx.SelectQuery {
+	return s.app.ConcurrentDB().Select(
+		"id", "gateway_user AS gateway_user_id", "synthetic_user_id", "item_id", "item_name", "item_type",
+		"series_id", "series_name", "season_id", "index_number", "parent_index_number", "run_time_ticks",
+		"playback_position_ticks", "played", "played_percentage", "played_percentage_set", "last_played_date",
+		"play_count", "is_favorite", "likes", "likes_set", "hide_from_resume", "fingerprint", "orphaned_at", "last_seen_at", "updated",
+	).From("user_item_data").Where(dbx.HashExp{"gateway_user": gatewayUserID}).WithContext(ctx)
+}
+
+func readPlaybackStates(query *dbx.SelectQuery) ([]gateway.PlaybackState, error) {
+	var rows []struct {
+		gateway.PlaybackState
+		PlayedPercentage    float64
+		PlayedPercentageSet bool
+		Likes               bool
+		LikesSet            bool
+		LastPlayedDate      types.DateTime
+		OrphanedAt          types.DateTime
+		LastSeenAt          types.DateTime
+		Updated             types.DateTime
+	}
+	if err := query.All(&rows); err != nil {
 		return nil, err
 	}
-	states := make([]gateway.PlaybackState, 0, len(records))
-	for _, record := range records {
-		state := playbackStateFromRecord(record)
-		if !filter.IncludeOrphaned && state.OrphanedAt != nil {
-			continue
+	states := make([]gateway.PlaybackState, 0, len(rows))
+	for _, row := range rows {
+		state := row.PlaybackState
+		if row.PlayedPercentageSet {
+			state.PlayedPercentage = &row.PlayedPercentage
 		}
-		if filter.Played != nil && state.Played != *filter.Played {
-			continue
+		if row.LikesSet {
+			state.Likes = &row.Likes
 		}
-		if filter.Favorite != nil && state.IsFavorite != *filter.Favorite {
-			continue
-		}
-		if filter.Resumable != nil {
-			resumable := state.IsResumable()
-			if resumable != *filter.Resumable {
-				continue
-			}
-		}
-		if filter.SeriesID != "" && state.SeriesID != filter.SeriesID {
-			continue
-		}
-		if filter.SeasonID != "" && state.SeasonID != filter.SeasonID {
-			continue
-		}
-		states = append(states, *state)
+		state.LastPlayedDate = optionalDate(row.LastPlayedDate)
+		state.OrphanedAt = optionalDate(row.OrphanedAt)
+		state.LastSeenAt = optionalDate(row.LastSeenAt)
+		state.UpdatedAt = row.Updated.Time()
+		states = append(states, state)
 	}
 	return states, nil
+}
+
+func optionalDate(date types.DateTime) *time.Time {
+	if date.IsZero() {
+		return nil
+	}
+	value := date.Time()
+	return &value
 }
 
 func (s *Store) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*gateway.PlaybackState)) (*gateway.PlaybackState, error) {
@@ -999,16 +922,6 @@ func upsertPersonalRecord(ctx context.Context, app core.App, record *core.Record
 	insert := db.Insert(record.TableName(), params)
 	query := insert.SQL() + " ON CONFLICT (" + strings.Join(keys, ", ") + ") DO UPDATE SET " + strings.Join(assignments, ", ") + " RETURNING id"
 	return db.NewQuery(query).WithContext(ctx).Bind(insert.Params()).Row(&record.Id)
-}
-
-func isUniqueConstraintError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique constraint failed") ||
-		strings.Contains(msg, "value must be unique") ||
-		(strings.Contains(msg, "constraint failed") && strings.Contains(msg, "unique"))
 }
 
 func (s *Store) FindDisplayPreference(ctx context.Context, gatewayUserID, preferenceID, client string) (*gateway.DisplayPreference, error) {
@@ -1244,14 +1157,6 @@ func displayPreferenceFromRecord(record *core.Record) *gateway.DisplayPreference
 		Client:          record.GetString("client"),
 		PayloadJSON:     record.GetString("payload_json"),
 		UpdatedAt:       record.GetDateTime("updated").Time(),
-	}
-}
-
-func itemChildCountFromRecord(record *core.Record) gateway.ItemChildCount {
-	return gateway.ItemChildCount{
-		ItemID:     record.GetString("item_id"),
-		ChildCount: record.GetInt("child_count"),
-		UpdatedAt:  record.GetDateTime("updated").Time(),
 	}
 }
 

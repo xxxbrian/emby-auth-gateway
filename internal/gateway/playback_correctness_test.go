@@ -14,9 +14,25 @@ import (
 type faultInjectPlaybackStore struct {
 	*MemoryStore
 	findErr   error
+	listErr   error
 	saveErr   error
 	findCalls int
 	saveCalls int
+}
+
+func (f *faultInjectPlaybackStore) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter PlaybackStateFilter) ([]PlaybackState, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.MemoryStore.ListPlaybackStates(ctx, gatewayUserID, filter)
+}
+
+func (f *faultInjectPlaybackStore) UpdatePlaybackResolutions(ctx context.Context, gatewayUserID string, ids []string, resolve func(*PlaybackState)) error {
+	f.saveCalls += len(ids)
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	return f.MemoryStore.UpdatePlaybackResolutions(ctx, gatewayUserID, ids, resolve)
 }
 
 func (f *faultInjectPlaybackStore) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error) {
@@ -489,7 +505,7 @@ func TestNameOnlyPlaybackReportPreservesLegacyIdentity(t *testing.T) {
 	}
 }
 
-func TestResumeFindStoreOutageReturns500(t *testing.T) {
+func TestResumeListStoreOutageReturns500(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "item-1", "Name": "Movie", "Type": "Movie", "UserData": map[string]any{}},
@@ -497,7 +513,7 @@ func TestResumeFindStoreOutageReturns500(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: ErrStoreUnavailable}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), listErr: ErrStoreUnavailable}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	_ = store.MemoryStore.SavePlaybackState(context.Background(), PlaybackState{
@@ -514,7 +530,7 @@ func TestResumeFindStoreOutageReturns500(t *testing.T) {
 	}
 }
 
-func TestPersonalFilterFindStoreOutageReturns500(t *testing.T) {
+func TestPersonalFilterListStoreOutageReturns500(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "fav-1", "Name": "Favorite", "Type": "Movie", "UserData": map[string]any{}},
@@ -522,7 +538,7 @@ func TestPersonalFilterFindStoreOutageReturns500(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: ErrStoreUnavailable}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), listErr: ErrStoreUnavailable}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	_ = store.MemoryStore.SavePlaybackState(context.Background(), PlaybackState{

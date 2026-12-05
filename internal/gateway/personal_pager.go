@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"net/url"
@@ -33,10 +34,50 @@ func pageSlice[T any](items []T, page localPage) ([]T, int) {
 	if start >= total {
 		return []T{}, total
 	}
-	if page.limit <= 0 || start+page.limit > total {
+	if page.limit <= 0 || page.limit >= total-start {
 		return items[start:], total
 	}
 	return items[start : start+page.limit], total
+}
+
+func (s *Server) resolveCandidatePage(ctx context.Context, ex *proxyExchange, page localPage, req itemResolutionRequest, selectItems func([]resolvedItem) ([]resolvedItem, error)) ([]resolvedItem, []string, error) {
+	var kept []resolvedItem
+	remaining := req.ids
+	for len(remaining) != 0 {
+		size := len(remaining)
+		if page.limit > 0 {
+			toSkip := min(max(page.start-len(kept), 0), size)
+			toTake := min(max(page.limit-max(len(kept)-page.start, 0), 0), size-toSkip)
+			size = min(toSkip+toTake, personalIDBatchLimit)
+			if size == 0 {
+				break
+			}
+			if req.aggregateMembership && slices.ContainsFunc(remaining[:size], func(id string) bool {
+				state := req.preloaded[id]
+				return state == nil || state.ItemType == "" || isPlaybackContainer(state.ItemType)
+			}) {
+				size = min(len(remaining), personalIDBatchLimit)
+			}
+		}
+		req.ids, remaining = remaining[:size], remaining[size:]
+		resolved, err := s.resolveItemsByID(ctx, ex, req)
+		if err == nil {
+			resolved, err = selectItems(resolved)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		kept = append(kept, resolved...)
+	}
+	return kept, remaining, nil
+}
+
+func playbackStatesByID(states []PlaybackState) map[string]*PlaybackState {
+	byID := make(map[string]*PlaybackState, len(states))
+	for index := range states {
+		byID[states[index].ItemID] = &states[index]
+	}
+	return byID
 }
 
 func queryValuesFold(q url.Values, name string) []string {
