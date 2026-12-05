@@ -29,9 +29,8 @@ var requiredNames = []string{
 
 var reservedCollectionNames = append([]string{"users", playbackEventsName}, requiredNames...)
 
-// historyNames are the admin history collections added in 0.12.6. A database
-// holding every other required collection but none of these was last opened
-// by an older gateway and must pass through v0.12.6 and v0.13.3 first.
+// historyNames are the admin history collections added in v0.12.6. Their
+// absence from an otherwise complete core schema is a refusal marker.
 var historyNames = []string{"metric_rollups", "playback_sessions", "media_streams"}
 
 // Ensure initializes a pristine database or validates the current schema.
@@ -138,12 +137,11 @@ const (
 	unsupportedSchema schemaState = iota
 	freshSchema
 	existingSchema
-	// pre0133Schema has every required collection plus the write-only
-	// playback_events table: a database last opened by v0.12.6 through
-	// v0.13.2, which v0.13.3 upgraded in its single transition step.
+	// pre0133Schema marks a refused shape with every required collection
+	// plus the retired playback_events collection.
 	pre0133Schema
-	// pre0126Schema has every core collection and no history collection: a
-	// database last opened by a gateway older than 0.12.6.
+	// pre0126Schema marks a refused shape with every core collection and
+	// no admin history collections.
 	pre0126Schema
 )
 
