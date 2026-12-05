@@ -79,30 +79,16 @@ func (rw proxyRewriter) rewriteBytes(data []byte) []byte {
 	return []byte(rw.rewriteString(string(data)))
 }
 
-func (rw proxyRewriter) rewriteM3U8(data []byte, rel string) []byte {
-	if rw.session == nil {
-		return data
-	}
-	return rewriteM3U8MediaReferences(data, rel, rw.session, rw.upstream, rw.clientToken, rw.publicBase, rw.serverID)
-}
-
-func (rw proxyRewriter) rewriteMediaReference(value string, absolute bool) string {
-	return rewriteMediaReference(value, rw.session, rw.upstream, rw.clientToken, rw.publicBase, rw.serverID, absolute)
-}
-
-func (rw proxyRewriter) rewriteResponseLocation(value, requestRel string) string {
-	return rewriteResponseLocation(value, requestRel, rw.session, rw.upstream, rw.clientToken, rw.publicBase, rw.serverID)
-}
-
 func (rw proxyRewriter) rewriteString(s string) string {
-	if rw.upstream.token != "" {
-		s = strings.ReplaceAll(s, rw.upstream.token, rw.clientToken)
+	session, upstream, gatewayToken, gatewayServerID := rw.session, rw.upstream, rw.clientToken, rw.serverID
+	if upstream.token != "" {
+		s = strings.ReplaceAll(s, upstream.token, gatewayToken)
 	}
-	if rw.upstream.userID != "" {
-		s = strings.ReplaceAll(s, rw.upstream.userID, rw.session.SyntheticUserID)
+	if upstream.userID != "" {
+		s = strings.ReplaceAll(s, upstream.userID, session.SyntheticUserID)
 	}
-	if rw.upstream.serverID != "" {
-		s = strings.ReplaceAll(s, rw.upstream.serverID, rw.serverID)
+	if upstream.serverID != "" {
+		s = strings.ReplaceAll(s, upstream.serverID, gatewayServerID)
 	}
 	return s
 }

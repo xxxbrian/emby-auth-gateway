@@ -66,10 +66,7 @@ func (s *Server) readScrubbedProxyText(ex *proxyExchange, resp *http.Response) (
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 || resp.ContentLength > 0 && int64(len(data)) != resp.ContentLength {
 		return nil, errUnsafeProxyText
 	}
-	rw := ex.rewriter()
-	rw.clientToken = "[redacted]"
-	rw.publicBase = ""
-	out := rw.rewriteBytes(data)
+	out := ex.rewriterWithToken("[redacted]").rewriteBytes(data)
 	if ex.upstream.token != "" && textContainsCredential(string(out), ex.upstream.token) {
 		return nil, errUnsafeProxyText
 	}

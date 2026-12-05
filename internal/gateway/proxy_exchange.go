@@ -20,7 +20,6 @@ type proxyExchange struct {
 	cookieAuthenticated bool
 	upstream            upstreamRequestSnapshot
 	publicBase          string
-	publicBaseSet       bool
 
 	playbackOptions   *playbackOptions
 	subtitlesFiltered bool
@@ -68,17 +67,9 @@ func (ex *proxyExchange) responseToken() string {
 }
 
 func (ex *proxyExchange) publicGatewayBase() string {
-	if ex.publicBaseSet {
-		return ex.publicBase
+	if ex.publicBase == "" && ex.r != nil {
+		ex.publicBase = ex.server.gatewayBaseForRequest(ex.r)
 	}
-	if ex.server != nil {
-		if ex.r != nil {
-			ex.publicBase = ex.server.gatewayBaseForRequest(ex.r)
-		} else {
-			ex.publicBase = ex.server.publicGatewayBase()
-		}
-	}
-	ex.publicBaseSet = true
 	return ex.publicBase
 }
 
@@ -88,19 +79,11 @@ func (ex *proxyExchange) responseRewriter() proxyRewriter {
 }
 
 func (ex *proxyExchange) rewriterWithToken(token string) proxyRewriter {
-	serverID := ""
-	if ex.server != nil {
-		serverID = ex.server.cfg.GatewayServerID
-	}
-	return proxyRewriter{session: ex.session, upstream: ex.upstream, clientToken: token, publicBase: ex.publicGatewayBase(), serverID: serverID}
+	return proxyRewriter{session: ex.session, upstream: ex.upstream, clientToken: token, publicBase: ex.publicGatewayBase(), serverID: ex.server.cfg.GatewayServerID}
 }
 
 func (ex *proxyExchange) proxyURL(up upstreamRequestSnapshot) (*url.URL, error) {
-	rawQuery := ""
-	if ex.r != nil && ex.r.URL != nil {
-		rawQuery = ex.r.URL.RawQuery
-	}
-	return ex.server.proxyURL(up, ex.session, ex.route.escapedRel, rawQuery, ex.clientToken)
+	return ex.server.proxyURL(up, ex.session, ex.route.escapedRel, ex.r.URL.RawQuery, ex.clientToken)
 }
 
 func (ex *proxyExchange) refreshAudit(when, pathOverride string) *refreshAudit {
@@ -113,28 +96,11 @@ func (ex *proxyExchange) auditEntry(event, message string, status int) AuditLog 
 		Event: event, Message: message, Path: ex.route.rel, Status: status,
 	}
 	if ex.r != nil {
-		entry.Method = ex.r.Method
-		if ex.server != nil {
-			entry.RemoteIP = ex.server.clientIP(ex.r)
-		}
+		entry.Method, entry.RemoteIP = ex.r.Method, ex.server.clientIP(ex.r)
 	}
 	return entry
 }
 
 func (ex *proxyExchange) audit(ctx context.Context, event, message string, status int) {
-	if ex.server != nil {
-		ex.server.audit(ctx, ex.auditEntry(event, message, status))
-	}
-}
-
-func (ex *proxyExchange) pathPolicyAuditEntry(ctx context.Context, event, message string, status int) AuditLog {
-	entry := ex.auditEntry(event, message, status)
-	if ex.session == nil && ex.server != nil && ex.r != nil {
-		if token := ExtractToken(ex.r); token != "" {
-			if session, err := ex.server.store.FindSessionByTokenHash(ctx, HashToken(token)); err == nil && session != nil {
-				entry.GatewayUserID, entry.SyntheticUserID = session.GatewayUserID, session.SyntheticUserID
-			}
-		}
-	}
-	return entry
+	ex.server.audit(ctx, ex.auditEntry(event, message, status))
 }

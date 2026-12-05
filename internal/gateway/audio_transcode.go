@@ -70,11 +70,11 @@ func (s *Server) negotiateAudioResponse(ex *proxyExchange, value any) error {
 		return nil
 	}
 	itemID := ex.route.itemID
-	source := s.audioSource(r, session, upstream, gatewayToken, itemID, media)
+	source := s.audioSource(ex, itemID, media)
 	identity := transcode.Identity{Owner: session.GatewayTokenHash, UserID: session.GatewayUserID, Username: session.GatewayUsername, Device: session.Device, ItemID: itemID}
 	identity.SourceRef = MediaSourceRef(upstream.serverID, upstream.userID)
 	nameCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	if value, status, _, err := s.fetchBackendJSON(nameCtx, r, userItemsPath(session.SyntheticUserID)+"/"+url.PathEscape(itemID), "", session, gatewayToken); err == nil && status == http.StatusOK {
+	if value, status, _, err := s.fetchBackendJSON(nameCtx, ex, userItemsPath(session.SyntheticUserID)+"/"+url.PathEscape(itemID), ""); err == nil && status == http.StatusOK {
 		if item, ok := value.(map[string]any); ok {
 			identity.ItemName, _ = item["Name"].(string)
 		}
@@ -121,8 +121,9 @@ func (s *Server) handleAudioStream(ex *proxyExchange) bool {
 		return true
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
-	itemID, id, file := ex.route.itemID, ex.route.segment(3), ex.route.segment(4)
-	if !m.OwnsItem(session.GatewayTokenHash, id, itemID) {
+	parts := ex.route.segments
+	id, file := parts[3], parts[4]
+	if !m.OwnsItem(session.GatewayTokenHash, id, parts[1]) {
 		http.NotFound(w, r)
 		return true
 	}
@@ -191,7 +192,7 @@ func (s *Server) handleAudioStream(ex *proxyExchange) bool {
 		transfer = s.meter.BeginTransfer(telemetry.TransferMeta{
 			SourceRef: m.SourceRef(session.GatewayTokenHash, id),
 			SessionID: session.GatewayTokenHash, UserID: session.GatewayUserID, Username: session.GatewayUsername,
-			Device: session.Device, ItemID: itemID, MediaMode: observe.MediaHLS, Method: r.Method,
+			Device: session.Device, ItemID: parts[1], MediaMode: observe.MediaHLS, Method: r.Method,
 		})
 		// ServeContent reports no error; a client leaving is not a failure.
 		defer func() { transfer.End(nil) }()

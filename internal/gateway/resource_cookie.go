@@ -40,8 +40,11 @@ const (
 	resourceRouteMedia
 )
 
-func resourceRoute(r *http.Request, rel string) resourceRouteKind {
-	return resolveRoute(r, rel, "").cookieRoute
+func resourceRoute(r *http.Request, rel string, parts []string) resourceRouteKind {
+	if r == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || !canonicalResourceRoute(r, rel) {
+		return resourceRouteNone
+	}
+	return resourcePartsKind(parts)
 }
 
 func canonicalResourceRoute(r *http.Request, rel string) bool {
@@ -113,11 +116,7 @@ func hasAuthControlOccurrence(r *http.Request) bool {
 	return false
 }
 
-func resourceCookieToken(r *http.Request, rel string) (string, resourceRouteKind, bool) {
-	return resourceCookieTokenForRoute(r, resourceRoute(r, rel))
-}
-
-func resourceCookieTokenForRoute(r *http.Request, kind resourceRouteKind) (string, resourceRouteKind, bool) {
+func resourceCookieToken(r *http.Request, kind resourceRouteKind) (string, resourceRouteKind, bool) {
 	if kind == resourceRouteNone || hasExplicitCredentialInput(r) {
 		return "", resourceRouteNone, false
 	}
@@ -142,7 +141,10 @@ func resourcePathKind(rel string) resourceRouteKind {
 	if len(rel) < 2 || rel[0] != '/' || strings.Contains(rel, "\\") || hasURLControls(rel) {
 		return resourceRouteNone
 	}
-	parts := strings.Split(rel[1:], "/")
+	return resourcePartsKind(strings.Split(rel[1:], "/"))
+}
+
+func resourcePartsKind(parts []string) resourceRouteKind {
 	if resourceImageParts(parts) {
 		return resourceRouteImage
 	}

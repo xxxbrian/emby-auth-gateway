@@ -171,7 +171,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ex := s.newProxyExchange(w, r, route)
 	// Credential-accepting routes reject malformed query encoding before any
 	// store operation (path policy, session, audit, etc.).
-	if route.acceptsClientCredentials() {
+	if !route.public {
 		if route.anonymousImage {
 			w.Header().Set("Cache-Control", "no-store")
 		}
@@ -205,7 +205,7 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 	gatewayToken := ExtractToken(r)
 	cookieAuthenticated := false
 	if gatewayToken == "" {
-		gatewayToken, _, cookieAuthenticated = resourceCookieTokenForRoute(r, resourceKind)
+		gatewayToken, _, cookieAuthenticated = resourceCookieToken(r, resourceKind)
 	}
 	session, status := s.activeSession(w, r, gatewayToken)
 	if status != http.StatusOK {
@@ -225,15 +225,11 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 	if ex.route.stage == routeStagePreUser && ex.route.handle(s, ex) {
 		return
 	}
-	if ex.route.deniesOtherUser() && ex.route.userID != session.SyntheticUserID {
+	if len(ex.route.segments) >= 4 && ex.route.userID != "" && ex.route.userID != session.SyntheticUserID {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	if ex.route.stage == routeStagePersonal && ex.route.handle(s, ex) {
-		return
-	}
-	if r.Method == http.MethodGet && queryHasPersonalFilter(r.URL.Query()) && !ex.route.isClearlyNonItemEndpoint() {
-		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
 		return
 	}
 	isPlaybackInfo := ex.isPlaybackInfo()
@@ -247,6 +243,10 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 	guardGeneration := uint64(0)
 	if isPlaybackInfo {
 		guardGeneration = s.playbackGuards.snapshot(guardKey)
+	}
+	if r.Method == http.MethodGet && queryHasPersonalFilter(r.URL.Query()) && !isClearlyNonItemEndpoint(ex.route.segments) {
+		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
+		return
 	}
 	runtime, err := s.upstreamAuth.Ensure(r.Context())
 	if err != nil {
@@ -379,8 +379,8 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 		s.writeConcurrentPlaybackDenied(ex, guardKey)
 		return
 	}
-	if resp.StatusCode == http.StatusForbidden && ex.route.kind == routeDownload {
-		fallback, fallbackErr := s.tryDownloadDirectStreamFallback(r, rel, session, upstream, gatewayToken)
+	if resp.StatusCode == http.StatusForbidden {
+		fallback, fallbackErr := s.tryDownloadDirectStreamFallback(ex)
 		if fallbackErr == nil {
 			_ = resp.Body.Close()
 			resp, upstream = fallback.resp, fallback.upstream

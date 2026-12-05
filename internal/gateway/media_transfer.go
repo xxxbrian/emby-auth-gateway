@@ -79,7 +79,7 @@ func (s *Server) copyBufferedMediaResponse(ex *proxyExchange, resp *http.Respons
 	defer owner.Close()
 	if s.meter != nil {
 		meta := telemetry.TransferMeta{
-			ItemID:    ex.route.mediaItemID(),
+			ItemID:    mediaItemIDForRequest(rel),
 			SourceRef: ex.mediaSource,
 			SessionID: sessionTokenHash(session),
 			UserID:    sessionGatewayUserID(session),
@@ -207,7 +207,7 @@ func (s *Server) copyMediaReaderOrAbort(ex *proxyExchange, src io.Reader, expect
 	var copyErr error
 	if s.meter != nil {
 		handle = s.meter.BeginTransfer(telemetry.TransferMeta{
-			ItemID:    ex.route.mediaItemID(),
+			ItemID:    mediaItemIDForRequest(rel),
 			SourceRef: ex.mediaSource,
 			SessionID: sessionID,
 			UserID:    userID,

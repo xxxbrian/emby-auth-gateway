@@ -38,7 +38,7 @@ func TestAudioSourceValidatesBindingUnderReconfigureGate(t *testing.T) {
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	s := NewServer(Config{}, store)
-	source := s.audioSource(httptest.NewRequest("GET", "http://gateway/emby", nil), testSession(), testUpstreamSnapshot(backend.URL+"/emby"), "gateway-token", "item", transcode.MediaSource{ID: "source", Size: 8, DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"})
+	source := testAudioSource(s, backend.URL)
 	release, err := s.TryAcquireReconfigure(context.Background(), true)
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +92,7 @@ func TestAudioSourceAllowsCredentialRotation(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	s := NewServer(Config{}, store)
-	source := s.audioSource(httptest.NewRequest("GET", "http://gateway/emby", nil), testSession(), testUpstreamSnapshot(backend.URL+"/emby"), "gateway-token", "item", transcode.MediaSource{ID: "source", Size: 8, DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"})
+	source := testAudioSource(s, backend.URL)
 	current := store.UpstreamSources["source"]
 	current.BackendToken = "rotated-token"
 	current.AuthGenerationID = "next-generation"
@@ -107,4 +107,12 @@ func TestAudioSourceAllowsCredentialRotation(t *testing.T) {
 	if err != nil || string(data) != "2345" {
 		t.Fatalf("rotated source %q %v", data, err)
 	}
+}
+
+func testAudioSource(s *Server, origin string) transcode.Source {
+	r := httptest.NewRequest(http.MethodGet, "http://gateway/emby", nil)
+	ex := s.testExchange(nil, r, "/", testSession())
+	ex.setUpstream(testUpstreamSnapshot(origin + "/emby"))
+	ex.clientToken = "gateway-token"
+	return s.audioSource(ex, "item", transcode.MediaSource{ID: "source", Size: 8, DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"})
 }

@@ -11,7 +11,8 @@ var m3u8URIAttribute = regexp.MustCompile(`URI="([^"]*)"`)
 
 // rewriteMediaReference returns an API-relative owned media reference. A
 // specialized reference that contains the backend token is never returned.
-func rewriteMediaReference(value string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string, absolute bool) string {
+func (rw proxyRewriter) rewriteMediaReference(value string, absolute bool) string {
+	upstream, publicGatewayBase := rw.upstream, rw.publicBase
 	if hasURLControls(value) {
 		return ""
 	}
@@ -23,8 +24,8 @@ func rewriteMediaReference(value string, session *Session, upstream upstreamRequ
 		if u.Host == "" || u.User != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
 			return safeOutput(value, upstream.token)
 		}
-		if media, ok := qualifyingMediaPath(u, upstream, publicGatewayBase); ok {
-			query, ok := rewriteOwnedQuery(u.RawQuery, session, upstream, gatewayToken, gatewayServerID, true)
+		if media, ok := rw.qualifyingMediaPath(u); ok {
+			query, ok := rw.rewriteOwnedQuery(u.RawQuery, true)
 			if !ok {
 				return ""
 			}
@@ -37,7 +38,7 @@ func rewriteMediaReference(value string, session *Session, upstream upstreamRequ
 		return safeOutput(value, upstream.token)
 	}
 	if media, ok := relativeMediaPath(u, publicGatewayBase); ok {
-		query, ok := rewriteOwnedQuery(u.RawQuery, session, upstream, gatewayToken, gatewayServerID, true)
+		query, ok := rw.rewriteOwnedQuery(u.RawQuery, true)
 		if !ok {
 			return ""
 		}
@@ -113,14 +114,14 @@ func formatOwnedURL(mediaPath string, u *url.URL, publicGatewayBase string, abso
 	return mediaPath + queryAndFragment(u)
 }
 
-func qualifyingMediaPath(u *url.URL, upstream upstreamRequestSnapshot, publicGatewayBase string) (string, bool) {
+func (rw proxyRewriter) qualifyingMediaPath(u *url.URL) (string, bool) {
 	pathValue := u.EscapedPath()
-	if suffix, ok := configuredOriginSuffix(u, upstream); ok {
+	if suffix, ok := rw.configuredOriginSuffix(u); ok {
 		if media, ok := mediaPathAfterPrefix(suffix, ""); ok {
 			return media, true
 		}
 	}
-	public, publicErr := url.Parse(publicGatewayBase)
+	public, publicErr := url.Parse(rw.publicBase)
 	if publicErr == nil && sameOrigin(u, public) {
 		if media, ok := mediaPathAfterPrefix(pathValue, public.EscapedPath()); ok {
 			return media, true
@@ -133,8 +134,8 @@ func qualifyingMediaPath(u *url.URL, upstream upstreamRequestSnapshot, publicGat
 // configuredOriginSuffix recognizes backend origin path variants and returns a
 // gateway-relative suffix. Exact configured non-root bases win; conventional
 // prefixes then cover backend deployments that publish an alternate base.
-func configuredOriginSuffix(u *url.URL, upstream upstreamRequestSnapshot) (string, bool) {
-	backend, err := url.Parse(upstream.baseURL)
+func (rw proxyRewriter) configuredOriginSuffix(u *url.URL) (string, bool) {
+	backend, err := url.Parse(rw.upstream.baseURL)
 	if err != nil || !sameOrigin(u, backend) {
 		return "", false
 	}
@@ -212,8 +213,8 @@ func mediaPathAfterPrefix(escapedPath, prefix string) (string, bool) {
 	return "/" + strings.Join(parts, "/"), true
 }
 
-func rewriteOwnedQuery(raw string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, gatewayServerID string, addGatewayToken ...bool) (string, bool) {
-	appendGatewayToken := len(addGatewayToken) > 0 && addGatewayToken[0]
+func (rw proxyRewriter) rewriteOwnedQuery(raw string, appendGatewayToken bool) (string, bool) {
+	session, upstream, gatewayToken, gatewayServerID := rw.session, rw.upstream, rw.clientToken, rw.serverID
 	parts := []string(nil)
 	if raw != "" {
 		parts = strings.Split(raw, "&")
@@ -263,7 +264,10 @@ func queryAndFragment(u *url.URL) string {
 	return result
 }
 
-func rewriteM3U8MediaReferences(data []byte, playlistRel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) []byte {
+func (rw proxyRewriter) rewriteM3U8(data []byte, playlistRel string) []byte {
+	if rw.session == nil {
+		return data
+	}
 	newline := "\n"
 	if strings.Contains(string(data), "\r\n") {
 		newline = "\r\n"
@@ -271,18 +275,19 @@ func rewriteM3U8MediaReferences(data []byte, playlistRel string, session *Sessio
 	lines := strings.Split(string(data), newline)
 	for i, line := range lines {
 		if !strings.HasPrefix(line, "#") {
-			lines[i] = rewriteM3U8Reference(line, playlistRel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID)
+			lines[i] = rw.rewriteM3U8Reference(line, playlistRel)
 			continue
 		}
 		lines[i] = m3u8URIAttribute.ReplaceAllStringFunc(line, func(match string) string {
 			value := strings.TrimSuffix(strings.TrimPrefix(match, `URI="`), `"`)
-			return `URI="` + rewriteM3U8Reference(value, playlistRel, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID) + `"`
+			return `URI="` + rw.rewriteM3U8Reference(value, playlistRel) + `"`
 		})
 	}
 	return []byte(strings.Join(lines, newline))
 }
 
-func rewriteM3U8Reference(value, playlistRel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) string {
+func (rw proxyRewriter) rewriteM3U8Reference(value, playlistRel string) string {
+	upstream, publicGatewayBase := rw.upstream, rw.publicBase
 	if hasURLControls(value) {
 		return ""
 	}
@@ -294,11 +299,11 @@ func rewriteM3U8Reference(value, playlistRel string, session *Session, upstream 
 		return safeOutput(value, upstream.token)
 	}
 	if u.IsAbs() {
-		if _, media := qualifyingMediaPath(u, upstream, publicGatewayBase); media {
-			return rewriteMediaReference(value, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID, true)
+		if _, media := rw.qualifyingMediaPath(u); media {
+			return rw.rewriteMediaReference(value, true)
 		}
-		if pathValue, ok := configuredOriginSuffix(u, upstream); ok {
-			query, ok := rewriteOwnedQuery(u.RawQuery, session, upstream, gatewayToken, gatewayServerID, true)
+		if pathValue, ok := rw.configuredOriginSuffix(u); ok {
+			query, ok := rw.rewriteOwnedQuery(u.RawQuery, true)
 			if !ok {
 				return ""
 			}
@@ -311,7 +316,7 @@ func rewriteM3U8Reference(value, playlistRel string, session *Session, upstream 
 	if resolved == "" {
 		return safeOutput(value, upstream.token)
 	}
-	query, ok := rewriteOwnedQuery(u.RawQuery, session, upstream, gatewayToken, gatewayServerID, true)
+	query, ok := rw.rewriteOwnedQuery(u.RawQuery, true)
 	if !ok {
 		return ""
 	}
@@ -337,7 +342,8 @@ func resolveRelativePath(reference, requestRel, publicGatewayBase string) string
 	return path.Join(path.Dir(requestRel), reference)
 }
 
-func rewriteResponseLocation(value, requestRel string, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase, gatewayServerID string) string {
+func (rw proxyRewriter) rewriteResponseLocation(value, requestRel string) string {
+	upstream, publicGatewayBase := rw.upstream, rw.publicBase
 	if hasURLControls(value) {
 		return ""
 	}
@@ -356,18 +362,18 @@ func rewriteResponseLocation(value, requestRel string, session *Session, upstrea
 		if resolved == "" {
 			return ""
 		}
-		query, ok := rewriteOwnedQuery(u.RawQuery, session, upstream, gatewayToken, gatewayServerID, isResourceRedirectPath(resolved))
+		query, ok := rw.rewriteOwnedQuery(u.RawQuery, isResourceRedirectPath(resolved))
 		if !ok {
 			return ""
 		}
 		u.RawQuery = query
 		return safeOutput(strings.TrimRight(publicGatewayBase, "/")+resolved+queryAndFragment(u), upstream.token)
 	}
-	if _, media := qualifyingMediaPath(u, upstream, publicGatewayBase); media {
-		return rewriteMediaReference(value, session, upstream, gatewayToken, publicGatewayBase, gatewayServerID, true)
+	if _, media := rw.qualifyingMediaPath(u); media {
+		return rw.rewriteMediaReference(value, true)
 	}
-	if pathValue, ok := configuredOriginSuffix(u, upstream); ok {
-		query, ok := rewriteOwnedQuery(u.RawQuery, session, upstream, gatewayToken, gatewayServerID, isResourceRedirectPath(pathValue))
+	if pathValue, ok := rw.configuredOriginSuffix(u); ok {
+		query, ok := rw.rewriteOwnedQuery(u.RawQuery, isResourceRedirectPath(pathValue))
 		if !ok {
 			return ""
 		}

@@ -37,9 +37,6 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 		return nil
 	}
 	eventName := ex.route.playbackEvent
-	if eventName == "" {
-		eventName = "playing"
-	}
 	s.noteWebSubtitlePlayback(ex, details.PlaySessionID)
 	audioPlayID, audioPaused := s.noteAudioPlayback(ex, details)
 	paused := audioPaused
@@ -76,7 +73,7 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 			return err
 		}
 		if applyPlaybackReportMetadata(preview, details, now) && (preview.RunTimeTicks <= 0 || playbackStateNeedsMetadata(preview)) {
-			metadata = s.fetchPlaybackStateMetadata(r, session, ex.clientToken, details.ItemID)
+			metadata = s.fetchPlaybackStateMetadata(ex, details.ItemID)
 		}
 	}
 	_, err := s.store.UpdatePlaybackState(r.Context(), session.GatewayUserID, details.ItemID, func(state *PlaybackState) {

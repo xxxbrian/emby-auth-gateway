@@ -435,7 +435,7 @@ func (s *Server) testExchange(w http.ResponseWriter, r *http.Request, rel string
 func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
 	ex := s.testExchange(w, r, rel, session)
 	ex.route.cookieRoute = resourceRouteNone
-	ex.clientToken, ex.publicBase, ex.publicBaseSet = gatewayToken, publicGatewayBase, true
+	ex.clientToken, ex.publicBase = gatewayToken, publicGatewayBase
 	ex.setUpstream(upstream)
 	s.writeProxyResponse(ex, resp, classifyProxyResponse(r, rel, resp))
 }

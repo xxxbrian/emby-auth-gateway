@@ -164,7 +164,7 @@ func TestOverlayFailureEmitsReliabilityAndThrottledAudit(t *testing.T) {
 	}
 
 	ex := s.testExchange(httptest.NewRecorder(), r, "/Users/gateway-user/Items", session)
-	ex.clientToken, ex.publicBaseSet = "gateway-token", true
+	ex.clientToken = "gateway-token"
 
 	s.rewriteProxyJSON(r.Context(), ex, value())
 	s.rewriteProxyJSON(r.Context(), ex, value())

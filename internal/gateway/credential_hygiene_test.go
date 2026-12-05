@@ -320,7 +320,10 @@ func TestDownloadFallbackChecksDerivedPathPolicies(t *testing.T) {
 			store.PathPolicies = []PathPolicy{{Method: test.policyMethod, Path: test.policyPath, Action: "deny", Enabled: true}}
 			srv := NewServer(Config{HTTPClient: client}, store)
 			req := httptest.NewRequest(test.clientMethod, "https://gateway.test/emby/Items/fixture/Download", nil)
-			_, err := srv.tryDownloadDirectStreamFallback(req, "/Items/fixture/Download", testSession(), upstreamRequestSnapshot{baseURL: "https://upstream.test", token: "fixture-marker"}, "viewer-marker")
+			ex := srv.testExchange(httptest.NewRecorder(), req, "/Items/fixture/Download", testSession())
+			ex.setUpstream(upstreamRequestSnapshot{baseURL: "https://upstream.test", token: "fixture-marker"})
+			ex.clientToken = "viewer-marker"
+			_, err := srv.tryDownloadDirectStreamFallback(ex)
 			if !errors.Is(err, errDownloadFallbackUnavailable) {
 				t.Errorf("fallback error = %v, want %v", err, errDownloadFallbackUnavailable)
 			}
@@ -375,7 +378,10 @@ func TestDownloadFallbackRebuildsRequestsAfterRefresh(t *testing.T) {
 			})}
 			srv := NewServer(Config{HTTPClient: client}, store)
 			req := httptest.NewRequest(http.MethodGet, "https://gateway.test/emby/Items/fixture/Download", nil)
-			result, err := srv.tryDownloadDirectStreamFallback(req, "/Items/fixture/Download", testSession(), upstream, "viewer-marker")
+			ex := srv.testExchange(httptest.NewRecorder(), req, "/Items/fixture/Download", testSession())
+			ex.setUpstream(upstream)
+			ex.clientToken = "viewer-marker"
+			result, err := srv.tryDownloadDirectStreamFallback(ex)
 			if err != nil {
 				t.Fatal(err)
 			}

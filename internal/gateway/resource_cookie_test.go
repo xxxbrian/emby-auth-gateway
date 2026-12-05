@@ -42,14 +42,14 @@ func TestResourceCookieRouteAndCredentialPolicy(t *testing.T) {
 		} else {
 			req.URL.RawQuery = "api_key="
 		}
-		if _, _, ok := resourceCookieToken(req, "/Items/i/Images/Primary"); !ok {
+		if _, _, ok := resourceCookieToken(req, resourceRouteImage); !ok {
 			t.Fatalf("empty %s credential blocked cookie fallback", location)
 		}
 	}
 	malformed := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items/i/Images/Primary", nil)
 	malformed.AddCookie(&http.Cookie{Name: resourceCookieName, Value: "gateway-token"})
 	malformed.Header.Set("Authorization", "Bearer invalid")
-	if _, _, ok := resourceCookieToken(malformed, "/Items/i/Images/Primary"); ok {
+	if _, _, ok := resourceCookieToken(malformed, resourceRouteImage); ok {
 		t.Fatal("malformed explicit credential allowed cookie fallback")
 	}
 	for _, tt := range cases {
@@ -59,7 +59,7 @@ func TestResourceCookieRouteAndCredentialPolicy(t *testing.T) {
 			if tt.explicit {
 				req.Header.Set("X-Emby-Token", "wrong")
 			}
-			got, _, ok := resourceCookieToken(req, tt.path)
+			got, _, ok := resourceCookieToken(req, resolveRoute(req, tt.path, "").cookieRoute)
 			if ok != tt.want || (ok && got != "gateway-token") {
 				t.Fatalf("resourceCookieToken() = %q, %v; want cookie, %v", got, ok, tt.want)
 			}
@@ -68,7 +68,7 @@ func TestResourceCookieRouteAndCredentialPolicy(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items/i/Images/Primary", nil)
 	req.Header.Add("Cookie", resourceCookieName+"=one; "+resourceCookieName+"=two")
-	if _, _, ok := resourceCookieToken(req, "/Items/i/Images/Primary"); ok {
+	if _, _, ok := resourceCookieToken(req, resourceRouteImage); ok {
 		t.Fatal("duplicate reserved cookie was accepted")
 	}
 }
@@ -102,7 +102,7 @@ func TestResourceRouteClassifierCanonicalMediaScope(t *testing.T) {
 			if !ok {
 				t.Fatal("relative path unavailable")
 			}
-			if got := resourceRoute(req, rel); got != tt.want {
+			if got := resolveRoute(req, rel, "").cookieRoute; got != tt.want {
 				t.Fatalf("resourceRoute(%q) = %d, want %d", tt.target, got, tt.want)
 			}
 		})
@@ -111,7 +111,7 @@ func TestResourceRouteClassifierCanonicalMediaScope(t *testing.T) {
 	upgrade.Header.Set("Connection", "Upgrade")
 	upgrade.Header.Set("Upgrade", "websocket")
 	upgrade.AddCookie(&http.Cookie{Name: resourceCookieName, Value: "gateway-token"})
-	if _, kind, ok := resourceCookieToken(upgrade, "/Videos/i/file"); !ok || kind != resourceRouteMedia {
+	if _, kind, ok := resourceCookieToken(upgrade, resolveRoute(upgrade, "/Videos/i/file", "").cookieRoute); !ok || kind != resourceRouteMedia {
 		t.Fatalf("media cookie route = %d, accepted = %v", kind, ok)
 	}
 }

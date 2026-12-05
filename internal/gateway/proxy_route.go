@@ -51,73 +51,26 @@ const (
 
 // proxyRoute is the single parsed routing result for one gateway request.
 type proxyRoute struct {
-	kind           proxyRouteKind
-	stage          routeStage
-	handle         func(*Server, *proxyExchange) bool
+	routeEntry
 	rel            string
 	escapedRel     string
 	segments       []string
-	public         bool
 	anonymousImage bool
 	cookieRoute    resourceRouteKind
 	userID         string
 	itemID         string
-	playbackEvent  string
-}
-
-func (rt proxyRoute) acceptsClientCredentials() bool { return !rt.public }
-func (rt proxyRoute) deniesOtherUser() bool          { return len(rt.segments) >= 4 && rt.userID != "" }
-func (rt proxyRoute) isSessionsPath() bool {
-	return len(rt.segments) == 1 && strings.EqualFold(rt.segments[0], "Sessions")
-}
-func (rt proxyRoute) isRecommendationsPath() bool {
-	return len(rt.segments) == 2 && strings.EqualFold(rt.segments[0], "Movies") && strings.EqualFold(rt.segments[1], "Recommendations")
-}
-
-func (rt proxyRoute) isClearlyNonItemEndpoint() bool {
-	if len(rt.segments) == 0 {
-		return true
-	}
-	if strings.EqualFold(rt.segments[0], "Users") {
-		return len(rt.segments) <= 2
-	}
-	switch strings.ToLower(rt.segments[0]) {
-	case "system", "sessions", "displaypreferences", "devices", "plugins", "scheduledtasks", "startup", "auth", "web", "swagger":
-		return true
-	}
-	return false
-}
-
-func (rt proxyRoute) isSubtitleDetail(method string) bool {
-	return rt.kind == routePlaybackInfo || (method == http.MethodGet &&
-		((len(rt.segments) == 2 && strings.EqualFold(rt.segments[0], "Items")) ||
-			(len(rt.segments) == 4 && strings.EqualFold(rt.segments[0], "Users") && strings.EqualFold(rt.segments[2], "Items"))))
-}
-
-func (rt proxyRoute) mediaItemID() string {
-	if len(rt.segments) >= 2 && (strings.EqualFold(rt.segments[0], "Videos") || strings.EqualFold(rt.segments[0], "Items")) {
-		return strings.TrimSpace(rt.segments[1])
-	}
-	return ""
-}
-
-func (rt proxyRoute) segment(i int) string {
-	if i < len(rt.segments) {
-		return rt.segments[i]
-	}
-	return ""
 }
 
 type routeEntry struct {
-	kind    proxyRouteKind
-	stage   routeStage
-	methods string // empty matches any method; otherwise "|"-separated
-	pattern string // "/"-separated: literal (case-insensitive), "=literal" (exact case), or "*"
-	public  bool
-	itemSeg int8 // >0 copies segments[itemSeg] into route.itemID
-	event   string
-	match   func(*http.Request, proxyRoute) bool
-	handle  func(*Server, *proxyExchange) bool
+	kind          proxyRouteKind
+	stage         routeStage
+	methods       string // empty matches any method; otherwise "|"-separated
+	pattern       string // "/"-separated: literal (case-insensitive), "=literal" (exact case), or "*"
+	public        bool
+	itemSeg       int8 // >0 copies segments[itemSeg] into route.itemID
+	playbackEvent string
+	match         func(*http.Request, proxyRoute) bool
+	handle        func(*Server, *proxyExchange) bool
 }
 
 func always(fn func(*Server, *proxyExchange)) func(*Server, *proxyExchange) bool {
@@ -152,9 +105,9 @@ var gatewayRoutes = []routeEntry{
 	{kind: routeAudioStop, stage: routeStagePreUser, methods: "DELETE", pattern: "Videos/ActiveEncodings", handle: (*Server).handleAudioStop},
 	{kind: routeAudioStream, stage: routeStagePreUser, pattern: "Videos/*/=audio/*/*", itemSeg: 1, handle: (*Server).handleAudioStream},
 
-	{kind: routePlaybackReport, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Playing", event: "playing", handle: always((*Server).handlePlaybackReport)},
-	{kind: routePlaybackReport, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Playing/Progress", event: "progress", handle: always((*Server).handlePlaybackReport)},
-	{kind: routePlaybackReport, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Playing/Stopped", event: "stopped", handle: always((*Server).handlePlaybackReport)},
+	{kind: routePlaybackReport, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Playing", playbackEvent: "playing", handle: always((*Server).handlePlaybackReport)},
+	{kind: routePlaybackReport, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Playing/Progress", playbackEvent: "progress", handle: always((*Server).handlePlaybackReport)},
+	{kind: routePlaybackReport, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Playing/Stopped", playbackEvent: "stopped", handle: always((*Server).handlePlaybackReport)},
 	{kind: routePlaybackKeepalive, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Playing/Ping", handle: handleNoContent},
 	{kind: routeSessionCapabilities, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Capabilities", handle: handleNoContent},
 	{kind: routeSessionCapabilities, stage: routeStagePreUser, methods: "POST", pattern: "Sessions/Capabilities/Full", handle: handleNoContent},
@@ -197,8 +150,9 @@ func resolveRoute(r *http.Request, rel, escapedRel string) proxyRoute {
 	if trimmed := strings.Trim(rel, "/"); trimmed != "" {
 		segments = strings.Split(trimmed, "/")
 	}
-	cookieRoute, anonymousImage := classifyResourceRoute(r, rel, segments)
-	route := proxyRoute{kind: routeUpstreamProxy, rel: rel, escapedRel: escapedRel, segments: segments, anonymousImage: anonymousImage, cookieRoute: cookieRoute}
+	cookieRoute := resourceRoute(r, rel, segments)
+	route := proxyRoute{rel: rel, escapedRel: escapedRel, segments: segments, cookieRoute: cookieRoute}
+	route.anonymousImage = cookieRoute == resourceRouteImage && strings.EqualFold(segments[0], "Items")
 	if len(segments) >= 2 && strings.EqualFold(segments[0], "Users") {
 		route.userID = segments[1]
 	}
@@ -213,27 +167,13 @@ func resolveRoute(r *http.Request, rel, escapedRel string) proxyRoute {
 		if entry.match != nil && !entry.match(r, route) {
 			continue
 		}
-		route.kind, route.stage, route.handle, route.public, route.playbackEvent = entry.kind, entry.stage, entry.handle, entry.public, entry.event
+		route.routeEntry = entry
 		if entry.itemSeg > 0 {
 			route.itemID = segments[entry.itemSeg]
 		}
 		break
 	}
 	return route
-}
-
-func classifyResourceRoute(r *http.Request, rel string, segments []string) (resourceRouteKind, bool) {
-	if r == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || !canonicalResourceRoute(r, rel) {
-		return resourceRouteNone, false
-	}
-	if resourceImageParts(segments) {
-		return resourceRouteImage, strings.EqualFold(segments[0], "Items")
-	}
-	if (len(segments) >= 3 && (strings.EqualFold(segments[0], "Videos") || strings.EqualFold(segments[0], "Audio")) && segments[1] != "") ||
-		(len(segments) == 3 && strings.EqualFold(segments[0], "Items") && segments[1] != "" && strings.EqualFold(segments[2], "Download")) {
-		return resourceRouteMedia, false
-	}
-	return resourceRouteNone, false
 }
 
 func methodAllowed(method, allowed string) bool {

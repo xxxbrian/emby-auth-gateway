@@ -95,7 +95,7 @@ func TestSnapshotUserdataRewriteUsesPayloadSnapshotAfterRefresh(t *testing.T) {
 	// A later runtime must not affect the payload that came from the retry.
 	laterRuntime := upstreamRequestSnapshot{baseURL: "https://later.example/emby", serverID: "later-server", userID: "later-user", token: "later-token", identity: backendIdentityForTest("later-device")}
 	v := map[string]any{"AccessToken": "new-token", "ServerId": "new-server", "UserId": "new-user", "DirectStreamUrl": "https://new.example/emby/Videos/a/stream?api_key=new-token"}
-	ex := &proxyExchange{server: server, session: session, clientToken: "gateway-token", publicBase: "https://gateway.test/emby", publicBaseSet: true}
+	ex := &proxyExchange{server: server, session: session, clientToken: "gateway-token", publicBase: "https://gateway.test/emby"}
 	ex.setUpstream(payloadSnapshot)
 	got := server.rewriteProxyJSON(context.Background(), ex, v).(map[string]any)
 	if got["AccessToken"] != "gateway-token" || got["ServerId"] != "gateway-server" || got["UserId"] != session.SyntheticUserID || strings.Contains(got["DirectStreamUrl"].(string), "new-token") || strings.Contains(got["DirectStreamUrl"].(string), laterRuntime.baseURL) {

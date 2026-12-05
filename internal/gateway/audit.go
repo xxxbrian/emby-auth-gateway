@@ -10,6 +10,18 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
+func (ex *proxyExchange) pathPolicyAuditEntry(ctx context.Context, event, message string, status int) AuditLog {
+	entry := ex.auditEntry(event, message, status)
+	entry.GatewayUserID, entry.SyntheticUserID = "", ""
+	if token := ExtractToken(ex.r); token != "" {
+		if session, err := ex.server.store.FindSessionByTokenHash(ctx, HashToken(token)); err == nil && session != nil {
+			entry.GatewayUserID = session.GatewayUserID
+			entry.SyntheticUserID = session.SyntheticUserID
+		}
+	}
+	return entry
+}
+
 func (s *Server) audit(ctx context.Context, entry AuditLog) {
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = time.Now().UTC()

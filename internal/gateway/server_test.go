@@ -2068,7 +2068,7 @@ func TestProxyUserDataOverlaySelectsOnlyDirectBaseItems(t *testing.T) {
 	}
 	metadataBefore := mustJSON(t, metadata)
 	root := map[string]any{"Id": "movie-1", "Name": "Movie", "Type": "Movie", "UserData": map[string]any{}, "Metadata": metadata}
-	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby", publicBaseSet: true}
+	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby"}
 	ex.setUpstream(testUpstreamSnapshot("http://backend.invalid/emby"))
 	rewritten := server.rewriteProxyJSON(context.Background(), ex, root).(map[string]any)
 	if got := strings.Join(store.batchItemIDs, ","); got != "movie-1" {
@@ -2171,7 +2171,7 @@ func TestProxyUserDataOverlaySelectsItemAndItemsWrappers(t *testing.T) {
 		"Items": []any{map[string]any{"Id": "item-2", "Type": "Episode", "UserData": map[string]any{}, "MediaSources": []any{map[string]any{"Id": "source-1", "Type": "Video", "UserData": map[string]any{"Played": true}}}}},
 	}
 	server := NewServer(Config{}, store)
-	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby", publicBaseSet: true}
+	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby"}
 	ex.setUpstream(testUpstreamSnapshot("http://backend.invalid/emby"))
 	rewritten := server.rewriteProxyJSON(context.Background(), ex, value).(map[string]any)
 	if got := strings.Join(store.batchItemIDs, ","); got != "item-1,item-2" {
@@ -2190,7 +2190,7 @@ func TestProxyUserDataOverlaySelectsMediaRootArraysButNotSessions(t *testing.T) 
 	session := testSession()
 	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "movie-1", IsFavorite: true})
 	server := NewServer(Config{}, store)
-	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby", publicBaseSet: true}
+	ex := &proxyExchange{server: server, session: session, clientToken: "token", publicBase: "http://gateway/emby"}
 	ex.setUpstream(testUpstreamSnapshot("http://backend.invalid/emby"))
 	media := server.rewriteProxyJSON(context.Background(), ex, []any{map[string]any{"Id": "movie-1", "Type": "Movie", "UserData": map[string]any{}}}).([]any)
 	if media[0].(map[string]any)["UserData"].(map[string]any)["IsFavorite"] != true {
@@ -4645,7 +4645,9 @@ func TestFetchBackendJSONEmitsConfirmedRefreshFailure(t *testing.T) {
 	session := testSession()
 	r := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Users/gateway-user/Items", nil)
 
-	_, status, _, err := s.fetchBackendJSON(r.Context(), r, "/Users/backend-user/Items", "", session, "gateway-token")
+	ex := s.testExchange(nil, r, "/Users/gateway-user/Items", session)
+	ex.clientToken = "gateway-token"
+	_, status, _, err := s.fetchBackendJSON(r.Context(), ex, "/Users/backend-user/Items", "")
 	if err != nil {
 		t.Fatalf("fetchBackendJSON: %v", err)
 	}
