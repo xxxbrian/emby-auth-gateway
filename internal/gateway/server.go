@@ -36,6 +36,7 @@ type Server struct {
 	logins               *loginFailureLimiter
 	upstreamAuth         *upstreamAuthenticator
 	playbackGuards       *playbackGuardTracker
+	negativeCursors      negativeScanCursors
 	mediaDeadlineWarning atomic.Bool
 	mediaGate            mediaCopyGate
 	mediaBuffer          *mediaBuffer

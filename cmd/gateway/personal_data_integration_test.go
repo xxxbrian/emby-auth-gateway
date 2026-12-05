@@ -30,7 +30,12 @@ type personalDataHarness struct {
 
 func newPersonalDataHarness(t *testing.T, extraFixtures map[string]string) *personalDataHarness {
 	t.Helper()
-	upstream := httptest.NewServer(newFixtureUpstream(t, extraFixtures))
+	return newPersonalDataHarnessWithUpstream(t, newFixtureUpstream(t, extraFixtures))
+}
+
+func newPersonalDataHarnessWithUpstream(t *testing.T, upstreamHandler http.Handler) *personalDataHarness {
+	t.Helper()
+	upstream := httptest.NewServer(upstreamHandler)
 	t.Cleanup(upstream.Close)
 	app := newTestApp(t)
 	if err := pbschema.Ensure(app); err != nil {
@@ -349,4 +354,133 @@ func TestGatewayPersonalDataWithPBStore(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
+	t.Parallel()
+	const (
+		itemsPath   = "/emby/Users/syn-alice/Items"
+		backendPath = "/emby/Users/backend-user/Items"
+		seasonsPath = "/emby/Shows/show/Seasons"
+		show        = `{"Id":"show","Type":"Series","RecursiveItemCount":1}`
+		episode     = `{"Id":"episode","Type":"Episode","SeriesId":"show","Name":"New title"}`
+		movie       = `{"Id":"movie","Type":"Movie"}`
+		fingerprint = "v1:seriesid=show&type=episode"
+		minimal     = `{"Id":"season-minimal","Type":"Season","ChildCount":1,"Path":"/library/season-minimal"}`
+		explicit    = `{"Id":"season-explicit","Type":"Season","SeriesId":"show","ChildCount":1}`
+		other       = `{"Id":"other","Type":"Season","SeriesId":"other-show","ChildCount":1}`
+	)
+	for _, test := range []struct {
+		name, target, upstream, ids, response, wantTitle, seasonID string
+		favoriteSeasons                                            []string
+		favoriteSeries, favoriteFingerprint                        string
+		wantIDs                                                    []string
+		wantTotal                                                  int
+	}{
+		{
+			name: "scoped seasons", target: seasonsPath + "?IsFavorite=false", upstream: seasonsPath,
+			response:        `{"Items":[{"Id":"season","Type":"Season","ChildCount":1},` + minimal + `,` + explicit + `,` + other + `,{"Id":"wrong-type","Type":"Movie"}],"TotalRecordCount":5}`,
+			favoriteSeasons: []string{"season-minimal", "season-explicit"}, favoriteSeries: "old-show",
+			favoriteFingerprint: "v1:path=2nREd139CQPOH0Z6qNPiGw&seriesid=old-show&type=season",
+			wantIDs:             []string{"season", "season-minimal", "season-explicit"},
+		},
+		{
+			name: "generic Ids require season scope evidence", target: seasonsPath + "?IsFavorite=true", upstream: backendPath,
+			ids: "season-minimal,season-explicit,other", response: `{"Items":[` + minimal + `,` + explicit + `,` + other + `],"TotalRecordCount":3}`,
+			favoriteSeasons: []string{"season-minimal", "season-explicit", "other"}, wantIDs: []string{"season-explicit"},
+		},
+		{
+			name: "played container first", target: itemsPath + "?IsPlayed=true", upstream: backendPath, ids: "show,episode",
+			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title", wantIDs: []string{"show", "episode"},
+		},
+		{
+			name: "unplayed container first", target: itemsPath + "?IsPlayed=false", upstream: backendPath,
+			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title",
+		},
+		{
+			name: "episode repair after aggregate load", target: itemsPath + "?IsUnplayed=true", upstream: backendPath,
+			response:  `{"Items":[{"Id":"other-show","Type":"Series","RecursiveItemCount":1},` + episode + `,` + show + `],"TotalRecordCount":3}`,
+			wantTitle: "New title", wantIDs: []string{"other-show"},
+		},
+		{
+			name: "off page title", target: itemsPath + "?IsPlayed=false&Limit=1", upstream: backendPath,
+			response: `{"Items":[` + movie + `,` + show + `,` + episode + `],"TotalRecordCount":3}`, wantTitle: "Old title", wantIDs: []string{"movie"},
+		},
+		{
+			name: "off page season change", target: itemsPath + "?IsPlayed=false&Limit=1", upstream: backendPath,
+			response:  `{"Items":[` + movie + `,{"Id":"old-season","Type":"Season","ChildCount":1},{"Id":"new-season","Type":"Season","ChildCount":2},{"Id":"episode","Type":"Episode","SeriesId":"show","SeasonId":"new-season","Name":"New title"}],"TotalRecordCount":4}`,
+			wantTitle: "Old title", seasonID: "old-season", wantIDs: []string{"movie"}, wantTotal: 3,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != test.upstream || r.URL.Query().Get("Ids") != test.ids || r.URL.Query().Has("ParentId") {
+					t.Errorf("upstream request = %q, want %s with Ids=%q", r.URL, test.upstream, test.ids)
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(test.response))
+			}))
+			user := h.loginUser(t, "alice", "syn-alice")
+			store := pbstore.New(h.app)
+			for index, id := range test.favoriteSeasons {
+				playedAt := time.Unix(1000-int64(index), 0).UTC()
+				state := gateway.PlaybackState{GatewayUserID: user.id, SyntheticUserID: user.syntheticID, ItemID: id,
+					ItemType: "Season", SeriesID: test.favoriteSeries, Fingerprint: test.favoriteFingerprint,
+					IsFavorite: true, LastPlayedDate: &playedAt}
+				if _, err := store.UpdatePlaybackState(t.Context(), user.id, id, func(current *gateway.PlaybackState) { *current = state }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.wantTitle != "" {
+				playedAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+				showPlayedAt := playedAt.Add(time.Second)
+				episodeState := gateway.PlaybackState{
+					GatewayUserID: user.id, SyntheticUserID: user.syntheticID, ItemID: "episode",
+					ItemType: "Episode", SeriesID: "show", SeasonID: test.seasonID, ItemName: "Old title", Fingerprint: fingerprint,
+					Played: true, IsFavorite: true, PlayCount: 2, LastPlayedDate: &playedAt,
+				}
+				if test.wantTitle == "New title" {
+					episodeState.OrphanedAt, episodeState.Fingerprint = &playedAt, "type=Episode|name=Old title|seriesid=show"
+				}
+				for _, state := range []gateway.PlaybackState{
+					{GatewayUserID: user.id, SyntheticUserID: user.syntheticID, ItemID: "show", ItemType: "Series", LastPlayedDate: &showPlayedAt},
+					episodeState,
+				} {
+					if _, err := store.UpdatePlaybackState(t.Context(), user.id, state.ItemID, func(current *gateway.PlaybackState) { *current = state }); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			payload := h.do(t, user, http.MethodGet, test.target, "", http.StatusOK)
+			var page struct {
+				Items            []struct{ ID string }
+				TotalRecordCount int
+			}
+			if err := json.Unmarshal(payload, &page); err != nil {
+				t.Fatal(err)
+			}
+			ids := make([]string, 0, len(page.Items))
+			for _, item := range page.Items {
+				ids = append(ids, item.ID)
+			}
+			wantTotal := max(len(test.wantIDs), test.wantTotal)
+			if !slices.Equal(ids, test.wantIDs) || page.TotalRecordCount != wantTotal {
+				t.Errorf("page = %v with total %d, want %v with total %d", ids, page.TotalRecordCount, test.wantIDs, wantTotal)
+			}
+			if test.favoriteSeries != "" && itemUserData(t, payload, "season-minimal")["IsFavorite"] != false {
+				t.Error("season-minimal inherited a favorite from old-show")
+			}
+			if test.wantTitle != "" {
+				state, err := store.FindPlaybackState(t.Context(), user.id, "episode")
+				if err != nil || state.ItemName != test.wantTitle || state.OrphanedAt != nil || !state.Played || !state.IsFavorite ||
+					state.PlayCount != 2 || state.Fingerprint != fingerprint || state.SeasonID != test.seasonID ||
+					(state.LastSeenAt != nil) != (test.wantTitle == "New title") {
+					t.Errorf("persisted episode = %+v, err = %v, want title %q with playback and identity preserved", state, err, test.wantTitle)
+				}
+			}
+		})
+	}
 }

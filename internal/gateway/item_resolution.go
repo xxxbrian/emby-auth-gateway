@@ -3,8 +3,25 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
+
+var errPersonalUpstream = errors.New("personal upstream unavailable")
+
+func writePersonalError(w http.ResponseWriter, storeMessage string, err error) {
+	if errors.Is(err, ErrStoreUnavailable) {
+		http.Error(w, storeMessage, http.StatusInternalServerError)
+		return
+	}
+	http.Error(w, "backend unavailable", http.StatusBadGateway)
+}
 
 type resolutionOutcome int
 
@@ -14,6 +31,109 @@ const (
 	resolutionKeep
 	resolutionUnconfirmed
 )
+
+type resolvedItem struct {
+	item     map[string]any
+	state    PlaybackState
+	upstream upstreamRequestSnapshot
+}
+
+type itemResolutionRequest struct {
+	ids              []string
+	query            url.Values
+	includeScope     bool
+	sortBy           []string
+	match            func(map[string]any) bool
+	learnChildCounts bool
+	// preloaded, when non-nil, reconciles caller-owned states by ID instead of
+	// loading each state from the store.
+	preloaded     map[string]*PlaybackState
+	failSoftStore bool
+}
+
+// resolveItemsByID batch-fetches requested item IDs from upstream, enforces
+// scope-aware completeness before orphaning absent rows, reconciles identity
+// and metadata, and preserves each item's upstream snapshot.
+func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req itemResolutionRequest) ([]resolvedItem, error) {
+	session := ex.session
+	if len(req.ids) == 0 {
+		return nil, nil
+	}
+	requestQuery := resolutionQueryKeys(req.query)
+	q := queryForIDResolution(requestQuery, req.includeScope)
+	if len(req.sortBy) > 0 {
+		appendResolutionFields(q, req.sortBy)
+	}
+	out := make([]resolvedItem, 0, len(req.ids))
+	now := time.Now().UTC()
+	for batchIDs := range slices.Chunk(req.ids, personalIDBatchLimit) {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("%w: %w", errPersonalUpstream, err)
+		}
+		requested := setIDResolutionBatch(q, batchIDs)
+		value, status, upstream, err := s.fetchBackendJSON(ctx, ex, userItemsPath(session.SyntheticUserID), q.Encode())
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errPersonalUpstream, err)
+		}
+		if status < 200 || status >= 300 {
+			return nil, fmt.Errorf("%w: backend status %d", errPersonalUpstream, status)
+		}
+		items := extractItems(value)
+		if items == nil {
+			return nil, fmt.Errorf("%w: invalid item list", errPersonalUpstream)
+		}
+		if req.learnChildCounts {
+			learnChildCountsFromItems(ctx, s.store, session, items)
+		}
+		byID := resolvedItemsByID(items)
+		orphanMissing := !hasLibraryScope(q) && idResolutionResponseComplete(value, requested, items)
+		for _, id := range batchIDs {
+			item, ok := byID[id]
+			if !ok && !orphanMissing {
+				continue
+			}
+			if ok && req.match != nil && !req.match(item) {
+				continue
+			}
+			var state *PlaybackState
+			if req.preloaded != nil {
+				state = req.preloaded[id]
+				if state == nil {
+					continue
+				}
+				state.SyntheticUserID = session.SyntheticUserID
+			} else {
+				found, err := s.store.FindPlaybackState(ctx, session.GatewayUserID, id)
+				if err != nil && !errors.Is(err, ErrNotFound) {
+					return nil, fmt.Errorf("%w: load playback state: %w", ErrStoreUnavailable, err)
+				}
+				if err == nil && found == nil {
+					return nil, fmt.Errorf("%w: find playback state returned nil", ErrStoreUnavailable)
+				}
+				if found != nil {
+					found.SyntheticUserID = session.SyntheticUserID
+					state = found
+				}
+			}
+			if state != nil {
+				outcome, err := s.reconcileReadState(ctx, state, item, ok, now)
+				if err != nil && !req.failSoftStore {
+					return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
+				}
+				if outcome != resolutionKeep {
+					continue
+				}
+			} else {
+				state = &PlaybackState{ItemID: id, SyntheticUserID: session.SyntheticUserID}
+			}
+			if !ok {
+				continue
+			}
+			out = append(out, resolvedItem{item: item, state: *state, upstream: upstream})
+		}
+	}
+	return out, nil
+}
 
 func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bool, now time.Time) resolutionOutcome {
 	if state == nil {
@@ -48,20 +168,243 @@ func (s *Server) reconcileReadState(ctx context.Context, state *PlaybackState, i
 func (s *Server) reconcileReadStateIf(ctx context.Context, state *PlaybackState, item map[string]any, present bool, now time.Time, changed func(PlaybackState, PlaybackState) bool) (resolutionOutcome, error) {
 	preview := *state
 	outcome := reconcileResolvedItem(&preview, item, present, now)
-	if changed(preview, *state) {
-		*state = preview
-		current, err := s.store.UpdatePlaybackState(ctx, state.GatewayUserID, state.ItemID, func(current *PlaybackState) {
-			resolved := *current
-			outcome = reconcileResolvedItem(&resolved, item, present, now)
-			if changed(resolved, *current) {
-				resolved.SyntheticUserID = cmp.Or(resolved.SyntheticUserID, state.SyntheticUserID)
-				*current = resolved
-			}
-		})
-		if err == nil {
-			*state = *current
+	if !changed(preview, *state) {
+		return outcome, nil
+	}
+	*state = preview
+	var persistedOutcome resolutionOutcome
+	current, err := s.store.UpdatePlaybackState(ctx, state.GatewayUserID, state.ItemID, func(current *PlaybackState) {
+		resolved := *current
+		persistedOutcome = reconcileResolvedItem(&resolved, item, present, now)
+		if changed(resolved, *current) {
+			resolved.SyntheticUserID = cmp.Or(resolved.SyntheticUserID, state.SyntheticUserID)
+			*current = resolved
 		}
+	})
+	if err != nil {
 		return outcome, err
 	}
-	return outcome, nil
+	*state = *current
+	return persistedOutcome, nil
+}
+
+func uniqueRequestedItemIDs(items []map[string]any, requested map[string]bool) map[string]bool {
+	seen := map[string]bool{}
+	for _, item := range items {
+		id, _ := stringField(item, "Id")
+		if id == "" || (requested != nil && !requested[id]) {
+			continue
+		}
+		seen[id] = true
+	}
+	return seen
+}
+
+func idResolutionResponseComplete(value any, requested map[string]bool, items []map[string]any) bool {
+	if requested == nil {
+		return false
+	}
+	total, ok := totalRecordCount(value)
+	if !ok {
+		return false
+	}
+	obj, _ := value.(map[string]any)
+	rows, ok := obj["Items"].([]any)
+	if !ok || len(rows) != total {
+		return false
+	}
+	found := uniqueRequestedItemIDs(items, requested)
+	if len(found) != total || total > len(requested) {
+		return false
+	}
+	return true
+}
+
+func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
+	var (
+		all      []map[string]any
+		seen     = map[string]bool{}
+		upstream upstreamRequestSnapshot
+		total    = -1
+		start    = 0
+	)
+	for start < personalScanItemLimit {
+		q := cloneQuery(baseQuery)
+		q.Set("StartIndex", strconv.Itoa(start))
+		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
+		q.Set("EnableTotalRecordCount", "true")
+		value, status, snap, err := s.fetchBackendJSON(ctx, ex, path, q.Encode())
+		if err != nil || status < 200 || status >= 300 {
+			if start == 0 {
+				return nil, false, snap, false
+			}
+			return all, false, upstream, true
+		}
+		if start == 0 {
+			upstream = snap
+		}
+		if n, ok := totalRecordCount(value); ok {
+			if n < 0 || n > personalScanItemLimit || (total >= 0 && n != total) {
+				break
+			}
+			total = n
+		}
+		if obj, ok := value.(map[string]any); ok {
+			value = obj["Items"]
+		}
+		batch, ok := value.([]any)
+		if !ok || len(batch) > personalScanItemLimit-start || (total >= 0 && start+len(batch) > total) {
+			break
+		}
+		for _, row := range batch {
+			item, _ := row.(map[string]any)
+			id, _ := stringField(item, "Id")
+			if id == "" || seen[id] {
+				return all, false, upstream, true
+			}
+			seen[id] = true
+			all = append(all, item)
+		}
+		if total >= 0 && len(all) == total {
+			return all, true, upstream, true
+		}
+		if len(batch) == 0 || (total < 0 && len(batch) < personalScanBatchLimit) {
+			break
+		}
+		start += len(batch)
+	}
+	return all, false, upstream, true
+}
+
+func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {
+	if before.OrphanedAt != after.OrphanedAt || before.SyntheticUserID != after.SyntheticUserID {
+		return true
+	}
+	after.BoundDisplayNames(before)
+	return before.ItemName != after.ItemName ||
+		before.ItemType != after.ItemType ||
+		before.SeriesID != after.SeriesID ||
+		before.SeriesName != after.SeriesName ||
+		before.SeasonID != after.SeasonID ||
+		before.IndexNumber != after.IndexNumber ||
+		before.ParentIndexNumber != after.ParentIndexNumber ||
+		before.RunTimeTicks != after.RunTimeTicks ||
+		before.Fingerprint != after.Fingerprint
+}
+
+// BoundDisplayNames limits changed names to the stored display length without rewriting existing values.
+func (state *PlaybackState) BoundDisplayNames(before PlaybackState) {
+	bound := func(name, previous string) string {
+		if len(name) > 255 && name != previous {
+			runes := []rune(name)
+			return string(runes[:min(255, len(runes))])
+		}
+		return name
+	}
+	state.ItemName = bound(state.ItemName, before.ItemName)
+	state.SeriesName = bound(state.SeriesName, before.SeriesName)
+}
+
+func resolvedItemsByID(items []map[string]any) map[string]map[string]any {
+	byID := make(map[string]map[string]any, len(items))
+	for _, item := range items {
+		if id, ok := stringField(item, "Id"); ok {
+			byID[id] = item
+		}
+	}
+	return byID
+}
+
+func queryForIDResolution(q url.Values, membership bool) url.Values {
+	cloned := cloneQuery(q)
+	for name := range cloned {
+		if !isIDResolutionProjectionParam(name) && !(membership && isLibraryScopeParam(name)) {
+			cloned.Del(name)
+		}
+	}
+	return cloned
+}
+
+func isIDResolutionProjectionParam(name string) bool {
+	switch strings.ToLower(name) {
+	case "fields", "enableimagetypes", "imagetypelimit", "enableimages", "enableuserdata", "enableuserdatas":
+		return true
+	default:
+		return false
+	}
+}
+
+func setIDResolutionBatch(q url.Values, ids []string) map[string]bool {
+	q.Set("Ids", strings.Join(ids, ","))
+	q.Set("Limit", strconv.Itoa(len(ids)))
+	q.Set("EnableTotalRecordCount", "true")
+	requested := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		requested[id] = true
+	}
+	return requested
+}
+
+func isLibraryScopeParam(name string) bool {
+	return strings.EqualFold(name, "ParentId") || strings.EqualFold(name, "Recursive")
+}
+
+func hasLibraryScope(q url.Values) bool {
+	for name, values := range q {
+		if isLibraryScopeParam(name) && len(values) > 0 && strings.TrimSpace(values[0]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRestrictiveScope reports whether q narrows library ancestry below the
+// user's full library. Recursive=true without ParentId spans the full library
+// and remains estimable for negative totals.
+func hasRestrictiveScope(q url.Values) bool {
+	if strings.TrimSpace(firstQueryValueFold(q, "ParentId")) != "" {
+		return true
+	}
+	if raw := strings.TrimSpace(firstQueryValueFold(q, "Recursive")); raw != "" && !strings.EqualFold(raw, "true") {
+		return true
+	}
+	return false
+}
+
+func itemMatchesResolutionQuery(item map[string]any, q url.Values) bool {
+	if mediaTypes := lowerSet(splitFilterValues(q["MediaTypes"])); len(mediaTypes) > 0 {
+		mediaType, _ := stringField(item, "MediaType")
+		if !mediaTypes[strings.ToLower(mediaType)] {
+			return false
+		}
+	}
+	if includeTypes := lowerSet(splitFilterValues(q["IncludeItemTypes"])); len(includeTypes) > 0 {
+		itemType, _ := stringField(item, "Type")
+		if !includeTypes[strings.ToLower(itemType)] {
+			return false
+		}
+	}
+	if excludeTypes := lowerSet(splitFilterValues(q["ExcludeItemTypes"])); len(excludeTypes) > 0 {
+		itemType, _ := stringField(item, "Type")
+		if excludeTypes[strings.ToLower(itemType)] {
+			return false
+		}
+	}
+	if seriesID := strings.TrimSpace(q.Get("SeriesId")); seriesID != "" {
+		itemSeriesID, _ := stringField(item, "SeriesId")
+		if itemSeriesID != seriesID {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerSet(values []string) map[string]bool {
+	set := map[string]bool{}
+	for _, value := range values {
+		if value != "" {
+			set[strings.ToLower(value)] = true
+		}
+	}
+	return set
 }
