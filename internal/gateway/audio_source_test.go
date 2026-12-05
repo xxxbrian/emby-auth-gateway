@@ -141,10 +141,12 @@ func TestWebAudioSourceDoesNotCaptureChunks(t *testing.T) {
 	if closeErr := body.Close(); err != nil || closeErr != nil || string(got) != payload || s.ActiveMediaCopies() != 0 {
 		t.Fatalf("read=%d err=%v close=%v copies=%d", len(got), err, closeErr, s.ActiveMediaCopies())
 	}
+	// Web audio playback used to duplicate every consumed page into a source
+	// cache. It must now read the upstream body only.
 	if _, err := os.Stat(filepath.Join(dir, "eag-source-cache-v1")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected source capture dir: %v", err)
 	}
-	if snap := mgr.Snapshot(); snap.SourceCacheBytes != 0 || snap.SourceReadBytes != 0 {
-		t.Fatalf("captured source bytes: %+v", snap)
+	if snap := mgr.Snapshot(); snap.CacheBytes != 0 || len(snap.Jobs) != 0 {
+		t.Fatalf("audio playback created subtitle work: %+v", snap)
 	}
 }

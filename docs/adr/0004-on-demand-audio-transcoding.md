@@ -192,7 +192,9 @@ FFmpeg reads a narrowly scoped internal HTTP source with Range support. The
 gateway remains responsible for upstream credentials, required headers, endpoint
 selection, redirects, refresh, and source-version checks. This endpoint requires
 no additional public port or deployment service. Credentials and expiring signed
-URLs are not cache identities or Admin data.
+URLs are not cache identities or Admin data. Audio source reads serve the
+conversion only; the gateway no longer duplicates consumed bytes into a shared
+source cache for Web subtitle recovery.
 
 Upstream reconfiguration uses the existing authoritative exclusion boundary.
 Non-forced reconfiguration checks active conversion work directly. Each source
@@ -256,6 +258,9 @@ The existing media buffer and the new segment cache have different ownership:
 | Existing media buffer | HTTP media transfer | Optional RAM read-ahead of incoming bytes |
 | Segment cache | Output plan, subject to eviction | Complete reusable media intervals for playback/seek |
 
+Optional Web subtitle documents are a separate store owned by that module; neither
+the media buffer nor this segment cache retains subtitle data.
+
 Keep ADR 0002/0003 mechanics intact. Their memory pool is not a reservation pool
 for FFmpeg processes or segment files. Account for upstream ingress and client
 egress once; internal loopback copies must not inflate external traffic metrics.
@@ -268,7 +273,9 @@ from the Go heap and cache storage budget.
 
 Eviction removes complete artifacts without active readers or waiting demands
 in oldest-use order. It cannot
-race an active reader or publish a partial file. Sequential output is retained
+race an active reader or publish a partial file. The segment and subtitle stores
+share one bounded-cache implementation for ownership markers, locking, pins, and
+LRU eviction, and it performs filesystem calls outside its catalog lock. Sequential output is retained
 within budget to make backward seeks useful. Session expiry removes ownership;
 restart recovery cleans only the dedicated cache namespace and does not revive
 stale authorization or orphaned tasks. Nothing is stored in repo `pb_data`.

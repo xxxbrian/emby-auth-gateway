@@ -22,13 +22,12 @@ func TestSubtitleObservationRequiresAdminAndContainsOnlySnapshotData(t *testing.
 		calls++
 		return subtitles.Snapshot{
 			Enabled: true, BootID: r.BootID(), Workers: 1, Active: 1,
-			CacheBudget: 128 << 20, SourceCacheBudget: 256 << 20,
-			SourceReadBytes: 8192, SourceHitBytes: 4096,
+			CacheBytes: 1024, CacheBudget: 128 << 20,
 			Jobs: []subtitles.JobView{{
 				ID: "job-one", ItemID: "item-one", SourceID: "source-one", SourceName: "https://upstream.invalid/video?api_key=private", SourceSize: 50 << 30,
 				State: "preparing", CreatedAt: at, UpdatedAt: at, Viewers: 2,
 				Tracks: []subtitles.TrackView{
-					{Index: 4, Language: "zh", Name: "Chinese", State: "ready", Format: "vtt", Mode: "indexed", Persistent: true, Bytes: 1024, Cues: 42, ReadBytes: 8192, Requests: 3},
+					{Index: 4, Language: "zh", Name: "Chinese", State: "ready", Format: "vtt", Bytes: 1024, Cues: 42},
 					{Index: 5, Language: "en", Name: "English", State: "unavailable", Reason: "upstream_empty"},
 				},
 			}},
@@ -48,11 +47,11 @@ func TestSubtitleObservationRequiresAdminAndContainsOnlySnapshotData(t *testing.
 	if !strings.Contains(rr.Header().Get("Cache-Control"), "no-store") || strings.Contains(rr.Body.String(), "api_key") || strings.Contains(rr.Body.String(), "upstream.invalid") {
 		t.Fatal("private snapshot was cacheable or contained a source URL")
 	}
-	if page.Jobs[0].Tracks[0].Cues != 42 || page.Jobs[0].Tracks[0].ReadBytes != 8192 || page.Jobs[0].Tracks[1].Reason != "upstream_empty" || page.SourceHitBytes != 4096 {
+	if page.Jobs[0].Tracks[0].Cues != 42 || page.Jobs[0].Tracks[0].Bytes != 1024 || page.CacheBytes != 1024 || page.Jobs[0].Tracks[1].Reason != "upstream_empty" {
 		t.Fatal("observation lost preparation outcome or byte accounting")
 	}
-	if page.Jobs[0].SourceSize != 50<<30 || page.Jobs[0].Tracks[0].Mode != "indexed" || !page.Jobs[0].Tracks[0].Persistent {
-		t.Fatal("observation lost source size or extraction persistence")
+	if page.Jobs[0].SourceSize != 50<<30 || page.Jobs[0].Tracks[0].Format != "vtt" {
+		t.Fatal("observation lost source size or delivery format")
 	}
 }
 

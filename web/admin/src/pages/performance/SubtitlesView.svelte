@@ -50,8 +50,8 @@
   <div class="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
     <Stat label={t('subtitles.workers')} value={s ? `${s.active} / ${s.workers}` : '—'} loading={!s} />
     <Stat label={t('subtitles.results')} value={bytes(s?.cache_bytes)} sub={t('buffer.of_budget', { budget: bytes(s?.cache_budget) })} loading={!s} />
-    <Stat label={t('subtitles.ranges')} value={bytes(s?.source_cache_bytes)} sub={t('buffer.of_budget', { budget: bytes(s?.source_cache_budget) })} loading={!s} />
-    <Stat label={t('subtitles.read')} value={bytes(s?.source_read_bytes)} sub={t('subtitles.reused', { bytes: bytes(s?.source_hit_bytes) })} loading={!s} />
+    <Stat label={t('subtitles.grants')} value={s ? num(s.grants) : '—'} loading={!s} />
+    <Stat label={t('subtitles.sources')} value={s ? num(s.jobs.length) : '—'} sub={t('subtitles.sources_total', { n: s?.total_jobs ?? 0 })} loading={!s} />
   </div>
 
   <Card title={t('subtitles.sources')} padded={false}>
@@ -94,10 +94,8 @@
             </div>
             <p class="text-xs text-ink-2">{trackReason(tr)}</p>
             <p class="num text-xs text-ink-3">
-              {tr.mode === 'indexed' ? t('subtitles.mode.indexed') : tr.mode === 'upstream' ? t('subtitles.mode.upstream') : t('subtitles.mode.none')}
-              {#if tr.bytes} · {bytes(tr.bytes)} · {t('subtitles.cues', { n: num(tr.cues) })}{/if}
+              {#if tr.bytes}{bytes(tr.bytes)} · {t('subtitles.cues', { n: num(tr.cues) })}{/if}
               {#if tr.format} · {tr.format.toUpperCase()}{/if}
-              · {tr.persistent ? t('subtitles.persistent') : t('subtitles.process_cache')}
             </p>
           </li>
         {/each}
