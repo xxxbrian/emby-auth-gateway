@@ -83,7 +83,10 @@ type job struct {
 	tracks                          map[int]*trackState
 	viewers                         map[string]*viewer
 	cancel                          context.CancelFunc
-	running                         bool
+	// extraction cancels only the indexed-recovery pass, so retiring a
+	// preview never stops a peer's upstream document probe.
+	extraction context.CancelFunc
+	running    bool
 	// dirty marks work a run has not observed: a new track or a track a
 	// viewer selected after the run projected its priority list. A run
 	// consumes it by scheduling one more pass for the same job.
@@ -179,8 +182,13 @@ func randomID() (string, error) {
 
 func viewerKey(owner, playback string) string { return hash(owner, playback) }
 
+// validShape checks the request's structure without asking for authorization.
+func validShape(ctx context.Context, in Input) bool {
+	return ctx.Err() == nil && in.Owner != "" && in.PlaybackID != "" && in.ItemID != "" && in.SourceID != "" && in.SourceKey != "" && len(in.SourceKey) <= 2048 && len(in.Tracks) <= maxTracks
+}
+
 func validInput(ctx context.Context, in Input) bool {
-	return ctx.Err() == nil && in.Owner != "" && in.PlaybackID != "" && in.ItemID != "" && in.SourceID != "" && in.SourceKey != "" && len(in.SourceKey) <= 2048 && len(in.Tracks) <= maxTracks && in.Valid != nil && in.Valid(ctx)
+	return validShape(ctx, in) && in.Valid != nil && in.Valid(ctx)
 }
 
 // Prepare projects only artifacts already ready at return. Bounded preparation
@@ -190,13 +198,15 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 	if m == nil {
 		return nil
 	}
-	checked := false
+	// Validate the request's structure once, then take a single admission
+	// decision: the projection's own authority when the caller supplied one,
+	// otherwise the input's checks. The same decision admits work and projects
+	// it, so a scoped failure can never be admitted by the other rule.
+	valid := in.Valid
 	if authority := selection.Authority; authority != nil && authority.Valid != nil {
-		// The request already authorized this projection; reusing that answer
-		// here is what keeps one response to one session/runtime lookup.
-		checked = in.Owner != "" && in.PlaybackID != "" && in.ItemID != "" && in.SourceID != "" && in.SourceKey != "" && len(in.SourceKey) <= 2048 && len(in.Tracks) <= maxTracks && authority.Valid(ctx)
+		valid = authority.Valid
 	}
-	if !checked && !validInput(ctx, in) {
+	if !validShape(ctx, in) || valid == nil || !valid(ctx) {
 		return nil
 	}
 	in.Tracks = append([]Track(nil), in.Tracks...)
@@ -222,11 +232,21 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		m.jobs[key] = j
 	}
 	now := time.Now()
+	// A ready-only projection must not create work. It still records a track it
+	// already knows so the response can project it, but an unseen track stays
+	// unknown until a probing request asks for it.
 	for _, t := range in.Tracks {
-		if t.Index >= 0 && t.Index <= 1024 && j.tracks[t.Index] == nil && len(j.tracks) < maxTracks {
-			j.tracks[t.Index] = &trackState{track: t, state: phaseUnknown}
-			j.dirty = true
+		if t.Index < 0 || t.Index > 1024 {
+			continue
 		}
+		if j.tracks[t.Index] != nil {
+			continue
+		}
+		if !selection.Probe || len(j.tracks) >= maxTracks {
+			continue
+		}
+		j.tracks[t.Index] = &trackState{track: t, state: phaseUnknown}
+		j.dirty = true
 	}
 	vk := viewerKey(in.Owner, in.PlaybackID)
 	if len(j.viewers) >= maxGrants && j.viewers[vk] == nil {
@@ -252,11 +272,17 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		m.adoptPreviewsLocked(j, vk, in, existing != nil && !existing.playback)
 	}
 	if selected != nil && *selected >= 0 && selection.Probe {
-		// A selection made after the running pass projected its priority list
-		// is still owed work. Marking it here lets the pass repeat instead of
-		// waiting for the retry delay or a new negotiation.
-		if t := j.tracks[*selected]; t != nil && (t.state == phaseUnknown || t.state == phaseUnavailable && t.reason == reasonUpstreamEmpty) {
+		// A selection that differs from what this viewer already asked for is
+		// fresh demand: retry it now even after a retryable failure. Repeating
+		// the same selection is a poll and keeps the normal retry delay, so a
+		// steady-state negotiation does not restart work on every request.
+		previous := -1
+		if existing != nil && existing.selected != nil {
+			previous = *existing.selected
+		}
+		if t := j.tracks[*selected]; previous != *selected && t != nil && t.state != phaseReady {
 			j.dirty = true
+			t.checked = time.Time{}
 		}
 	}
 	if selection.Probe {
@@ -271,7 +297,9 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		if !m.awaitPrepare(ctx, j, vk, admission, created, selected, wait) {
 			return nil
 		}
-		if !validInput(ctx, in) {
+		// The wait spent time, so the same authority is asked once more; its
+		// answer still decides both admission and projection.
+		if !validShape(ctx, in) || !valid(ctx) {
 			m.cancelPrepare(ctx.Err(), j, vk, admission, created)
 			return nil
 		}
@@ -332,14 +360,12 @@ func (m *Manager) project(ctx context.Context, j *job, vk string, in Input, auth
 		}
 	}
 	m.mu.Unlock()
-	check, valid := in.ValidTrack, in.Valid
+	// Prepare already took this call's admission decision, so projection only
+	// asks the per-track question. Each ready track still gets its own
+	// delivery-path decision.
+	check := in.ValidTrack
 	if authority != nil {
-		check, valid = authority.ValidTrack, authority.Valid
-	}
-	// A per-call authority carries this request's single input check. Without
-	// one, revalidate here so nothing stale is projected after a wait.
-	if authority != nil && valid != nil && !valid(ctx) {
-		return nil
+		check = authority.ValidTrack
 	}
 	allowed := make(map[int]bool, len(ready))
 	for _, index := range ready {
@@ -384,7 +410,7 @@ func (m *Manager) adoptPreviewsLocked(j *job, actualKey string, in Input, retire
 			}
 		}
 	}
-	if !retired || j.cancel == nil {
+	if !retired {
 		return
 	}
 	// Explicit Off must not inherit preview-only extraction. A different
@@ -394,7 +420,12 @@ func (m *Manager) adoptPreviewsLocked(j *job, actualKey string, in Input, retire
 			return
 		}
 	}
-	j.cancel()
+	// Only obsolete extraction is retired. A peer still waiting on an ordinary
+	// upstream caption needs the job's document probes to continue; whole-job
+	// cancellation belongs to the last viewer leaving or shutdown.
+	if j.extraction != nil {
+		j.extraction()
+	}
 }
 
 // A shared PlaybackInfo deadline can expire while preparing one source after
@@ -478,10 +509,27 @@ func (t *trackState) phaseWantsProbe() bool {
 	return !t.indexed && time.Since(t.checked) >= probeLifetime
 }
 
+// signalLocked wakes projection waiters. It also records the moment a job last
+// changed, which idle eviction reads, so a stop that only clears viewers must
+// refresh it deliberately rather than through an unrelated signal.
 func (m *Manager) signalLocked(j *job) {
 	close(j.changed)
 	j.changed = make(chan struct{})
 	j.updated = time.Now()
+}
+
+// pruneLocked drops queued jobs that no longer have an admission, so stale
+// entries cannot outlive their viewers or keep a slot in the 64-job limit.
+func (m *Manager) pruneLocked() {
+	kept := m.queue[:0]
+	for _, j := range m.queue {
+		if len(j.viewers) != 0 {
+			kept = append(kept, j)
+			continue
+		}
+		j.dirty = false
+	}
+	m.queue = kept
 }
 
 // enqueueLocked records that j wants a worker and starts one if capacity is
@@ -501,10 +549,13 @@ func (m *Manager) enqueueLocked(j *job) {
 }
 
 func (m *Manager) dispatchLocked() {
+	m.pruneLocked()
 	for m.active < m.cfg.Workers && len(m.queue) > 0 {
 		j := m.queue[0]
 		m.queue = m.queue[1:]
-		if j.running || !m.wantsWorkLocked(j) {
+		// A job with no admission left, or one the manager has closed, must
+		// not hold a worker or stay in the queue.
+		if m.closed || j.running || len(j.viewers) == 0 || !m.wantsWorkLocked(j) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(m.ctx, m.cfg.WorkTimeout)
@@ -546,7 +597,9 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		// worker; the job re-enters the queue rather than waiting for a poll.
 		if j.dirty && len(j.viewers) > 0 && m.wantsWorkLocked(j) {
 			j.dirty = false
-			m.queue = append([]*job{j}, m.queue...)
+			// The follow-up joins the back of the queue: jobs that have waited
+			// longer keep their place.
+			m.queue = append(m.queue, j)
 		}
 		m.signalLocked(j)
 		m.dispatchLocked()
@@ -588,7 +641,9 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		m.mu.Lock()
 		t := j.tracks[index]
 		in, ok := m.inputLocked(j, index, false)
-		probe := t.phaseWantsProbe()
+		// Only advertise work once an admission can supply it; otherwise the
+		// track would keep reporting a probe that never started.
+		probe := ok && t.phaseWantsProbe()
 		if probe {
 			t.state = phaseProbing
 			t.mode = "upstream"
@@ -676,8 +731,25 @@ func (m *Manager) run(ctx context.Context, j *job) {
 	}
 }
 
-// probeFailureReason classifies a subtitle-document probe failure without
-// attributing a local cancellation to the origin.
+// admitExtraction gives one indexed recovery a context that a retired preview
+// can cancel without touching the job's document probes. It returns the
+// context to use and a release that clears the registration.
+func (m *Manager) admitExtraction(j *job, parent context.Context, playback bool) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	m.mu.Lock()
+	previous := j.extraction
+	j.extraction = cancel
+	m.mu.Unlock()
+	return ctx, func() {
+		cancel()
+		m.mu.Lock()
+		if j.extraction != nil {
+			j.extraction = previous
+		}
+		m.mu.Unlock()
+	}
+}
+
 // probeFailureReason names a probe failure. A run that already has no Web
 // viewer is reported as such rather than blamed on the origin.
 func (m *Manager) probeFailureReason(j *job) string {
@@ -709,6 +781,9 @@ func (m *Manager) failed(j *job, t *trackState, reason string) {
 
 func (m *Manager) extract(ctx context.Context, j *job, t *trackState, in Input, playback bool) {
 	readLimit, requestLimit := m.cfg.MaxReadBytes, m.cfg.MaxRequests
+	var release func()
+	ctx, release = m.admitExtraction(j, ctx, playback)
+	defer release()
 	if !playback {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
@@ -922,22 +997,33 @@ func (m *Manager) End(owner, playbackID string) {
 }
 func (m *Manager) endLocked(owner, playbackID string) {
 	for _, j := range m.jobs {
-		delete(j.viewers, viewerKey(owner, playbackID))
+		key := viewerKey(owner, playbackID)
+		if j.viewers[key] == nil {
+			continue
+		}
+		delete(j.viewers, key)
+		// Only the transition to no viewers refreshes the idle timestamp.
+		// Re-signalling an already empty job on every unrelated stop would keep
+		// it from aging out of the job limit.
 		if len(j.viewers) != 0 {
 			continue
 		}
 		// The last viewer leaving stops the run, but a track that never reached
 		// a result must not keep advertising work that is no longer happening.
 		for _, t := range j.tracks {
-			if t.state == phaseProbing || t.state == phaseExtracting {
-				t.state, t.reason, t.checked = phaseUnavailable, reasonViewerLeft, time.Now()
+			if t.state == phaseReady {
+				continue
 			}
+			// Unknown included: a viewerless job must not keep advertising a
+			// pending phase it will never reach.
+			t.state, t.reason, t.checked = phaseUnavailable, reasonViewerLeft, time.Now()
 		}
 		m.signalLocked(j)
 		if j.cancel != nil {
 			j.cancel()
 		}
 	}
+	m.pruneLocked()
 	for id, g := range m.grants {
 		if g.owner == owner && g.playback == playbackID {
 			if a := m.store.files[g.artifact]; a != nil {
@@ -1072,10 +1158,17 @@ func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := Snapshot{Enabled: !m.closed, BootID: m.cfg.BootID, Workers: m.cfg.Workers, Active: m.active, CacheBytes: m.store.used, CacheBudget: m.cfg.CacheBytes, SourceCacheBudget: m.cfg.SourceCacheBytes, Grants: len(m.grants), Jobs: []JobView{}}
+	queued := make(map[*job]bool, len(m.queue))
+	for _, j := range m.queue {
+		queued[j] = true
+	}
 	for _, j := range m.jobs {
 		v := JobView{ID: j.id, ItemID: j.itemID, SourceID: j.sourceID, SourceName: j.name, SourceSize: j.size, State: "idle", CreatedAt: j.created, UpdatedAt: j.updated, Viewers: len(j.viewers), Tracks: []TrackView{}}
 		if j.running {
 			v.State = "preparing"
+		} else if queued[j] {
+			// A job refused for worker capacity is waiting, not idle.
+			v.State = "queued"
 		}
 		for _, t := range j.tracks {
 			size := int64(0)
@@ -1086,16 +1179,17 @@ func (m *Manager) Snapshot() Snapshot {
 			if mode == "" {
 				mode = "upstream"
 			}
-			hidden := t.state != phaseReady
-			if hidden {
-				s.HiddenTracks++
-				// A prepared track stays hidden only until a request projects
-				// it, so it is still in service rather than a failure.
-				if t.artifact != "" && m.store.files[t.artifact] != nil {
-					s.HiddenReady++
-				}
+			// Readiness is the manager's own state: a phase that has not
+			// reached ready, or a ready phase whose artifact is gone, is not
+			// available. A request's policy decision is deliberately not an
+			// input, so this never overstates what is delivered.
+			stored := t.artifact != "" && m.store.files[t.artifact] != nil
+			if stored && t.state == phaseReady {
+				s.ReadyTracks++
+			} else {
+				s.PendingTracks++
 			}
-			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Hidden: hidden, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: string(t.state), Format: t.format, Mode: mode, Persistent: t.indexed && t.strong, Bytes: size, Cues: t.cues, ReadBytes: t.readBytes, Requests: t.requests, Reason: t.reason})
+			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: string(t.state), Format: t.format, Mode: mode, Persistent: t.indexed && t.strong, Bytes: size, Cues: t.cues, ReadBytes: t.readBytes, Requests: t.requests, Reason: t.reason})
 		}
 		sort.Slice(v.Tracks, func(i, k int) bool { return v.Tracks[i].Index < v.Tracks[k].Index })
 		s.Jobs = append(s.Jobs, v)

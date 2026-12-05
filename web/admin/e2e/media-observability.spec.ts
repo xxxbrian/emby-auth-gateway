@@ -134,7 +134,7 @@ async function mockAPI(page: Page, opts: Options = {}) {
     if (p === '/users') return json(route, { items: [{ id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-86400 * 30), updated: iso(-86400) }] });
     if (p === '/users/user-a') return json(route, { id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-86400 * 30), updated: iso(-86400) });
     if (p === '/sessions') return json(route, { items: [] });
-    if (p === '/subtitles') return json(route, { enabled: false, boot_id: 'boot-qa', hidden_tracks: 0, hidden_ready: 0, jobs: [], total_jobs: 0, next_cursor: '' });
+    if (p === '/subtitles') return json(route, { enabled: false, boot_id: 'boot-qa', pending_tracks: 0, ready_tracks: 0, jobs: [], total_jobs: 0, next_cursor: '' });
     if (p === '/transcoding/jobs') return json(route, { boot_id: 'boot-qa', at: iso(0), aggregate: { enabled: false }, items: [], next_cursor: '' });
     unmatched.push(`${route.request().method()} ${p}${url.search}`);
     return json(route, { error: 'not_mocked', message: `unmocked ${p}` }, 501);

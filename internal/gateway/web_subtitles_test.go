@@ -473,7 +473,17 @@ func TestSubtitleValidatorDoesNotReuseMissingETag(t *testing.T) {
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	s := NewServer(Config{}, store)
 	media := transcode.MediaSource{ID: "source", Size: 8, Container: "mkv", DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"}
-	rw := proxyRewriter{session: testSession(), upstream: testUpstreamSnapshot(backend.URL + "/emby"), clientToken: "gateway-token", publicBase: "http://gateway/emby", serverID: s.cfg.GatewayServerID}
+	// The captured binding must carry the endpoint key and generation a real
+	// request would, so build it from the store.
+	runtime, err := store.LoadDefaultUpstreamRuntime(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := upstreamRequestSnapshotFromRuntime(runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw := proxyRewriter{session: testSession(), upstream: upstream, clientToken: "gateway-token", publicBase: "http://gateway/emby", serverID: s.cfg.GatewayServerID}
 	in, _ := s.webSubtitleInput(rw, map[string]any{"MediaStreams": []any{}}, media, "item", "play")
 	version, strong, err := in.Validate(context.Background())
 	if err != nil || !strong || version != `"first-version"` {
@@ -685,26 +695,42 @@ func TestItemDetailDoesNotProbeSubtitles(t *testing.T) {
 	t.Fatalf("PlaybackInfo prepared no caption: probes=%d snapshot=%#v", h.probes.Load(), h.manager.Snapshot())
 }
 
-// The ordinary upstream subtitle-document path keeps the Emby stream index and
-// its language metadata verbatim, including BCP 47 forms and a non-contiguous
-// index. P35 replaces the indexed extractor behind this path, so the adapter
-// contract it integrates against is pinned here: the index selects the track
-// and the language is passed through, never renumbered or normalized away.
+// The upstream subtitle-document path keeps the Emby stream index and its
+// language verbatim, including BCP 47 forms and a non-contiguous index. P35
+// replaces the indexed extractor behind this path, so the adapter contract it
+// integrates against is pinned here.
 func TestUpstreamSubtitleDocumentsPreserveIndexAndBCP47Metadata(t *testing.T) {
 	h := newSubtitleHarnessStreams(t, true, false, 1, nil, func(id string) []any {
 		return []any{
 			map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
-			map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
 			map[string]any{"Type": "Subtitle", "Index": 4, "Codec": "vtt", "Language": "zh-Hans", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/4/0/Stream.vtt?api_key=backend-token"},
 			map[string]any{"Type": "Subtitle", "Index": 7, "Codec": "subrip", "Language": "pt-BR", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/7/0/Stream.vtt?api_key=backend-token"},
 		}
 	})
 	original := h.info(t, "native-token", nil, "")
-	data, _ := json.Marshal(original)
-	var media transcode.MediaSource
-	if err := json.Unmarshal(data, &media); err != nil {
-		t.Fatal(err)
+	rw := subtitleInputRewriter(t, h)
+	in, paths := h.gateway.webSubtitleInput(rw, original, subtitleMedia(t, original), "item", "play")
+	want := map[int]string{4: "zh-Hans", 7: "pt-BR"}
+	if len(in.Tracks) != len(want) {
+		t.Fatalf("tracks = %#v", in.Tracks)
 	}
+	for _, track := range in.Tracks {
+		if want[track.Index] != track.Language {
+			t.Fatalf("track %d language = %q, want %q", track.Index, track.Language, want[track.Index])
+		}
+		if !strings.Contains(paths[track.Index], fmt.Sprintf("/Subtitles/%d/", track.Index)) {
+			t.Fatalf("track %d path = %q", track.Index, paths[track.Index])
+		}
+	}
+	// The document is served through the same adapter and index.
+	if body, format, err := h.gateway.fetchWebSubtitle(context.Background(), rw, "item", paths[7]); err != nil || format != "vtt" || !strings.Contains(string(body), "WEBVTT") {
+		t.Fatalf("upstream document path: format=%q err=%v", format, err)
+	}
+}
+
+// subtitleInputRewriter builds the rewriter a real Web request would carry.
+func subtitleInputRewriter(t *testing.T, h *subtitleHarness) proxyRewriter {
+	t.Helper()
 	runtime, err := h.store.LoadDefaultUpstreamRuntime(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -717,37 +743,15 @@ func TestUpstreamSubtitleDocumentsPreserveIndexAndBCP47Metadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rw := proxyRewriter{session: session, upstream: upstream, clientToken: "web-token", publicBase: h.server.URL + "/emby", serverID: h.gateway.cfg.GatewayServerID}
-	in, paths := h.gateway.webSubtitleInput(rw, original, media, "item", "play")
-	if len(in.Tracks) != 2 {
-		t.Fatalf("tracks = %#v", in.Tracks)
+	return proxyRewriter{session: session, upstream: upstream, clientToken: "web-token", publicBase: h.server.URL + "/emby", serverID: h.gateway.cfg.GatewayServerID}
+}
+
+func subtitleMedia(t *testing.T, original map[string]any) transcode.MediaSource {
+	t.Helper()
+	data, _ := json.Marshal(original)
+	var media transcode.MediaSource
+	if err := json.Unmarshal(data, &media); err != nil {
+		t.Fatal(err)
 	}
-	for _, want := range []struct {
-		index    int
-		language string
-	}{
-		{4, "zh-Hans"},
-		{7, "pt-BR"},
-	} {
-		var found *subtitles.Track
-		for i := range in.Tracks {
-			if in.Tracks[i].Index == want.index {
-				found = &in.Tracks[i]
-			}
-		}
-		if found == nil {
-			t.Fatalf("stream index %d was renumbered or dropped: %#v", want.index, in.Tracks)
-		}
-		if found.Language != want.language {
-			t.Fatalf("track %d language = %q, want %q", want.index, found.Language, want.language)
-		}
-		if !strings.Contains(paths[want.index], "/Subtitles/"+fmt.Sprint(want.index)+"/") {
-			t.Fatalf("track %d delivery path = %q", want.index, paths[want.index])
-		}
-	}
-	// The document itself is served through the same adapter and index.
-	body, format, err := h.gateway.fetchWebSubtitle(context.Background(), rw, "item", paths[7])
-	if err != nil || format != "vtt" || !strings.Contains(string(body), "WEBVTT") {
-		t.Fatalf("upstream document path: format=%q err=%v body=%q", format, err, body)
-	}
+	return media
 }

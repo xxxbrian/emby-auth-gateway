@@ -418,7 +418,6 @@ export interface TranscodeJobs {
 
 export interface SubtitleTrack {
   index: number;
-  hidden: boolean;
   language: string;
   name: string;
   state: string;
@@ -448,8 +447,8 @@ export interface SubtitleJob {
 export interface SubtitleSnapshot {
   enabled: boolean;
   reason?: string;
-  hidden_tracks: number;
-  hidden_ready: number;
+  pending_tracks: number;
+  ready_tracks: number;
   boot_id: string;
   workers: number;
   active: number;

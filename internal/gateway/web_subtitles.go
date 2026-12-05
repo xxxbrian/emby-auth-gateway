@@ -441,6 +441,9 @@ func filterSubtitleStreams(streams []any, ready map[int]map[string]any) []any {
 func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media transcode.MediaSource, itemID, playID string) (subtitles.Input, map[int]string) {
 	session, upstream := rw.session, rw.upstream
 	access := s.newAudioSourceAccess(rw, itemID, media)
+	// Every caption source read is bound to the credential generation and
+	// endpoint this projection authorized.
+	access.bound = true
 	if playID == "" {
 		playID = "preview:" + itemID + ":" + media.ID
 	}
@@ -450,21 +453,11 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 	// Cached caption delivery must retain the original upstream binding even
 	// when it needs no source read. Loading runtime state does not authenticate
 	// upstream or perform an origin request, unlike upstreamAuth.Ensure.
-	input.Valid = func(ctx context.Context) bool {
-		if !access.valid(ctx) {
-			return false
-		}
-		runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
-		if err != nil {
-			return false
-		}
-		current, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, upstream.endpointKey)
-		return err == nil && sameSubtitleBinding(current, upstream)
-	}
+	input.Valid = access.validSubtitle
 	var versionMu sync.Mutex
 	var expectedETag string
 	input.Open = func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
-		body, _, err := access.open(ctx, offset, length)
+		body, _, err := access.openBound(ctx, offset, length)
 		if err != nil {
 			return nil, err
 		}
@@ -515,7 +508,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		if media.Size <= 0 {
 			return "", false, subtitles.ErrUnavailable
 		}
-		body, _, err := access.open(ctx, 0, min(4096, media.Size))
+		body, _, err := access.openBound(ctx, 0, min(4096, media.Size))
 		if err != nil {
 			return "", false, err
 		}
@@ -613,7 +606,7 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, rw proxyRewriter, itemID,
 		return nil, "", err
 	}
 	upstream, err := s.selectUpstreamSnapshot(ctx, runtime, http.MethodGet, u.Path, false)
-	if err != nil || upstream.serverID != captured.serverID || upstream.userID != captured.userID {
+	if err != nil || !sameSubtitleBinding(upstream, captured) {
 		return nil, "", subtitles.ErrUnavailable
 	}
 	targetRW := rw

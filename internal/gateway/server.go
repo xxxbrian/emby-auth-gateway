@@ -616,20 +616,25 @@ func pathHex(c byte) bool {
 // A rule whose target endpoint is unavailable falls back to the default
 // endpoint so a stale/misconfigured rule can never break proxying.
 func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRuntime, method, rel string, webSocket bool) (upstreamRequestSnapshot, error) {
-	transport := routepolicy.TransportHTTP
-	if webSocket {
-		transport = routepolicy.TransportWebSocket
-	}
 	rules, err := s.store.ListRouteRules(ctx)
 	if err != nil {
 		return upstreamRequestSnapshot{}, err
 	}
+	transport := routepolicy.TransportHTTP
+	if webSocket {
+		transport = routepolicy.TransportWebSocket
+	}
+	return upstreamRequestSnapshotForRoute(runtime, rules, method, rel, transport)
+}
+
+// upstreamRequestSnapshotForRoute applies the pure routing rule to rules. A
+// stale rule whose endpoint is disabled or missing falls back to the default
+// endpoint. The projection and the request path share it so they cannot drift.
+func upstreamRequestSnapshotForRoute(runtime *UpstreamRuntime, rules []RouteRule, method, rel, transport string) (upstreamRequestSnapshot, error) {
 	endpointKey := ""
 	if len(rules) > 0 {
 		endpointKey = routepolicy.Select(rules, routepolicy.Request{Method: method, Path: rel, Transport: transport})
 		if endpointKey != "" && runtime.Endpoints.EnabledByKey(endpointKey) == nil {
-			// Stale rule: target endpoint is disabled or missing. Fall back to
-			// the default endpoint (audit below via the caller is not required).
 			endpointKey = ""
 		}
 	}

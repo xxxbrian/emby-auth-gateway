@@ -49,9 +49,9 @@ cache budgets. `internal/subtitleindex` is a bounded container reader. The
 gateway supplies authenticated source and subtitle-document readers using its
 existing credential, redirect, route-policy, and media-source checks.
 
-Library listings project existing ready artifacts and do not probe the upstream.
-Explicit item detail or PlaybackInfo requests may probe subtitle delivery for a
-bounded number of sources. Healthy ASS, SRT, or WebVTT is validated and saved as
+Library listings and item detail reads project existing ready artifacts only and
+never probe the upstream or register new work. PlaybackInfo is the preparation
+entry point; it may probe subtitle delivery for a bounded number of sources. Healthy ASS, SRT, or WebVTT is validated and saved as
 a complete document. A nonempty invalid document does not become available.
 
 An empty embedded SubRip/SRT delivery can be recovered when a selected/default

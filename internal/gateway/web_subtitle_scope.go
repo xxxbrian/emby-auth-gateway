@@ -117,12 +117,5 @@ func (sc *webSubtitleScope) route(ctx context.Context, endpointKey, path string)
 		sc.rules = rules
 		sc.mu.Unlock()
 	}
-	selected := ""
-	if len(rules) > 0 {
-		selected = routepolicy.Select(rules, routepolicy.Request{Method: http.MethodGet, Path: path, Transport: routepolicy.TransportHTTP})
-		if selected != "" && runtime.Endpoints.EnabledByKey(selected) == nil {
-			selected = ""
-		}
-	}
-	return upstreamRequestSnapshotFromRuntimeEndpoint(runtime, selected)
+	return upstreamRequestSnapshotForRoute(runtime, rules, http.MethodGet, path, routepolicy.TransportHTTP)
 }

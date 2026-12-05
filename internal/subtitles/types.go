@@ -86,10 +86,7 @@ type Ready struct {
 }
 
 type TrackView struct {
-	Index int `json:"index"`
-	// Hidden reports that Web playback cannot offer this track now; Reason
-	// carries the code explaining why when one is known.
-	Hidden     bool   `json:"hidden"`
+	Index      int    `json:"index"`
 	Language   string `json:"language"`
 	Name       string `json:"name"`
 	State      string `json:"state"`
@@ -119,12 +116,12 @@ type JobView struct {
 type Snapshot struct {
 	Enabled bool   `json:"enabled"`
 	Reason  string `json:"reason,omitempty"`
-	// HiddenTracks counts tracks the current Web projection omits, and
-	// HiddenReady counts hidden tracks that are otherwise in service. They
-	// make ADR 0005's deliberate hide-until-ready behavior observable
-	// without treating every absent choice as an error.
-	HiddenTracks      int       `json:"hidden_tracks"`
-	HiddenReady       int       `json:"hidden_ready"`
+	// PendingTracks counts tracks still waiting for preparation and
+	// ReadyTracks counts tracks whose artifact is on disk and still current.
+	// Both are derived from the manager's own state, never from one request's
+	// policy decision, so Admin reports readiness rather than authority.
+	PendingTracks     int       `json:"pending_tracks"`
+	ReadyTracks       int       `json:"ready_tracks"`
 	BootID            string    `json:"boot_id"`
 	Workers           int       `json:"workers"`
 	Active            int       `json:"active"`

@@ -27,6 +27,10 @@ type audioSourceAccess struct {
 	headers       map[string]string
 	revision      uint64
 	etag          string
+	// bound pins origin I/O to the captured credential generation and
+	// endpoint. Subtitle preparation sets it; audio transcoding leaves it off
+	// so a rotation keeps working.
+	bound bool
 }
 
 func (s *Server) audioSource(ex *proxyExchange, itemID string, media transcode.MediaSource) transcode.Source {
@@ -80,7 +84,35 @@ func (a *audioSourceAccess) snapshot(ctx context.Context) (upstreamRequestSnapsh
 	if err != nil || upstream.serverID != a.upstream.serverID || upstream.userID != a.upstream.userID || upstream.baseURL != a.upstream.baseURL {
 		return upstreamRequestSnapshot{}, transcode.ErrSource
 	}
+	// Subtitle work is authorized for one credential generation. Audio keeps
+	// following a rotation; prepared captions must not be fetched with a
+	// credential the projection never checked.
+	if a.bound && !sameSubtitleBinding(upstream, a.upstream) {
+		return upstreamRequestSnapshot{}, transcode.ErrSource
+	}
 	return upstream, nil
+}
+
+// validSubtitle requires an active session and the exact captured binding.
+func (a *audioSourceAccess) validSubtitle(ctx context.Context) bool {
+	if !a.valid(ctx) {
+		return false
+	}
+	runtime, err := a.server.store.LoadDefaultUpstreamRuntime(ctx)
+	if err != nil {
+		return false
+	}
+	current, err := upstreamRequestSnapshotFromRuntimeEndpoint(runtime, a.upstream.endpointKey)
+	return err == nil && sameSubtitleBinding(current, a.upstream)
+}
+
+// openBound is open for subtitle work, where every attempt including a retry
+// must still match the captured binding.
+func (a *audioSourceAccess) openBound(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
+	if !a.bound {
+		return nil, nil, transcode.ErrSource
+	}
+	return a.open(ctx, offset, length)
 }
 
 func (a *audioSourceAccess) refresh(ctx context.Context, upstream upstreamRequestSnapshot, revision uint64) (upstreamRequestSnapshot, error) {
