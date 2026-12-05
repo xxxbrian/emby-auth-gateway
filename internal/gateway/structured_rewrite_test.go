@@ -93,40 +93,29 @@ func TestEscapedUpstreamBaseOrdinaryAndDownloadFallbackRegression(t *testing.T) 
 	}))
 	defer backend.Close()
 
-	store := testStore(backend.URL + escapedBase)
-	session := testSession()
+	store, session := testStore(backend.URL+escapedBase), testSession()
 	session.SyntheticUserID = "test"
 	store.Sessions[session.GatewayTokenHash] = session
 	store.PathPolicies = []PathPolicy{{ID: "deny-sys", Method: http.MethodGet, Path: "/System/Configuration", Action: "deny", Enabled: true}}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store))
 	defer gw.Close()
-
-	if resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/web/clip%20notes/?api_key=gateway-token", nil)); resp.StatusCode != http.StatusOK {
+	get := func(path string) (int, string) {
+		resp := do(t, mustRequest(t, http.MethodGet, gw.URL+path, nil))
+		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		t.Fatalf("ordinary escaped+trailing-slash status = %d, want 200", resp.StatusCode)
-	} else {
-		_ = resp.Body.Close()
+		return resp.StatusCode, string(body)
 	}
-
-	latestResp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Users/test/Items/Latest?SearchTerm=test&UserId=test&api_key=gateway-token", nil))
-	latestBody, _ := io.ReadAll(latestResp.Body)
-	_ = latestResp.Body.Close()
-	if latestResp.StatusCode != http.StatusOK || !strings.Contains(string(latestBody), `"Name":"My latest test"`) || !strings.Contains(string(latestBody), `"ServerId":"gateway-server"`) {
-		t.Fatalf("latest response = %d %s", latestResp.StatusCode, latestBody)
+	if code, _ := get("/emby/web/clip%20notes/?api_key=gateway-token"); code != http.StatusOK {
+		t.Fatalf("ordinary escaped+trailing-slash status = %d, want 200", code)
 	}
-
-	dlResp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Items/"+escapedItem+"/Download?MediaSourceId=source-1&api_key=gateway-token", nil))
-	dlBody, _ := io.ReadAll(dlResp.Body)
-	_ = dlResp.Body.Close()
-	if dlResp.StatusCode != http.StatusOK || string(dlBody) != "stream-bytes" {
-		t.Fatalf("download fallback = %d %q", dlResp.StatusCode, dlBody)
+	if code, body := get("/emby/Users/test/Items/Latest?SearchTerm=test&UserId=test&api_key=gateway-token"); code != http.StatusOK || !strings.Contains(body, `"Name":"My latest test"`) || !strings.Contains(body, `"ServerId":"gateway-server"`) {
+		t.Fatalf("latest response = %d %s", code, body)
 	}
-
-	if redirectResp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Items/redirect-denied?api_key=gateway-token", nil)); redirectResp.StatusCode != http.StatusForbidden {
-		_ = redirectResp.Body.Close()
-		t.Fatalf("denied redirect status = %d, want 403", redirectResp.StatusCode)
-	} else {
-		_ = redirectResp.Body.Close()
+	if code, body := get("/emby/Items/" + escapedItem + "/Download?MediaSourceId=source-1&api_key=gateway-token"); code != http.StatusOK || body != "stream-bytes" {
+		t.Fatalf("download fallback = %d %q", code, body)
+	}
+	if code, _ := get("/emby/Items/redirect-denied?api_key=gateway-token"); code != http.StatusForbidden {
+		t.Fatalf("denied redirect status = %d, want 403", code)
 	}
 
 	mu.Lock()
@@ -157,18 +146,25 @@ func TestStructuredRewritesPreserveLegacyIDTextAndScrubCredentials(t *testing.T)
 		clientToken: "gateway-token", publicBase: "https://gateway.example.com/emby", serverID: "gateway-server",
 	}
 
-	// Request JSON, form, and plain text: exact ID/key boundaries, preserve arbitrary text.
+	// Request JSON, form, and plain text: exact ID/key boundaries, embedded literal tokens, valid serialization.
 	playbackRoute := resolveRoute(httptest.NewRequest(http.MethodPost, "/emby/Items/test/PlaybackInfo", nil), "/Items/test/PlaybackInfo", "/Items/test/PlaybackInfo")
-	rawReq := []byte(`{"Id":"test","UserId":"test","ControllingUserId":"test","ServerId":"gateway-server","Token":"gateway-token","Name":"My latest test list","User":{"Id":"test"},"Ids":["test","123"]}`)
+	rawReq := []byte(`{"Id":"test","UserId":"test","ControllingUserId":"test","ServerId":"gateway-server","Token":"gateway-token","Name":"My latest test list with gateway-token","User":{"Id":"test"},"Ids":["test","ref gateway-token"],"k-gateway-token":{"UserId":"test"}}`)
 	var gotReq map[string]any
 	if err := json.NewDecoder(rw.rewriteRequestBodyData("application/json", playbackRoute, rawReq)).Decode(&gotReq); err != nil {
 		t.Fatal(err)
 	}
 	if gotReq["Id"] != "test" || gotReq["UserId"] != "backend-user" || gotReq["ControllingUserId"] != "backend-user" ||
 		gotReq["ServerId"] != "backend-server" || gotReq["Token"] != "backend-token" ||
-		gotReq["Name"] != "My latest test list" || gotReq["User"].(map[string]any)["Id"] != "backend-user" ||
-		gotReq["Ids"].([]any)[0] != "test" {
+		gotReq["Name"] != "My latest test list with backend-token" || gotReq["User"].(map[string]any)["Id"] != "backend-user" ||
+		gotReq["Ids"].([]any)[0] != "test" || gotReq["Ids"].([]any)[1] != "ref backend-token" ||
+		gotReq["k-backend-token"].(map[string]any)["UserId"] != "backend-user" || gotReq["k-gateway-token"] != nil {
 		t.Fatalf("rewritten request = %#v", gotReq)
+	}
+	quoteRW := rw
+	quoteRW.upstream.token = `back"end`
+	var quoteReq map[string]string
+	if err := json.NewDecoder(quoteRW.rewriteRequestBodyData("application/json", playbackRoute, []byte(`{"k-gateway-token":"a gateway-token b"}`))).Decode(&quoteReq); err != nil || quoteReq[`k-back"end`] != `a back"end b` {
+		t.Fatalf("quoted JSON token serialization = %#v (%v)", quoteReq, err)
 	}
 	userRoute := resolveRoute(httptest.NewRequest(http.MethodPost, "/emby/Users/test", nil), "/Users/test", "/Users/test")
 	var gotUser map[string]any
@@ -179,11 +175,12 @@ func TestStructuredRewritesPreserveLegacyIDTextAndScrubCredentials(t *testing.T)
 	if got, _ := io.ReadAll(rw.rewriteRequestBodyData("application/json", playbackRoute, cleanJSON)); string(got) != string(cleanJSON) {
 		t.Fatalf("clean JSON changed: %q", got)
 	}
-	if got, _ := io.ReadAll(rw.rewriteRequestBodyData("text/plain", playbackRoute, []byte("my latest test note"))); string(got) != "my latest test note" {
-		t.Fatalf("plain text corrupted legacy ID: %q", got)
+	if got, _ := io.ReadAll(rw.rewriteRequestBodyData("text/plain", playbackRoute, []byte("my latest test note with gateway-token"))); string(got) != "my latest test note with backend-token" {
+		t.Fatalf("plain text rewrite = %q", got)
 	}
-	formBody, _ := io.ReadAll(rw.rewriteRequestBodyData("application/x-www-form-urlencoded", playbackRoute, []byte("UserId=test&SearchTerm=test&api_key=gateway-token")))
-	if vals, err := url.ParseQuery(string(formBody)); err != nil || vals.Get("UserId") != "backend-user" || vals.Get("SearchTerm") != "test" || vals.Get("api_key") != "backend-token" {
+	formBody, _ := io.ReadAll(rw.rewriteRequestBodyData("application/x-www-form-urlencoded", playbackRoute, []byte("UserId=test&SearchTerm=test&Note=before+test+gateway-token+after&k-gateway-token=test&api_key=stale")))
+	if vals, err := url.ParseQuery(string(formBody)); err != nil || vals.Get("UserId") != "backend-user" || vals.Get("SearchTerm") != "test" ||
+		vals.Get("Note") != "before test backend-token after" || vals.Get("k-backend-token") != "test" || vals.Has("k-gateway-token") || vals.Get("api_key") != "backend-token" {
 		t.Fatalf("form rewrite = %q (%v)", formBody, err)
 	}
 
@@ -297,5 +294,33 @@ func TestPerRequestJSONOwnershipAndFieldPrecedence(t *testing.T) {
 	}
 	if state, err := store.FindPlaybackState(t.Context(), "u1", "movie-1"); err != nil || state == nil || state.ItemName != "Original Title" {
 		t.Fatalf("reconcileReadState should observe original metadata, got %#v (%v)", state, err)
+	}
+}
+
+func TestBufferedRequestCredentialRewriteLoopback(t *testing.T) {
+	t.Parallel()
+	bodies := make(chan string, 4)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		bodies <- string(data)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	store, session := testStore(backend.URL+"/emby"), testSession()
+	session.SyntheticUserID = "test"
+	store.Sessions[session.GatewayTokenHash] = session
+	srv := NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store)
+	for _, tc := range []struct{ ct, in, want string }{
+		{"application/json", `{"UserId":"test","Note":"test \u0067ateway-token","k-gateway-token":"v"}`, `{"Note":"test backend-token","UserId":"backend-user","k-backend-token":"v"}`},
+		{"application/x-www-form-urlencoded", "UserId=test&Note=before+test+gateway-token+after&k-gateway-token=test", "Note=before+test+backend-token+after&UserId=backend-user&k-backend-token=test"},
+		{"text/plain", "before test gateway-token after", "before test backend-token after"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/emby/Items/fixture?api_key=gateway-token", strings.NewReader(tc.in))
+		req.Header.Set("Content-Type", tc.ct)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if got := <-bodies; w.Code != http.StatusNoContent || got != tc.want {
+			t.Fatalf("%s: status=%d body=%q, want 204 %q", tc.ct, w.Code, got, tc.want)
+		}
 	}
 }
