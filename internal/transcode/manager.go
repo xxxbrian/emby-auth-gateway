@@ -910,7 +910,7 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 func copyInputChunk(w http.ResponseWriter, requestCtx context.Context, source Source, offset, length int64, sendHeaders bool, start, end int64, partial bool) bool {
 	body, copyCtx, err := source.Open(requestCtx, offset, length)
 	if err != nil {
-		if !sendHeaders && requestCtx.Err() == nil {
+		if sendHeaders && requestCtx.Err() == nil {
 			http.Error(w, "media source unavailable", http.StatusBadGateway)
 			return false
 		}
