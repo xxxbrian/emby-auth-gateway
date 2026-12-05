@@ -12,7 +12,6 @@ import (
 const missingContentTypeSniffSize = 512
 
 func (s *Server) writeMissingContentTypeResponse(ex *proxyExchange, resp *http.Response) {
-	w := ex.w
 	started := time.Now()
 	body, decoder, err := proxyBodyReader(resp)
 	if err != nil {
@@ -39,15 +38,13 @@ func (s *Server) writeMissingContentTypeResponse(ex *proxyExchange, resp *http.R
 		reader = bufio.NewReader(bytes.NewReader(data))
 	}
 
-	s.clearMediaWriteDeadlineNow(ex, resp)
 	kind, expectedLength := proxyResponseMedia, resp.ContentLength
 	if decoder != nil {
 		kind, expectedLength = proxyResponseRewrittenBytes, -1
 	}
-	commitProxyResponseHeaders(ex, resp, kind)
-	setContentLength(w.Header(), expectedLength)
-	w.WriteHeader(resp.StatusCode)
-	s.copyMediaReaderOrAbort(ex, reader, expectedLength, resp.StatusCode)
+	s.writeMediaResponseOrAbort(ex, mediaResponse{
+		response: resp, reader: reader, length: expectedLength, kind: kind,
+	})
 }
 
 func sniffMissingContentType(body io.Reader) (*bufio.Reader, bool, error) {

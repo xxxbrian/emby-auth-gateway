@@ -49,11 +49,11 @@ type Config struct {
 	// usable telemetry provider for the media-buffer routes.
 	MediaBufferEnabled func() bool
 	// AcquireReconfigure is the reconfigure exclusion gate (required). It is
-	// taken only after the new upstream has been validated and probed, and held
-	// only around the stored-configuration swap. force=false fails immediately
-	// if media is active; force=true waits for in-flight copies, bounded and
-	// cancelled with ctx, and fails when the wait runs out.
-	AcquireReconfigure func(ctx context.Context, force bool) (release func(), err error)
+	// used for the non-forced preflight and again around the stored-configuration
+	// swap after the probe. force=false refuses active media immediately.
+	// force=true interrupts copies and waits for cleanup within the request and
+	// time bounds. Release reports whether the swap committed.
+	AcquireReconfigure func(ctx context.Context, force bool) (release func(swapped bool), err error)
 	StartedAt          time.Time
 	BootID             string
 	LoginLimit         *adminauth.RateLimiter
@@ -887,7 +887,7 @@ func (b *reconfigureBusy) Error() string { return b.err.Error() }
 func (b *reconfigureBusy) Unwrap() error { return b.err }
 
 func activeMediaConflict(force bool) error {
-	message := "active playbacks or transfers present; pass force=true to proceed"
+	message := "active transfers or media jobs present; pass force=true to proceed"
 	if force {
 		message = "media transfers did not finish in time; retry later"
 	}
@@ -919,17 +919,17 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 		if err != nil {
 			return activeMediaConflict(false)
 		}
-		release()
+		release(false)
 	}
 	gated := false
-	gate := func(ctx context.Context) (func(), error) {
+	gate := func(ctx context.Context) (func(bool), error) {
 		gated = true
 		release, err := s.cfg.AcquireReconfigure(ctx, body.Force)
 		if err != nil {
 			return nil, &reconfigureBusy{err: err}
 		}
 		if err := s.cfg.Sessions.ConsumeReauth(sess.ID, ticket); err != nil {
-			release()
+			release(false)
 			return nil, errReconfigureReauth
 		}
 		return release, nil

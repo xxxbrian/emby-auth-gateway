@@ -3,110 +3,139 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// ErrActiveMedia is returned by TryAcquireReconfigure when media body copies
-// hold the shared media gate: immediately when force=false, and after the
-// bounded force wait when force=true.
+// ErrActiveMedia reports a busy media gate or an expired force wait.
 var ErrActiveMedia = errors.New("active media copies in progress")
 
-// ActiveMediaCopies returns the number of in-flight media body copies.
-// Never reports negative (defensive clamp if the counter is ever corrupted).
+const defaultReconfigureWait = 30 * time.Second
+
+type mediaCopyGate struct {
+	generation atomic.Uint64
+	mu         sync.Mutex
+	copies     map[context.Context]context.CancelFunc
+	drained    chan struct{}
+	exclusive  chan struct{}
+}
+
+// ActiveMediaCopies returns the number of admitted copies still in progress or cleanup.
 func (s *Server) ActiveMediaCopies() int {
 	if s == nil {
 		return 0
 	}
-	n := s.mediaInflight.Load()
-	if n < 0 {
-		return 0
-	}
-	return int(n)
+	s.mediaGate.mu.Lock()
+	defer s.mediaGate.mu.Unlock()
+	return len(s.mediaGate.copies)
 }
 
-// beginMediaCopy acquires a shared hold on the media gate and increments the
-// inflight counter. Pair with endMediaCopy (typically via defer).
-func (s *Server) beginMediaCopy() {
-	if s == nil {
-		return
+// begin checks the generation captured before upstream selection or source open.
+// The caller must release the registration after all copy cleanup.
+func (g *mediaCopyGate) begin(ctx context.Context, generation uint64) (context.Context, func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.exclusive != nil || generation != g.generation.Load() || ctx.Err() != nil {
+		return nil, nil
 	}
-	s.mediaGate.RLock()
-	s.mediaInflight.Add(1)
-}
 
-// endMediaCopy releases a shared media-gate hold and decrements the inflight counter.
-func (s *Server) endMediaCopy() {
-	if s == nil {
-		return
+	copyCtx, cancel := context.WithCancel(ctx)
+	if g.copies == nil {
+		g.copies = make(map[context.Context]context.CancelFunc)
 	}
-	s.mediaInflight.Add(-1)
-	s.mediaGate.RUnlock()
-}
-
-// Default bounds for a forced reconfigure waiting on in-flight media copies.
-const (
-	defaultReconfigureWait = 30 * time.Second
-	defaultReconfigurePoll = 25 * time.Millisecond
-)
-
-// tryBeginReconfigure acquires the exclusive media gate for upstream reconfigure.
-// When force is false, it fails immediately with ErrActiveMedia if any copy is
-// in progress. When force is true, it retries TryLock until the copies drain,
-// the request context ends (ctx.Err()) or reconfigureWait passes (ErrActiveMedia).
-// It never blocks in Lock: a pending RWMutex writer would stall every new
-// RLock, so new playback would hang behind the longest in-flight stream.
-// The returned release function must be called to unlock (safe to call more than once).
-func (s *Server) tryBeginReconfigure(ctx context.Context, force bool) (release func(), err error) {
-	if s == nil {
-		return func() {}, nil
-	}
-	if !s.mediaGate.TryLock() {
-		if !force {
-			return nil, ErrActiveMedia
-		}
-		if err := s.waitReconfigureGate(ctx); err != nil {
-			return nil, err
+	g.copies[copyCtx] = cancel
+	return copyCtx, func() {
+		cancel()
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		delete(g.copies, copyCtx)
+		if len(g.copies) == 0 && g.drained != nil {
+			close(g.drained)
+			g.drained = nil
 		}
 	}
-	var once sync.Once
-	return func() {
-		once.Do(func() { s.mediaGate.Unlock() })
-	}, nil
 }
 
-func (s *Server) waitReconfigureGate(ctx context.Context) error {
+// TryAcquireReconfigure reserves the gate for an upstream swap. Force cancels
+// admitted copies, then waits for their cleanup within the request and time bounds.
+// The first release advances the generation if the upstream was swapped.
+func (s *Server) TryAcquireReconfigure(ctx context.Context, force bool) (release func(swapped bool), err error) {
+	if s == nil {
+		return func(bool) {}, nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	wait, poll := s.reconfigureWait, s.reconfigurePoll
-	if wait <= 0 {
-		wait = defaultReconfigureWait
+	if !force {
+		return s.mediaGate.acquire(ctx, false)
 	}
-	if poll <= 0 {
-		poll = defaultReconfigurePoll
+	wait, cancel := context.WithTimeout(ctx, defaultReconfigureWait)
+	defer cancel()
+	release, err = s.mediaGate.acquire(wait, true)
+	if err == context.DeadlineExceeded && ctx.Err() == nil {
+		return nil, ErrActiveMedia
 	}
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
-	ticker := time.NewTicker(poll)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return fmt.Errorf("%w: copies still running after %s", ErrActiveMedia, wait)
-		case <-ticker.C:
-			if s.mediaGate.TryLock() {
-				return nil
-			}
-		}
-	}
+	return release, err
 }
 
-// TryAcquireReconfigure is the admin-facing exclusive reconfigure gate.
-// See tryBeginReconfigure.
-func (s *Server) TryAcquireReconfigure(ctx context.Context, force bool) (release func(), err error) {
-	return s.tryBeginReconfigure(ctx, force)
+func (g *mediaCopyGate) acquire(ctx context.Context, force bool) (func(bool), error) {
+	g.mu.Lock()
+	for force && g.exclusive != nil {
+		released := g.exclusive
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-released:
+		}
+		g.mu.Lock()
+	}
+	if err := ctx.Err(); err != nil {
+		g.mu.Unlock()
+		return nil, err
+	}
+	if g.exclusive != nil || (!force && len(g.copies) != 0) {
+		g.mu.Unlock()
+		return nil, ErrActiveMedia
+	}
+
+	g.exclusive = make(chan struct{})
+	cancels := make([]context.CancelFunc, 0, len(g.copies))
+	for _, cancel := range g.copies {
+		cancels = append(cancels, cancel)
+	}
+	if len(cancels) != 0 && g.drained == nil {
+		g.drained = make(chan struct{})
+	}
+	drained := g.drained
+	g.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	if drained != nil {
+		select {
+		case <-ctx.Done():
+		case <-drained:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		g.release(false)
+		return nil, err
+	}
+	var once sync.Once
+	return func(swapped bool) {
+		once.Do(func() { g.release(swapped) })
+	}, nil
+}
+
+func (g *mediaCopyGate) release(swapped bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if swapped {
+		g.generation.Add(1)
+	}
+	close(g.exclusive)
+	g.exclusive = nil
 }

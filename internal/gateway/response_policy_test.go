@@ -434,5 +434,6 @@ func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.R
 	ex := s.testExchange(w, r, rel, session)
 	ex.route.cookieRoute = resourceRouteNone
 	ex.upstream, ex.clientToken, ex.publicBase = upstream, gatewayToken, publicGatewayBase
+	ex.mediaGeneration = s.mediaGate.generation.Load()
 	s.writeProxyResponse(ex, resp, classifyProxyResponse(r, rel, resp))
 }

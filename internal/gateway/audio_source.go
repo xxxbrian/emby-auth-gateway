@@ -36,10 +36,10 @@ func (s *Server) audioSource(ex *proxyExchange, itemID string, media transcode.M
 	if s.cfg.Subtitles != nil && s.isSubtitleWebRequest(r, session) {
 		// Optional capture consumes exactly what the existing audio worker
 		// reads. Native and feature-disabled source readers remain unchanged.
-		open = func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
-			body, err := access.open(ctx, offset, length)
+		open = func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
+			body, copyCtx, err := access.open(ctx, offset, length)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			current, _ := body.(*audioSourceBody)
 			etag := ""
@@ -48,9 +48,9 @@ func (s *Server) audioSource(ex *proxyExchange, itemID string, media transcode.M
 			}
 			if strings.HasPrefix(etag, "\"") && strings.HasSuffix(etag, "\"") {
 				key := subtitles.SourceGenerationKey(subtitleSourceKey(upstream, itemID, media), etag)
-				return s.cfg.Subtitles.CaptureSource(key, offset, body), nil
+				return s.cfg.Subtitles.CaptureSource(key, offset, body), copyCtx, nil
 			}
-			return body, nil
+			return body, copyCtx, nil
 		}
 	}
 	return transcode.Source{Media: media, Open: open, Valid: access.valid}
@@ -104,23 +104,14 @@ func (a *audioSourceAccess) refresh(ctx context.Context, upstream upstreamReques
 	return upstream, nil
 }
 
-func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
+func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
 	if offset < 0 || length <= 0 || length > a.media.Size-offset {
-		return nil, transcode.ErrSource
+		return nil, nil, transcode.ErrSource
 	}
-	// Acquire once per source transfer, before validating its binding. A run
-	// must not hold another read lock while making these requests: Go RWMutex
-	// blocks new readers behind a waiting reconfiguration writer.
-	a.server.beginMediaCopy()
-	ownsGate := true
-	defer func() {
-		if ownsGate {
-			a.server.endMediaCopy()
-		}
-	}()
+	generation := a.server.mediaGate.generation.Load()
 	upstream, err := a.snapshot(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		a.mu.Lock()
@@ -128,13 +119,13 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		a.mu.Unlock()
 		parsed, err := url.Parse(reference)
 		if err != nil || parsed.IsAbs() || parsed.Host != "" || !strings.HasPrefix(strings.ToLower(parsed.Path), "/videos/"+strings.ToLower(a.itemID)+"/") {
-			return nil, transcode.ErrSource
+			return nil, nil, transcode.ErrSource
 		}
 		if attempt == 0 {
 			if raw := parsed.Query().Get("exp"); raw != "" {
 				if expires, e := strconv.ParseInt(raw, 10, 64); e == nil && expires < time.Now().Add(30*time.Second).Unix() {
 					if upstream, err = a.refresh(ctx, upstream, revision); err != nil {
-						return nil, err
+						return nil, nil, err
 					}
 					continue
 				}
@@ -142,11 +133,11 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		}
 		decision, err := a.server.store.CheckPathPolicy(ctx, http.MethodGet, parsed.Path)
 		if err != nil || !decision.Allowed {
-			return nil, transcode.ErrSource
+			return nil, nil, transcode.ErrSource
 		}
 		target, err := a.server.proxyURL(upstream, &a.session, parsed.EscapedPath(), parsed.RawQuery, a.token)
 		if err != nil {
-			return nil, transcode.ErrSource
+			return nil, nil, transcode.ErrSource
 		}
 		extra := http.Header{}
 		for name, value := range headers {
@@ -157,11 +148,11 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		extra.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
 		request, err := a.server.newUpstreamRequest(withRedirectCredentialTokens(ctx, a.token, upstream.token), http.MethodGet, target, nil, nil, extra, upstream)
 		if err != nil {
-			return nil, transcode.ErrSource
+			return nil, nil, transcode.ErrSource
 		}
 		response, err := a.server.doUpstream(nil, request)
 		if err != nil {
-			return nil, transcode.ErrSource
+			return nil, nil, transcode.ErrSource
 		}
 		if attempt == 0 && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
 			status := response.StatusCode
@@ -169,12 +160,12 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 			if status == http.StatusUnauthorized {
 				refreshed, ok, _ := a.server.refreshAndAudit(ctx, upstream, nil)
 				if !ok {
-					return nil, transcode.ErrSource
+					return nil, nil, transcode.ErrSource
 				}
 				upstream = refreshed
 			}
 			if upstream, err = a.refresh(ctx, upstream, revision); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			continue
 		}
@@ -188,23 +179,42 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 		if response.StatusCode == http.StatusOK && offset == 0 && response.ContentLength == a.media.Size {
 			good = true
 		}
-		a.mu.Lock()
-		etag := response.Header.Get("ETag")
-		if a.etag != "" && etag != "" && a.etag != etag {
-			good = false
+		if !good {
+			_ = response.Body.Close()
+			return nil, nil, transcode.ErrSource
 		}
-		if good && a.etag == "" {
+		etag := response.Header.Get("ETag")
+		a.mu.Lock()
+		if a.etag != "" && etag != "" && a.etag != etag {
+			a.mu.Unlock()
+			_ = response.Body.Close()
+			return nil, nil, transcode.ErrSource
+		}
+		copyCtx, release := a.server.mediaGate.begin(ctx, generation)
+		if release != nil && a.etag == "" {
 			a.etag = etag
 		}
 		a.mu.Unlock()
-		if !good {
+		if release == nil {
 			_ = response.Body.Close()
-			return nil, transcode.ErrSource
+			return nil, nil, transcode.ErrSource
 		}
-		ownsGate = false
-		return &audioSourceBody{Reader: io.LimitReader(response.Body, length), body: response.Body, release: a.server.endMediaCopy, meter: a.server.meter, etag: etag}, nil
+		closed := make(chan struct{})
+		stop := context.AfterFunc(copyCtx, func() {
+			defer close(closed)
+			_ = response.Body.Close()
+		})
+		return &audioSourceBody{
+			Reader: io.LimitReader(response.Body, length), body: response.Body, meter: a.server.meter, etag: etag,
+			release: func() {
+				if !stop() {
+					<-closed
+				}
+				release()
+			},
+		}, copyCtx, nil
 	}
-	return nil, transcode.ErrSource
+	return nil, nil, transcode.ErrSource
 }
 
 type audioSourceBody struct {

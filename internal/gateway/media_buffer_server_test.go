@@ -49,16 +49,12 @@ func TestMediaBufferServerEnabledAndDisabledResponses(t *testing.T) {
 			if tt.contentLength < 0 && writer.Header().Get("Content-Length") != "" {
 				t.Fatalf("unexpected Content-Length=%q", writer.Header().Get("Content-Length"))
 			}
+			_ = owner.Close()
+			if body.closeCount != 1 {
+				t.Fatalf("source closes=%d", body.closeCount)
+			}
 			if tt.enabled {
-				if body.closeCount != 1 {
-					t.Fatalf("enabled source closes=%d", body.closeCount)
-				}
 				assertMediaBufferServerIdle(t, controller)
-			} else {
-				if body.closeCount != 0 {
-					t.Fatalf("disabled copier closed source %d times", body.closeCount)
-				}
-				_ = owner.Close()
 			}
 		})
 	}
@@ -188,6 +184,7 @@ func TestMediaBufferServerGateHeldThroughJoinAuditAndAbort(t *testing.T) {
 		},
 	}
 	body := &mediaBufferServerJoinBody{
+		firstChunk:    "media",
 		optionalRead:  make(chan struct{}),
 		closed:        make(chan struct{}),
 		closeObserved: make(chan struct{}),
@@ -223,7 +220,7 @@ func TestMediaBufferServerGateHeldThroughJoinAuditAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release()
+	release(false)
 }
 
 func TestMediaBufferServerProducerPanicRetiresResources(t *testing.T) {
@@ -242,7 +239,7 @@ func TestMediaBufferServerProducerPanicRetiresResources(t *testing.T) {
 				t.Fatalf("panic = %v, want %v", got, http.ErrAbortHandler)
 			}
 		}()
-		server.writeMediaResponseOrAbort(server.testExchange(writer, req, "/Videos/item/stream", &Session{}), resp)
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
 	}()
 	assertMediaBufferServerIdle(t, controller)
 	completion, ok := registry.TryCompletion()
@@ -319,6 +316,8 @@ func (b *mediaBufferServerBlockingBody) Close() error {
 }
 
 type mediaBufferServerJoinBody struct {
+	firstChunk    string
+	closes        int
 	step          int
 	optionalRead  chan struct{}
 	closed        chan struct{}
@@ -327,9 +326,9 @@ type mediaBufferServerJoinBody struct {
 }
 
 func (b *mediaBufferServerJoinBody) Read(p []byte) (int, error) {
-	if b.step == 0 {
+	if b.step == 0 && b.firstChunk != "" {
 		b.step++
-		return copy(p, []byte("media")), nil
+		return copy(p, b.firstChunk), nil
 	}
 	close(b.optionalRead)
 	<-b.closed
@@ -339,6 +338,7 @@ func (b *mediaBufferServerJoinBody) Read(p []byte) (int, error) {
 }
 
 func (b *mediaBufferServerJoinBody) Close() error {
+	b.closes++
 	select {
 	case <-b.closed:
 	default:
@@ -351,6 +351,7 @@ type mediaBufferServerFailureWriter struct {
 	header      http.Header
 	readBlocked <-chan struct{}
 	err         error
+	expire      func()
 }
 
 func (w *mediaBufferServerFailureWriter) Header() http.Header {
@@ -365,7 +366,12 @@ func (w *mediaBufferServerFailureWriter) Write([]byte) (int, error) {
 	<-w.readBlocked
 	return 0, w.err
 }
-func (*mediaBufferServerFailureWriter) SetWriteDeadline(time.Time) error { return nil }
+func (w *mediaBufferServerFailureWriter) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() && w.expire != nil {
+		w.expire()
+	}
+	return nil
+}
 
 func assertMediaBufferServerIdle(t *testing.T, controller *mediaBuffer) {
 	t.Helper()

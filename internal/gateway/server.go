@@ -37,24 +37,15 @@ type Server struct {
 	upstreamAuth         *upstreamAuthenticator
 	playbackGuards       *playbackGuardTracker
 	mediaDeadlineWarning atomic.Bool
-	// mediaGate excludes reconfigure from concurrent media body copies.
-	// Copies take RLock; reconfigure only ever TryLocks, so a waiting
-	// reconfigure never blocks new copies (see tryBeginReconfigure).
-	mediaGate sync.RWMutex
-	// reconfigureWait bounds how long force reconfigure waits for in-flight
-	// copies to drain; reconfigurePoll is the TryLock retry interval.
-	reconfigureWait time.Duration
-	reconfigurePoll time.Duration
-	// mediaInflight counts in-progress media body copies (metrics / ActiveMediaCopies).
-	mediaInflight       atomic.Int64
-	mediaBuffer         *mediaBuffer
-	mediaBufferLive     *telemetry.MediaBufferLiveRegistry
-	mediaBufferLiveMu   sync.Mutex
-	mediaBufferHooks    *mediaBufferServerHooks
-	anonymousImages     anonymousImageNamespaceState
-	anonymousImageNow   func() time.Time
-	anonymousImageSlots chan struct{}
-	anonymousImageQueue chan struct{}
+	mediaGate            mediaCopyGate
+	mediaBuffer          *mediaBuffer
+	mediaBufferLive      *telemetry.MediaBufferLiveRegistry
+	mediaBufferLiveMu    sync.Mutex
+	mediaBufferHooks     *mediaBufferServerHooks
+	anonymousImages      anonymousImageNamespaceState
+	anonymousImageNow    func() time.Time
+	anonymousImageSlots  chan struct{}
+	anonymousImageQueue  chan struct{}
 	// overlayAuditAt throttles overlay_failure audit rows (unix nanos).
 	overlayAuditAt atomic.Int64
 }
@@ -94,7 +85,7 @@ func NewServer(cfg Config, store Store) *Server {
 		}
 	}
 	proxyClient := newProxyClient(cfg.HTTPClient)
-	return &Server{cfg: cfg, store: store, client: client, proxyClient: proxyClient, anonymousImageClient: newAnonymousImageClient(proxyClient), emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), reconfigureWait: defaultReconfigureWait, reconfigurePoll: defaultReconfigurePoll, playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageConcurrency), anonymousImageQueue: make(chan struct{}, 2*anonymousImageConcurrency)}
+	return &Server{cfg: cfg, store: store, client: client, proxyClient: proxyClient, anonymousImageClient: newAnonymousImageClient(proxyClient), emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageConcurrency), anonymousImageQueue: make(chan struct{}, 2*anonymousImageConcurrency)}
 }
 
 // Emitter returns the optional non-blocking observe emitter (nil if unset).
@@ -248,6 +239,7 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
 		return
 	}
+	ex.mediaGeneration = s.mediaGate.generation.Load()
 	runtime, err := s.upstreamAuth.Ensure(r.Context())
 	if err != nil {
 		if r.Context().Err() != nil || errors.Is(err, context.Canceled) {

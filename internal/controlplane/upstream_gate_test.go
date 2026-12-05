@@ -82,10 +82,10 @@ func TestReconfigureGateRunsAfterProbeAndOnlyAroundSwap(t *testing.T) {
 		EmbyBaseURL:     upstream.URL,
 		BackendUsername: "backend2",
 		BackendPassword: "secret",
-		Gate: func(ctx context.Context) (func(), error) {
+		Gate: func(ctx context.Context) (func(bool), error) {
 			gateCtx = ctx
 			upstream.record("gate")
-			return func() { upstream.record("release") }, nil
+			return func(swapped bool) { upstream.record(fmt.Sprintf("release swapped=%t", swapped)) }, nil
 		},
 	})
 	if err != nil {
@@ -96,7 +96,7 @@ func TestReconfigureGateRunsAfterProbeAndOnlyAroundSwap(t *testing.T) {
 	}
 	events, _ := upstream.snapshot()
 	// seed login, probe login, gate, release (swap commits), then the old token logout.
-	want := []string{"login", "login", "gate", "release", "logout"}
+	want := []string{"login", "login", "gate", "release swapped=true", "logout"}
 	if fmt.Sprint(events) != fmt.Sprint(want) {
 		t.Fatalf("events=%v want %v", events, want)
 	}
@@ -119,7 +119,7 @@ func TestReconfigureGateRefusalLeavesConfigAndLogsOutProbeToken(t *testing.T) {
 		EmbyBaseURL:     upstream.URL,
 		BackendUsername: "backend2",
 		BackendPassword: "secret",
-		Gate: func(context.Context) (func(), error) {
+		Gate: func(context.Context) (func(bool), error) {
 			upstream.record("gate")
 			return nil, refused
 		},
@@ -152,7 +152,7 @@ func TestReconfigureValidationFailsBeforeGate(t *testing.T) {
 		"bad url":      {EmbyBaseURL: "not a url", BackendUsername: "backend", BackendPassword: "secret"},
 		"bad password": {EmbyBaseURL: upstream.URL, BackendUsername: "backend", BackendPassword: "wrong"},
 	} {
-		input.Gate = func(context.Context) (func(), error) {
+		input.Gate = func(context.Context) (func(bool), error) {
 			t.Fatalf("%s: gate taken before validation/probe failed", name)
 			return nil, nil
 		}

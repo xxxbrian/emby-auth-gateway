@@ -28,9 +28,9 @@ func (s *Server) writeProxyResponse(ex *proxyExchange, resp *http.Response, kind
 	}
 
 	if kind == proxyResponseMedia {
-		s.clearMediaWriteDeadlineNow(ex, resp)
-		commit()
-		s.writeMediaResponseOrAbort(ex, resp)
+		s.writeMediaResponseOrAbort(ex, mediaResponse{
+			response: resp, length: resp.ContentLength, kind: kind,
+		})
 		return
 	}
 	if kind == proxyResponseScrubbedText {

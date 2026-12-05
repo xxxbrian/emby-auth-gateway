@@ -53,10 +53,10 @@ type UpstreamReconfigureInput struct {
 	Force                       bool // admin force despite active media (admin layer checks media; pass through for logging)
 	// Gate, when set, is called once the new upstream has been validated and
 	// probed, right before the stored configuration is swapped. It receives
-	// the caller's context (not the probe timeout) and returns a release that
-	// runs as soon as the swap commits. A Gate error aborts the change, logs
+	// the caller's context (not the probe timeout). The release receives the
+	// swap result before token cleanup. A Gate error aborts the change, logs
 	// out the probe's new upstream token and is returned unchanged.
-	Gate func(ctx context.Context) (release func(), err error)
+	Gate func(ctx context.Context) (release func(swapped bool), err error)
 }
 
 // upstreamSwapTimeout bounds the stored-configuration swap after the gate.
@@ -335,7 +335,7 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 		}
 		return result, err
 	}
-	release := func() {}
+	release := func(bool) {}
 	if opts.Gate != nil {
 		// The gate may wait on its own bound, so the swap gets a fresh timeout
 		// instead of what the probe left of the first one.
@@ -347,11 +347,11 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 			return result, gateErr
 		}
 		if gateRelease == nil {
-			gateRelease = func() {}
+			gateRelease = func(bool) {}
 		}
 		var once sync.Once
-		release = func() { once.Do(gateRelease) }
-		defer release()
+		release = func(swapped bool) { once.Do(func() { gateRelease(swapped) }) }
+		defer release(false)
 		swapCtx, swapCancel := context.WithTimeout(parent, upstreamSwapTimeout)
 		defer swapCancel()
 		ctx = swapCtx
@@ -440,7 +440,7 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 		endpoint.Set("is_default", true)
 		return txApp.Save(endpoint)
 	})
-	release()
+	release(err == nil)
 	if err != nil {
 		if IsTokenOwnershipError(err) {
 			return result, err

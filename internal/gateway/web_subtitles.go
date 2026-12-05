@@ -224,7 +224,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 	}
 	input := subtitles.Input{Owner: session.GatewayTokenHash, PlaybackID: playID, ItemID: itemID, SourceID: media.ID,
 		SourceKey: subtitleSourceKey(upstream, itemID, media), SourceName: media.Name,
-		Size: media.Size, Container: media.Container, Open: access.open}
+		Size: media.Size, Container: media.Container}
 	// Cached caption delivery must retain the original upstream binding even
 	// when it needs no source read. Loading runtime state does not authenticate
 	// upstream or perform an origin request, unlike upstreamAuth.Ensure.
@@ -242,7 +242,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 	var versionMu sync.Mutex
 	var expectedETag string
 	input.Open = func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
-		body, err := access.open(ctx, offset, length)
+		body, _, err := access.open(ctx, offset, length)
 		if err != nil {
 			return nil, err
 		}
@@ -294,7 +294,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		if media.Size <= 0 {
 			return "", false, subtitles.ErrUnavailable
 		}
-		body, err := access.open(ctx, 0, min(4096, media.Size))
+		body, _, err := access.open(ctx, 0, min(4096, media.Size))
 		if err != nil {
 			return "", false, err
 		}

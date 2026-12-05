@@ -87,7 +87,7 @@ bounded operationally by HTTP/server connection limits and host capacity, not H.
 ## Private base
 
 Every enabled request allocates one private 32 KiB base buffer with ordinary Go
-allocation before acquiring the media gate. The base is outside H, never enters
+allocation before registering with the media gate. The base is outside H, never enters
 the optional pool, and is never shared with another request.
 
 There is no base admission, reserve, FIFO waiter, pre-header memory wait, or base
@@ -136,9 +136,9 @@ invariant failure, not a recoverable operating state.
 
 ## Targets and fairness
 
-Register each enabled request after acquiring the media gate and before starting
-telemetry or committing headers. Recompute every target immediately under the
-controller lock on registration and unregister:
+Register each enabled request with the controller after media gate admission
+and before starting telemetry or committing headers. Recompute every target
+immediately under the controller lock on registration and unregister:
 
 ```text
 if N == 0: no targets
@@ -222,10 +222,11 @@ readers or noncompliant closers remain synchronous in v1.
 For an eligible enabled media response, orchestration MUST be:
 
 ```text
+capture media generation before selecting the upstream
 select final response and wrap resp.Body with onceReadCloser before outer defer
 identify media response and preserve clearMediaWriteDeadline
 allocate private 32 KiB base; perform no other resource wait
-acquire media reconfigure read gate and increment media in-flight count
+register the copy with the media gate for the captured generation
 register request and recompute optional targets
 begin existing transfer telemetry and create counted reader/writer
 set Content-Length and commit the upstream status
@@ -234,16 +235,26 @@ set closing, close source, wake waits, join producer, reclaim optional chunks
 unregister request and recompute targets
 finish transfer telemetry and apply existing audit decision
 panic(http.ErrAbortHandler) for a failed committed response
-decrement media in-flight count and release media gate last
+remove the copy from the media gate last
 ```
 
-No pool or admission wait occurs before the gate. The only new pre-gate resource
-operation is ordinary allocation of the private 32 KiB base. The gate remains
-held from immediately before registration through producer join, chunk
-reclamation, unregister, telemetry completion, audit handling, and committed
-abort setup.
+Media admission checks the captured generation under a short mutex. It aborts
+before header commitment if reconfiguration has closed admission or advanced
+the generation. Audio opens its upstream source and waits for validation
+outside the gate. It checks the generation before retaining the validator or
+handing off the body. The audio loopback writer uses the admitted copy's
+context to expire its write deadline and joins that callback before source
+cleanup releases the registration.
 
-Telemetry begins only after base preparation, gate acquisition, and controller
+Force closes admission and cancels the admitted copies. Cancellation wakes
+buffered queue waits, expires the downstream write deadline, and closes the
+source through its shared owner. Disabled copies still run synchronously.
+Reconfiguration waits for the copy registrations to be removed after source
+close, producer join where applicable, reclamation, transfer completion, audit,
+and abort setup. A canceled or expired administrative wait reopens admission.
+The gate holds its mutex only while changing admission and registration state.
+
+Telemetry begins only after base preparation, gate admission, and controller
 registration, immediately before counted I/O and header commitment. Counted
 wrappers count real upstream reads and downstream writes; allocator and queue
 events do not count transfer bytes. The existing `clearMediaWriteDeadline`, audit

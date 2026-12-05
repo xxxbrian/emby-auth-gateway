@@ -4,11 +4,71 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestServeInputInterruptsBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		copyCtx, cancel := context.WithCancel(t.Context())
+		const media = "RIFF,\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00" +
+			"\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+		writer := &inputCopyProbe{ResponseWriter: httptest.NewRecorder(), interrupted: make(chan struct{}), finish: make(chan struct{})}
+		source := Source{Media: MediaSource{Size: int64(len(media))}, Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
+			return sectionCloser{strings.NewReader(media), writer}, copyCtx, nil
+		}}
+		manager := &Manager{inputs: map[string]*job{"key": {source: source, ctx: t.Context(), running: true}}}
+		outcome := make(chan any, 1)
+		go func() {
+			defer func() { outcome <- recover() }()
+			manager.serveInput(writer, httptest.NewRequest(http.MethodGet, "/input/key", nil))
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if !writer.wrote || writer.closes != 0 {
+			t.Errorf("write attempted = %t, closes during writer cleanup = %d", writer.wrote, writer.closes)
+		}
+		if !writer.expired {
+			t.Error("source cancellation did not set a write deadline")
+			close(writer.interrupted)
+		}
+		close(writer.finish)
+		if abort := <-outcome; abort != http.ErrAbortHandler || writer.closes != 1 {
+			t.Fatalf("outcome = %v, closes = %d, want abort and one close", abort, writer.closes)
+		}
+	})
+}
+
+type inputCopyProbe struct {
+	http.ResponseWriter
+	interrupted, finish chan struct{}
+	wrote, expired      bool
+	closes              int
+}
+
+func (w *inputCopyProbe) Write([]byte) (int, error) {
+	w.wrote = true
+	<-w.interrupted
+	return 0, context.DeadlineExceeded
+}
+
+func (w *inputCopyProbe) SetWriteDeadline(time.Time) error {
+	w.expired = true
+	close(w.interrupted)
+	<-w.finish
+	return nil
+}
+
+func (w *inputCopyProbe) Close() error {
+	w.closes++
+	return nil
+}
 
 func TestManagerDemandSeekAndIsolation(t *testing.T) {
 	path := ffmpegFixture(t, "mkv")

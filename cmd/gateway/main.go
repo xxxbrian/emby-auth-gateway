@@ -300,18 +300,13 @@ func newGatewayApp() *pocketbase.PocketBase {
 		adminCfg.Media = adminmedia.New(gw)
 		adminCfg.MatchMediaIdentity = gateway.MediaFingerprintMatches
 		adminCfg.MediaBufferEnabled = func() bool { return mediaBuffer != nil }
-		// Exclusive reconfigure gate: media copies (RWMutex) + active playbacks.
-		// force=false fails immediately if copies or playbacks are active;
-		// force=true waits (bounded, cancelled with ctx) for copies to drain;
-		// playbacks are not waited on.
-		acquireReconfigure := func(ctx context.Context, force bool) (func(), error) {
+		// Non-forced swaps refuse active jobs and media copies. Forced swaps
+		// interrupt admitted copies and wait for their cleanup.
+		acquireReconfigure := func(ctx context.Context, force bool) (func(bool), error) {
 			if !force && captions != nil && captions.HasActiveWork() {
 				return nil, gateway.ErrActiveMedia
 			}
 			if !force && audio != nil && audio.HasActiveWork() {
-				return nil, gateway.ErrActiveMedia
-			}
-			if !force && registry != nil && len(registry.ActivePlaybacks()) > 0 {
 				return nil, gateway.ErrActiveMedia
 			}
 			return gw.TryAcquireReconfigure(ctx, force)

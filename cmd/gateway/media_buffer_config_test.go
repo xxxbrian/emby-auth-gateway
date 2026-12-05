@@ -565,7 +565,7 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 		mountGatewayRoutesForServe = func(*router.Router[*core.RequestEvent], http.Handler, http.Handler, bool) {
 			stages = append(stages, "gateway-routes")
 		}
-		mountAdminForServe = func(_ *router.Router[*core.RequestEvent], _ core.App, cfg adminConfig, _ *telemetry.Registry, acquireReconfigure func(context.Context, bool) (func(), error), _ bool, _ time.Time, _ string) error {
+		mountAdminForServe = func(_ *router.Router[*core.RequestEvent], _ core.App, cfg adminConfig, _ *telemetry.Registry, acquireReconfigure func(context.Context, bool) (func(bool), error), _ bool, _ time.Time, _ string) error {
 			stages = append(stages, "admin-routes")
 			if acquireReconfigure == nil {
 				t.Fatal("admin mounted without a reconfigure gate")

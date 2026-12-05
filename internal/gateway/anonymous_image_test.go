@@ -951,7 +951,7 @@ func TestAnonymousPartialImageBypassesMediaGateAndTransfers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("non-force reconfigure blocked by an image range: %v", err)
 	}
-	release()
+	release(false)
 	if transfers := meter.ActiveTransfers(); len(transfers) != 0 {
 		t.Fatalf("image range opened a media transfer: %#v", transfers)
 	}

@@ -37,7 +37,7 @@ func TestAdminConfigFromEnv(t *testing.T) {
 }
 
 // noReconfigureGate is a reconfigure gate that never finds active media.
-func noReconfigureGate(context.Context, bool) (func(), error) { return func() {}, nil }
+func noReconfigureGate(context.Context, bool) (func(bool), error) { return func(bool) {}, nil }
 
 func TestMountAdminEmptyOriginOK(t *testing.T) {
 	app := newTestApp(t)
