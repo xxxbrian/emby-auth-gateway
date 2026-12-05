@@ -19,11 +19,6 @@ const (
 	sessionTTL  = 5 * time.Minute
 	playbackTTL = 90 * time.Second
 
-	// expireInterval bounds the full session/playback sweep. It used to run on
-	// every observe event; a TTL sweep at 1 Hz is exact enough for the 5m/90s
-	// lifetimes and keeps the consumer goroutine off the whole table.
-	expireInterval = time.Second
-
 	// heapSampleInterval reuses one heap reading across the /live frames of
 	// every connected admin tab.
 	heapSampleInterval = time.Second
@@ -62,12 +57,15 @@ type Registry struct {
 	playbacks map[string]*playbackState
 	upstream  upstreamState
 
-	// sweeps counts executed expiry sweeps; sampledAt is the last heap sample.
-	sweeps     atomic.Uint64
-	lastSweep  atomic.Int64
-	sampledAt  atomic.Int64
-	lastHeap   atomic.Uint64
-	heapSample func() uint64
+	// lastSweepUnit is the last swept second bucket. heapMu is a leaf lock
+	// serializing the heap check-and-refresh, so concurrent /live frames share
+	// one reading and never nest with r.mu.
+	sweeps        atomic.Uint64
+	lastSweepUnit int64
+	heapMu        sync.Mutex
+	heapSampledAt time.Time
+	lastHeap      uint64
+	heapSample    func() uint64
 
 	// stopped hands explicitly stopped playbacks (with their final report)
 	// to the history recorder, so playbacks shorter than one recorder tick
@@ -336,7 +334,7 @@ func (r *Registry) LiveSnapshot() Snapshot {
 	audio := r.TranscodingSnapshot().Aggregate
 
 	goroutines := runtime.NumGoroutine()
-	heap := r.heapBytes()
+	heap := r.heapBytes(now)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -427,7 +425,11 @@ func (r *Registry) handle(ev observe.Event) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.expireIfDueLocked(at)
+	// The sweep is amortised to one per second bucket, so it can lag a key past
+	// its TTL. Retiring the event's own keys first keeps per-key lifecycle, the
+	// active gauge and the stopped-playback handoff identical to a sweep per event.
+	r.expireKeysLocked(at, ev)
+	r.expireBucketLocked(at)
 
 	// Only KindRequest counts requests and errors: one event per client
 	// request with its final status. Upstream attempts, auth refreshes,
@@ -672,38 +674,54 @@ func (r *Registry) activeTransferCountLocked() int {
 	return r.meter.ActiveTransferCount()
 }
 
-func (r *Registry) expireIfDueLocked(now time.Time) {
-	last := r.lastSweep.Load()
-	if last != 0 && now.Sub(time.Unix(0, last)) < expireInterval {
-		return
+// expireBucketLocked sweeps at most once per second bucket. It amortises the
+// full session/playback table walk that used to run on every observe event, and
+// it runs before the gauge so PlaybacksMax never counts a retired row.
+func (r *Registry) expireBucketLocked(now time.Time) {
+	if unit := now.Unix(); r.lastSweepUnit != unit {
+		r.lastSweepUnit = unit
+		r.sweeps.Add(1)
+		r.expireLocked(now)
 	}
-	r.lastSweep.Store(now.UnixNano())
-	r.sweeps.Add(1)
-	r.expireLocked(now)
 }
 
 // heapBytes returns the cached heap reading, refreshed at most once per
 // interval. /live builds a frame per admin tab every 2s; ReadMemStats would
-// stop the world for each of them.
-func (r *Registry) heapBytes() uint64 {
-	now := r.now()
-	last := r.sampledAt.Load()
-	if last != 0 && now.Sub(time.Unix(0, last)) < heapSampleInterval {
-		return r.lastHeap.Load()
+// stop the world for each of them, so the whole check-and-refresh runs under a
+// leaf lock and waiters reuse the reading the first caller produced.
+func (r *Registry) heapBytes(now time.Time) uint64 {
+	r.heapMu.Lock()
+	defer r.heapMu.Unlock()
+	if !r.heapSampledAt.IsZero() && now.Sub(r.heapSampledAt) < heapSampleInterval {
+		return r.lastHeap
 	}
-	sample := uint64(0)
 	if r.heapSample != nil {
-		sample = r.heapSample()
+		r.lastHeap = r.heapSample()
 	}
-	r.lastHeap.Store(sample)
-	r.sampledAt.Store(now.UnixNano())
-	return sample
+	r.heapSampledAt = now
+	return r.lastHeap
 }
 
 func readHeapBytes() uint64 {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	return ms.HeapAlloc
+}
+
+// expireKeysLocked retires only the session and playback rows this event
+// addresses, using the same cutoffs as the full sweep. It keeps expiry exact
+// at the boundary without walking either map.
+func (r *Registry) expireKeysLocked(now time.Time, ev observe.Event) {
+	if ev.SessionID != "" {
+		if s := r.sessions[ev.SessionID]; s != nil && s.LastSeen.Before(now.Add(-sessionTTL)) {
+			delete(r.sessions, ev.SessionID)
+		}
+	}
+	if key := playbackKey(ev); key != "" {
+		if p := r.playbacks[key]; p != nil && p.LastSeen.Before(now.Add(-playbackTTL)) {
+			delete(r.playbacks, key)
+		}
+	}
 }
 
 func (r *Registry) expireLocked(now time.Time) {

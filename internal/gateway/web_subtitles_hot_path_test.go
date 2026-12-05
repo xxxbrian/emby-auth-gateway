@@ -28,10 +28,15 @@ func TestWebSubtitleSourceDecodeMatchesRoundTrip(t *testing.T) {
 		{"non-object stream", `{"Id":"a","MediaStreams":["junk"]}`},
 		{"streams not a list", `{"Id":"a","MediaStreams":"not-a-list"}`},
 		{"non-string header", `{"Id":"a","RequiredHttpHeaders":{"X-A":1}}`},
+		{"null header value", `{"Id":"a","RequiredHttpHeaders":{"X-A":null}}`},
+		{"non-object headers", `{"Id":"a","RequiredHttpHeaders":"x"}`},
+		{"null stream entry", `{"Id":"a","MediaStreams":[null]}`},
+		{"non-canonical streams key", `{"Id":"a","mediastreams":[{"index":3,"type":"Subtitle"}]}`},
+		{"non-bool IsExternal", `{"Id":"a","MediaStreams":[{"IsExternal":"true"}]}`},
+		{"null IsExternal", `{"Id":"a","MediaStreams":[{"IsExternal":null}]}`},
 		{"empty id", `{"Id":"","Size":1}`},
 	}
-	// compare projects the fields the subtitle pipeline reads into a comparable
-	// value, so parity is one equality check instead of one per field.
+	// compare projects the consumed fields into a comparable value.
 	compare := func(m transcode.MediaSource) [9]any {
 		var def any
 		if m.DefaultSubtitleStreamIndex != nil {

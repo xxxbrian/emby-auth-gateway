@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -249,8 +250,12 @@ func (s *Server) openAssetFile(assetPath string) (*os.File, error) {
 }
 
 // injectedAsset returns the host-rewritten body and ETag for one injected JS
-// asset. The rewrite is memoised per (asset, host, file version): revalidation
-// and repeated page loads must not re-read and re-hash the file.
+// asset. The rewrite is memoised per (host, asset, source version);
+// revalidation and repeated page loads must not re-read and re-hash the file.
+//
+// The version, the size check and the read all come from one opened descriptor,
+// and the version includes the inode and change time, so a replacement that
+// preserves size and mtime is still a miss and never serves a stale strong ETag.
 func (s *Server) injectedAsset(r *http.Request, assetPath string) ([]byte, string, bool) {
 	host := injectHostForRequest(r, s.fallbackHost)
 	f, err := s.openAssetFile(assetPath)
@@ -265,8 +270,8 @@ func (s *Server) injectedAsset(r *http.Request, assetPath string) ([]byte, strin
 	if st.Size() > maxInjectFileBytes {
 		return nil, "", false
 	}
-	size, mtime := st.Size(), st.ModTime().UnixNano()
-	if cached, ok := s.injectCache.lookup(assetPath, host, size, mtime); ok {
+	version := injectVersion(st)
+	if cached, ok := s.injectCache.lookup(assetPath, host, version); ok {
 		return cached.body, cached.etag, true
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxInjectFileBytes+1))
@@ -275,8 +280,15 @@ func (s *Server) injectedAsset(r *http.Request, assetPath string) ([]byte, strin
 	}
 	body := rewriteHostPlaceholder(data, host)
 	etag := etagForBody(body)
-	s.injectCache.store(assetPath, host, size, mtime, body, etag)
+	s.injectCache.store(assetPath, host, version, body, etag)
 	return body, etag, true
+}
+
+// injectVersion identifies the bytes behind an opened descriptor. Change time
+// and inode catch an atomic replacement that restores mtime and size; the size
+// and mtime keep the change cheap for the ordinary case.
+func injectVersion(st os.FileInfo) string {
+	return fmt.Sprintf("%d:%d:%d:%d", st.Size(), st.ModTime().UnixNano(), st.Sys().(*syscall.Stat_t).Ctimespec.Nano(), st.Sys().(*syscall.Stat_t).Ino)
 }
 
 func etagForFileInfo(st os.FileInfo) string {
