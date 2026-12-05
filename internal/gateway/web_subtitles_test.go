@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,17 +36,43 @@ type subtitleHarness struct {
 
 func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarness {
 	t.Helper()
+	return newSubtitleHarnessSources(t, enabled, unavailable, 1)
+}
+
+// newSubtitleHarnessSources serves count MediaSources so one projection can be
+// measured across more than one source. Each source keeps the same two
+// subtitle tracks and its own delivery paths.
+func newSubtitleHarnessSources(t *testing.T, enabled, unavailable bool, count int) *subtitleHarness {
+	t.Helper()
+	return newSubtitleHarnessStore(t, enabled, unavailable, count, nil)
+}
+
+// newSubtitleHarnessStore builds the harness around store when it is set, so a
+// wrapper can observe the lookups the whole request performs.
+func newSubtitleHarnessStore(t *testing.T, enabled, unavailable bool, count int, store Store) *subtitleHarness {
+	t.Helper()
 	h := &subtitleHarness{}
-	media := func() map[string]any {
-		return map[string]any{"Id": "source", "Container": "mkv", "Size": 16, "RunTimeTicks": 600000000,
+	sourceID := func(index int) string {
+		if index == 0 {
+			return "source"
+		}
+		return fmt.Sprintf("source-%d", index)
+	}
+	media := func(index int) map[string]any {
+		id := sourceID(index)
+		return map[string]any{"Id": id, "Container": "mkv", "Size": 16, "RunTimeTicks": 600000000,
 			"SupportsDirectPlay": true, "SupportsDirectStream": true, "SupportsTranscoding": false, "DefaultSubtitleStreamIndex": 2,
-			"DirectStreamUrl": "/Videos/item/original.mkv?api_key=backend-token", "HasSubtitles": true,
+			"DirectStreamUrl": "/Videos/item/" + id + "/original.mkv?api_key=backend-token", "HasSubtitles": true,
 			"MediaStreams": []any{
 				map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
 				map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
-				map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/2/0/Stream.vtt?api_key=backend-token"},
-				map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
+				map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/2/0/Stream.vtt?api_key=backend-token"},
+				map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/" + id + "/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
 			}}
+	}
+	sources := make([]any, 0, count)
+	for i := range count {
+		sources = append(sources, media(i))
 	}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.requests.Add(1)
@@ -68,14 +95,17 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 			w.Header().Set("ETag", `"source-one"`)
 			http.ServeContent(w, r, "source.mkv", time.Time{}, strings.NewReader("invalid-MKV-data"))
 		case strings.HasSuffix(r.URL.Path, "/PlaybackInfo"), strings.HasSuffix(r.URL.Path, "/Download"):
-			writeTestJSON(w, map[string]any{"PlaySessionId": "play", "MediaSources": []any{media()}})
+			writeTestJSON(w, map[string]any{"PlaySessionId": "play", "MediaSources": sources})
 		default:
-			m := media()
-			writeTestJSON(w, map[string]any{"Id": "item", "Type": "Movie", "Name": "Example", "HasSubtitles": true, "MediaSources": []any{m}, "MediaStreams": m["MediaStreams"]})
+			first := sources[0].(map[string]any)
+			writeTestJSON(w, map[string]any{"Id": "item", "Type": "Movie", "Name": "Example", "HasSubtitles": true, "MediaSources": sources, "MediaStreams": first["MediaStreams"]})
 		}
 	}))
 	t.Cleanup(backend.Close)
-	h.store = NewMemoryStore()
+	h.store, _ = store.(*MemoryStore)
+	if h.store == nil {
+		h.store = NewMemoryStore()
+	}
 	configureTestUpstream(h.store, backend.URL+"/emby")
 	for token, client := range map[string]string{"web-token": "Emby Web", "native-token": "SenPlayer", "unknown-token": ""} {
 		session := testSession()
@@ -94,7 +124,11 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 		}
 		t.Cleanup(func() { _ = h.manager.Close() })
 	}
-	h.gateway = NewServer(Config{GatewayBasePath: "/emby", Subtitles: h.manager, WebContext: h.marker, WebSubtitlesEnabled: enabled}, h.store)
+	var current Store = h.store
+	if store != nil {
+		current = store
+	}
+	h.gateway = NewServer(Config{GatewayBasePath: "/emby", Subtitles: h.manager, WebContext: h.marker, WebSubtitlesEnabled: enabled}, current)
 	h.server = httptest.NewServer(h.gateway)
 	t.Cleanup(h.server.Close)
 	w := httptest.NewRecorder()
@@ -154,7 +188,7 @@ func cachedSubtitleFixture(t *testing.T) (*subtitleHarness, *http.Request, subti
 	}
 	gateway := h.server.Config.Handler.(*Server)
 	rw := proxyRewriter{session: session, upstream: upstream, clientToken: "web-token", publicBase: h.server.URL + "/emby", serverID: gateway.cfg.GatewayServerID}
-	in := gateway.webSubtitleInput(rw, original, media, "item", "play")
+	in, _ := gateway.webSubtitleInput(rw, original, media, "item", "play")
 	req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+caption, nil)
 	req.AddCookie(h.cookie)
 	resp := do(t, req)
@@ -196,13 +230,15 @@ func TestCachedWebSubtitleRechecksOriginalPolicyAndUpstreamBinding(t *testing.T)
 			store.UpstreamEndpoints["alternate"] = UpstreamEndpoint{ID: "alternate", SourceID: "source", Key: "alternate", BaseURL: "http://127.0.0.1:1/emby", Enabled: true}
 			store.RouteRules = []RouteRule{{Method: http.MethodGet, Path: "/Videos/item/source/Subtitles/3/0/Stream.vtt", Target: "alternate", Enabled: true}}
 		}, http.StatusNotFound},
+		// A rotation keeps the server, user and endpoint but replaces the
+		// credential authority the prepared bytes were verified under.
 		{"credentials rotate without identity change", func(store *MemoryStore) {
 			source := store.UpstreamSources["source"]
 			source.BackendToken = "rotated-token"
 			source.AuthGenerationID = "new-generation"
 			source.ClientIdentity.DeviceID = "rotated-device"
 			store.UpstreamSources["source"] = source
-		}, http.StatusOK},
+		}, http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, req, in := cachedSubtitleFixture(t)
@@ -426,7 +462,7 @@ func TestSubtitleValidatorDoesNotReuseMissingETag(t *testing.T) {
 	s := NewServer(Config{}, store)
 	media := transcode.MediaSource{ID: "source", Size: 8, Container: "mkv", DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"}
 	rw := proxyRewriter{session: testSession(), upstream: testUpstreamSnapshot(backend.URL + "/emby"), clientToken: "gateway-token", publicBase: "http://gateway/emby", serverID: s.cfg.GatewayServerID}
-	in := s.webSubtitleInput(rw, map[string]any{"MediaStreams": []any{}}, media, "item", "play")
+	in, _ := s.webSubtitleInput(rw, map[string]any{"MediaStreams": []any{}}, media, "item", "play")
 	version, strong, err := in.Validate(context.Background())
 	if err != nil || !strong || version != `"first-version"` {
 		t.Fatalf("initial validator: %q %v %v", version, strong, err)
@@ -469,4 +505,175 @@ func TestExplicitSubtitleOffWithoutDeviceProfileDoesNotExtract(t *testing.T) {
 			t.Fatal("explicit Off caused original-media reads without a DeviceProfile")
 		}
 	}
+}
+
+// countingStore wraps MemoryStore to count the lookups a Web subtitle
+// projection performs. The projection must share them across every source and
+// track in one request, while delivery and workers keep their own checks.
+type countingStore struct {
+	*MemoryStore
+	sessions, runtimes, policies, rules atomic.Int32
+}
+
+func (s *countingStore) FindSessionByTokenHash(ctx context.Context, hash string) (*Session, error) {
+	s.sessions.Add(1)
+	return s.MemoryStore.FindSessionByTokenHash(ctx, hash)
+}
+
+func (s *countingStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*UpstreamRuntime, error) {
+	s.runtimes.Add(1)
+	return s.MemoryStore.LoadDefaultUpstreamRuntime(ctx)
+}
+
+func (s *countingStore) CheckPathPolicy(ctx context.Context, method, path string) (PathPolicyDecision, error) {
+	s.policies.Add(1)
+	return s.MemoryStore.CheckPathPolicy(ctx, method, path)
+}
+
+func (s *countingStore) ListRouteRules(ctx context.Context) ([]RouteRule, error) {
+	s.rules.Add(1)
+	return s.MemoryStore.ListRouteRules(ctx)
+}
+
+func newCountingSubtitleHarness(t *testing.T) (*subtitleHarness, *countingStore) {
+	t.Helper()
+	return newCountingSubtitleHarnessSources(t, 1)
+}
+
+func newCountingSubtitleHarnessSources(t *testing.T, sources int) (*subtitleHarness, *countingStore) {
+	t.Helper()
+	counting := &countingStore{MemoryStore: NewMemoryStore()}
+	h := newSubtitleHarnessStore(t, true, false, sources, counting)
+	counting.MemoryStore = h.store
+	return h, counting
+}
+
+// One PlaybackInfo projection must perform one session, runtime and rule
+// lookup for the projection (plus the request's own authentication), and one
+// path policy check per distinct delivery path, no matter how many MediaSources
+// and tracks the response carries.
+func TestWebSubtitleProjectionReusesRequestAuthorization(t *testing.T) {
+	h, counting := newCountingSubtitleHarnessSources(t, 3)
+	// Warm the projection so the measured request only projects ready captions.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		h.info(t, "web-token", h.cookie, "")
+		if !h.manager.HasActiveWork() {
+			tracks := 0
+			for _, job := range h.manager.Snapshot().Jobs {
+				for _, track := range job.Tracks {
+					if track.State == "ready" {
+						tracks++
+					}
+				}
+			}
+			if tracks >= 3 {
+				break
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if tracks := h.manager.Snapshot().Jobs; len(tracks) != 3 {
+		t.Fatalf("prepared sources = %d", len(tracks))
+	}
+	sessions, runtimes := counting.sessions.Load(), counting.runtimes.Load()
+	policies, rules := counting.policies.Load(), counting.rules.Load()
+	h.info(t, "web-token", h.cookie, "")
+	for _, tc := range []struct {
+		name  string
+		got   int32
+		limit int32
+	}{
+		{"session lookups", counting.sessions.Load() - sessions, 2},
+		{"runtime loads", counting.runtimes.Load() - runtimes, 2},
+		{"route rule lookups", counting.rules.Load() - rules, 2},
+		{"path policy checks", counting.policies.Load() - policies, 6},
+	} {
+		if tc.got > tc.limit {
+			t.Fatalf("%s in one three-source projection = %d, want at most %d", tc.name, tc.got, tc.limit)
+		}
+	}
+}
+
+// Projection reuse must not survive the request. A rotated or revoked
+// credential blocks the already prepared caption even though its artifact and
+// matching IDs remain on disk.
+func TestPreparedCaptionRequiresFreshAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*MemoryStore) error
+	}{
+		{"credential rotated", func(store *MemoryStore) error {
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			source, endpoint := store.UpstreamSources["source"], store.UpstreamEndpoints["endpoint"]
+			source.BackendToken, source.AuthGenerationID = "rotated-token", "next-generation"
+			source.ClientIdentity.DeviceID = "rotated-device"
+			now := time.Now().UTC()
+			source.TokenUpdatedAt, source.LastLoginAt = &now, &now
+			store.UpstreamSources["source"] = source
+			store.UpstreamEndpoints["endpoint"] = endpoint
+			return nil
+		}},
+		{"gateway session revoked", func(store *MemoryStore) error {
+			return store.RevokeSession(context.Background(), HashToken("web-token"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, caption, in := cachedSubtitleFixture(t)
+			artifacts := len(h.manager.Snapshot().Jobs)
+			if artifacts == 0 {
+				t.Fatal("fixture prepared no artifact")
+			}
+			if err := tc.change(h.store); err != nil {
+				t.Fatal(err)
+			}
+			before := h.requests.Load()
+			resp := do(t, caption)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				t.Fatalf("stale authority served prepared caption bytes (probes=%d)", h.probes.Load())
+			}
+			if h.requests.Load() != before {
+				t.Fatal("denial reached the origin")
+			}
+			if len(h.manager.Snapshot().Jobs) != artifacts {
+				t.Fatal("denial discarded the artifact instead of rechecking authority")
+			}
+			if ready := h.manager.Prepare(context.Background(), in, subtitles.Selection{}); len(ready) != 0 {
+				t.Fatalf("reused projection authority: %#v", ready)
+			}
+		})
+	}
+}
+
+// Opening an item detail page is a metadata read. It may project an artifact
+// that is already ready, but it never probes upstream subtitle delivery.
+func TestItemDetailDoesNotProbeSubtitles(t *testing.T) {
+	h := newSubtitleHarness(t, true, false)
+	detail := func() *http.Response {
+		req := mustRequest(t, http.MethodGet, h.server.URL+"/emby/Items/item?api_key=web-token", nil)
+		req.AddCookie(h.cookie)
+		return do(t, req)
+	}
+	resp := detail()
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("detail status=%d", resp.StatusCode)
+	}
+	if h.probes.Load() != 0 || h.manager.Snapshot().Active != 0 {
+		t.Fatalf("detail read started subtitle work: probes=%d active=%d", h.probes.Load(), h.manager.Snapshot().Active)
+	}
+	// PlaybackInfo is the deliberate negotiation that may prepare a caption.
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if h.manager.HasActiveWork() {
+			continue
+		}
+		for _, raw := range h.info(t, "web-token", h.cookie, "")["MediaStreams"].([]any) {
+			if url, _ := raw.(map[string]any)["DeliveryUrl"].(string); strings.Contains(url, "/gateway-subtitles/") {
+				return
+			}
+		}
+	}
+	t.Fatalf("PlaybackInfo prepared no caption: probes=%d snapshot=%#v", h.probes.Load(), h.manager.Snapshot())
 }

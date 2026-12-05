@@ -12,7 +12,12 @@ type upstreamRequestSnapshot struct {
 	serverID    string
 	userID      string
 	token       string
-	identity    BackendClientIdentity
+	// generation is the persisted authentication generation of the upstream
+	// source. A rotated credential replaces the token without changing the
+	// server, user or endpoint, so bindings that outlive one request must
+	// compare it too.
+	generation string
+	identity   BackendClientIdentity
 }
 
 // upstreamRequestSnapshotFromRuntime projects the runtime with the default
@@ -43,5 +48,5 @@ func upstreamRequestSnapshotFromRuntimeEndpoint(runtime *UpstreamRuntime, endpoi
 	if endpoint == nil {
 		return upstreamRequestSnapshot{}, invalidUpstreamTopology(fmt.Sprintf("endpoint %q unavailable", endpointKey))
 	}
-	return upstreamRequestSnapshot{baseURL: endpoint.BaseURL, endpointKey: endpoint.Key, serverID: runtime.Source.ServerID, userID: runtime.Source.BackendUserID, token: runtime.Source.BackendToken, identity: runtime.Source.ClientIdentity}, nil
+	return upstreamRequestSnapshot{baseURL: endpoint.BaseURL, endpointKey: endpoint.Key, serverID: runtime.Source.ServerID, userID: runtime.Source.BackendUserID, token: runtime.Source.BackendToken, generation: runtime.Source.AuthGenerationID, identity: runtime.Source.ClientIdentity}, nil
 }
