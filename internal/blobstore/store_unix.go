@@ -188,7 +188,7 @@ func verifyMarker(root *os.Root, cfg Config) error {
 		return fmt.Errorf("cache ownership marker is invalid")
 	}
 	if cfg.CleanupLegacy != nil {
-		entries, err := readDir(root, 16)
+		entries, err := readDir(root, -1)
 		for _, entry := range entries {
 			if name := entry.Name(); name != ".lock" && name != cfg.MarkerFile && name != cfg.Subdir && cfg.CleanupLegacy(name) {
 				if info, e := root.Lstat(name); e == nil && info.Mode().IsRegular() {

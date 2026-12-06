@@ -2,6 +2,7 @@ package blobstore
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,17 +25,34 @@ func TestOwnershipLockForeignAndLegacyCleanup(t *testing.T) {
 		t.Fatal("duplicate lock succeeded")
 	}
 	_ = s.Close()
-	legacy := filepath.Join(dir, "legacy.vtt")
-	if err := os.WriteFile(legacy, []byte("old"), 0600); err != nil {
-		t.Fatal(err)
+	// More entries than any single bounded listing returns, so the cleanup has to
+	// scan the whole owned root rather than a first page of it.
+	legacy := make([]string, 0, 40)
+	for i := range 40 {
+		name := fmt.Sprintf("legacy-%02d.vtt", i)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("old"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		legacy = append(legacy, name)
 	}
 	cfg := testConfig(dir)
 	cfg.CleanupLegacy = func(name string) bool { return strings.HasSuffix(name, ".vtt") }
 	if s, err = New(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy file remained: %v", err)
+	leftover, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range leftover {
+		if strings.HasSuffix(entry.Name(), ".vtt") || len(leftover) != 3 {
+			t.Fatalf("owned root after cleanup = %v, want .lock, .owner and blobs", leftover)
+		}
+	}
+	for _, name := range legacy {
+		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy file remained: %v", err)
+		}
 	}
 	_ = s.Close()
 
