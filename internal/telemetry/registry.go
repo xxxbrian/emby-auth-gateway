@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
@@ -71,7 +72,7 @@ type Registry struct {
 	sec *timeRing
 	min *timeRing
 
-	startOnce sync.Once
+	startedSampling atomic.Bool
 
 	mediaMu            sync.RWMutex
 	mediaProvider      MediaBufferControllerProvider
@@ -145,34 +146,33 @@ func newBootID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Start runs the live-byte sampler and optional observe consumer until ctx is done.
-// Safe to call once; subsequent calls are no-ops.
+// Start consumes observations and runs the samplers until ctx is done or the
+// emitter has been closed and drained. It joins the samplers before returning.
+// Only the first call runs the consumer.
 func (r *Registry) Start(ctx context.Context) {
-	if r == nil {
+	if r == nil || !r.startedSampling.CompareAndSwap(false, true) {
 		return
 	}
-	r.startOnce.Do(func() {
-		go r.sampleLiveBytes(ctx)
-		go r.sampleMediaBuffer(ctx)
-		if r.emitter == nil {
+	ctx, cancel := context.WithCancel(ctx)
+	var samplers sync.WaitGroup
+	samplers.Go(func() { r.sampleLiveBytes(ctx) })
+	samplers.Go(func() { r.sampleMediaBuffer(ctx) })
+	defer func() {
+		cancel()
+		samplers.Wait()
+	}()
+	events := r.emitter.Events()
+	for {
+		select {
+		case <-ctx.Done():
 			return
-		}
-		ch := r.emitter.Events()
-		if ch == nil {
-			return
-		}
-		for {
-			select {
-			case <-ctx.Done():
+		case event, ok := <-events:
+			if !ok {
 				return
-			case ev, ok := <-ch:
-				if !ok {
-					return
-				}
-				r.handle(ev)
 			}
+			r.handle(event)
 		}
-	})
+	}
 }
 
 // sampleLiveBytes moves cumulative ByteMeter totals into 1s/1m rings once per second.
@@ -190,6 +190,7 @@ func (r *Registry) sampleLiveBytes(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			r.SampleLiveBytesOnce(r.sampleTime(time.Now()), &prevIn, &prevOut)
 			return
 		case now := <-ticker.C:
 			r.SampleLiveBytesOnce(r.sampleTime(now), &prevIn, &prevOut)

@@ -209,6 +209,14 @@ func (s *Server) Status() Status {
 	return s.status
 }
 
+// Close releases the directory anchor. Files already opened remain usable.
+func (s *Server) Close() error {
+	if s == nil {
+		return nil
+	}
+	return s.dir.Close()
+}
+
 func normalizeBasePath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {

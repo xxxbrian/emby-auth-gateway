@@ -103,7 +103,7 @@ func TestCleanupGatewaySessionsKeepsOnlyRecentActiveOrRevokedSessions(t *testing
 	createGatewaySession(t, app, userID, "revoked-recent", now.Add(24*time.Hour), &revokedRecent)
 	createGatewaySession(t, app, userID, "active", now.Add(24*time.Hour), nil)
 
-	if err := cleanupGatewaySessions(app, now); err != nil {
+	if err := cleanupGatewaySessions(t.Context(), app, now); err != nil {
 		t.Fatalf("cleanup gateway sessions: %v", err)
 	}
 

@@ -72,6 +72,16 @@ everything else, whose details stay in the server log.
 - No global ResponseWriter wrapper for metrics.
 - Admin reads use bounded SQL via `adminquery`, not `gateway.Store` expansion.
 - Dependency direction: `observe` ← `gateway`/`telemetry`; composition only in `cmd/gateway`.
+- The gateway stops request and background admission and cancels their work
+  before PocketBase's HTTP shutdown hook. It joins requests, the shared live
+  frame producer, and admin and media workers, drains audits and telemetry, and
+  flushes history before PocketBase closes the DB. A missed join returns an
+  error and leaves PocketBase open.
+  The same owner releases the Emby Web directory and any other resources
+  acquired during failed startup. The CLI reports the startup cause alongside
+  any missed join. The first termination trigger owns the hook chain through
+  bootstrap cleanup or restart, and other triggers wait for that result.
+  Compose allows 30 seconds for the aggregate shutdown waits and cleanup.
 
 ### Metrics
 
