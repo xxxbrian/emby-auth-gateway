@@ -196,6 +196,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 		}
 		started := false
 		defer func() {
+			runtime.startupErr = err
 			close(runtime.startup)
 			if !started || runtime.ctx.Err() != nil {
 				err = errors.Join(err, runtime.close())

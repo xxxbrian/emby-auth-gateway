@@ -41,8 +41,12 @@ type gatewayRuntime struct {
 	startup chan struct{}
 	work    sync.WaitGroup
 
-	closeOnce sync.Once
-	closeErr  error
+	startupErr error
+
+	terminateOnce sync.Once
+	terminateErr  error
+	closeOnce     sync.Once
+	closeErr      error
 
 	server        *http.Server
 	gateway       *gateway.Server
@@ -60,22 +64,32 @@ type gatewayRuntime struct {
 }
 
 // bindGatewayRuntime brackets PocketBase v0.40's HTTP shutdown hook (-9999).
-// The second hook allows bootstrap cleanup only after runtime users have stopped.
+// The first trigger owns the chain through bootstrap cleanup or restart.
 func bindGatewayRuntime(app core.App) *gatewayRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &gatewayRuntime{app: app, ctx: ctx, cancel: cancel}
-	app.OnTerminate().Bind(&hook.Handler[*core.TerminateEvent]{Priority: -10000, Func: func(event *core.TerminateEvent) error {
-		r.stopAdmission()
-		return event.Next()
-	}})
+	app.OnTerminate().Bind(&hook.Handler[*core.TerminateEvent]{Priority: -10000, Func: r.terminate})
 	app.OnTerminate().Bind(&hook.Handler[*core.TerminateEvent]{Priority: -9998, Func: func(event *core.TerminateEvent) error {
 		err := r.close()
 		if errors.Is(err, errShutdownIncomplete) {
-			return err
+			select {
+			case <-r.startup:
+				return errors.Join(r.startupErr, err)
+			default:
+				return err
+			}
 		}
 		return errors.Join(err, event.Next())
 	}})
 	return r
+}
+
+func (r *gatewayRuntime) terminate(event *core.TerminateEvent) error {
+	r.terminateOnce.Do(func() {
+		r.stopAdmission()
+		r.terminateErr = event.Next()
+	})
+	return r.terminateErr
 }
 
 func (r *gatewayRuntime) beginStartup() error {

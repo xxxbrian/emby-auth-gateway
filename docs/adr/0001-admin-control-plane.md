@@ -78,7 +78,10 @@ everything else, whose details stay in the server log.
   flushes history before PocketBase closes the DB. A missed join returns an
   error and leaves PocketBase open.
   The same owner releases the Emby Web directory and any other resources
-  acquired during failed startup. Shutdown waits have deadlines.
+  acquired during failed startup. The CLI reports the startup cause alongside
+  any missed join. The first termination trigger owns the hook chain through
+  bootstrap cleanup or restart, and other triggers wait for that result.
+  Compose allows 30 seconds for the aggregate shutdown waits and cleanup.
 
 ### Metrics
 
