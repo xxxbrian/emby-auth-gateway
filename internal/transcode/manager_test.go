@@ -279,7 +279,7 @@ func TestServeInputRejectsMalformedRanges(t *testing.T) {
 					return io.NopCloser(strings.NewReader(media[offset : offset+length])), ctx, nil
 				}
 			}
-			manager := &Manager{inputs: map[string]*job{"key": {source: source, ctx: t.Context(), running: true}}}
+			manager := &Manager{inputs: map[string]*runClaim{"key": {job: &job{source: source}, ctx: t.Context()}}}
 			recorder := serve(manager, test.header)
 			if recorder.Code != test.want {
 				t.Fatalf("Range %q: status = %d, want %d", test.header, recorder.Code, test.want)
