@@ -3,9 +3,8 @@ import { queryClient } from './api/queries';
 import type { MediaItem } from './api/types';
 import { router, setQuery } from './router.svelte';
 
-// Catalogue metadata for list rows is stored in the shared TanStack Query
-// client under ['media', source, id] and populated via view-driven batched
-// lookups (≤50 ids per source, bounded concurrency). No second backing cache.
+// Catalogue metadata lives in the shared TanStack Query client under
+// ['media', source, id], populated by view-driven batched lookups.
 
 const AVAILABLE_TTL = 10 * 60_000;
 const MISSING_TTL = 60_000;
@@ -18,9 +17,9 @@ const SWEEP_MS = 10_000;
 
 export const mediaQueryKey = (id: string, source: string | null | undefined) => ['media', source ?? '', id] as const;
 
-// Detail answers are tracked separately from the shared entry they are
-// written into: batch summary writes renew the entry's dataUpdatedAt, so
-// neither detail freshness nor the retry budget may read it.
+// Detail answers are tracked separately from the shared entry: batch summary
+// writes renew its dataUpdatedAt, so detail freshness and the retry budget
+// may not read it. attempts counts consecutive outcomes needing a retry.
 const detailTrack = new Map<string, { fetchedAt: number; attempts: number }>();
 
 function trackKey(parts: readonly unknown[]): string {
@@ -30,18 +29,13 @@ function trackKey(parts: readonly unknown[]): string {
 /** Records one detail outcome; usable answers re-arm freshness and retries. */
 export function recordDetailOutcome(keyParts: readonly unknown[], outcome: 'usable' | 'retry') {
   const key = trackKey(keyParts);
-  const prev = detailTrack.get(key);
-  if (outcome === 'usable') detailTrack.set(key, { fetchedAt: Date.now(), attempts: 0 });
-  else detailTrack.set(key, { fetchedAt: prev?.fetchedAt ?? 0, attempts: (prev?.attempts ?? 0) + 1 });
+  const prev = detailTrack.get(key) ?? { fetchedAt: 0, attempts: 0 };
+  detailTrack.set(key, outcome === 'usable' ? { fetchedAt: Date.now(), attempts: 0 } : { fetchedAt: prev.fetchedAt, attempts: prev.attempts + 1 });
 }
 
 /** Independent detail freshness and retry state for one shared media key. */
 export function mediaDetailState(keyParts: readonly unknown[]): { fetchedAt: number; attempts: number } {
   return detailTrack.get(trackKey(keyParts)) ?? { fetchedAt: 0, attempts: 0 };
-}
-
-export function forgetDetailTrack(key: string) {
-  detailTrack.delete(key);
 }
 
 function mediaStaleTime(item: MediaItem | undefined): number {
@@ -52,8 +46,7 @@ function mediaStaleTime(item: MediaItem | undefined): number {
 }
 
 // Rows read entries through getQueryData, so the core treats them as
-// unobserved and would collect them while a row still watches them. The
-// bounded pruning below owns retention instead: watched entries are never
+// unobserved; pruning below owns retention: watched entries are never
 // evicted, idle unwatched entries age out MEDIA_GC_TIME after the last write.
 queryClient.setQueryDefaults(['media'], {
   gcTime: Infinity,
@@ -95,14 +88,10 @@ export function cachedMedia(id: string | null | undefined, source: string | null
   return queryClient.getQueryData<MediaItem>(mediaQueryKey(id, source));
 }
 
-/**
- * Shared write rules for one media entry. `missing` and `source_changed` are
- * authoritative and replace whatever was there; a transient `unavailable`
- * keeps the last usable entry flagged `stale` instead of erasing it.
- * Recovery merges batch summary fields over detail-only fields (the batch
- * omits overview, media_streams, genres, container and rating) and clears
- * the stale flag once the server stops sending it.
- */
+// Shared write rules: `missing` and `source_changed` are authoritative; a transient `unavailable`
+// keeps the last usable entry flagged `stale`. Recovery merges batch summary fields over detail-only
+// fields (the batch omits overview, media_streams, genres, container, rating) and clears the stale
+// flag once the server stops sending it.
 export function mergeMediaItem(prev: MediaItem | undefined, next: MediaItem): MediaItem {
   if (next.status === 'available' && prev?.status === 'available') {
     const merged = { ...prev, ...next };
@@ -125,24 +114,16 @@ function pruneMediaCache() {
     const [, source, id] = q.queryKey as [string, string, string];
     return !active.has(mediaKey(id, source));
   };
+  const drop = (q: (typeof all)[number]) => {
+    queryClient.getQueryCache().remove(q);
+    detailTrack.delete(trackKey(q.queryKey));
+  };
   // Idle, unwatched entries age out MEDIA_GC_TIME after their last write.
   const now = Date.now();
-  for (const q of all) {
-    if (idle(q) && now - q.state.dataUpdatedAt >= MEDIA_GC_TIME) {
-      queryClient.getQueryCache().remove(q);
-      detailTrack.delete(`${q.queryKey[1] as string}:${q.queryKey[2] as string}`);
-    }
-  }
-  const remaining = queryClient.getQueryCache().findAll({ queryKey: ['media'] });
-  if (remaining.length <= MAX_MEDIA_ENTRIES) return;
-  const candidates = remaining.filter(idle).sort((a, b) => a.state.dataUpdatedAt - b.state.dataUpdatedAt);
-  let excess = remaining.length - MAX_MEDIA_ENTRIES;
-  for (const q of candidates) {
-    if (excess <= 0) break;
-    queryClient.getQueryCache().remove(q);
-    detailTrack.delete(`${q.queryKey[1] as string}:${q.queryKey[2] as string}`);
-    excess--;
-  }
+  for (const q of all) if (idle(q) && now - q.state.dataUpdatedAt >= MEDIA_GC_TIME) drop(q);
+  const rest = queryClient.getQueryCache().findAll({ queryKey: ['media'] }).filter(idle).sort((a, b) => a.state.dataUpdatedAt - b.state.dataUpdatedAt);
+  const excess = queryClient.getQueryCache().findAll({ queryKey: ['media'] }).length - MAX_MEDIA_ENTRIES;
+  rest.slice(0, excess).forEach(drop);
 }
 
 export function publishMedia(item: MediaItem, source: string, opts: { merge?: boolean } = {}) {
@@ -201,9 +182,7 @@ export function watchMedia(id: string, source: string | null | undefined): () =>
 
 function flush() {
   timer = undefined;
-  for (const [k] of queued) {
-    if (!isWatchedKey(k)) queued.delete(k);
-  }
+  for (const [k] of queued) if (!isWatchedKey(k)) queued.delete(k);
   while (running < MAX_IN_FLIGHT && queued.size) {
     const first = queued.values().next().value!;
     const batch = [...queued.entries()].filter(([, v]) => v.source === first.source).slice(0, BATCH);
@@ -231,17 +210,13 @@ async function load(source: string, batch: [string, { id: string }][]) {
       publishMedia(item, source, { merge: true });
     }
   } catch {
+    // A failed batch is the same transient outcome as `unavailable`: usable rows keep their fields, empty rows become retryable.
     if (gen !== generation) return;
-    for (const [, v] of batch) {
-      // A failed batch is the same transient outcome as an `unavailable`
-      // answer: usable rows keep their fields, empty rows become retryable.
-      publishMedia({ id: v.id, source_ref: source, status: 'unavailable' }, source, { merge: true });
-    }
+    for (const [, v] of batch) publishMedia({ id: v.id, source_ref: source, status: 'unavailable' }, source, { merge: true });
   } finally {
     batchControllers.delete(controller);
     running--;
-    // Only the owning generation may release its keys — after a session
-    // retirement the same ids may already be in flight for the new session.
+    // Only the owning generation may release its keys — after a session retirement the same ids may already be in flight for the new session.
     if (gen === generation) {
       batch.forEach(([k]) => inFlight.delete(k));
       if (queued.size && !timer) timer = setTimeout(flush, 30);
@@ -251,18 +226,15 @@ async function load(source: string, batch: [string, { id: string }][]) {
 
 onSessionEnd(() => {
   generation++;
-  if (timer) {
-    clearTimeout(timer);
-    timer = undefined;
-  }
+  if (timer) clearTimeout(timer);
+  timer = undefined;
   queued.clear();
   inFlight.clear();
   detailTrack.clear();
   for (const c of batchControllers) c.abort();
   batchControllers.clear();
   cacheRevision++;
-  // `watched` and its sweep survive: the rows are still on screen, so the
-  // sweep re-requests them once a session is active again.
+  // `watched` and its sweep survive: the rows are still on screen and the sweep re-requests them once a session is active again.
   for (const w of watched.values()) requestMedia(w.id, w.source);
 });
 
@@ -289,19 +261,12 @@ export function selectedMedia(): MediaRef | null {
 
 /** Svelte action reporting whether the element is near the viewport. */
 export function visibility(node: HTMLElement, onChange: (visible: boolean) => void) {
-  let cb = onChange;
   if (typeof IntersectionObserver === 'undefined') {
-    cb(true);
-    return { update: (next: (visible: boolean) => void) => (cb = next), destroy() {} };
+    onChange(true);
+    return {};
   }
+  let cb = onChange;
   const observer = new IntersectionObserver((entries) => cb(entries.some((e) => e.isIntersecting)), { rootMargin: '200px' });
   observer.observe(node);
-  return {
-    update(next: (visible: boolean) => void) {
-      cb = next;
-    },
-    destroy() {
-      observer.disconnect();
-    },
-  };
+  return { update: (next: (visible: boolean) => void) => (cb = next), destroy: () => observer.disconnect() };
 }

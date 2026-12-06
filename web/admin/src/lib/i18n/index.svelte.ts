@@ -58,38 +58,20 @@ function persistLocale(locale: Locale) {
 export async function setLocale(locale: Locale, opts: { persist?: boolean } = {}): Promise<boolean> {
   const persist = opts.persist ?? true;
   const seq = ++loadSeq;
-  if (locale === 'en') {
-    i18n.locale = 'en';
+  const finish = (active: Locale, error: boolean): boolean => {
+    i18n.locale = active;
     i18n.loading = false;
-    i18n.error = false;
-    if (persist) persistLocale('en');
+    i18n.error = error;
+    if (persist && !error) persistLocale(active);
     applyLocale();
-    return true;
-  }
-  if (zhDict) {
-    i18n.locale = 'zh';
-    i18n.loading = false;
-    i18n.error = false;
-    if (persist) persistLocale('zh');
-    applyLocale();
-    return true;
-  }
+    return !error;
+  };
+  if (locale === 'en' || zhDict) return finish(locale === 'zh' && zhDict ? 'zh' : 'en', false);
   i18n.loading = true;
   i18n.error = false;
   const loaded = await loadZh();
   if (seq !== loadSeq) return false;
-  i18n.loading = false;
-  if (!loaded) {
-    i18n.locale = 'en';
-    i18n.error = true;
-    applyLocale();
-    return false;
-  }
-  i18n.locale = 'zh';
-  i18n.error = false;
-  if (persist) persistLocale('zh');
-  applyLocale();
-  return true;
+  return finish(loaded ? 'zh' : 'en', !loaded);
 }
 
 export function initLocale(): Promise<boolean> {

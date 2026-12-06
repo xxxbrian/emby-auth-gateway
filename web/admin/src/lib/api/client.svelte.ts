@@ -36,14 +36,9 @@ export function onSessionRefresh(fn: () => void): () => void {
   return () => refreshListeners.delete(fn);
 }
 
-/**
- * Tags async work with the session that started it. The server issues a
- * distinct CSRF per session and retains it during in-place reauth, so the
- * value identifies the session: a late 401 can never end a newer login.
- */
-export function sessionTag(): string | null {
-  return csrf;
-}
+// Tags async work with the session that started it: the server issues a distinct CSRF per session
+// and retains it during in-place reauth, so a late 401 can never end a newer login.
+export const sessionTag = (): string | null => csrf;
 
 function isSessionShape(data: unknown): data is Session {
   if (!data || typeof data !== 'object') return false;
@@ -52,9 +47,8 @@ function isSessionShape(data: unknown): data is Session {
 }
 
 /** A response body the caller cannot use as its expected shape. */
-function invalidResponse(kind: 'empty' | 'non_json' | 'unreadable' | 'null' | 'fields', status: number): ApiError {
-  return new ApiError(status, t(`api.response_${kind}`, { status }), 'invalid_response');
-}
+const invalidResponse = (kind: 'empty' | 'non_json' | 'unreadable' | 'null' | 'fields', status: number) =>
+  new ApiError(status, t(`api.response_${kind}`, { status }), 'invalid_response');
 
 /** Installs session state; ending or replacing it retires session-owned listeners. */
 function setSession(session: Session | null) {
@@ -69,16 +63,14 @@ function setSession(session: Session | null) {
   if (retire) sessionListeners.forEach((fn) => fn());
 }
 
-/**
- * Reads a JSON body at the client boundary: strict callers (the default)
- * reject empty, null, unreadable or non-JSON bodies as typed response
- * errors; error-envelope reads degrade to null, `allowEmpty` opts into null.
- */
+// Reads a JSON body at the client boundary: strict callers (the default) reject empty, null,
+// unreadable or non-JSON bodies as typed errors; error-envelope reads degrade to null.
 async function readJSON(res: Response, { allowEmpty = false, strict = res.ok }: { allowEmpty?: boolean; strict?: boolean } = {}): Promise<any> {
-  if (res.status === 204 || res.status === 205) {
+  const lenient = () => {
     if (allowEmpty || !strict) return null;
     throw invalidResponse('empty', res.status);
-  }
+  };
+  if (res.status === 204 || res.status === 205) return lenient();
   let text: string;
   try {
     text = await res.text();
@@ -86,19 +78,16 @@ async function readJSON(res: Response, { allowEmpty = false, strict = res.ok }: 
     if (!strict) return null;
     throw invalidResponse('unreadable', res.status);
   }
-  if (!text.trim()) {
-    if (allowEmpty || !strict) return null;
-    throw invalidResponse('empty', res.status);
-  }
-  let parsed: unknown;
+  if (!text.trim()) return lenient();
   try {
-    parsed = JSON.parse(text);
-  } catch {
+    const parsed = JSON.parse(text);
+    if (parsed === null && strict && !allowEmpty) throw invalidResponse('null', res.status);
+    return parsed;
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
     if (!strict) return null;
     throw invalidResponse('non_json', res.status);
   }
-  if (parsed === null && strict && !allowEmpty) throw invalidResponse('null', res.status);
-  return parsed;
 }
 
 /** Builds an error from the shared envelope, tolerating malformed bodies. */
@@ -118,11 +107,8 @@ export interface RequestOptions extends Omit<RequestInit, 'body'> {
   allowEmpty?: boolean;
 }
 
-/**
- * Calls /admin/api/v1. Writes carry the CSRF token; a 401 ends the session
- * that sent the request. The result type is the contract: endpoints whose
- * body may be absent must opt in with `allowEmpty` and receive `T | null`.
- */
+// Calls /admin/api/v1. Writes carry the CSRF token; a 401 ends the session that sent the request.
+// Endpoints whose body may be absent must opt in with `allowEmpty` and receive `T | null`.
 export function api<T>(path: string, opts: RequestOptions & { allowEmpty: true }): Promise<T | null>;
 export function api<T>(path: string, opts?: RequestOptions): Promise<T>;
 export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T | null> {
