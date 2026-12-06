@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +63,14 @@ func TestServiceEnvTable(t *testing.T) {
 			check: func(t *testing.T, cfg serviceEnv) {
 				if cfg.MinResumePct != -5 || cfg.MaxResumePct != 250 || cfg.MinResumeDurationSeconds != -30 {
 					t.Fatalf("verbatim values not preserved: %+v", cfg)
+				}
+			}},
+		{name: "non-finite resume values warn by key and are preserved",
+			env:      map[string]string{"GATEWAY_MIN_RESUME_PCT": "NaN", "GATEWAY_MIN_RESUME_DURATION_SECONDS": "+Inf"},
+			warnKeys: []string{"GATEWAY_MIN_RESUME_PCT", "GATEWAY_MIN_RESUME_DURATION_SECONDS"},
+			check: func(t *testing.T, cfg serviceEnv) {
+				if !math.IsNaN(cfg.MinResumePct) || !math.IsInf(cfg.MinResumeDurationSeconds, 1) {
+					t.Fatalf("non-finite values not preserved: %+v", cfg)
 				}
 			}},
 		{name: "explicit zero keeps its per-key meaning",

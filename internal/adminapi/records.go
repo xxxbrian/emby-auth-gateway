@@ -35,14 +35,24 @@ func (s *Server) handleUserMedia(e *core.RequestEvent) error {
 	// scope before and after the local read so concurrent reconfiguration never
 	// associates a page with an unverified account scope.
 	var sourceRef string
+	var initialSourceErr error
 	if s.cfg.Media != nil {
-		sourceRef, _ = s.cfg.Media.SourceRef(ctx)
+		// A failed initial lookup leaves the source unverified; the rows are
+		// reported unavailable rather than stripped or left unclassified.
+		sourceRef, initialSourceErr = s.cfg.Media.SourceRef(ctx)
 	}
 	page, err := s.cfg.Query.ListUserMedia(ctx, e.Request.PathValue("id"), q.Get("view"), q.Get("cursor"), limit)
 	if err != nil {
 		return err
 	}
-	if sourceRef != "" && s.cfg.Media != nil {
+	if initialSourceErr != nil && s.cfg.Media != nil {
+		for i := range page.Items {
+			if !page.Items[i].Orphaned {
+				page.Items[i].MetadataStatus = "unavailable"
+			}
+		}
+	}
+	if initialSourceErr == nil && sourceRef != "" && s.cfg.Media != nil {
 		// Resolve bounded batches without repairing or saving personal state.
 		// A same-server item ID can be reused: verify the existing fingerprint
 		// before attaching a shared catalogue reference to saved progress.
@@ -87,13 +97,12 @@ func (s *Server) handleUserMedia(e *core.RequestEvent) error {
 				row.SourceRef = sourceRef
 			}
 		}
-		// Enrichment above can consume the caller's whole deadline while
-		// source identity never changed. The final comparison is a fresh
-		// bounded read that outlives the caller context: otherwise a timeout
-		// masquerades as a source change and strips verified references.
-		// Only a mismatch means the source changed; a failed recheck leaves
-		// the source unknown.
-		freshCtx, freshCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		// The final comparison is a fresh bounded read inside the request's
+		// cancellation chain: cancellation or a failed recheck leaves the
+		// source unverified, which is reported unavailable. Only a verified
+		// mismatch means the source changed; a timeout never masquerades as
+		// one.
+		freshCtx, freshCancel := context.WithTimeout(ctx, time.Second)
 		current, sourceErr := s.cfg.Media.SourceRef(freshCtx)
 		freshCancel()
 		if sourceErr != nil || current != sourceRef {

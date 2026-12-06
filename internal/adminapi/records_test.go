@@ -342,6 +342,62 @@ func TestUserMediaOrphanedRowSurvivesSourceChange(t *testing.T) {
 	}
 }
 
+func TestUserMediaUnverifiedSourceReadsUnavailable(t *testing.T) {
+	// An unverified source — a failed initial lookup or a recheck cancelled
+	// with the request — classifies rows unavailable; references that were
+	// never re-verified do not survive.
+	unavailable := func(row adminquery.UserMediaItem) bool {
+		return row.SourceRef == "" && row.MetadataStatus == "unavailable"
+	}
+
+	h, cookie, userID := mountUserMedia(t, &probeMediaReader{err: context.DeadlineExceeded})
+	if row := readUserMediaRow(t, h, cookie, userID, "resume"); !unavailable(row) {
+		t.Fatalf("failed initial lookup misclassified: %+v", row)
+	}
+
+	probe := &probeMediaReader{at: 3}
+	app := newTestApp(t)
+	h, cookie = mountUserMediaServer(t, app, probe)
+	userID, _ = seedUserMediaState(t, app, "media")
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/v1/users/"+userID+"/media?view=resume", nil)
+	ctx, cancel := context.WithCancel(req.Context())
+	probe.cancel = cancel
+	req.AddCookie(cookie)
+	h.ServeHTTP(rr, req.WithContext(ctx))
+	var page adminquery.UserMediaPage
+	must(t, json.Unmarshal(rr.Body.Bytes(), &page))
+	if len(page.Items) != 1 || !unavailable(page.Items[0]) {
+		t.Fatalf("cancelled request kept unverified references: %+v", page.Items)
+	}
+}
+
+// probeMediaReader scripts source lookups: err fails every lookup, and the
+// lookup numbered at cancels the request context. The catalogue read itself
+// stays fetchable, so cancellation at call 3 — the lookup closing the
+// catalogue read — leaves only the final recheck inside the cancelled chain.
+type probeMediaReader struct {
+	flipMediaReader
+	cancel context.CancelFunc
+	err    error
+	at     int
+	calls  int
+}
+
+func (p *probeMediaReader) AdminMediaSourceRef(ctx context.Context) (string, error) {
+	p.calls++
+	if p.err != nil {
+		return "", p.err
+	}
+	if p.calls == p.at && p.cancel != nil {
+		p.cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "source-a", nil
+}
+
 // flipMediaReader reports a source that changes between the first read and
 // the final recheck, while its catalogue data itself stays fetchable.
 type flipMediaReader struct{ calls int }

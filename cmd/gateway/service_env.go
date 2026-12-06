@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -138,7 +139,9 @@ func parseResumeFloat(lookup func(string) (string, bool), name string, low, high
 		warn("%s is not a number; keeping the compiled default", name)
 		return 0
 	}
-	if parsed < low || (high > 0 && parsed > high) {
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		warn("%s is not finite and applies verbatim for now; it will be rejected in a future release", name)
+	} else if parsed < low || (high > 0 && parsed > high) {
 		warn("%s is outside its documented range and applies verbatim for now; it will be rejected in a future release", name)
 	}
 	return parsed
@@ -182,6 +185,11 @@ func parseMediaBufferEnv(lookup func(string) (string, bool), fatal *[]error) med
 	return out
 }
 
+const (
+	audioFFmpegPathEnv = "GATEWAY_FFMPEG_PATH"
+	audioCacheDirEnv   = "GATEWAY_AUDIO_CACHE_DIR"
+)
+
 func parseAudioEnv(lookup func(string) (string, bool), fatal *[]error) audioEnv {
 	var out audioEnv
 	raw, present := lookup("GATEWAY_AUDIO_TRANSCODING_ENABLED")
@@ -197,16 +205,16 @@ func parseAudioEnv(lookup func(string) (string, bool), fatal *[]error) audioEnv 
 	if !enabled {
 		return out
 	}
-	if value, ok := lookup("GATEWAY_AUDIO_CACHE_DIR"); ok {
+	if value, ok := lookup(audioCacheDirEnv); ok {
 		if strings.TrimSpace(value) == "" {
-			*fatal = append(*fatal, errors.New("GATEWAY_AUDIO_CACHE_DIR is empty"))
+			*fatal = append(*fatal, errors.New(audioCacheDirEnv+" is empty"))
 		} else {
 			out.CacheDir = value
 		}
 	}
-	if value, ok := lookup("GATEWAY_FFMPEG_PATH"); ok {
+	if value, ok := lookup(audioFFmpegPathEnv); ok {
 		if strings.TrimSpace(value) == "" {
-			*fatal = append(*fatal, errors.New("GATEWAY_FFMPEG_PATH is empty"))
+			*fatal = append(*fatal, errors.New(audioFFmpegPathEnv+" is empty"))
 		} else {
 			out.FFmpegPath = value
 		}

@@ -231,6 +231,14 @@ func newGatewayApp() *pocketbase.PocketBase {
 		if audioEnabled {
 			audio, err = transcode.New(runtime.ctx, audioCfg)
 			if err != nil {
+				// The manager strips configured paths from its diagnostics;
+				// the composition root names the configuring key.
+				switch {
+				case errors.Is(err, transcode.ErrExecutableUnavailable):
+					return fmt.Errorf("%s: %w", audioFFmpegPathEnv, err)
+				case errors.Is(err, transcode.ErrCacheUnavailable):
+					return fmt.Errorf("%s: %w", audioCacheDirEnv, err)
+				}
 				return err
 			}
 			runtime.audio = audio

@@ -261,6 +261,7 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 	jobB, _ := postInfo("AudioStreamIndex=1&api_key=token-b")
 	postInfo(switchToDirectPlay + jobA)
 	const playing = "/Sessions/Playing"
+
 	post(playing+"/Progress", `{"ItemId":"item-1"}`, http.StatusNoContent)
 	post(playing, `{"ItemId":"item-1","PlayMethod":"DirectPlay"}`, http.StatusNoContent)
 	post(playing+"/Progress", `{"ItemId":"item-1","PlaySessionId":"`+jobB+`"}`, http.StatusNoContent)
@@ -352,6 +353,22 @@ func TestPlaybackReportsRetainTranscodingTelemetry(t *testing.T) {
 	}
 	if got := referenceJob(); got != id {
 		t.Fatalf("omitted-id progress cleared the reference: job = %q, want %q", got, id)
+	}
+
+	// An explicit switch to upstream playback ends the conversion without
+	// the raw upstream id reaching telemetry; carrying the conversion id
+	// again afterwards exercises explicit replacement.
+	post(playing+"/Progress", `{"ItemId":"item-1","PlaySessionId":"upstream-raw-id","PositionTicks":70000000}`, http.StatusNoContent)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && referenceJob() != ""; time.Sleep(5 * time.Millisecond) {
+	}
+	if got := referenceJob(); got != "" {
+		t.Fatalf("upstream playback kept the conversion reference: job = %q", got)
+	}
+	post(playing+"/Progress", `{"ItemId":"item-1","PlaySessionId":"`+id+`","PositionTicks":80000000}`, http.StatusNoContent)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && referenceJob() != id; time.Sleep(5 * time.Millisecond) {
+	}
+	if got := referenceJob(); got != id {
+		t.Fatalf("conversion id did not re-establish the reference: job = %q, want %q", got, id)
 	}
 
 	// A stop ends the playback even without the conversion id.

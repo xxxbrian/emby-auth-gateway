@@ -526,6 +526,33 @@ func TestDirectCommandsIgnoreInvalidServiceEnvironment(t *testing.T) {
 	}
 }
 
+func TestServeAudioStartupFailureNamesKeysWithoutEchoingPaths(t *testing.T) {
+	// Audio startup failures print at the CLI: they must name the configuring
+	// key and a safe reason, never the configured path value.
+	ffmpeg, lookErr := exec.LookPath("ffmpeg")
+	if lookErr != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	marker := "secretish-marker-value"
+	cacheFile := filepath.Join(t.TempDir(), marker)
+	if err := os.WriteFile(cacheFile, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEWAY_AUDIO_TRANSCODING_ENABLED", "true")
+	for _, tc := range []struct{ key, value string }{
+		{audioFFmpegPathEnv, filepath.Join(t.TempDir(), marker)},
+		{audioCacheDirEnv, cacheFile},
+	} {
+		t.Setenv(audioFFmpegPathEnv, ffmpeg)
+		t.Setenv(tc.key, tc.value)
+		output, err := gatewayCLIOutput(t, "--dir", t.TempDir(), "serve", "--http=127.0.0.1:0")
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 1 || !strings.Contains(string(output), tc.key) || strings.Contains(string(output), marker) {
+			t.Fatalf("%s: unsafe startup output: exit=%v %q", tc.key, err, output)
+		}
+	}
+}
+
 func assertGatewayUserInDataDir(t *testing.T, dataDir, username string, want bool) {
 	t.Helper()
 	app := pocketbase.NewWithConfig(pocketbase.Config{DefaultDataDir: dataDir})

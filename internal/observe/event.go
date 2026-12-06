@@ -111,6 +111,10 @@ type Event struct {
 	IsPaused      bool
 	PlaybackEvent string // playing|progress|stopped
 	PlaySessionID string // verified local conversion playback identity, never a token
-	PlayMethod    string // DirectPlay|DirectStream|Transcode reported by the client; empty when unknown
-	RunTimeTicks  int64  // item runtime reported with playback, 0 when unknown
+	// UpstreamPlayback marks a report that explicitly carries playback identity
+	// owned upstream rather than a local conversion. It is a bounded boolean:
+	// the raw upstream identifier is never stored or emitted.
+	UpstreamPlayback bool
+	PlayMethod       string // DirectPlay|DirectStream|Transcode reported by the client; empty when unknown
+	RunTimeTicks     int64  // item runtime reported with playback, 0 when unknown
 }

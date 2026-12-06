@@ -145,7 +145,9 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	}
 	path, err := exec.LookPath(cfg.FFmpegPath)
 	if err != nil {
-		return nil, fmt.Errorf("audio conversion requires ffmpeg: %w", err)
+		// Configured paths may be operator-supplied junk or paste accidents;
+		// startup diagnostics classify the failure without echoing them.
+		return nil, fmt.Errorf("ffmpeg executable is not usable: %w", ErrExecutableUnavailable)
 	}
 	cfg.FFmpegPath = path
 	version, decoders, err := checkFFmpeg(ctx, path)
@@ -157,10 +159,18 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	}
 	cache, err := openAudioCache(cfg.CacheDir, cfg.CacheBytes)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("audio cache directory is not usable: %w", ErrCacheUnavailable)
 	}
 	return startManager(ctx, cfg, cache, version, decoders, defaultRuntimeDeps(cfg))
 }
+
+// ErrExecutableUnavailable and ErrCacheUnavailable classify startup failures
+// so the composition root can name the configuring key. They never carry
+// configured paths or other operator-supplied values.
+var (
+	ErrExecutableUnavailable = errors.New("audio conversion executable unavailable")
+	ErrCacheUnavailable      = errors.New("audio conversion cache unavailable")
+)
 
 func startManager(ctx context.Context, cfg Config, cache *catalog, version string, decoders map[string]bool, deps runtimeDeps) (*Manager, error) {
 	ctx, cancel := context.WithCancel(ctx)
