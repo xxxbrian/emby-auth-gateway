@@ -401,9 +401,10 @@ func stripAlternateCuePoints(t *testing.T, path string) {
 	}
 }
 
-// windowFragments is one window's fragments per segment and its video track id.
+// windowFragments is one window's fragments per segment with its movie tracks.
 type windowFragments struct {
 	segments map[int][]fragmentContent
+	tracks   []movieTrack
 	videoID  uint32
 }
 
@@ -444,7 +445,7 @@ func fragmentWindows(t *testing.T, path, container string, durationTicks int64, 
 		if len(tracks) != 2 || videoID == 0 {
 			t.Fatalf("window %d: initialization carries %d tracks", start, len(tracks))
 		}
-		window := windowFragments{segments: map[int][]fragmentContent{}, videoID: videoID}
+		window := windowFragments{segments: map[int][]fragmentContent{}, tracks: tracks, videoID: videoID}
 		for index := start; index < end; index++ {
 			f, err := cache.open(fmt.Sprint(index))
 			if err != nil {
@@ -467,11 +468,12 @@ func TestFragmentOrdinalsStayStableWithinCompleteSegments(t *testing.T) {
 		name, container string
 		args            []string
 		duration        int64
+		terminal        int64
 		minFragments    int
 		mutate          func(t *testing.T, path string)
 	}{
 		// At 25 fps with a 2-second GOP the content outlasts its rounded 10.00 s duration: the final keyframe at exactly 10.000 s scans in but opens no segment.
-		{name: "final keyframe at the duration", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
+		{name: "final keyframe at the duration", container: "mp4", duration: 10 * TicksPerSecond, terminal: 10 * TicksPerSecond, minFragments: 1,
 			args: []string{"-t", "10.04", "-vf", "fps=25", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
 		// One all-keyframe frame inside its neighbor's millisecond truncates to one timestamp; TB works in timebase units, so FFmpeg 8.0 builds the same collision.
 		{name: "sub-millisecond keyframe spacing", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 2,
@@ -507,7 +509,11 @@ func TestFragmentOrdinalsStayStableWithinCompleteSegments(t *testing.T) {
 				}
 			}
 			// Segment 2 is emitted whole by both windows: window 0 reaches it with two preroll segments, window 2 seeks into segment 1 and prerolls from there.
-			assertCompleteOverlap(t, windows[0].segments[2], windows[2].segments[2], "segment 2")
+			assertCompleteOverlap(t, windows[0].segments[2], windows[2].segments[2], windows[0].tracks, "segment 2", 0)
+			if test.terminal > 0 {
+				last := windows[0].segments[timeline.Len()-1]
+				assertTerminalVideoKey(t, last, windows[0].tracks, "last segment", test.terminal)
+			}
 		})
 	}
 }
@@ -718,15 +724,17 @@ type fragmentStamp struct {
 	sequence   uint32
 }
 
-// fragmentContent is one emitted fragment: its moof with the mfhd ordinal, the
-// copied video it addresses and its AAC sample count. Transcoding AAC state
-// depends on where a window starts, so AAC bytes vary with the preroll; the
-// copied video does not.
+// fragmentContent is one emitted fragment: its moof, copied video and AAC
+// coverage. AAC bytes vary with the preroll; the copied video does not.
 type fragmentContent struct {
 	moof                       []byte
 	sequence                   uint32
 	video                      []byte
 	videoSamples, audioSamples int
+	// audioStart and audioTicks are the AAC coverage: first decode time and each
+	// duration in audio timescale units. Payload bytes vary; these do not.
+	audioStart int64
+	audioTicks []int64
 }
 
 func segmentFragments(t *testing.T, data []byte, videoID uint32) []fragmentContent {
@@ -759,9 +767,9 @@ func segmentFragments(t *testing.T, data []byte, videoID uint32) []fragmentConte
 	}
 }
 
-// fragmentSamples reads one fragment's ordinal and copied video. Sample bytes
-// follow mdat order through the trun tables, or the tfhd default size for the
-// copied video track.
+// fragmentSamples reads one fragment's ordinal, copied video and AAC coverage.
+// Sample bytes follow mdat order through the trun tables, or the tfhd default
+// size for the copied video track.
 func fragmentSamples(t *testing.T, moof, mdat []byte, videoID uint32) fragmentContent {
 	t.Helper()
 	fragment := fragmentContent{moof: moof}
@@ -774,107 +782,119 @@ func fragmentSamples(t *testing.T, moof, mdat []byte, videoID uint32) fragmentCo
 	}); err != nil {
 		t.Fatalf("moof boxes: %v", err)
 	}
+	if videoID == 0 {
+		return fragment
+	}
 	cursor := 0
-	if err := walkBoxes(body, func(box mp4Box) error {
+	err := walkBoxes(body, func(box mp4Box) error {
 		if box.kind != "traf" {
 			return nil
 		}
-		track, sizes, err := trafSampleSizes(box.data)
-		if err != nil {
-			return err
-		}
-		if videoID == 0 {
-			return nil
-		}
-		video := track == videoID
-		if video {
-			fragment.videoSamples = len(sizes)
-		} else {
-			fragment.audioSamples = len(sizes)
+		info := trafInfoAt(box.data)
+		if info.track != videoID {
+			fragment.audioSamples = len(info.sizes)
+			fragment.audioStart, fragment.audioTicks = info.base, info.durations
 			// A transcoded AAC traf is sized by its own output, not by a
 			// container default, so it is never sliced here.
 			return nil
 		}
+		fragment.videoSamples = len(info.sizes)
 		total := 0
-		declared := true
-		for _, n := range sizes {
+		for _, n := range info.sizes {
 			total += n
-			declared = declared && n > 0
-		}
-		if !declared {
-			return nil
+			if n == 0 {
+				return nil
+			}
 		}
 		if cursor+total > len(mdat) {
 			return fmt.Errorf("traf wants %d bytes at %d of %d", total, cursor, len(mdat))
 		}
-		if video {
-			fragment.video = append([]byte(nil), mdat[cursor:cursor+total]...)
-		}
+		fragment.video = append([]byte(nil), mdat[cursor:cursor+total]...)
 		cursor += total
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("moof trafs: %v", err)
 	}
 	return fragment
 }
 
-// trafSampleSizes lists the sample sizes a traf declares, resolving the tfhd
-// default size when a trun omits per-sample entries. Zero means undeclared.
-func trafSampleSizes(traf []byte) (uint32, []int, error) {
-	var track, defaults uint32
-	var sizes []int
-	// size skips the 4-byte fields the given flags declare.
-	size := func(data []byte, flags uint32, off int, want ...uint32) int {
-		for _, flag := range want {
-			if flags&flag != 0 {
-				off += 4
-			}
-		}
-		return off
-	}
-	if err := walkBoxes(traf, func(box mp4Box) error {
+// trafInfo is one traf's track id, base decode time, per-sample durations and
+// declared sizes; a zero size means the traf does not declare its bytes.
+type trafInfo struct {
+	track     uint32
+	base      int64
+	durations []int64
+	sizes     []int
+}
+
+// trafInfoAt walks one traf and resolves the tfhd defaults a trun may rely on.
+func trafInfoAt(traf []byte) trafInfo {
+	var defaultDur int64
+	var defaultSize int
+	var info trafInfo
+	_ = walkBoxes(traf, func(box mp4Box) error {
 		if len(box.data) < 8 {
-			return ErrWorker
+			return nil
 		}
 		flags := binary.BigEndian.Uint32(box.data) & 0xffffff
+		off := 8
 		switch box.kind {
+		case "tfdt":
+			info.base = int64(binary.BigEndian.Uint32(box.data[4:]))
+			if box.data[0] == 1 && len(box.data) >= 12 {
+				info.base = int64(binary.BigEndian.Uint64(box.data[4:]))
+			}
 		case "tfhd":
-			track = binary.BigEndian.Uint32(box.data[4:])
-			// base_data_offset and sample_description_index precede the default size.
-			off := size(box.data, flags, 8, 0x1, 0x2)
-			if len(box.data) >= off+4 {
-				defaults = binary.BigEndian.Uint32(box.data[off:])
+			info.track = binary.BigEndian.Uint32(box.data[4:])
+			for _, flag := range []uint32{0x1, 0x2} {
+				if flags&flag != 0 {
+					off += 8
+				}
+			}
+			if flags&0x8 != 0 && len(box.data) >= off+4 {
+				defaultDur = int64(binary.BigEndian.Uint32(box.data[off:]))
+				off += 4
+			}
+			if flags&0x10 != 0 && len(box.data) >= off+4 {
+				defaultSize = int(binary.BigEndian.Uint32(box.data[off:]))
 			}
 		case "trun":
 			count := int(binary.BigEndian.Uint32(box.data[4:]))
-			// Only the data offset, first-sample flags and the non-sample
-			// fields precede the per-sample table; 0x200 is the size itself.
-			off := size(box.data, flags, 8, 0x1, 0x4, 0x100, 0x400)
-			for range count {
-				// The tfhd default describes the video track's uniform samples;
-				// a transcoded AAC trun never shares that size.
-				n := int(defaults)
-				if flags&0x200 != 0 {
-					if len(box.data) < off+4 {
-						return ErrWorker
-					}
-					n = int(binary.BigEndian.Uint32(box.data[off:]))
-					off = size(box.data, flags, off+4, 0x100, 0x400, 0x800)
+			for _, flag := range []uint32{0x1, 0x4} {
+				if flags&flag != 0 {
+					off += 4
 				}
-				sizes = append(sizes, n)
+			}
+			for range count {
+				info.durations = append(info.durations, defaultDur)
+				info.sizes = append(info.sizes, defaultSize)
+				if flags&0x100 != 0 && len(box.data) >= off+4 {
+					info.durations[len(info.durations)-1] = int64(binary.BigEndian.Uint32(box.data[off:]))
+					off += 4
+				}
+				if flags&0x200 != 0 && len(box.data) >= off+4 {
+					info.sizes[len(info.sizes)-1] = int(binary.BigEndian.Uint32(box.data[off:]))
+					off += 4
+				}
+				for _, flag := range []uint32{0x400, 0x800} {
+					if flags&flag != 0 {
+						off += 4
+					}
+				}
 			}
 		}
 		return nil
-	}); err != nil {
-		return 0, nil, err
-	}
-	return track, sizes, nil
+	})
+	return info
 }
 
 // assertCompleteOverlap requires one complete segment regenerated from two
 // preroll cuts to emit the same fragments: the same ordinal, byte-identical
-// copied video and the same AAC fragments.
-func assertCompleteOverlap(t *testing.T, first, second []fragmentContent, label string) {
+// copied video and matching AAC coverage. AAC payload bytes vary with the
+// preroll, so coverage is compared as sample counts plus the timing each traf
+// declares, not as payload.
+func assertCompleteOverlap(t *testing.T, first, second []fragmentContent, tracks []movieTrack, label string, terminal int64) {
 	t.Helper()
 	if len(first) == 0 || len(second) == 0 {
 		t.Fatalf("%s is not emitted by both prerolls: %d vs %d fragments", label, len(first), len(second))
@@ -885,14 +905,49 @@ func assertCompleteOverlap(t *testing.T, first, second []fragmentContent, label 
 	for i, a := range first {
 		b := second[i]
 		if a.sequence != b.sequence || len(a.video) == 0 || !bytes.Equal(a.video, b.video) ||
-			a.videoSamples == 0 || a.videoSamples != b.videoSamples || a.audioSamples == 0 {
-			t.Fatalf("%s fragment %d differs across prerolls: %+v vs %+v", label, i, a, b)
+			a.videoSamples == 0 || a.videoSamples != b.videoSamples {
+			t.Fatalf("%s fragment %d differs: ordinal %d/%d, video %d/%d bytes, %d/%d samples",
+				label, i, a.sequence, b.sequence, len(a.video), len(b.video), a.videoSamples, b.videoSamples)
+		}
+		if a.audioSamples == 0 || b.audioSamples == 0 {
+			t.Fatalf("%s fragment %d carries AAC samples from one preroll only: %d vs %d", label, i, a.audioSamples, b.audioSamples)
+		}
+		// AAC frames are cut on the encoder's packet grid, which the preroll
+		// sets, so one preroll may keep a partial first frame the other drops.
+		// Coverage is the interval both cover, within one frame and one start.
+		frame := a.audioTicks[0]
+		if frame <= 0 || len(a.audioTicks) != a.audioSamples || len(b.audioTicks) != b.audioSamples {
+			t.Fatalf("%s fragment %d AAC timing is undeclared: %v / %v", label, i, a.audioTicks, b.audioTicks)
+		}
+		if d := a.audioStart - b.audioStart; d >= frame || d <= -frame {
+			t.Fatalf("%s fragment %d AAC starts %d vs %d, more than one frame apart", label, i, a.audioStart, b.audioStart)
+		}
+		if n := a.audioSamples - b.audioSamples; n > 1 || n < -1 {
+			t.Fatalf("%s fragment %d AAC coverage %d vs %d frames, more than a boundary frame apart", label, i, a.audioSamples, b.audioSamples)
 		}
 	}
-	// Identical windows would also agree if both dropped the terminal fragment.
 	if want := uint32(len(first)); first[len(first)-1].sequence != want {
 		t.Fatalf("%s does not end on ordinal %d", label, want)
 	}
+	if terminal > 0 {
+		assertTerminalVideoKey(t, first, tracks, label, terminal)
+	}
+}
+
+// assertTerminalVideoKey requires a committed segment to hold the source's
+// terminal keyframe: both windows can omit it and still agree with each other.
+func assertTerminalVideoKey(t *testing.T, fragments []fragmentContent, tracks []movieTrack, label string, terminal int64) {
+	t.Helper()
+	for _, fragment := range fragments {
+		pts, err := fragmentTime(fragment.moof[8:], tracks)
+		if err != nil {
+			t.Fatalf("%s fragment %d time: %v", label, fragment.sequence, err)
+		}
+		if int64(pts) == terminal {
+			return
+		}
+	}
+	t.Fatalf("%s does not carry the terminal video key at %d", label, terminal)
 }
 
 func TestReadTimelineIndexesUnrecognizedSampleEntryCodecs(t *testing.T) {
