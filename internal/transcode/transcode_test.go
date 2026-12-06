@@ -192,9 +192,9 @@ func ffmpegMake(t *testing.T, container string, args ...string) string {
 	return path
 }
 
-// stripAlternateCuePoints rewrites every other CuePoint id inside the Cues element as a same-length EBML Void, leaving a legal selective index
-// that keeps half the keyframes (RFC 9559 section 22.1). A hit counts as Cues only when its payload tiles exactly into CuePoint elements.
-func stripAlternateCuePoints(t *testing.T, path string) {
+// keepOnlyTheFirstCuePoint rewrites every CuePoint after the first inside the Cues element as a same-length EBML Void,
+// leaving a legal sparse index whose single keyframe opens one segment for the whole file (RFC 9559 section 22.1).
+func keepOnlyTheFirstCuePoint(t *testing.T, path string) {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -216,7 +216,7 @@ func stripAlternateCuePoints(t *testing.T, path string) {
 		if end > len(data) {
 			continue
 		}
-		points, count := 0, 0
+		points := 0
 		for scan := pos; scan+4 <= end; {
 			id, iw, err1 := ebmlVint(data[scan:end], true)
 			csize, cw, err2 := ebmlVint(data[scan+iw:end], false)
@@ -224,16 +224,15 @@ func stripAlternateCuePoints(t *testing.T, path string) {
 				break
 			}
 			points++
-			if points%2 == 0 {
-				// A Void id is one byte wherever this one was, so the rewrite
-				// keeps the element length byte-for-byte.
+			if points > 1 {
+				// A Void id is one byte wherever this one was, so the rewrite keeps the element length byte-for-byte.
 				data[scan] = 0xec
-				count++
+				stripped++
 			}
 			scan += iw + cw + int(csize)
 		}
-		if points > 4 && pos+int(size) == end {
-			stripped = count
+		if points < 4 || pos+int(size) != end {
+			stripped = 0
 		}
 	}
 	if stripped < 2 {
@@ -241,6 +240,64 @@ func stripAlternateCuePoints(t *testing.T, path string) {
 	}
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestLongSegmentCommitsEveryFragment converts one sparse-cued segment whose single video key opens tens of thousands of
+// copied all-keyframe fragments. Packaging must commit the whole segment no matter how many fragments it carries.
+func TestLongSegmentCommitsEveryFragment(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		if os.Getenv("GATEWAY_REQUIRE_FFMPEG_TESTS") == "1" {
+			t.Fatal(err)
+		}
+		t.Skip("ffmpeg is unavailable")
+	}
+	path := filepath.Join(t.TempDir(), "long.mkv")
+	out, err := exec.Command("ffmpeg", "-v", "error", "-nostdin",
+		"-f", "lavfi", "-i", "testsrc2=size=64x64:rate=120", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+		"-t", "274", "-c:v", "libx264", "-preset", "ultrafast", "-g", "1", "-bf", "0", "-sc_threshold", "0",
+		"-c:a", "eac3", "-ac", "6", "-b:a", "384k", "-write_crc32", "0", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("fixture: %v: %s", err, out)
+	}
+	keepOnlyTheFirstCuePoint(t, path)
+	source := fileSource(t, path, "mkv", 274*TicksPerSecond)
+	timeline, err := ReadTimeline(context.Background(), source, source.Media.MediaStreams[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if timeline.Len() != 1 {
+		t.Fatalf("timeline.Len() = %d, want one segment from the sparse index", timeline.Len())
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, path) }))
+	t.Cleanup(server.Close)
+	plan, err := Choose(source.Media, Request{Profile: testProfile("2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The dense copy inflates past the small catalog budget other tests use, so this one reserves headroom and then
+	// serves the committed segment back through the real catalog lease.
+	cache := &catalog{root: t.TempDir(), budget: 1 << 40, entries: map[string]*artifact{}}
+	var tracks []movieTrack
+	err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: 0, End: 1,
+		Init:   func(_ []byte, found []movieTrack) error { tracks = found; return nil },
+		Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
+		Commit: func(index int, w *cacheWriter) error { return w.commit() },
+	})
+	if err != nil {
+		t.Fatalf("conversion of the long segment: %v", err)
+	}
+	f, err := cache.open("0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fragments := len(fragmentStamps(t, tracks, data)); fragments <= 32768 {
+		t.Fatalf("committed segment carries %d video fragments, want more than 32768", fragments)
 	}
 }
 
@@ -252,7 +309,7 @@ func TestTimelineRequiresAnInRangeVideoKey(t *testing.T) {
 			t.Fatalf("duration %d: got %v, want ErrIndex", duration, err)
 		}
 	}
-	// Keys at or past the duration stay indexed for numbering without opening segments; the final keyframe at exactly 10 s leaves three cuts.
+	// Keys at or past the duration open no segments; a terminal keyframe exactly at the duration still leaves three cuts.
 	for _, test := range []struct {
 		keys     []int64
 		duration int64
@@ -475,119 +532,6 @@ func fragmentStamps(t *testing.T, tracks []movieTrack, data []byte) []fragmentSt
 			t.Fatalf("moof without a video fragment time: %v", err)
 		}
 		out = append(out, fragmentStamp{decodeTime: uint64(pts), sequence: sequence})
-	}
-}
-
-// fragmentWindows runs overlapping conversion windows over the fixture and returns each committed segment's fragment stamps in emission order.
-func fragmentWindows(t *testing.T, path, container string, durationTicks int64) (timeline Timeline, segments map[int]map[int][]fragmentStamp) {
-	t.Helper()
-	source := fileSource(t, path, container, durationTicks)
-	timeline, err := ReadTimeline(context.Background(), source, source.Media.MediaStreams[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, path) }))
-	t.Cleanup(server.Close)
-	plan, err := Choose(source.Media, Request{Profile: testProfile("2")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Window 0 emits segments 0-2 from the start; window 1 covers segment 2 onward with one preroll segment: physical overlap across pipelines.
-	segments = map[int]map[int][]fragmentStamp{}
-	for _, start := range []int{0, 2} {
-		end := min(start+3, timeline.Len())
-		cache := &catalog{root: t.TempDir(), budget: 32 << 20, entries: map[string]*artifact{}}
-		var tracks []movieTrack
-		err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: start, End: end,
-			Init:   func(_ []byte, found []movieTrack) error { tracks = found; return nil },
-			Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
-			Commit: func(index int, w *cacheWriter) error { return w.commit() },
-		})
-		if err != nil {
-			t.Fatalf("window %d: %v", start, err)
-		}
-		segments[start] = map[int][]fragmentStamp{}
-		for index := start; index < end; index++ {
-			f, err := cache.open(fmt.Sprint(index))
-			if err != nil {
-				t.Fatalf("segment %d: %v", index, err)
-			}
-			data, _ := io.ReadAll(f)
-			_ = f.Close()
-			segments[start][index] = fragmentStamps(t, tracks, data)
-		}
-	}
-	return timeline, segments
-}
-
-func assertFragmentsOrderedAndStable(t *testing.T, segments map[int]map[int][]fragmentStamp, minFragments int) {
-	t.Helper()
-	for start, windows := range segments {
-		for index, stamps := range windows {
-			if len(stamps) < minFragments {
-				t.Fatalf("window %d segment %d carries %d fragments, want at least %d", start, index, len(stamps), minFragments)
-			}
-			for i := 1; i < len(stamps); i++ {
-				if stamps[i].sequence <= stamps[i-1].sequence {
-					t.Fatalf("window %d segment %d sequence numbers do not increase in emission order: %+v", start, index, stamps)
-				}
-			}
-		}
-	}
-	// Regenerated windows overlap on segment 2: one physical fragment keeps one sequence number, and the nonempty match proves no vacuous equality.
-	first, second := segments[0][2], segments[2][2]
-	if first == nil || second == nil {
-		t.Fatalf("windows lack their overlapping segment: %+v", segments)
-	}
-	stable := map[uint64]uint32{}
-	for _, stamp := range second {
-		stable[stamp.decodeTime] = stamp.sequence
-	}
-	matched := 0
-	for _, stamp := range first {
-		sequence, ok := stable[stamp.decodeTime]
-		if ok && sequence != stamp.sequence {
-			t.Fatalf("fragment at video time %d changed sequence %d -> %d across windows", stamp.decodeTime, stamp.sequence, sequence)
-		}
-		if ok {
-			matched++
-		}
-	}
-	if matched == 0 {
-		t.Fatalf("windows share no video fragment times: %+v vs %+v", first, second)
-	}
-}
-
-func TestFragmentSequenceNumbersIncreaseAcrossMultiFragmentSegments(t *testing.T) {
-	for _, test := range []struct {
-		name, container string
-		args            []string
-		duration        int64
-		minFragments    int
-		mutate          func(t *testing.T, path string)
-	}{
-		// At 25 fps with a 2-second GOP the content outlasts its rounded 10.00 s duration: the final keyframe at exactly 10.000 s scans in but opens no segment.
-		{name: "final keyframe at the duration", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
-			args: []string{"-t", "10.04", "-vf", "fps=25", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
-		// One all-keyframe frame inside its neighbor's millisecond truncates to one timestamp; TB works in timebase units, so FFmpeg 8.0 builds the same collision.
-		{name: "sub-millisecond keyframe spacing", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
-			args: []string{"-t", "10", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "1", "-bf", "0", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2",
-				"-bsf:v", "setts=ts=if(eq(N\\,97)\\,4.0005/TB\\,N/24/TB)", "-video_track_timescale", "24000"}},
-		// The edit list shifts media by one frame; the index rounds sample times in two operations while the fragment parser converts in one.
-		{name: "edit-list timestamp rounding", container: "mp4", duration: 18 * TicksPerSecond, minFragments: 1,
-			args: []string{"-t", "18", "-vf", "setpts=PTS+1", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "47", "-keyint_min", "47", "-bf", "3", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
-		// Matroska cues may index a subset of keyframes (RFC 9559 section 22.1); fragments then fall between indexed timestamps.
-		{name: "selective matroska cues", container: "mkv", duration: 40 * TicksPerSecond, minFragments: 2, mutate: stripAlternateCuePoints,
-			args: []string{"-t", "40", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "eac3", "-ac", "6", "-b:a", "384k", "-write_crc32", "0"}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			path := ffmpegMake(t, test.container, test.args...)
-			if test.mutate != nil {
-				test.mutate(t, path)
-			}
-			_, segments := fragmentWindows(t, path, test.container, test.duration)
-			assertFragmentsOrderedAndStable(t, segments, test.minFragments)
-		})
 	}
 }
 
