@@ -409,8 +409,26 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 		}
 	}
 	const sorted = "/emby/Users/syn-alice/Items?IsFavorite=true&ParentId=library&IncludeItemTypes=Episode&SortBy=DateCreated&SortOrder=Descending&Limit=1"
-	itemUserData(t, h.do(t, user, http.MethodGet, sorted, "", http.StatusOK), "42")
-	itemUserData(t, h.do(t, user, http.MethodGet, sorted+"&Fields=Overview", "", http.StatusOK), "42")
+	for _, fields := range []string{"", "&Fields=Overview", "&Fields=Overview,DateCreated"} {
+		want := map[string]any{"Overview": projection["Overview"]}
+		if fields == "" {
+			want = maps.Clone(projection)
+			want["SeriesId"] = "show-b"
+		} else if fields == "&Fields=Overview,DateCreated" {
+			want["DateCreated"] = "2024-01-24T00:00:00Z"
+		}
+		want["Id"], want["Type"] = "42", "Episode"
+		want["UserData"] = map[string]any{"Played": false, "PlaybackPositionTicks": float64(100), "PlayedPercentage": float64(20),
+			"PlayCount": float64(0), "IsFavorite": true, "ItemId": "42", "Key": "42"}
+		var result struct {
+			Items            []map[string]any
+			TotalRecordCount int
+		}
+		body := h.do(t, user, http.MethodGet, sorted+fields, "", http.StatusOK)
+		if err := json.Unmarshal(body, &result); err != nil || result.TotalRecordCount != 3 || !reflect.DeepEqual(result.Items, []map[string]any{want}) {
+			t.Errorf("sorted %q: got %s, want item %v and total 3, decode err = %v", fields, body, want, err)
+		}
+	}
 	swapOnHydration.Store(true)
 	h.do(t, user, http.MethodGet, sorted+"&StartIndex=1", "", http.StatusBadGateway)
 	if hydrations.Load() != 1 {
@@ -430,9 +448,11 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 				}
 				withHistory := 2 * playedContainers
 				items := make([]map[string]any, withHistory+1)
-				var bulkCalls, bulkIDs, episodePages, lookups atomic.Int32
+				var bulkCalls, bulkIDs, episodePages, episodeRows, lookups atomic.Int32
+				var inventorySize, pageSize atomic.Int32
 				var omitCounts atomic.Bool
-				episodes := make([]map[string]any, 0, 102)
+				const largeInventorySize = 2101
+				episodes := make([]map[string]any, 0, largeInventorySize)
 				for index := range items {
 					id := strconv.Itoa(index)
 					items[index] = map[string]any{"Id": id, "Type": kind, "Name": fmt.Sprintf("%s %d", kind, index)}
@@ -446,7 +466,8 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 						episodes = append(episodes, map[string]any{"Id": fmt.Sprintf("episode-%s-%d", id, number), "Type": "Episode", "SeriesId": seriesID, "SeasonId": seasonID})
 					}
 				}
-				for index := len(episodes); index < 102; index++ {
+				smallInventorySize := max(len(episodes), 102)
+				for index := len(episodes); index < largeInventorySize; index++ {
 					episodes = append(episodes, map[string]any{"Id": "outside-" + strconv.Itoa(index), "Type": "Episode", "SeriesId": "outside", "SeasonId": "outside-season"})
 				}
 				h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -454,6 +475,9 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 					w.Header().Set("Content-Type", "application/json")
 					if parent := q.Get("ParentId"); parent != "" {
 						lookups.Add(1)
+						if q.Get("Recursive") != "true" || q.Get("IncludeItemTypes") != "Episode" || q.Get("Limit") != "0" {
+							t.Errorf("scoped count query = %s", r.URL)
+						}
 						index, _ := strconv.Atoi(parent)
 						_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 1 + index/playedContainers, "Items": []any{}})
 						return
@@ -462,13 +486,14 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 					start, _ := strconv.Atoi(q.Get("StartIndex"))
 					limit, _ := strconv.Atoi(q.Get("Limit"))
 					source := items
+					isInventory := q.Get("IncludeItemTypes") == "Episode"
 					switch {
-					case q.Get("IncludeItemTypes") == "Episode":
+					case isInventory:
 						episodePages.Add(1)
-						if q.Get("Recursive") != "true" || limit != 100 || start%100 != 0 {
+						if q.Get("Recursive") != "true" || limit != 100 || start != int(episodeRows.Load()) {
 							t.Errorf("episode inventory query = %s", r.URL)
 						}
-						source = episodes
+						source, limit = episodes[:inventorySize.Load()], int(pageSize.Load())
 					case q.Has("Ids"):
 						ids := strings.Split(q.Get("Ids"), ",")
 						if bulk {
@@ -494,6 +519,9 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 						}
 					}
 					rows := source[min(start, len(source)):min(start+limit, len(source))]
+					if isInventory {
+						episodeRows.Add(int32(len(rows)))
+					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"Items": rows, "TotalRecordCount": len(source)})
 				}))
 				user := h.loginUser(t, "alice", "syn-alice")
@@ -517,15 +545,28 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 					seedPersonalState(t, store, user, state)
 				}
 				path := fmt.Sprintf("/emby/Users/syn-alice/Items?IsPlayed=%t&IncludeItemTypes=%s", played, kind)
-				for pageIndex, page := range [][2]int{{playedContainers - 1, 1}, {playedContainers - 1, 1}, {0, 7}, {0, 7}, {0, 1}, {0, 0}} {
+				reset := func(t *testing.T, size, rowsPerPage int, omit bool) {
+					t.Helper()
 					if _, err := h.app.DB().NewQuery("DELETE FROM item_child_counts").Execute(); err != nil {
 						t.Fatal(err)
 					}
 					bulkCalls.Store(0)
 					bulkIDs.Store(0)
 					episodePages.Store(0)
+					episodeRows.Store(0)
 					lookups.Store(0)
-					omitCounts.Store(pageIndex%2 == 0)
+					inventorySize.Store(int32(size))
+					pageSize.Store(int32(rowsPerPage))
+					omitCounts.Store(omit)
+				}
+				for pageIndex, page := range [][2]int{{playedContainers - 1, 1}, {playedContainers - 1, 1}, {0, 7}, {0, 7}, {0, 1}, {0, 0}} {
+					size, rowsPerPage, omit := smallInventorySize, 100, pageIndex%2 == 0
+					if pageIndex == 2 {
+						rowsPerPage = 20
+					} else if !omit {
+						size = largeInventorySize
+					}
+					reset(t, size, rowsPerPage, omit)
 					start, limit := page[0], page[1]
 					target, end := path, len(want)
 					if limit > 0 {
@@ -552,14 +593,49 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 					if !slices.Equal(got, want[start:end]) || result.TotalRecordCount != len(want) || result.StartIndex != start {
 						t.Errorf("%s: IDs = %v, total = %d, start = %d, want %v, %d, %d", target, got, result.TotalRecordCount, result.StartIndex, want[start:end], len(want), start)
 					}
-					var wantPages int32
-					if omitCounts.Load() {
-						wantPages = int32((len(episodes) + 99) / 100)
+					var wantPages, wantRows int32
+					if omit {
+						wantPages, wantRows = int32((size+rowsPerPage-1)/rowsPerPage), int32(size)
 					}
 					wantBulk := int32((withHistory + 199) / 200)
-					if bulkCalls.Load() != wantBulk || bulkIDs.Load() > int32(withHistory) || episodePages.Load() != wantPages || lookups.Load() != 0 {
-						t.Errorf("%s: bulk calls = %d, IDs = %d, episode pages = %d, probes = %d, want %d, <=%d, %d, 0",
-							target, bulkCalls.Load(), bulkIDs.Load(), episodePages.Load(), lookups.Load(), wantBulk, withHistory, wantPages)
+					if bulkCalls.Load() != wantBulk || bulkIDs.Load() > int32(withHistory) || episodePages.Load() != wantPages || episodeRows.Load() != wantRows || lookups.Load() != 0 {
+						t.Errorf("%s: bulk calls = %d, IDs = %d, episode pages = %d, rows = %d, probes = %d, want %d, <=%d, %d, %d, 0",
+							target, bulkCalls.Load(), bulkIDs.Load(), episodePages.Load(), episodeRows.Load(), lookups.Load(), wantBulk, withHistory, wantPages, wantRows)
+					}
+				}
+				if kind == "Series" && played {
+					for _, test := range []struct {
+						name, scope         string
+						size, rowsPerPage   int
+						pages, rows, probes int32
+						total               int
+					}{
+						{"oversized inventory", "", largeInventorySize, 100, 1, 100, 0, 0},
+						{"short pages exhaust calls", "", smallInventorySize, 1, 20, 20, 0, 0},
+						{"single scoped count", "&Ids=0", largeInventorySize, 100, 0, 0, 1, 1},
+						{"scoped counts after oversized inventory", "&Ids=0,1,2,3,4,5,6,7,8,9,10,11,12,13", largeInventorySize, 100, 1, 100, 14, 14},
+					} {
+						t.Run(test.name, func(t *testing.T) {
+							reset(t, test.size, test.rowsPerPage, true)
+							defer func() {
+								if episodePages.Load() != test.pages || episodeRows.Load() != test.rows || lookups.Load() != test.probes {
+									t.Errorf("inventory pages, rows, scoped counts = %d, %d, %d, want %d, %d, %d",
+										episodePages.Load(), episodeRows.Load(), lookups.Load(), test.pages, test.rows, test.probes)
+								}
+							}()
+							target := path + "&Limit=1" + test.scope
+							if test.total == 0 {
+								if body := h.do(t, user, http.MethodGet, target, "", http.StatusBadGateway); string(body) != "backend unavailable\n" {
+									t.Errorf("got error %q, want backend unavailable", body)
+								}
+								return
+							}
+							body := h.do(t, user, http.MethodGet, target, "", http.StatusOK)
+							var result struct{ TotalRecordCount int }
+							if err := json.Unmarshal(body, &result); err != nil || result.TotalRecordCount != test.total || itemUserData(t, body, "0")["Played"] != true {
+								t.Errorf("scoped page = %s, want total %d and played item 0, decode err = %v", body, test.total, err)
+							}
+						})
 					}
 				}
 				states, err := store.ListPlaybackStates(t.Context(), user.id, gateway.PlaybackStateFilter{IncludeOrphaned: true})

@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
-	"maps"
 	"net/url"
 	"reflect"
 	"slices"
@@ -94,7 +93,7 @@ func (s *Server) hydrateCandidates(ex *proxyExchange, req itemResolutionRequest,
 	if len(ids) == 0 {
 		return nil
 	}
-	projection, verification := req.projections()
+	projection, verification, excluded := req.projections()
 	ctx := ex.r.Context()
 	for batchIDs := range slices.Chunk(ids, personalIDBatchLimit) {
 		batch, err := s.fetchIDResolutionBatch(ctx, ex, upstreamRequestSnapshot{}, projection, batchIDs)
@@ -120,6 +119,7 @@ func (s *Server) hydrateCandidates(ex *proxyExchange, req itemResolutionRequest,
 				return errPersonalUpstream
 			}
 			verified[id].projection, verified[id].upstream = item, batch.upstream
+			verified[id].excludedFields = excluded
 		}
 	}
 	return nil
@@ -179,20 +179,6 @@ func (s *Server) refreshCandidatePage(ex *proxyExchange, page []resolvedItem, ve
 		page[index] = *verified[page[index].state.ItemID]
 	}
 	return stale, nil
-}
-
-func stripCandidateEvidenceFields(page []resolvedItem, query url.Values) {
-	if !hasExplicitItemFields(query) {
-		return
-	}
-	requested := lowerSet(splitFilterValues(queryValuesFold(query, "Fields")))
-	evidence := lowerSet(strings.Split(itemResolutionEvidence, ","))
-	for _, entry := range page {
-		maps.DeleteFunc(entry.projection, func(field string, _ any) bool {
-			field = strings.ToLower(field)
-			return field != "type" && evidence[field] && !requested[field]
-		})
-	}
 }
 
 func appendPageEpisodeRepairs(writes, page []resolvedItem, verified map[string]*resolvedItem, originals map[string]*PlaybackState) []resolvedItem {

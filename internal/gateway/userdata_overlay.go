@@ -103,15 +103,22 @@ func (s *Server) aggregatesForItems(ctx context.Context, ex *proxyExchange, item
 	return aggregates, nil
 }
 
+const episodeFallbackRequestLimit = personalScanItemLimit / personalScanBatchLimit
+
 type pageChildCounts struct {
-	remaining int
-	cached    map[string]int
-	observed  map[string]int
-	inventory map[string]int
+	remaining          int
+	fallbackRequests   int
+	cached             map[string]int
+	observed           map[string]int
+	inventory          map[string]int
+	inventoryAttempted bool
 }
 
 func newPageChildCounts() *pageChildCounts {
-	return &pageChildCounts{remaining: aggregateChildCountLookups, cached: map[string]int{}, observed: map[string]int{}}
+	return &pageChildCounts{
+		remaining: aggregateChildCountLookups, fallbackRequests: episodeFallbackRequestLimit,
+		cached: map[string]int{}, observed: map[string]int{},
+	}
 }
 
 func (c *pageChildCounts) load(ctx context.Context, store Store, items []map[string]any, learnExplicit bool) {
@@ -177,7 +184,7 @@ func (c *pageChildCounts) lookup(ctx context.Context, ex *proxyExchange, kind, i
 	count := c.known(key)
 	if _, tried := c.observed[key]; count <= 0 && c.inventory == nil && ex.r != nil && c.remaining > 0 && !tried {
 		c.remaining--
-		count = ex.server.fetchItemChildCount(ctx, ex, id)
+		count = ex.server.fetchItemChildCount(ctx, ex, id, upstreamRequestSnapshot{})
 		c.observed[key] = count
 	}
 	return max(count, 0)
@@ -220,10 +227,15 @@ func (c *pageChildCounts) resolveMembership(ctx context.Context, ex *proxyExchan
 				}
 			}
 		}
-		if len(missing) != 0 {
-			if err := c.loadEpisodeInventory(ctx, ex.forUpstream(upstream)); err != nil {
+		ex = ex.forUpstream(upstream)
+		if len(missing) == 0 || (len(missing) == 1 && c.loadScopedEpisodeCounts(ctx, ex, missing) == nil) {
+			return nil
+		}
+		if err := c.loadEpisodeInventory(ctx, ex); err != nil {
+			if len(missing) == 1 {
 				return err
 			}
+			return c.loadScopedEpisodeCounts(ctx, ex, missing)
 		}
 	}
 	for id, kind := range missing {
@@ -233,18 +245,39 @@ func (c *pageChildCounts) resolveMembership(ctx context.Context, ex *proxyExchan
 	return nil
 }
 
+func (c *pageChildCounts) loadScopedEpisodeCounts(ctx context.Context, ex *proxyExchange, missing map[string]string) error {
+	if len(missing) > c.fallbackRequests {
+		return errPersonalUpstream
+	}
+	for _, id := range slices.Sorted(maps.Keys(missing)) {
+		c.fallbackRequests--
+		count := ex.server.fetchItemChildCount(ctx, ex, id, ex.upstream)
+		if count < 0 {
+			return errPersonalUpstream
+		}
+		c.observed[episodeCountKey(missing[id], id)] = count
+	}
+	return nil
+}
+
 func (c *pageChildCounts) loadEpisodeInventory(ctx context.Context, ex *proxyExchange) error {
+	if c.inventoryAttempted {
+		return errPersonalUpstream
+	}
+	c.inventoryAttempted = true
 	query := url.Values{"Recursive": {"true"}, "IncludeItemTypes": {"Episode"}, "Fields": {"SeriesId,SeasonId"},
 		"EnableImages": {"false"}, "EnableUserData": {"false"}, "SortBy": {"Id"}}
 	totals, seen := map[string]int{}, map[string]bool{}
 	total, upstream := -1, ex.upstream
 	path := userItemsPath(ex.session.SyntheticUserID)
-	for start := 0; start != total; {
+	for start := 0; c.fallbackRequests > 0; {
+		c.fallbackRequests--
 		value, status, snapshot, err := ex.server.fetchEpisodePage(ctx, ex, path, query, upstream, start)
 		result, _ := value.(map[string]any)
 		rows, listed := result["Items"].([]any)
 		count, known := totalRecordCount(value)
-		if err != nil || status < 200 || status >= 300 || !listed || !known || len(rows) > personalScanBatchLimit || count < start+len(rows) ||
+		if err != nil || status < 200 || status >= 300 || !listed || !known || len(rows) > personalScanBatchLimit ||
+			count > personalScanItemLimit || count < start+len(rows) ||
 			(start > 0 && (count != total || upstream != snapshot)) || (len(rows) == 0 && start < count) {
 			return errPersonalUpstream
 		}
@@ -263,9 +296,12 @@ func (c *pageChildCounts) loadEpisodeInventory(ctx context.Context, ex *proxyExc
 			totals[episodeCountKey("Season", season)]++
 		}
 		start += len(rows)
+		if start == total {
+			c.inventory = totals
+			return nil
+		}
 	}
-	c.inventory = totals
-	return nil
+	return errPersonalUpstream
 }
 
 func (c *pageChildCounts) episodeTotal(item map[string]any) int {
@@ -290,15 +326,23 @@ func (c *pageChildCounts) save(ctx context.Context, store Store) {
 	}
 }
 
-func (s *Server) fetchItemChildCount(ctx context.Context, ex *proxyExchange, itemID string) int {
+func (s *Server) fetchItemChildCount(ctx context.Context, ex *proxyExchange, itemID string, upstream upstreamRequestSnapshot) int {
 	q := url.Values{}
 	q.Set("ParentId", itemID)
 	q.Set("Recursive", "true")
 	q.Set("IncludeItemTypes", "Episode")
 	q.Set("Limit", "0")
 	q.Set("EnableTotalRecordCount", "true")
-	value, status, _, err := s.fetchBackendJSON(ctx, ex, userItemsPath(ex.session.SyntheticUserID), q.Encode())
-	if err != nil || status < 200 || status >= 300 {
+	pinned := upstream.baseURL != ""
+	if !pinned {
+		var err error
+		upstream, err = s.personalUpstreamSnapshot(ctx, ex.session)
+		if err != nil {
+			return -1
+		}
+	}
+	value, status, snapshot, err := s.fetchBackendJSONFrom(ctx, ex, upstream, userItemsPath(ex.session.SyntheticUserID), q.Encode())
+	if err != nil || status < 200 || status >= 300 || (pinned && snapshot != upstream) {
 		return -1
 	}
 	// Limit=0 responses must expose TotalRecordCount; never trust len(Items)
@@ -320,7 +364,11 @@ func (s *Server) writeCandidatePage(ex *proxyExchange, page localPage, entries [
 		entries[index].item = entry.projection
 	}
 	items := s.rewritePersonalPage(ctx, ex, entries, aggregates)
-	stripCandidateEvidenceFields(entries, ex.r.URL.Query())
+	for _, entry := range entries {
+		if len(entry.excludedFields) != 0 {
+			maps.DeleteFunc(entry.projection, func(field string, _ any) bool { return entry.excludedFields[strings.ToLower(field)] })
+		}
+	}
 	writeJSON(ex.w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
 }
 

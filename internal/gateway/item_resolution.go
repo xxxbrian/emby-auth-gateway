@@ -36,12 +36,13 @@ const (
 )
 
 type resolvedItem struct {
-	item       map[string]any
-	projection map[string]any
-	state      *PlaybackState
-	upstream   upstreamRequestSnapshot
-	outcome    resolutionOutcome
-	recency    time.Time
+	item           map[string]any
+	projection     map[string]any
+	excludedFields map[string]bool
+	state          *PlaybackState
+	upstream       upstreamRequestSnapshot
+	outcome        resolutionOutcome
+	recency        time.Time
 }
 
 type itemResolutionRequest struct {
@@ -88,20 +89,30 @@ func (s *Server) fetchIDResolutionBatch(ctx context.Context, ex *proxyExchange, 
 	return batch, nil
 }
 
-func (req itemResolutionRequest) projections() (projection, verification url.Values) {
+func (req itemResolutionRequest) projections() (projection, verification url.Values, excluded map[string]bool) {
 	projection = queryForIDResolution(req.query, true)
 	verification = queryForBackendMembership(projection)
 	verification.Set("Fields", itemResolutionEvidence)
 	appendResolutionFields(verification, req.sortBy)
 	if hasExplicitItemFields(projection) {
-		projection.Add("Fields", itemResolutionEvidence)
-		appendResolutionFields(projection, req.sortBy)
+		fields := splitFilterValues(takeQueryValuesFold(projection, "Fields"))
+		requested := lowerSet(fields)
+		excluded = map[string]bool{}
+		for field := range strings.SplitSeq(verification.Get("Fields"), ",") {
+			key := strings.ToLower(field)
+			if !requested[key] {
+				fields = append(fields, field)
+				excluded[key] = true
+			}
+		}
+		delete(excluded, "type")
+		projection.Set("Fields", strings.Join(fields, ","))
 	}
-	return projection, verification
+	return projection, verification, excluded
 }
 
 func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req itemResolutionRequest) ([]resolvedItem, error) {
-	projection, verification := req.projections()
+	projection, verification, excluded := req.projections()
 	window := req.projectionWindow
 	entries := make([]resolvedItem, 0, len(req.ids))
 	now := time.Now().UTC()
@@ -150,7 +161,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 			}
 			entry := resolvedItem{item: evidence, state: state, upstream: batch.upstream, outcome: resolutionKeep, recency: req.orderTime[id]}
 			if full {
-				entry.projection = item
+				entry.projection, entry.excludedFields = item, excluded
 			}
 			if window != nil && state != nil {
 				preview := *state
