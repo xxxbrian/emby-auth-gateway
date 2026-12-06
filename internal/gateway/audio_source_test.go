@@ -6,12 +6,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/subtitles"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
+	"github.com/xxxbrian/emby-auth-gateway/internal/webcontext"
 )
 
 type audioBindingStore struct {
@@ -90,4 +94,59 @@ func testAudioSource(s *Server, origin string) transcode.Source {
 	ex := s.testExchange(nil, httptest.NewRequest(http.MethodGet, "http://gateway/emby", nil), "/", testSession())
 	ex.upstream, ex.clientToken = testUpstreamSnapshot(origin+"/emby"), "gateway-token"
 	return s.audioSource(ex, "item", transcode.MediaSource{ID: "source", Size: 8, DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"})
+}
+
+func TestWebAudioSourceDoesNotCaptureChunks(t *testing.T) {
+	payload := strings.Repeat("0123456789abcdef", 8<<10)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"strong-v1"`)
+		http.ServeContent(w, r, "media.mkv", time.Time{}, strings.NewReader(payload))
+	}))
+	defer backend.Close()
+	store := NewMemoryStore()
+	configureTestUpstream(store, backend.URL+"/emby")
+	session := testSession()
+	session.Client = "Emby Web"
+	store.Sessions[session.GatewayTokenHash] = session
+	dir := t.TempDir()
+	mgr, err := subtitles.New(subtitles.Config{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close() }()
+	marker, err := webcontext.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	marker.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<html></html>")
+	})).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://gateway/emby/web/", nil))
+	s := NewServer(Config{Subtitles: mgr, WebContext: marker, WebSubtitlesEnabled: true}, store)
+	req := httptest.NewRequest(http.MethodPost, "http://gateway/emby/Items/item/PlaybackInfo", nil)
+	for _, c := range w.Result().Cookies() {
+		if c.Name == webcontext.CookieName {
+			req.AddCookie(c)
+		}
+	}
+	ex := s.testExchange(nil, req, "/Items/item/PlaybackInfo", session)
+	ex.upstream, ex.clientToken = testUpstreamSnapshot(backend.URL+"/emby"), "gateway-token"
+	source := s.audioSource(ex, "item", transcode.MediaSource{ID: "source", Size: int64(len(payload)), DirectStreamURL: "/Videos/item/original.mkv?api_key=backend-token"})
+	body, _, err := source.Open(context.Background(), 0, int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(body)
+	if closeErr := body.Close(); err != nil || closeErr != nil || string(got) != payload || s.ActiveMediaCopies() != 0 {
+		t.Fatalf("read=%d err=%v close=%v copies=%d", len(got), err, closeErr, s.ActiveMediaCopies())
+	}
+	// Web audio playback used to duplicate every consumed page into a source
+	// cache. It must now read the upstream body only.
+	if _, err := os.Stat(filepath.Join(dir, "eag-source-cache-v1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected source capture dir: %v", err)
+	}
+	if snap := mgr.Snapshot(); snap.CacheBytes != 0 || len(snap.Jobs) != 0 {
+		t.Fatalf("audio playback created subtitle work: %+v", snap)
+	}
 }

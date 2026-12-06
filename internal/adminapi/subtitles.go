@@ -106,7 +106,6 @@ func subtitleJobView(job subtitles.JobView) subtitles.JobView {
 		track.Language = subtitleLabel(track.Language, 32)
 		track.State = subtitleCode(track.State, 32)
 		track.Format = subtitleCode(track.Format, 16)
-		track.Mode = subtitleCode(track.Mode, 16)
 		track.Reason = subtitleCode(track.Reason, 64)
 		tracks[i] = track
 	}

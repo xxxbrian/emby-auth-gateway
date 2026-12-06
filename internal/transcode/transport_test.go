@@ -45,14 +45,18 @@ func TestRealTransportWindows(t *testing.T) {
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, path) }))
 	defer server.Close()
-	c := &catalog{root: t.TempDir(), budget: 32 << 20, entries: map[string]*artifact{}}
+	c, err := openAudioCache(t.TempDir(), 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
 	for _, start := range []int{0, 4, 1} {
 		plan, err := Choose(source.Media, Request{Profile: testProfile("2")})
 		if err != nil {
 			t.Fatal(err)
 		}
 		plan.Container = "ts"
-		err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: start, End: start + 2, Writer: func(i int) (*cacheWriter, error) { return c.begin(fmt.Sprint(i)) }, Commit: func(i int, w *cacheWriter) error { return w.commit() }})
+		err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: start, End: start + 2, Writer: func(i int) (*cacheWriter, error) { return c.begin(fmt.Sprint(i)) }, Commit: func(i int, w *cacheWriter) error { return w.commit(nil) }})
 		if err != nil {
 			t.Fatalf("window %d: %v", start, err)
 		}

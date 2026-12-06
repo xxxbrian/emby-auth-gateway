@@ -1,11 +1,12 @@
 package subtitles
 
 import (
-	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -37,7 +38,7 @@ func newManager(t *testing.T, cfg Config) *Manager {
 }
 
 func input() Input {
-	return Input{Owner: "owner", PlaybackID: "play", ItemID: "item", SourceID: "source", SourceKey: "source-key", SourceName: "Title", Size: 50 << 30, Container: "mkv", Tracks: []Track{{Index: 0, Codec: "subrip", Language: "eng", Name: "English"}}, Valid: func(context.Context) bool { return true }, Fetch: func(context.Context, Track) ([]byte, string, error) { return []byte(vtt), "vtt", nil }}
+	return Input{Owner: "owner", PlaybackID: "play", ItemID: "item", SourceID: "source", SourceKey: "source-key", SourceName: "Title", Size: 50 << 30, Tracks: []Track{{Index: 0, Codec: "subrip", Language: "eng", Name: "English"}}, Valid: func(context.Context) bool { return true }, Fetch: func(context.Context, Track) ([]byte, string, error) { return []byte(vtt), "vtt", nil }}
 }
 
 func selected(index int) Selection { return Selection{Playback: true, Probe: true, Index: &index} }
@@ -71,21 +72,14 @@ func readReady(t *testing.T, m *Manager, in Input, ready []Ready) string {
 func TestReadyOnlyAndNativeProjectionDoesNoWork(t *testing.T) {
 	m := newManager(t, Config{})
 	in := input()
-	var calls, reads atomic.Int32
+	var calls atomic.Int32
 	in.Fetch = func(context.Context, Track) ([]byte, string, error) { calls.Add(1); return []byte(vtt), "vtt", nil }
-	in.Open = func(context.Context, int64, int64) (io.ReadCloser, error) {
-		reads.Add(1)
-		return nil, errors.New("no raw reads")
-	}
-	if got := m.Prepare(context.Background(), in, Selection{}); len(got) != 0 || calls.Load() != 0 || reads.Load() != 0 || len(m.Snapshot().Jobs) != 0 {
+	if got := m.Prepare(context.Background(), in, Selection{}); len(got) != 0 || calls.Load() != 0 || len(m.Snapshot().Jobs) != 0 {
 		t.Fatal("catalog projection triggered work")
 	}
 	ready := m.Prepare(context.Background(), in, Selection{Probe: true})
 	if got := readReady(t, m, in, ready); got != vtt {
 		t.Fatalf("body=%q", got)
-	}
-	if reads.Load() != 0 {
-		t.Fatal("working upstream subtitle triggered raw source reads")
 	}
 	before := calls.Load()
 	if len(m.Prepare(context.Background(), in, Selection{})) != 1 || calls.Load() != before {
@@ -164,159 +158,74 @@ func TestConcurrentPreparationDeduplicatesProbe(t *testing.T) {
 	}
 }
 
-func TestPreviewAndOffNeverReadRawSource(t *testing.T) {
-	for _, selection := range []Selection{{Probe: true}, selected(-1)} {
-		m := newManager(t, Config{})
-		in := input()
-		var reads atomic.Int32
-		in.Fetch = func(context.Context, Track) ([]byte, string, error) { return nil, "vtt", nil }
-		in.Validate = func(context.Context) (string, bool, error) { reads.Add(1); return "v1", true, nil }
-		in.Open = func(context.Context, int64, int64) (io.ReadCloser, error) {
-			reads.Add(1)
-			return nil, errors.New("unexpected")
+func TestCommittedMKVFixtureNormalDeliveryBothLanguages(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		if os.Getenv("GATEWAY_REQUIRE_FFMPEG_TESTS") == "1" {
+			t.Fatal(err)
 		}
-		if len(m.Prepare(context.Background(), in, selection)) != 0 || reads.Load() != 0 {
-			t.Fatal("preview/off performed extraction")
-		}
+		t.Skip("ffmpeg is unavailable")
 	}
-}
-
-func fixtureInput(t *testing.T) (Input, *atomic.Int32) {
-	t.Helper()
-	data, err := os.ReadFile("../subtitleindex/testdata/indexed-subtitles.mkv")
+	fixture := filepath.Join("testdata", "indexed-subtitles.mkv")
+	st, err := os.Stat(fixture)
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := input()
-	in.Size = int64(len(data))
-	in.Tracks = append(in.Tracks, Track{Index: 1, Codec: "subrip", Language: "chi", Name: "Chinese"})
-	var reads atomic.Int32
-	in.Fetch = func(context.Context, Track) ([]byte, string, error) { return nil, "vtt", nil }
-	in.Validate = func(context.Context) (string, bool, error) { return `"version-one"`, true, nil }
-	in.Open = func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
-		reads.Add(1)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if offset < 0 || length < 0 || offset+length > int64(len(data)) {
-			return nil, io.ErrUnexpectedEOF
-		}
-		return io.NopCloser(bytes.NewReader(data[offset : offset+length])), nil
-	}
-	return in, &reads
-}
-
-func TestIndexedExtractionAfterPreviewAndLanguageReuse(t *testing.T) {
-	m := newManager(t, Config{})
-	in, reads := fixtureInput(t)
-	if len(m.Prepare(context.Background(), in, Selection{Probe: true})) != 0 || reads.Load() != 0 {
-		t.Fatal("preview was not metadata only")
-	}
-	first := m.Prepare(context.Background(), in, selected(0))
-	body := readReady(t, m, in, first)
-	if !strings.Contains(body, "00:00:01.000 --> 00:00:02.500") {
-		t.Fatalf("wrong indexed subtitle: %s", body)
-	}
-	before := reads.Load()
-	second := m.Prepare(context.Background(), in, selected(1))
-	if len(second) != 2 {
-		t.Fatalf("languages=%v snapshot=%#v", second, m.Snapshot())
-	}
-	if reads.Load() != before {
-		t.Fatalf("switching languages reread shared tiny source: before=%d now=%d", before, reads.Load())
-	}
-	if m.Snapshot().SourceHitBytes == 0 {
-		t.Fatal("no shared source cache hits")
-	}
-}
-
-func TestStrongArtifactRestartReuseAndVersionRevalidation(t *testing.T) {
-	dir := t.TempDir()
-	in, reads := fixtureInput(t)
-	m, err := New(Config{Dir: dir, PrepareTimeout: time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := m.Prepare(context.Background(), in, selected(0))
-	_ = readReady(t, m, in, first)
-	if reads.Load() == 0 {
-		t.Fatal("fixture not read")
-	}
-	if err = m.Close(); err != nil {
-		t.Fatal(err)
-	}
-	next := newManager(t, Config{Dir: dir})
-	before := reads.Load()
-	second := next.Prepare(context.Background(), in, selected(0))
-	_ = readReady(t, next, in, second)
-	if reads.Load() != before {
-		t.Fatal("strong artifact refetched source after restart")
-	}
-	in.Validate = func(context.Context) (string, bool, error) { return `"version-two"`, true, nil }
-	third := next.Prepare(context.Background(), in, Selection{})
-	if len(third) != 1 {
-		t.Fatal("cached grant missing")
-	}
-	if _, _, err = next.Open(context.Background(), in.Owner, in.ItemID, third[0].ID); err == nil {
-		t.Fatal("changed source served stale artifact")
-	}
-	if got := next.Prepare(context.Background(), in, Selection{}); len(got) != 0 {
-		t.Fatal("known changed source remained advertised")
-	}
-}
-
-func TestWeakValidatorsPreventIndexedReadsBeforeAndAfterRestart(t *testing.T) {
-	dir := t.TempDir()
-	in, reads := fixtureInput(t)
-	in.Validate = func(context.Context) (string, bool, error) { return "weak-metadata", false, nil }
-	for boot := 0; boot < 2; boot++ {
-		m, err := New(Config{Dir: dir, PrepareTimeout: time.Second})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ready := m.Prepare(context.Background(), in, selected(0)); len(ready) != 0 {
-			_ = m.Close()
-			t.Fatal("weak source advertised an indexed subtitle")
-		}
-		snapshot := m.Snapshot()
-		if snapshot.Jobs[0].Tracks[0].Reason != "source_validator_missing" || snapshot.Jobs[0].Tracks[0].Mode != "indexed" || snapshot.CacheBytes != 0 || snapshot.SourceReadBytes != 0 || reads.Load() != 0 {
-			_ = m.Close()
-			t.Fatalf("weak source performed indexed work: %#v", snapshot)
-		}
-		if err = m.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func TestUpstreamCaptionsDoNotRequireAStrongMediaValidator(t *testing.T) {
 	m := newManager(t, Config{})
 	in := input()
-	var validations, reads atomic.Int32
-	in.Validate = func(context.Context) (string, bool, error) { validations.Add(1); return "weak-metadata", false, nil }
-	in.Open = func(context.Context, int64, int64) (io.ReadCloser, error) {
-		reads.Add(1)
-		return nil, errors.New("unexpected media read")
+	in.Size = st.Size()
+	in.Tracks = []Track{
+		{Index: 0, Codec: "subrip", Language: "eng", Name: "English"},
+		{Index: 1, Codec: "subrip", Language: "chi", Name: "Chinese"},
 	}
-	ready := m.Prepare(context.Background(), in, selected(0))
-	_ = readReady(t, m, in, ready)
-	if validations.Load() != 0 || reads.Load() != 0 {
-		t.Fatal("valid upstream caption accessed source validation or data")
+	in.Fetch = func(ctx context.Context, track Track) ([]byte, string, error) {
+		out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-i", fixture, "-map", fmt.Sprintf("0:%d", track.Index), "-f", "webvtt", "-").Output()
+		return out, "vtt", err
+	}
+	m.Prepare(context.Background(), in, selected(0))
+	waitIdle(t, m)
+	ready := m.Prepare(context.Background(), in, Selection{})
+	if len(ready) != 2 {
+		t.Fatalf("ready=%#v snapshot=%#v", ready, m.Snapshot())
+	}
+	byIndex := map[int]Ready{}
+	for _, r := range ready {
+		byIndex[r.Index] = r
+	}
+	for _, want := range []struct {
+		index        int
+		early, later string
+	}{
+		{0, "English first cue", "English later cue"},
+		{1, "第一句中文字幕", "后面的中文字幕"},
+	} {
+		body := readReady(t, m, in, []Ready{byIndex[want.index]})
+		if !strings.Contains(body, "00:01.000 --> 00:02.500\n"+want.early) || !strings.Contains(body, "00:20.000 --> 00:21.000\n"+want.later) {
+			t.Fatalf("track %d body=%q", want.index, body)
+		}
 	}
 }
 
-func TestReadBudgetFailureDoesNotClaimEmpty(t *testing.T) {
-	m := newManager(t, Config{MaxReadBytes: 32})
-	in, _ := fixtureInput(t)
-	if len(m.Prepare(context.Background(), in, selected(0))) != 0 {
-		t.Fatal("limited extraction advertised subtitle")
-	}
-	s := m.Snapshot()
-	if len(s.Jobs) != 1 || s.Jobs[0].Tracks[0].Reason != "resource_limit" {
-		t.Fatalf("wrong failure classification: %#v", s)
-	}
-	if s.Jobs[0].Tracks[0].Mode != "indexed" {
-		t.Fatalf("failed indexed attempt lost its mode: %#v", s.Jobs[0].Tracks[0])
+func TestEmptyAndInvalidUpstreamStayHidden(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, reason string
+	}{
+		{"empty", "", "upstream_empty"},
+		{"header-only", "WEBVTT\n", "upstream_empty"},
+		{"html", "<!doctype html><html>upstream error</html>", "invalid_subtitle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newManager(t, Config{})
+			in := input()
+			in.Fetch = func(context.Context, Track) ([]byte, string, error) { return []byte(tc.body), "vtt", nil }
+			if ready := m.Prepare(context.Background(), in, selected(0)); len(ready) != 0 {
+				t.Fatalf("unavailable upstream advertised track: %#v", ready)
+			}
+			s := m.Snapshot()
+			if len(s.Jobs) != 1 || s.Jobs[0].Tracks[0].Reason != tc.reason || s.CacheBytes != 0 {
+				t.Fatalf("unexpected snapshot: %#v", s)
+			}
+		})
 	}
 }
 
@@ -336,6 +245,14 @@ func TestPinnedArtifactSurvivesFullCache(t *testing.T) {
 	_ = readReady(t, m, in, ready)
 	if m.Snapshot().CacheBytes > int64(len(vtt)) {
 		t.Fatal("cache exceeded hard budget")
+	}
+	// Ending the leases must release both the document and any failed-lookup
+	// protection, so the next prepare can use the whole budget.
+	m.End(in.Owner, in.PlaybackID)
+	third := other
+	third.Owner, third.ItemID, third.SourceID, third.SourceKey = "third", "third-item", "third-source", "third-key"
+	if got := m.Prepare(context.Background(), third, selected(0)); len(got) != 1 {
+		t.Fatalf("released budget could not be reused: %#v", m.Snapshot())
 	}
 }
 
@@ -453,59 +370,47 @@ func TestTextValidation(t *testing.T) {
 	}
 }
 
-func TestRecoverPreviewRequiresExplicitAdmissionAndRespectsOff(t *testing.T) {
-	for _, index := range []int{0, -1} {
-		m := newManager(t, Config{})
-		in, reads := fixtureInput(t)
-		ready := m.Prepare(context.Background(), in, Selection{Probe: true, Recover: true, Index: &index})
-		if index == 0 {
-			if len(ready) != 1 || reads.Load() == 0 {
-				t.Fatalf("explicit recovery not prepared: %#v", m.Snapshot())
-			}
-		} else if len(ready) != 0 || reads.Load() != 0 {
-			t.Fatal("explicitOff admitted recovery")
-		}
-	}
-}
-
 func TestProbeBatchPrioritizesSelectedAndExternalTracks(t *testing.T) {
-	m := newManager(t, Config{})
-	in := input()
-	in.Tracks = nil
-	for i := 0; i < 32; i++ {
-		in.Tracks = append(in.Tracks, Track{Index: i, Codec: "subrip"})
-	}
-	in.Tracks[31].External = true
-	in.Tracks[31].Codec = "ass"
 	var mu sync.Mutex
 	var calls []int
-	in.Fetch = func(_ context.Context, t Track) ([]byte, string, error) {
+	fetch := func(_ context.Context, t Track) ([]byte, string, error) {
 		mu.Lock()
 		calls = append(calls, t.Index)
 		mu.Unlock()
 		return nil, "vtt", nil
 	}
+	wide := func() Input {
+		in := input()
+		in.Tracks = nil
+		for i := 0; i < 32; i++ {
+			in.Tracks = append(in.Tracks, Track{Index: i, Codec: "subrip"})
+		}
+		in.Tracks[31].External, in.Tracks[31].Codec = true, "ass"
+		in.Fetch = fetch
+		return in
+	}
+	m := newManager(t, Config{})
+	_ = m.Prepare(context.Background(), wide(), selected(10))
+	mu.Lock()
+	if len(calls) != 4 || calls[0] != 10 || calls[1] != 31 {
+		mu.Unlock()
+		t.Fatalf("probe order/budget: %v", calls)
+	}
+	calls = nil
+	mu.Unlock()
+	// A listing projection (no probe, no playback) must not promote its index:
+	// the normal selection boundary is what orders worker priority.
+	m = newManager(t, Config{})
+	in := wide()
+	projection := in
+	projection.PlaybackID = "listing"
+	index := 20
+	_ = m.Prepare(context.Background(), projection, Selection{Index: &index})
 	_ = m.Prepare(context.Background(), in, selected(10))
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 4 || calls[0] != 10 || calls[1] != 31 {
-		t.Fatalf("probe order/budget: %v", calls)
-	}
-}
-
-func TestCaptionlessVTTCanRecoverButHTMLCannot(t *testing.T) {
-	for _, body := range []string{"WEBVTT\n", "<!doctype html><html>upstream error</html>"} {
-		m := newManager(t, Config{})
-		in, reads := fixtureInput(t)
-		in.Fetch = func(context.Context, Track) ([]byte, string, error) { return []byte(body), "vtt", nil }
-		ready := m.Prepare(context.Background(), in, selected(0))
-		if strings.HasPrefix(body, "WEBVTT") {
-			if len(ready) != 1 || reads.Load() == 0 {
-				t.Fatal("empty VTT did not recover")
-			}
-		} else if len(ready) != 0 || reads.Load() != 0 {
-			t.Fatal("HTML error triggered recovery")
-		}
+	if len(calls) == 0 || calls[0] != 10 {
+		t.Fatalf("listing projection changed priority: %v", calls)
 	}
 }
 
@@ -684,21 +589,21 @@ func TestMovePlaybackMergesDestinationAndSurvivesLateOldStop(t *testing.T) {
 
 func blockedPreview(t *testing.T, m *Manager) (Input, <-chan struct{}) {
 	t.Helper()
-	in, _ := fixtureInput(t)
+	in := input()
 	in.PlaybackID = "preview:item:source"
 	started, stopped := make(chan struct{}), make(chan struct{})
-	in.Open = func(ctx context.Context, _, _ int64) (io.ReadCloser, error) {
+	in.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
 		close(started)
 		<-ctx.Done()
 		close(stopped)
-		return nil, ctx.Err()
+		return nil, "", ctx.Err()
 	}
 	index := 0
-	_ = m.Prepare(context.Background(), in, Selection{Probe: true, Recover: true, Index: &index})
+	_ = m.Prepare(context.Background(), in, Selection{Probe: true, Index: &index})
 	select {
 	case <-started:
 	case <-time.After(time.Second):
-		t.Fatal("preview did not start indexed work")
+		t.Fatal("preview did not start probe work")
 	}
 	return in, stopped
 }
@@ -770,7 +675,7 @@ func TestAdoptedPreviewGrantsFollowActualWithoutAffectingOtherSources(t *testing
 	preview := input()
 	preview.PlaybackID = "preview:item:source"
 	index := 0
-	previewReady := m.Prepare(context.Background(), preview, Selection{Probe: true, Recover: true, Index: &index})
+	previewReady := m.Prepare(context.Background(), preview, Selection{Probe: true, Index: &index})
 	waitIdle(t, m)
 	other := preview
 	other.SourceID, other.SourceKey, other.PlaybackID = "other-source", "other-key", "other-preview"

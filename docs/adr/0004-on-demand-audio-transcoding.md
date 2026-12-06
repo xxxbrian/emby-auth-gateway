@@ -192,7 +192,8 @@ FFmpeg reads a narrowly scoped internal HTTP source with Range support. The
 gateway remains responsible for upstream credentials, required headers, endpoint
 selection, redirects, refresh, and source-version checks. This endpoint requires
 no additional public port or deployment service. Credentials and expiring signed
-URLs are not cache identities or Admin data.
+URLs are not cache identities or Admin data. Audio reads serve the conversion
+only; the gateway no longer duplicates consumed bytes for Web subtitles.
 
 Upstream reconfiguration uses the existing authoritative exclusion boundary.
 Non-forced reconfiguration checks active conversion work directly. Each source
