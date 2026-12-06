@@ -535,12 +535,12 @@ func TestFragmentSequenceNumbersIncreaseAcrossMultiFragmentSegments(t *testing.T
 		// scans in but opens no segment; numbering must still distinguish it.
 		{name: "final keyframe at the duration", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
 			args: []string{"-t", "10.04", "-vf", "fps=25", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
-		// Moving one all-keyframe frame half a millisecond after its neighbor
-		// produces fragments inside one millisecond; truncating their times to
-		// milliseconds collides them.
+		// One all-keyframe frame inside its neighbor's millisecond truncates to
+		// one timestamp. TB works in timebase units, so FFmpeg 8.0 without the
+		// prescale option builds the same collision.
 		{name: "sub-millisecond keyframe spacing", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
 			args: []string{"-t", "10", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "1", "-bf", "0", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2",
-				"-bsf:v", "setts=ts=if(eq(N\\,97)\\,96012\\,N*1000):time_base=1/24000:prescale=1", "-video_track_timescale", "24000"}},
+				"-bsf:v", "setts=ts=if(eq(N\\,97)\\,4.0005/TB\\,N/24/TB)", "-video_track_timescale", "24000"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := ffmpegMake(t, test.container, test.args...)
