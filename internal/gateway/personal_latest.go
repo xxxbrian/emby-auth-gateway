@@ -62,25 +62,32 @@ func (s *Server) writeLatestItems(ex *proxyExchange) {
 			writePersonalError(w, "latest unavailable", fmt.Errorf("%w: load latest playback state: %w", ErrStoreUnavailable, err))
 			return
 		}
-		aggregates, err := s.personalPageAggregates(ctx, ex, entries, counts, true)
+		items := resolvedItemMaps(entries)
+		aggregates, err := s.aggregatesForItems(ctx, ex, items)
 		if err != nil {
 			writePersonalError(w, "latest unavailable", err)
 			return
 		}
 		if len(pq.filters) > 0 {
+			if err := counts.resolveMembership(ctx, ex.forUpstream(upstream), items, aggregates, true); err != nil {
+				writePersonalError(w, "latest unavailable", err)
+				return
+			}
 			entries = slices.DeleteFunc(entries, func(entry resolvedItem) bool {
 				id, _ := stringField(entry.item, "Id")
 				played := entry.state != nil && entry.state.Played
 				if aggregate := aggregateForItem(entry.item, id, aggregates); aggregate != nil && aggregate.KnownItemCount > 0 {
-					total := aggregateEpisodeTotal(entry.item, aggregate)
+					total := counts.episodeTotal(entry.item)
 					played = total > 0 && aggregate.PlayedCount >= total
 				}
 				return id == "" || !pq.matchesState(PlaybackState{Played: played})
 			})
 		}
 		if len(entries) >= limit || len(extracted) < requestLimit || requestLimit == latestBackfillLimit {
-			counts.save(ctx, s.store, nil)
-			writeJSON(w, backendStatus, s.rewritePersonalPage(ctx, ex, entries[:min(limit, len(entries))], aggregates))
+			entries = entries[:min(limit, len(entries))]
+			counts.apply(ctx, ex, resolvedItemMaps(entries), &aggregates, true)
+			counts.save(ctx, s.store)
+			writeJSON(w, backendStatus, s.rewritePersonalPage(ctx, ex, entries, aggregates))
 			return
 		}
 	}

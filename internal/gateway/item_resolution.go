@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -33,20 +34,22 @@ const (
 )
 
 type resolvedItem struct {
-	item     map[string]any
-	state    *PlaybackState
-	upstream upstreamRequestSnapshot
-	outcome  resolutionOutcome
-	full     bool
+	item       map[string]any
+	projection map[string]any
+	state      *PlaybackState
+	upstream   upstreamRequestSnapshot
+	outcome    resolutionOutcome
+	recency    time.Time
 }
 
 type itemResolutionRequest struct {
 	ids              []string
 	query            url.Values
-	includeScope     bool
 	sortBy           []string
 	match            func(map[string]any) bool
 	projectionWindow *localPage
+	stateFilter      PlaybackStateFilter
+	orderTime        map[string]time.Time
 
 	preloaded               map[string]*PlaybackState
 	repairEpisodeMembership bool
@@ -83,30 +86,22 @@ func (s *Server) fetchIDResolutionBatch(ctx context.Context, ex *proxyExchange, 
 	return batch, nil
 }
 
-// resolveItemsByID batch-fetches requested item IDs from upstream, enforces
-// scope-aware completeness before orphaning absent rows, reconciles identity
-// and metadata, and preserves each item's upstream snapshot.
-func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req itemResolutionRequest) ([]resolvedItem, error) {
-	session := ex.session
-	if len(req.ids) == 0 {
-		return nil, nil
-	}
-	requestQuery := resolutionQueryKeys(req.query)
-	q := queryForIDResolution(requestQuery, req.includeScope)
+func (req itemResolutionRequest) projections() (projection, verification url.Values) {
+	projection = queryForIDResolution(req.query, true)
+	verification = queryForBackendMembership(projection)
 	const evidence = "Type,MediaType,SeriesId,SeasonId,RecursiveItemCount,ChildCount,SortName,Path,ProviderIds"
-	if req.match != nil && hasExplicitItemFields(q) {
-		q.Add("Fields", evidence)
-		appendResolutionFields(q, req.sortBy)
+	verification.Set("Fields", evidence)
+	appendResolutionFields(verification, req.sortBy)
+	if hasExplicitItemFields(projection) {
+		projection.Add("Fields", evidence)
+		appendResolutionFields(projection, req.sortBy)
 	}
-	var verification url.Values
+	return projection, verification
+}
+
+func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req itemResolutionRequest) ([]resolvedItem, error) {
+	projection, verification := req.projections()
 	window := req.projectionWindow
-	if window != nil {
-		verification = queryForBackendMembership(q)
-		sortFields := lowerSet(req.sortBy)
-		fields := slices.DeleteFunc(splitFilterValues(queryValuesFold(q, "Fields")), func(field string) bool { return !sortFields[strings.ToLower(field)] })
-		verification["Fields"] = append(fields, evidence)
-		appendResolutionFields(verification, req.sortBy)
-	}
 	entries := make([]resolvedItem, 0, len(req.ids))
 	now := time.Now().UTC()
 	start := 0
@@ -116,15 +111,28 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 		}
 		full := window == nil || (window.limit > 0 && start < window.start+window.limit && start+len(batchIDs) > window.start)
 		start += len(batchIDs)
-		q := q
-		if !full {
-			q = verification
+		q := verification
+		if full {
+			q = projection
 		}
 		batch, err := s.fetchIDResolutionBatch(ctx, ex, upstreamRequestSnapshot{}, q, batchIDs)
 		if err != nil {
 			return nil, err
 		}
 		byID := resolvedItemsByID(batch.items)
+		var evidenceByID map[string]map[string]any
+		if full {
+			expected := make(map[string]string)
+			for _, id := range batchIDs {
+				if state := req.preloaded[id]; state != nil && state.Fingerprint != "" {
+					expected[id] = state.Fingerprint
+				}
+			}
+			evidenceByID, err = batch.completeProjectionEvidence(ctx, ex, verification, byID, expected)
+			if err != nil {
+				return nil, err
+			}
+		}
 		orphanMissing := (window == nil || req.repairEpisodeMembership) && batch.orphanMissing
 		for _, id := range batchIDs {
 			state := req.preloaded[id]
@@ -132,20 +140,27 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 			if !ok && (!orphanMissing || state == nil) {
 				continue
 			}
-			if ok && req.match != nil && !req.match(item) {
+			evidence := item
+			if verified := evidenceByID[id]; verified != nil {
+				evidence = verified
+			}
+			if ok && !req.match(evidence) {
 				continue
 			}
-			entry := resolvedItem{item: item, state: state, upstream: batch.upstream, outcome: resolutionKeep, full: full}
+			entry := resolvedItem{item: evidence, state: state, upstream: batch.upstream, outcome: resolutionKeep, recency: req.orderTime[id]}
+			if full {
+				entry.projection = item
+			}
 			if window != nil && state != nil {
 				preview := *state
-				entry.outcome = reconcileResolvedItem(&preview, item, ok, now)
+				entry.outcome = reconcileResolvedItem(&preview, evidence, ok, now)
 				entry.state = &preview
 			}
 			entries = append(entries, entry)
 		}
 	}
 	if window == nil {
-		if err := s.reconcileReadStates(ctx, session, entries, now, PlaybackState.ItemResolutionChangedFrom); err != nil {
+		if err := s.reconcileReadStates(ctx, ex.session, entries, now, PlaybackState.ItemResolutionChangedFrom); err != nil {
 			return nil, err
 		}
 		entries = slices.DeleteFunc(entries, func(entry resolvedItem) bool { return entry.outcome != resolutionKeep })
@@ -153,10 +168,45 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 	for index := range entries {
 		if entries[index].state == nil {
 			id, _ := stringField(entries[index].item, "Id")
-			entries[index].state = &PlaybackState{ItemID: id, SyntheticUserID: session.SyntheticUserID}
+			entries[index].state = &PlaybackState{ItemID: id}
 		}
 	}
 	return entries, nil
+}
+
+// completeProjectionEvidence checks identity fields omitted from an upstream default DTO.
+func (b itemResolutionBatch) completeProjectionEvidence(ctx context.Context, ex *proxyExchange, query url.Values, projected map[string]map[string]any, expected map[string]string) (map[string]map[string]any, error) {
+	var missing []string
+	for _, id := range slices.Sorted(maps.Keys(expected)) {
+		if item := projected[id]; item != nil && missingIdentityEvidence(expected[id], itemFingerprint(item)) {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	batch, err := ex.server.fetchIDResolutionBatch(ctx, ex, b.upstream, query, missing)
+	if err != nil {
+		return nil, err
+	}
+	evidence, completed := resolvedItemsByID(batch.items), make(map[string]map[string]any, len(missing))
+	for _, id := range missing {
+		if evidence[id] == nil || !fingerprintsCompatible(itemFingerprint(projected[id]), itemFingerprint(evidence[id])) {
+			return nil, errPersonalUpstream
+		}
+		completed[id] = evidence[id]
+	}
+	return completed, nil
+}
+
+func missingIdentityEvidence(expected, actual string) bool {
+	supplied := fingerprintParts(actual)
+	for key := range fingerprintParts(expected) {
+		if (key == "path" || strings.HasPrefix(key, "provider.")) && !supplied.Has(key) {
+			return true
+		}
+	}
+	return false
 }
 
 func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bool, now time.Time) resolutionOutcome {
@@ -203,7 +253,7 @@ func (s *Server) reconcileReadStates(ctx context.Context, session *Session, entr
 			if _, exists := pending[preview.ItemID]; !exists {
 				ids = append(ids, preview.ItemID)
 			}
-			pending[preview.ItemID] = resolvedItem{item: entry.item, outcome: resolutionUnconfirmed}
+			pending[preview.ItemID] = resolvedItem{item: entry.item, outcome: resolutionMissing}
 		}
 	}
 	if len(ids) == 0 {

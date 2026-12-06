@@ -28,7 +28,7 @@ type nextUpScan struct {
 	now     time.Time
 	states  map[string]*PlaybackState
 	changes map[string][]map[string]any
-	counts  []map[string]any
+	counts  []ItemChildCount
 }
 
 func (s *Server) writeNextUpItems(ex *proxyExchange) {
@@ -117,7 +117,7 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			}
 		}
 		if len(scan.counts) != 0 && ctx.Err() == nil {
-			learnChildCountsFromItems(ctx, s.store, ex.session, scan.counts)
+			_ = s.store.SaveItemChildCounts(ctx, scan.counts)
 		}
 		rewrite := ex.responseRewriter()
 		filterSubtitles := !ex.subtitlesFiltered && s.isSubtitleWebRequest(ex.r, ex.session)
@@ -238,7 +238,7 @@ func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url
 				return nil, list.upstream
 			}
 			if unscoped && list.learnChildCount && len(list.items) > 0 {
-				scan.counts = append(scan.counts, map[string]any{"Id": seriesID, "Type": "Series", "RecursiveItemCount": len(list.items)})
+				scan.counts = append(scan.counts, ItemChildCount{ItemID: episodeCountKey("Series", seriesID), ChildCount: len(list.items)})
 			}
 			if item, recency := scan.chooseEpisode(seriesID, list, explicit); item != nil {
 				results = append(results, nextUpResult{item: item, seriesID: seriesID, recency: recency})

@@ -13,7 +13,8 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 		return
 	}
 	resumable := true
-	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{Resumable: &resumable, IncludeOrphaned: true})
+	filter := PlaybackStateFilter{Resumable: &resumable, IncludeOrphaned: true}
+	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, filter)
 	if err != nil {
 		http.Error(w, "resume unavailable", http.StatusInternalServerError)
 		return
@@ -24,14 +25,18 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 	requestQuery := resolutionQueryKeys(r.URL.Query())
 	page := localPageFromQuery(r.URL.Query())
 	paged, total, err := s.resolveCandidatePage(ex, page, itemResolutionRequest{
-		ids:          playbackStateIDs(states),
-		query:        requestQuery,
-		includeScope: true,
-		preloaded:    playbackStatesByID(states),
+		ids:         playbackStateIDs(states),
+		query:       requestQuery,
+		preloaded:   playbackStatesByID(states),
+		stateFilter: filter,
 		match: func(item map[string]any) bool {
 			return itemMatchesResolutionQuery(item, requestQuery)
 		},
 	}, func(entries []resolvedItem) ([]resolvedItem, error) {
+		entries = slices.Clone(entries)
+		slices.SortStableFunc(entries, func(left, right resolvedItem) int {
+			return stateRecency(*right.state).Compare(stateRecency(*left.state))
+		})
 		seenSeries := map[string]bool{}
 		return slices.DeleteFunc(entries, func(entry resolvedItem) bool {
 			if entry.outcome != resolutionKeep || !entry.state.IsResumable() {

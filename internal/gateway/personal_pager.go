@@ -1,10 +1,12 @@
 package gateway
 
 import (
-	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
+	"maps"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 )
 
 const (
+	personalPageAttempts          = 3
 	personalNegativeMaxBatchLimit = 500
 	personalNegativeMaxFetches    = 50
 	negativeCursorTTL             = 30 * time.Second
@@ -53,63 +56,158 @@ func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req ite
 	if err != nil {
 		return nil, 0, err
 	}
-	kept, err := selectItems(verified)
-	if err != nil {
-		return nil, 0, err
+	byID := make(map[string]*resolvedItem, len(verified))
+	for index := range verified {
+		byID[verified[index].state.ItemID] = &verified[index]
 	}
-	paged, total := pageSlice(kept, page)
-	if req.projectionWindow == nil || len(paged) == 0 {
-		return paged, total, nil
-	}
-	hydrate := itemResolutionRequest{query: req.query, includeScope: req.includeScope, match: req.match}
-	var missing []*resolvedItem
-	for index := range paged {
-		entry := &paged[index]
-		entry.state = cmp.Or(req.preloaded[entry.state.ItemID], entry.state)
-		if !entry.full {
-			hydrate.ids = append(hydrate.ids, entry.state.ItemID)
-			missing = append(missing, entry)
+	now := time.Now().UTC()
+	for range personalPageAttempts {
+		kept, err := selectItems(verified)
+		if err != nil {
+			return nil, 0, err
+		}
+		paged, total := pageSlice(kept, page)
+		if req.projectionWindow == nil || len(paged) == 0 {
+			return paged, total, nil
+		}
+		if err := s.hydrateCandidates(ex, req, paged, byID); err != nil {
+			return nil, 0, err
+		}
+		stale, err := s.refreshCandidatePage(ex, paged, byID, req, now)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !stale {
+			return paged, total, nil
 		}
 	}
-	projected, err := s.resolveItemsByID(ctx, ex, hydrate)
-	if err != nil || len(projected) != len(missing) {
-		return nil, 0, cmp.Or(err, errPersonalUpstream)
-	}
-	for index, item := range projected {
-		entry := missing[index]
-		if itemFingerprint(item.item) != itemFingerprint(entry.item) {
-			return nil, 0, errPersonalUpstream
-		}
-		entry.item, entry.upstream = item.item, item.upstream
-	}
-	writes := paged
-	if req.repairEpisodeMembership {
-		writes = appendPageEpisodeRepairs(writes, verified, req.preloaded)
-	}
-	if err := s.reconcileReadStates(ctx, ex.session, writes, time.Now().UTC(), PlaybackState.ItemResolutionChangedFrom); err != nil {
-		return nil, 0, err
-	}
-	if slices.ContainsFunc(paged, func(entry resolvedItem) bool { return entry.outcome != resolutionKeep }) {
-		return nil, 0, errPersonalUpstream
-	}
-	return paged, total, nil
+	return nil, 0, errPersonalUpstream
 }
 
-func appendPageEpisodeRepairs(page, verified []resolvedItem, originals map[string]*PlaybackState) []resolvedItem {
+func (s *Server) hydrateCandidates(ex *proxyExchange, req itemResolutionRequest, page []resolvedItem, verified map[string]*resolvedItem) error {
+	var ids []string
+	for _, entry := range page {
+		if entry.projection == nil {
+			ids = append(ids, entry.state.ItemID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	projection, verification := req.projections()
+	ctx := ex.r.Context()
+	for batchIDs := range slices.Chunk(ids, personalIDBatchLimit) {
+		batch, err := s.fetchIDResolutionBatch(ctx, ex, upstreamRequestSnapshot{}, projection, batchIDs)
+		if err != nil {
+			return err
+		}
+		projected := resolvedItemsByID(batch.items)
+		expected := make(map[string]string, len(batchIDs))
+		for _, id := range batchIDs {
+			expected[id] = itemFingerprint(verified[id].item)
+		}
+		evidence, err := batch.completeProjectionEvidence(ctx, ex, verification, projected, expected)
+		if err != nil {
+			return err
+		}
+		for _, id := range batchIDs {
+			item := projected[id]
+			actual := itemFingerprint(item)
+			if evidence[id] != nil {
+				actual = itemFingerprint(evidence[id])
+			}
+			if item == nil || missingIdentityEvidence(expected[id], actual) || !fingerprintsCompatible(expected[id], actual) {
+				return errPersonalUpstream
+			}
+			verified[id].projection, verified[id].upstream = item, batch.upstream
+		}
+	}
+	return nil
+}
+
+func (s *Server) refreshCandidatePage(ex *proxyExchange, page []resolvedItem, verified map[string]*resolvedItem, req itemResolutionRequest, now time.Time) (bool, error) {
+	ctx := ex.r.Context()
+	states, err := s.store.ListPlaybackStates(ctx, ex.session.GatewayUserID, req.stateFilter)
+	if err != nil {
+		return false, fmt.Errorf("%w: reload candidate playback states: %w", ErrStoreUnavailable, err)
+	}
+	current, stale := playbackStatesByID(states), false
+	for id, entry := range verified {
+		fresh := current[id]
+		if reflect.DeepEqual(req.preloaded[id], fresh) {
+			continue
+		}
+		req.preloaded[id] = fresh
+		entry.outcome = resolutionMissing
+		if fresh != nil {
+			preview := *fresh
+			entry.outcome = reconcileResolvedItem(&preview, entry.item, entry.item != nil, now)
+			if recency := stateRecency(preview); !recency.Equal(stateRecency(*entry.state)) {
+				entry.recency = recency
+			}
+			entry.state = &preview
+		}
+		stale = true
+	}
+	if stale {
+		return true, nil
+	}
+	writes := make([]resolvedItem, 0, len(page))
+	for _, entry := range page {
+		if state := req.preloaded[entry.state.ItemID]; state != nil {
+			entry.state = state
+			writes = append(writes, entry)
+		}
+	}
+	if req.repairEpisodeMembership {
+		writes = appendPageEpisodeRepairs(writes, page, verified, req.preloaded)
+	}
+	if err := s.reconcileReadStates(ctx, ex.session, writes, now, PlaybackState.ItemResolutionChangedFrom); err != nil {
+		return false, err
+	}
+	for _, result := range writes {
+		entry := verified[result.state.ItemID]
+		before, after := *entry.state, *result.state
+		before.LastSeenAt, after.LastSeenAt = nil, nil
+		stale = stale || !reflect.DeepEqual(before, after) || entry.outcome != result.outcome
+		if recency := stateRecency(after); !recency.Equal(stateRecency(before)) {
+			entry.recency = recency
+		}
+		entry.state, entry.outcome = result.state, result.outcome
+	}
+	for index := range page {
+		page[index] = *verified[page[index].state.ItemID]
+	}
+	return stale, nil
+}
+
+func stripCandidateIdentityFields(page []resolvedItem, query url.Values) {
+	if !hasExplicitItemFields(query) {
+		return
+	}
+	requested := lowerSet(splitFilterValues(queryValuesFold(query, "Fields")))
+	for _, entry := range page {
+		maps.DeleteFunc(entry.projection, func(field string, _ any) bool {
+			field = strings.ToLower(field)
+			return (field == "path" || field == "providerids") && !requested[field]
+		})
+	}
+}
+
+func appendPageEpisodeRepairs(writes, page []resolvedItem, verified map[string]*resolvedItem, originals map[string]*PlaybackState) []resolvedItem {
 	seriesIDs, seasonIDs := aggregateItemIDs(resolvedItemMaps(page))
 	if len(seriesIDs)+len(seasonIDs) == 0 {
-		return page
+		return writes
 	}
 	paged := uniqueRequestedItemIDs(resolvedItemMaps(page), nil)
 	for _, entry := range verified {
 		after := entry.state
 		before := originals[after.ItemID]
 		if before != nil && !paged[after.ItemID] && episodeContainerMembership(*before, seriesIDs, seasonIDs) != episodeContainerMembership(*after, seriesIDs, seasonIDs) {
-			entry.state = before
-			page = append(page, entry)
+			writes = append(writes, resolvedItem{item: entry.item, state: before})
 		}
 	}
-	return page
+	return writes
 }
 
 func playbackStatesByID(states []PlaybackState) map[string]*PlaybackState {

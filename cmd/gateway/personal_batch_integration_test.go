@@ -77,7 +77,7 @@ func TestGatewayPersonalPageBatchesOverlayWithPBStore(t *testing.T) {
 	}
 	for index := range 6 {
 		id := "show-" + strconv.Itoa(index)
-		seedPersonalState(t, store, user, gateway.PlaybackState{ItemID: id + "-episode", ItemType: "Episode", SeriesID: id, Played: true})
+		seedPersonalState(t, store, user, gateway.PlaybackState{ItemID: id + "-episode", ItemType: "Episode", SeriesID: id})
 	}
 	for _, statement := range []string{
 		`CREATE TABLE page_writes (entry TEXT NOT NULL)`,
@@ -119,7 +119,7 @@ func TestGatewayPersonalPageBatchesOverlayWithPBStore(t *testing.T) {
 	}
 	if page[0].UserData["IsFavorite"] != true || page[1].UserData["IsFavorite"] != true ||
 		page[2].UserData["Played"] != false || page[2].UserData["UnplayedItemCount"] != nil ||
-		page[3].UserData["UnplayedItemCount"] != float64(3) {
+		page[3].UserData["UnplayedItemCount"] != float64(4) {
 		t.Errorf("page overlays = %#v", page[:4])
 	}
 	checkWrites := func(want []string) {
@@ -149,31 +149,57 @@ func TestGatewayPersonalPageBatchesOverlayWithPBStore(t *testing.T) {
 
 func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 	t.Parallel()
-	for _, rollback := range []bool{false, true} {
-		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
+	for _, test := range []struct {
+		name, target string
+		rollback     bool
+		paged        bool
+	}{
+		{"commit", "Items/Resume", false, false},
+		{"rollback", "Items/Resume", true, false},
+		{"resume backfill", "Items/Resume?ParentId=library&Limit=1", false, true},
+		{"favorites backfill", "Items?IsFavorite=true&ParentId=library&Limit=1", false, true},
+		{"off-page favorite removed", "Items?IsFavorite=true&ParentId=library&Limit=1", false, true},
+		{"resume reordered", "Items/Resume?ParentId=library&Limit=1", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			requested, reply := make(chan struct{}), make(chan struct{})
 			h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				close(requested)
-				select {
-				case <-reply:
-				case <-r.Context().Done():
-					return
+				query := r.URL.Query()
+				if !test.paged || (query.Get("Ids") == "first" && query.Get("EnableUserData") != "false") {
+					close(requested)
+					select {
+					case <-reply:
+					case <-r.Context().Done():
+						return
+					}
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = fmt.Fprint(w, `{"Items":[{"Id":"first","Name":"First","Type":"Movie"},{"Id":"second","Name":"Second","Type":"Movie"}],"TotalRecordCount":2}`)
+				items := []map[string]any{}
+				for id := range strings.SplitSeq(query.Get("Ids"), ",") {
+					name := "First"
+					if id == "second" {
+						name = "Second"
+					}
+					items = append(items, map[string]any{"Id": id, "Name": name, "Type": "Movie"})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": len(items)})
 			}))
 			user := h.loginUser(t, "alice", "syn-alice")
 			store := pbstore.New(h.app)
 			for index, id := range []string{"first", "second"} {
+				name := "Old"
+				if test.paged && index == 0 {
+					name = "First"
+				}
 				seedPersonalState(t, store, user, gateway.PlaybackState{
-					ItemID: id, ItemName: "Old", ItemType: "Movie", PlaybackPositionTicks: 100,
+					ItemID: id, ItemName: name, ItemType: "Movie", PlaybackPositionTicks: 100, IsFavorite: true, Fingerprint: "v1:type=movie",
 					UpdatedAt: time.Date(2024, 1, 2-index, 0, 0, 0, 0, time.UTC),
 				})
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/emby/Users/syn-alice/Items/Resume", nil)
+			request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/emby/Users/syn-alice/"+test.target, nil)
 			request.Header.Set("X-Emby-Token", user.token)
 			response, done := httptest.NewRecorder(), make(chan struct{})
 			go func() {
@@ -187,15 +213,24 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 			select {
 			case <-requested:
 			case <-done:
-				t.Fatalf("Resume returned before resolving: %d %s", response.Code, response.Body)
+				t.Fatalf("personal page returned before hydration: %d %s", response.Code, response.Body)
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
 			updated := time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC)
-			_, err := store.UpdatePlaybackState(ctx, user.id, "first", func(state *gateway.PlaybackState) {
+			changedID, remainingID := "first", "second"
+			reordered := test.name == "resume reordered"
+			if test.name == "off-page favorite removed" || reordered {
+				changedID, remainingID = remainingID, changedID
+			}
+			wantFavorite, wantPosition := !test.paged || reordered, int64(200)
+			if !wantFavorite {
+				wantPosition = 0
+			}
+			_, err := store.UpdatePlaybackState(ctx, user.id, changedID, func(state *gateway.PlaybackState) {
 				disliked := false
-				state.IsFavorite, state.Likes, state.PlayCount = true, &disliked, 2
-				state.PlaybackPositionTicks, state.UpdatedAt = 200, updated
+				state.IsFavorite, state.Likes, state.PlayCount = wantFavorite, &disliked, 2
+				state.PlaybackPositionTicks, state.UpdatedAt = wantPosition, updated
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -205,7 +240,7 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 				BEGIN SELECT RAISE(ABORT, 'resolution updated playback columns'); END`).Execute(); err != nil {
 				t.Fatal(err)
 			}
-			if rollback {
+			if test.rollback {
 				if _, err := h.app.DB().NewQuery(`CREATE TRIGGER reject_second_resolution BEFORE UPDATE ON user_item_data
 					WHEN NEW.item_id = 'second' BEGIN SELECT RAISE(ABORT, 'failed second resolution'); END`).Execute(); err != nil {
 					t.Fatal(err)
@@ -218,18 +253,35 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			wantStatus, wantTitle := http.StatusOK, "First"
-			if rollback {
+			if test.rollback {
 				wantStatus, wantTitle = http.StatusInternalServerError, "Old"
 			}
 			if response.Code != wantStatus {
-				t.Fatalf("Resume status = %d, want %d: %s", response.Code, wantStatus, response.Body)
+				t.Fatalf("personal page status = %d, want %d: %s", response.Code, wantStatus, response.Body)
 			}
-			first, err := store.FindPlaybackState(ctx, user.id, "first")
-			if err != nil || first.ItemName != wantTitle || !first.IsFavorite || first.Likes == nil || *first.Likes ||
-				first.PlayCount != 2 || first.PlaybackPositionTicks != 200 || !first.UpdatedAt.Equal(updated) {
-				t.Errorf("state after batch = %+v, err = %v, want title %q with concurrent playback and flags", first, err, wantTitle)
+			changed, err := store.FindPlaybackState(ctx, user.id, changedID)
+			if changedID == "second" {
+				wantTitle = "Old"
 			}
-			if !rollback {
+			if reordered {
+				wantTitle = "Second"
+			}
+			if err != nil || changed.ItemName != wantTitle || changed.IsFavorite != wantFavorite || changed.Likes == nil || *changed.Likes ||
+				changed.PlayCount != 2 || changed.PlaybackPositionTicks != wantPosition || !changed.UpdatedAt.Equal(updated) {
+				t.Errorf("state after batch = %+v, err = %v, want title %q with concurrent playback and flags", changed, err, wantTitle)
+			}
+			if test.paged {
+				wantTotal, visiblePosition := 1, float64(100)
+				if reordered {
+					remainingID, wantTotal, visiblePosition = changedID, 2, float64(wantPosition)
+				}
+				data := itemUserData(t, response.Body.Bytes(), remainingID)
+				var page struct{ TotalRecordCount int }
+				if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || page.TotalRecordCount != wantTotal ||
+					data["IsFavorite"] != true || data["PlaybackPositionTicks"] != visiblePosition {
+					t.Errorf("backfilled page = %s, err = %v", response.Body, err)
+				}
+			} else if !test.rollback {
 				data := itemUserData(t, response.Body.Bytes(), "first")
 				if data["IsFavorite"] != true || data["Likes"] != false || data["PlaybackPositionTicks"] != float64(200) {
 					t.Errorf("Resume returned stale playback data: %#v", data)
@@ -250,9 +302,14 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 	series := map[string]string{"0": "show-a", "5": "", "17": "show-a", "19": "show-drifted", "42": "show-b"}
 	oldPath := sha256.Sum256([]byte("/library/replaced.mkv"))
 	fingerprints := map[string]string{"19": "v1:path=" + base64.RawURLEncoding.EncodeToString(oldPath[:16])}
+	var swapOnHydration atomic.Bool
+	var hydrations atomic.Int32
 	h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		fields := strings.Split(query.Get("Fields"), ",")
+		fields := strings.Split(strings.ToLower(query.Get("Fields")), ",")
+		if swapOnHydration.Load() && query.Get("EnableUserData") != "false" {
+			hydrations.Add(1)
+		}
 		items := []map[string]any{}
 		for id := range strings.SplitSeq(query.Get("Ids"), ",") {
 			seriesID, exists := series[id]
@@ -265,7 +322,21 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 				item["Type"] = "Movie"
 			}
 			if query.Get("Fields") != "" && query.Get("Fields") != "*" {
-				maps.DeleteFunc(item, func(field string, _ any) bool { return field != "Id" && !slices.Contains(fields, field) })
+				maps.DeleteFunc(item, func(field string, _ any) bool {
+					return !slices.Contains([]string{"Id", "Type", "SeriesId"}, field) && !slices.Contains(fields, strings.ToLower(field))
+				})
+			} else if query.Get("Fields") != "*" && id != "42" {
+				delete(item, "Path")
+				delete(item, "ProviderIds")
+			}
+			if slices.Contains(fields, "datecreated") {
+				item["DateCreated"] = fmt.Sprintf("2024-01-%02dT00:00:00Z", len(id)*10+int(id[0]-'0'))
+			}
+			if swapOnHydration.Load() && hydrations.Load() > 0 {
+				if _, ok := item["Path"]; ok {
+					item["Path"] = "/library/moved.mkv"
+					item["ProviderIds"] = map[string]any{"Imdb": "tt-replaced"}
+				}
 			}
 			items = append(items, item)
 		}
@@ -287,8 +358,9 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 		{"Items/Resume?", []string{"0", "42"}},
 		{"Items?IsFavorite=true&", []string{"0", "17", "42"}},
 	} {
-		for _, params := range []string{"", "&Fields=", "&Fields=*", "&Fields=Overview", "&ParentId=library&Recursive=true&Fields=" + webFields} {
-			_, fields, _ := strings.Cut(params, "Fields=")
+		for _, params := range []string{"", "&Fields=", "&Fields=*", "&Fields=Overview", "&fields=Path,ProviderIds",
+			"&ParentId=library&Recursive=true", "&ParentId=library&Recursive=true&Fields=", "&ParentId=library&Recursive=true&Fields=" + webFields} {
+			_, fields, _ := strings.Cut(strings.Replace(params, "fields=", "Fields=", 1), "Fields=")
 			for _, page := range [][2]int{{1, 0}, {1, 1}, {1, 3}, {2, 0}, {3, 0}, {3, 1}, {20, 0}, {20, 1}} {
 				limit, start := page[0], page[1]
 				path := fmt.Sprintf("/emby/Users/syn-alice/%sIncludeItemTypes=Episode%s&Limit=%d&StartIndex=%d", test.endpoint, params, limit, start)
@@ -303,7 +375,12 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 				for _, item := range result.Items {
 					ids = append(ids, item["Id"].(string))
 					for field, expected := range projection {
-						if (fields == "" || fields == "*" || strings.Contains(fields, field)) && !reflect.DeepEqual(item[field], expected) {
+						wantField := fields == "" || fields == "*" || slices.Contains(strings.Split(fields, ","), field)
+						if (field == "Path" || field == "ProviderIds") && ((fields == "" && item["Id"] != "42") || !wantField) {
+							if _, present := item[field]; present {
+								t.Errorf("%s item %v: unexpected %s", path, item["Id"], field)
+							}
+						} else if wantField && !reflect.DeepEqual(item[field], expected) {
 							t.Errorf("%s item %v: %s = %v, want %v", path, item["Id"], field, item[field], expected)
 						}
 					}
@@ -319,6 +396,127 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 			if err != nil || offPage.SeriesID != "" || offPage.LastSeenAt != nil {
 				t.Errorf("verification repaired off-page episode: %+v, err = %v", offPage, err)
 			}
+		}
+	}
+	const sorted = "/emby/Users/syn-alice/Items?IsFavorite=true&ParentId=library&IncludeItemTypes=Episode&SortBy=DateCreated&SortOrder=Descending&Limit=1"
+	itemUserData(t, h.do(t, user, http.MethodGet, sorted, "", http.StatusOK), "42")
+	swapOnHydration.Store(true)
+	h.do(t, user, http.MethodGet, sorted+"&StartIndex=1", "", http.StatusBadGateway)
+	if hydrations.Load() != 1 {
+		t.Errorf("identity changed across %d hydration requests, want 1", hydrations.Load())
+	}
+}
+
+func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"Series", "Season"} {
+		for _, played := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/played=%t", kind, played), func(t *testing.T) {
+				t.Parallel()
+				const playedContainers = 7
+				items := make([]map[string]any, playedContainers+2)
+				for index := range items {
+					items[index] = map[string]any{"Id": strconv.Itoa(index), "Type": kind, "Name": fmt.Sprintf("%s %d", kind, index)}
+				}
+				var lookups, active, peak atomic.Int32
+				firstBatch := make(chan struct{})
+				h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					q := r.URL.Query()
+					w.Header().Set("Content-Type", "application/json")
+					if parent := q.Get("ParentId"); parent != "" {
+						concurrent, lookup := active.Add(1), lookups.Add(1)
+						defer active.Add(-1)
+						for previous := peak.Load(); concurrent > previous && !peak.CompareAndSwap(previous, concurrent); previous = peak.Load() {
+						}
+						switch lookup {
+						case 1:
+							select {
+							case <-firstBatch:
+							case <-time.After(2 * time.Second):
+								t.Error("first membership count was fetched serially")
+							}
+						case 2:
+							close(firstBatch)
+						}
+						if q.Get("IncludeItemTypes") != "Episode" || q.Get("Limit") != "0" {
+							t.Errorf("count query = %s", r.URL)
+						}
+						count := 1
+						if parent == strconv.Itoa(playedContainers) {
+							count = 2
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": count, "Items": []any{}})
+						return
+					}
+					rows := items
+					if q.Has("Ids") {
+						rows = []map[string]any{}
+						for id := range strings.SplitSeq(q.Get("Ids"), ",") {
+							index, err := strconv.Atoi(id)
+							if err == nil && index >= 0 && index < len(items) {
+								rows = append(rows, items[index])
+							}
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"Items": rows, "TotalRecordCount": len(rows)})
+				}))
+				user := h.loginUser(t, "alice", "syn-alice")
+				store := pbstore.New(h.app)
+				for index := range playedContainers + 1 {
+					id := strconv.Itoa(index)
+					state := gateway.PlaybackState{ItemID: "episode-" + id, ItemType: "Episode", Played: true,
+						UpdatedAt: time.Unix(int64(100-index), 0)}
+					if kind == "Series" {
+						state.SeriesID = id
+					} else {
+						state.SeasonID = id
+					}
+					seedPersonalState(t, store, user, state)
+				}
+				want := []string{"0", "1", "2", "3", "4", "5", "6"}
+				if !played {
+					want = []string{"7", "8"}
+				}
+				path := fmt.Sprintf("/emby/Users/syn-alice/Items?IsPlayed=%t&IncludeItemTypes=%s", played, kind)
+				for _, page := range [][2]int{{len(want) - 1, 1}, {0, 1}, {0, len(want)}, {0, 0}} {
+					start, limit := page[0], page[1]
+					target, end := path, len(want)
+					if limit > 0 {
+						target, end = fmt.Sprintf("%s&StartIndex=%d&Limit=%d", path, start, limit), start+limit
+					}
+					var result struct {
+						Items []struct {
+							ID       string
+							UserData struct{ Played bool }
+						}
+						TotalRecordCount int
+						StartIndex       int
+					}
+					if err := json.Unmarshal(h.do(t, user, http.MethodGet, target, "", http.StatusOK), &result); err != nil {
+						t.Fatal(err)
+					}
+					got := make([]string, 0, len(result.Items))
+					for _, item := range result.Items {
+						got = append(got, item.ID)
+						if item.UserData.Played != played {
+							t.Errorf("%s Played = %t, want %t", item.ID, item.UserData.Played, played)
+						}
+					}
+					if !slices.Equal(got, want[start:end]) || result.TotalRecordCount != len(want) || result.StartIndex != start {
+						t.Errorf("%s: IDs = %v, total = %d, start = %d, want %v, %d, %d", target, got, result.TotalRecordCount, result.StartIndex, want[start:end], len(want), start)
+					}
+				}
+				states, err := store.ListPlaybackStates(t.Context(), user.id, gateway.PlaybackStateFilter{IncludeOrphaned: true})
+				if err != nil || len(states) != playedContainers+1 {
+					t.Errorf("episode rows = %d, err = %v, want %d and no container rows", len(states), err, playedContainers+1)
+				}
+				if got := lookups.Load(); got != playedContainers+1 {
+					t.Errorf("cold count lookups across pages = %d, want %d", got, playedContainers+1)
+				}
+				if peak.Load() < 2 || peak.Load() > 5 {
+					t.Errorf("concurrent membership lookups = %d, want 2 to 5", peak.Load())
+				}
+			})
 		}
 	}
 }

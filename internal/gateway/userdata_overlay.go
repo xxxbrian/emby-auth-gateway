@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,7 +40,7 @@ func (s *Server) rewriteAndOverlayJSON(ctx context.Context, ex *proxyExchange, v
 		overlayErr = err
 		s.noteOverlayFailure(ctx, ex)
 	}
-	counts.save(ctx, s.store, nil)
+	counts.save(ctx, s.store)
 	v = ex.responseRewriter().rewriteJSONValue(v)
 	for _, entry := range entries {
 		overlayItemUserData(entry.item, entry.state, aggregates)
@@ -66,9 +68,7 @@ func (s *Server) reconcilePageItems(ctx context.Context, ex *proxyExchange, item
 		id, _ := stringField(item, "Id")
 		entries = append(entries, resolvedItem{item: item, state: states[id], upstream: ex.upstream})
 	}
-	if err := s.reconcileReadStates(ctx, ex.session, entries, time.Now().UTC(), PlaybackState.ItemResolutionChangedFrom); err != nil {
-		readErr = err
-	}
+	readErr = cmp.Or(s.reconcileReadStates(ctx, ex.session, entries, time.Now().UTC(), PlaybackState.ItemResolutionChangedFrom), readErr)
 	for index := range entries {
 		if entries[index].outcome != resolutionKeep {
 			entries[index].state = nil
@@ -87,17 +87,21 @@ func resolvedItemMaps(entries []resolvedItem) []map[string]any {
 
 func (s *Server) personalPageAggregates(ctx context.Context, ex *proxyExchange, entries []resolvedItem, counts *pageChildCounts, learnExplicit bool) (PlaybackAggregates, error) {
 	items := resolvedItemMaps(entries)
+	aggregates, err := s.aggregatesForItems(ctx, ex, items)
+	counts.apply(ctx, ex, items, &aggregates, learnExplicit)
+	return aggregates, err
+}
+
+func (s *Server) aggregatesForItems(ctx context.Context, ex *proxyExchange, items []map[string]any) (PlaybackAggregates, error) {
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	if len(seriesIDs)+len(seasonIDs) == 0 {
 		return PlaybackAggregates{}, nil
 	}
 	aggregates, err := s.store.ListPlaybackAggregates(ctx, ex.session.GatewayUserID, seriesIDs, seasonIDs)
 	if err != nil {
-		aggregates = PlaybackAggregates{}
-		err = fmt.Errorf("%w: load playback aggregates: %w", ErrStoreUnavailable, err)
+		return PlaybackAggregates{}, fmt.Errorf("%w: load playback aggregates: %w", ErrStoreUnavailable, err)
 	}
-	counts.apply(ctx, ex, items, &aggregates, learnExplicit)
-	return aggregates, err
+	return aggregates, nil
 }
 
 type pageChildCounts struct {
@@ -111,24 +115,24 @@ func newPageChildCounts() *pageChildCounts {
 }
 
 func (c *pageChildCounts) load(ctx context.Context, store Store, items []map[string]any, learnExplicit bool) {
-	var keys []string
+	var countsToLoad []string
 	for _, item := range items {
 		id, _ := stringField(item, "Id")
 		kind, _ := stringField(item, "Type")
 		if id == "" || !isPlaybackContainer(kind) {
 			continue
 		}
-		if !learnExplicit && itemChildCount(item) > 0 {
+		if itemChildCount(item) > 0 && !learnExplicit {
 			continue
 		}
 		key := episodeCountKey(kind, id)
 		if _, loaded := c.cached[key]; !loaded {
 			c.cached[key] = 0
-			keys = append(keys, key)
+			countsToLoad = append(countsToLoad, key)
 		}
 	}
-	if len(keys) != 0 {
-		counts, _ := store.ListItemChildCounts(ctx, keys)
+	if len(countsToLoad) != 0 {
+		counts, _ := store.ListItemChildCounts(ctx, countsToLoad)
 		for key, count := range counts {
 			c.cached[key] = count.ChildCount
 		}
@@ -176,25 +180,60 @@ func (c *pageChildCounts) lookup(ctx context.Context, ex *proxyExchange, kind, i
 		count = ex.server.fetchItemChildCount(ctx, ex, id)
 		c.observed[key] = count
 	}
-	return count
+	return max(count, 0)
+}
+
+func (c *pageChildCounts) resolveMembership(ctx context.Context, ex *proxyExchange, items []map[string]any, aggregates PlaybackAggregates, learnExplicit bool) error {
+	c.load(ctx, ex.server.store, items, learnExplicit)
+	missing := map[string]string{}
+	for _, item := range items {
+		id, _ := stringField(item, "Id")
+		kind, _ := stringField(item, "Type")
+		aggregate := aggregateForItem(item, id, aggregates)
+		if aggregate == nil || aggregate.PlayedCount == 0 {
+			continue
+		}
+		key := episodeCountKey(kind, id)
+		observed, resolved := c.observed[key]
+		if itemChildCount(item) == 0 && (!resolved || observed < 0) && c.cached[key] == 0 {
+			missing[key] = id
+		}
+	}
+	for batch := range slices.Chunk(slices.Sorted(maps.Keys(missing)), aggregateChildCountLookups) {
+		var group sync.WaitGroup
+		var totals [aggregateChildCountLookups]int
+		for index, key := range batch {
+			group.Go(func() {
+				probe := *ex
+				totals[index] = ex.server.fetchItemChildCount(ctx, &probe, missing[key])
+			})
+		}
+		group.Wait()
+		for index, key := range batch {
+			count := totals[index]
+			if count < 0 {
+				return errPersonalUpstream
+			}
+			c.observed[key] = count
+		}
+	}
+	return nil
+}
+
+func (c *pageChildCounts) episodeTotal(item map[string]any) int {
+	id, _ := stringField(item, "Id")
+	kind, _ := stringField(item, "Type")
+	return cmp.Or(itemChildCount(item), c.known(episodeCountKey(kind, id)))
 }
 
 func (c *pageChildCounts) known(key string) int {
-	return cmp.Or(c.observed[key], c.cached[key])
+	return cmp.Or(max(c.observed[key], 0), c.cached[key])
 }
 
-func (c *pageChildCounts) save(ctx context.Context, store Store, page []resolvedItem) {
-	if len(c.observed) == 0 {
-		return
-	}
-	visible := make(map[string]bool, len(page))
-	for _, entry := range page {
-		kind, _ := stringField(entry.item, "Type")
-		visible[episodeCountKey(kind, entry.state.ItemID)] = true
-	}
+func (c *pageChildCounts) save(ctx context.Context, store Store) {
 	var counts []ItemChildCount
 	for key, count := range c.observed {
-		if count > 0 && count != c.cached[key] && (page == nil || visible[key]) {
+		if count > 0 && count != c.cached[key] {
 			counts = append(counts, ItemChildCount{ItemID: key, ChildCount: count})
 		}
 	}
@@ -209,16 +248,17 @@ func (s *Server) fetchItemChildCount(ctx context.Context, ex *proxyExchange, ite
 	q.Set("Recursive", "true")
 	q.Set("IncludeItemTypes", "Episode")
 	q.Set("Limit", "0")
+	q.Set("EnableTotalRecordCount", "true")
 	value, status, _, err := s.fetchBackendJSON(ctx, ex, userItemsPath(ex.session.SyntheticUserID), q.Encode())
 	if err != nil || status < 200 || status >= 300 {
-		return 0
+		return -1
 	}
 	// Limit=0 responses must expose TotalRecordCount; never trust len(Items)
 	// because a partial page would poison the child-count cache.
-	if total, ok := totalRecordCount(value); ok && total > 0 {
+	if total, ok := totalRecordCount(value); ok && total >= 0 {
 		return total
 	}
-	return 0
+	return -1
 }
 
 func (s *Server) writeCandidatePage(ex *proxyExchange, page localPage, entries []resolvedItem, total int, counts *pageChildCounts) {
@@ -227,7 +267,11 @@ func (s *Server) writeCandidatePage(ex *proxyExchange, page localPage, entries [
 	if err != nil {
 		s.noteOverlayFailure(ctx, ex)
 	}
-	counts.save(ctx, s.store, entries)
+	counts.save(ctx, s.store)
+	stripCandidateIdentityFields(entries, ex.r.URL.Query())
+	for index, entry := range entries {
+		entries[index].item = entry.projection
+	}
 	items := s.rewritePersonalPage(ctx, ex, entries, aggregates)
 	writeJSON(ex.w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
 }
@@ -463,10 +507,7 @@ func applyAggregateUserData(userData map[string]any, item map[string]any, aggreg
 }
 
 func aggregateEpisodeTotal(item map[string]any, aggregate *PlaybackAggregate) int {
-	if total := itemChildCount(item); total > 0 {
-		return total
-	}
-	return aggregate.TotalItemCount
+	return cmp.Or(itemChildCount(item), aggregate.TotalItemCount)
 }
 
 func playedPercentageForItem(state *PlaybackState, item map[string]any) (float64, bool) {
