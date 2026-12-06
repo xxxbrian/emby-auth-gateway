@@ -135,6 +135,11 @@ func splitTransport(r io.Reader, spec runSpec) error {
 					if next >= spec.End {
 						return errWindowReady
 					}
+					if next >= spec.Start && spec.Allow != nil {
+						if err = spec.Allow(next); err != nil {
+							return err
+						}
+					}
 					index = next
 					if index >= spec.Start {
 						if len(pat) == 0 || len(pmt) == 0 {
@@ -144,8 +149,10 @@ func splitTransport(r io.Reader, spec runSpec) error {
 						if err != nil {
 							return err
 						}
-						buffer = append(buffer, pat...)
-						buffer = append(buffer, pmt...)
+						if current != nil {
+							buffer = append(buffer, pat...)
+							buffer = append(buffer, pmt...)
+						}
 					}
 				}
 			}

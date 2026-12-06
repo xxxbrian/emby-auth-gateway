@@ -24,16 +24,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const lookaheadSegments = 4
+const (
+	initialInputChunkBytes = 1 << 20
+	maxInputChunkBytes     = 8 << 20
+)
 
 type Manager struct {
 	cfg         Config
+	deps        runtimeDeps
 	ctx         context.Context
 	cancel      context.CancelFunc
 	mu          sync.Mutex
 	jobs        map[string]*job
-	inputs      map[string]*job
-	queue       chan *job
+	inputs      map[string]*runClaim
+	queue       []*job
+	queueWake   chan struct{}
 	probes      chan struct{}
 	cache       *catalog
 	lock        *os.File
@@ -46,9 +51,15 @@ type Manager struct {
 	observation atomic.Pointer[Observation]
 	recent      []JobView
 }
+
+type prepareAttempt struct {
+	done chan struct{}
+	err  error
+}
+
 type job struct {
 	playbackID, replacement string
-	id, inputKey            string
+	id                      string
 	identity                Identity
 	source                  Source
 	plan                    Plan
@@ -56,15 +67,26 @@ type job struct {
 	ctx                     context.Context
 	cancel                  context.CancelFunc
 	timeline                Timeline
-	prepared                chan struct{}
-	prepareErr              error
+	prepare                 *prepareAttempt
+	everPrepared            bool
 	preparing               bool
 	changed                 chan struct{}
 	demands                 map[int]*demand
 	nextDemand              uint64
-	queued, running, closed bool
+	queued, closed          bool
 	state, failure          string
-	runCancel               context.CancelFunc
+	terminalFailure         string
+	transientFailures       int
+	retryAfter              time.Time
+	run                     *runClaim
+	waitingHorizon          bool
+	retireOnStop            bool
+	stopRequested           bool
+	runStart, runCursor     int
+	runNext, runLastServed  int
+	runHorizon              int
+	preemptTimer            *time.Timer
+	retryTimer              *time.Timer
 	generation              uint64
 	runs                    int
 	pid                     int
@@ -76,11 +98,14 @@ type job struct {
 	positionAt              *time.Time
 	requested, produced     int64
 	runStarted              time.Time
+	runActiveSince          time.Time
+	runActiveDuration       time.Duration
 	runStartTicks           int64
 }
 type demand struct {
 	count int
 	order uint64
+	err   error
 }
 
 func New(ctx context.Context, cfg Config) (*Manager, error) {
@@ -127,12 +152,18 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	return startManager(ctx, cfg, root, lock, version, decoders, defaultRuntimeDeps(cfg))
+}
+
+func startManager(ctx context.Context, cfg Config, root string, lock *os.File, version string, decoders map[string]bool, deps runtimeDeps) (*Manager, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	m := &Manager{cfg: cfg, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, inputs: map[string]*job{}, queue: make(chan *job, cfg.MaxJobs), probes: make(chan struct{}, cfg.Workers), cache: &catalog{root: root, budget: cfg.CacheBytes, entries: map[string]*artifact{}}, lock: lock, version: version, decoders: decoders}
+	m := &Manager{cfg: cfg, deps: deps, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, inputs: map[string]*runClaim{}, queueWake: make(chan struct{}, 1), probes: make(chan struct{}, cfg.Workers), cache: &catalog{root: root, budget: cfg.CacheBytes, entries: map[string]*artifact{}}, lock: lock, version: version, decoders: decoders}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		cancel()
-		_ = lock.Close()
+		if lock != nil {
+			_ = lock.Close()
+		}
 		return nil, err
 	}
 	m.inputBase = "http://" + listener.Addr().String() + "/input/"
@@ -253,17 +284,77 @@ func (m *Manager) Create(identity Identity, source Source, plan Plan, start int6
 	if m.closed {
 		return "", ErrNotFound
 	}
-	if len(m.jobs) >= m.cfg.MaxJobs {
+	now := m.now()
+	m.reapExpiredLocked(now)
+	ownerCap := m.deps.maxJobsPerOwner
+	if ownerCap <= 0 {
+		ownerCap = defaultMaxJobsPerOwner(m.cfg.MaxJobs)
+	}
+	ownerCount := 0
+	for _, existing := range m.jobs {
+		if existing.identity.Owner == identity.Owner {
+			ownerCount++
+		}
+	}
+	if ownerCount >= ownerCap || len(m.jobs) >= m.cfg.MaxJobs {
+		if m.evictOldestIdleOwnerJobLocked(identity.Owner) {
+			ownerCount--
+		}
+	}
+	if ownerCount >= ownerCap || len(m.jobs) >= m.cfg.MaxJobs {
 		return "", ErrCapacity
 	}
 	id := "eag-" + token()
 	ctx, cancel := context.WithCancel(m.ctx)
-	now := time.Now()
-	j := &job{id: id, inputKey: token(), identity: identity, source: source, plan: plan, initial: start, ctx: ctx, cancel: cancel, changed: make(chan struct{}), demands: map[int]*demand{}, state: "ready", created: now, lastUse: now}
+	j := &job{id: id, identity: identity, source: source, plan: plan, initial: start, ctx: ctx, cancel: cancel, changed: make(chan struct{}), demands: map[int]*demand{}, state: "ready", runNext: -1, runLastServed: -1, created: now, lastUse: now}
 	m.jobs[id] = j
 	j.playbackID = id
-	m.inputs[j.inputKey] = j
 	return id, nil
+}
+
+func (m *Manager) isIdleLocked(j *job) bool {
+	return !j.closed && j.run == nil && !j.queued && !j.preparing && len(j.demands) == 0
+}
+
+func (m *Manager) jobExpiredLocked(j *job, now time.Time) bool {
+	if !m.isIdleLocked(j) {
+		return false
+	}
+	ttl := m.cfg.IdleTTL
+	if !j.everPrepared || j.retireOnStop {
+		unprepared := m.deps.unpreparedTTL
+		if unprepared <= 0 {
+			unprepared = defaultUnpreparedTTL
+		}
+		ttl = min(ttl, unprepared)
+	}
+	return now.Sub(j.lastUse) > ttl
+}
+
+func (m *Manager) reapExpiredLocked(now time.Time) {
+	for _, j := range sortedJobs(m.jobs) {
+		if m.jobExpiredLocked(j, now) {
+			m.end(j)
+		}
+	}
+}
+
+func (m *Manager) evictOldestIdleOwnerJobLocked(owner string) bool {
+	var oldest *job
+	for _, j := range m.jobs {
+		if j.identity.Owner != owner || !m.isIdleLocked(j) {
+			continue
+		}
+		if oldest == nil || j.lastUse.Before(oldest.lastUse) ||
+			(j.lastUse.Equal(oldest.lastUse) && (j.created.Before(oldest.created) || (j.created.Equal(oldest.created) && j.id < oldest.id))) {
+			oldest = j
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	m.end(oldest)
+	return true
 }
 
 func (m *Manager) get(owner, id string) (*job, error) {
@@ -293,62 +384,94 @@ func (m *Manager) Container(owner, id string) string {
 func changed(j *job) { close(j.changed); j.changed = make(chan struct{}) }
 
 func (m *Manager) prepare(ctx context.Context, owner, id string) (*job, error) {
+retry:
 	m.mu.Lock()
 	j, err := m.get(owner, id)
 	if err != nil {
 		m.mu.Unlock()
 		return nil, err
 	}
-	j.lastUse = time.Now()
-	if j.prepared == nil {
-		j.prepared = make(chan struct{})
-		j.preparing = true
-		j.state = "preparing"
+	now := m.now()
+	j.lastUse = now
+	if j.everPrepared {
+		m.mu.Unlock()
+		return j, nil
+	}
+	if j.terminalFailure != "" {
+		err := codeError(j.terminalFailure)
+		m.mu.Unlock()
+		return nil, err
+	}
+	if j.prepare == nil {
+		if !j.retryAfter.IsZero() && now.Before(j.retryAfter) {
+			wait, ch := j.retryAfter.Sub(now), j.changed
+			m.mu.Unlock()
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-j.ctx.Done():
+				timer.Stop()
+				return nil, ErrNotFound
+			case <-ch:
+				timer.Stop()
+			case <-timer.C:
+			}
+			goto retry
+		}
+		attempt := &prepareAttempt{done: make(chan struct{})}
+		j.prepare, j.preparing, j.state, j.failure = attempt, true, "preparing", ""
 		m.wg.Add(1)
 		go func() {
 			defer m.wg.Done()
-			ctx, cancel := context.WithTimeout(j.ctx, 30*time.Second)
+			probeCtx, cancel := context.WithTimeout(j.ctx, 30*time.Second)
 			defer cancel()
 			var timeline Timeline
 			var err error
 			select {
 			case m.probes <- struct{}{}:
-				timeline, err = ReadTimeline(ctx, j.source)
+				timeline, err = m.deps.probe(probeCtx, j.source)
 				<-m.probes
-			case <-ctx.Done():
-				err = ctx.Err()
+			case <-probeCtx.Done():
+				err = probeCtx.Err()
 			}
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			j.preparing = false
-			j.timeline, j.prepareErr = timeline, err
+			j.preparing, attempt.err = false, err
 			if !j.closed {
-				if err != nil {
-					j.state = "failed"
-					j.failure = errorCode(err)
-				} else {
-					j.state = "ready"
+				switch {
+				case err == nil:
+					j.timeline, j.everPrepared, j.transientFailures, j.failure, j.retryAfter, j.state = timeline, true, 0, "", time.Time{}, "ready"
+				case errors.Is(err, context.Canceled):
+					j.prepare, j.state = nil, "ready"
+				default:
+					if !isTerminalError(err) {
+						j.prepare = nil
+					}
+					m.recordFailureLocked(j, err)
 				}
 			}
-			close(j.prepared)
+			close(attempt.done)
 			changed(j)
 		}()
 	}
-	done := j.prepared
+	attempt := j.prepare
 	m.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-j.ctx.Done():
 		return nil, ErrNotFound
-	case <-done:
+	case <-attempt.done:
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if j.closed {
+	closed := j.closed
+	m.mu.Unlock()
+	if closed {
 		return nil, ErrNotFound
 	}
-	return j, j.prepareErr
+	return j, attempt.err
 }
 
 func (m *Manager) Manifest(ctx context.Context, owner, id string) (string, error) {
@@ -377,21 +500,6 @@ func (m *Manager) Manifest(ctx context.Context, owner, id string) (string, error
 	return b.String(), nil
 }
 
-func (m *Manager) enqueue(j *job) {
-	if j.queued || j.running || j.closed {
-		return
-	}
-	j.queued = true
-	j.state = "queued"
-	select {
-	case m.queue <- j:
-	default:
-		j.queued = false
-		j.state, j.failure = "failed", "capacity_exhausted"
-		changed(j)
-	}
-}
-
 // Open waits for one immutable artifact and returns a pinned reader. Init data
 // is small bounded metadata and survives media-cache eviction for this plan.
 func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.ReadSeekCloser, int64, error) {
@@ -405,9 +513,23 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.WorkTimeout+10*time.Second)
 	defer cancel()
 	m.mu.Lock()
-	j.nextDemand++
+	if j.closed {
+		m.mu.Unlock()
+		return nil, 0, ErrNotFound
+	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return nil, 0, err
+	}
+	j.lastUse = m.now()
+	if reader, size, ok := m.tryServeCachedLocked(j, index); ok {
+		j.stopRequested = false
+		m.mu.Unlock()
+		return reader, size, nil
+	}
 	d := j.demands[index]
 	if d == nil {
+		j.nextDemand++
 		d = &demand{order: j.nextDemand}
 		j.demands[index] = d
 	}
@@ -415,6 +537,7 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 	if index >= 0 {
 		m.cache.protect(j.id+"/"+strconv.Itoa(index), 1)
 	}
+	j.stopRequested = false
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -423,8 +546,9 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 		if index >= 0 {
 			m.cache.protect(j.id+"/"+strconv.Itoa(index), -1)
 		}
-		if d.count == 0 {
+		if d.count == 0 && j.demands[index] == d {
 			delete(j.demands, index)
+			m.onDemandRemovedLocked(j)
 		}
 	}()
 	for {
@@ -433,28 +557,28 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 			m.mu.Unlock()
 			return nil, 0, ErrNotFound
 		}
-		j.lastUse = time.Now()
-		if index == -1 && j.init != nil {
-			data := j.init
+		j.lastUse = m.now()
+		if d.err != nil {
+			err := d.err
 			m.mu.Unlock()
-			return &memoryFile{Reader: strings.NewReader(string(data))}, int64(len(data)), nil
+			return nil, 0, err
 		}
-		if index >= 0 {
-			if f, e := m.cache.open(j.id + "/" + strconv.Itoa(index)); e == nil {
-				m.mu.Unlock()
-				return f, f.entry.size, nil
+		if reader, size, ok := m.tryServeCachedLocked(j, index); ok {
+			m.mu.Unlock()
+			return reader, size, nil
+		}
+		if j.terminalFailure != "" {
+			err := codeError(j.terminalFailure)
+			m.mu.Unlock()
+			return nil, 0, err
+		}
+		if j.run != nil {
+			if index >= 0 && index >= j.runCursor && index < j.runCursor+lookaheadSegments {
+				j.requested = j.timeline.Cuts[index]
 			}
-		}
-		if j.failure != "" {
-			code := j.failure
-			m.mu.Unlock()
-			return nil, 0, codeError(code)
-		}
-		m.enqueue(j)
-		if j.failure != "" {
-			code := j.failure
-			m.mu.Unlock()
-			return nil, 0, codeError(code)
+			m.updateRunHorizonLocked(j)
+		} else {
+			m.scheduleLocked(j)
 		}
 		ch := j.changed
 		m.mu.Unlock()
@@ -468,130 +592,35 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 	}
 }
 
+func (m *Manager) tryServeCachedLocked(j *job, index int) (io.ReadSeekCloser, int64, bool) {
+	if index == -1 {
+		if j.init == nil {
+			return nil, 0, false
+		}
+		data := j.init
+		if j.run != nil && j.runLastServed < j.runStart {
+			j.runLastServed = j.runStart
+			m.updateRunHorizonLocked(j)
+		}
+		return &memoryFile{Reader: strings.NewReader(string(data))}, int64(len(data)), true
+	}
+	f, err := m.cache.open(j.id + "/" + strconv.Itoa(index))
+	if err != nil {
+		return nil, 0, false
+	}
+	if j.run != nil && index >= j.runStart && index < j.runCursor+lookaheadSegments {
+		if index > j.runLastServed {
+			j.runLastServed = index
+		}
+		j.requested = j.timeline.Cuts[index]
+		m.updateRunHorizonLocked(j)
+	}
+	return f, f.entry.size, true
+}
+
 type memoryFile struct{ *strings.Reader }
 
 func (*memoryFile) Close() error { return nil }
-
-func (m *Manager) worker() {
-	defer m.wg.Done()
-	for {
-		select {
-		case <-m.ctx.Done():
-			return
-		case j := <-m.queue:
-			m.work(j)
-		}
-	}
-}
-func (m *Manager) work(j *job) {
-	m.mu.Lock()
-	j.queued = false
-	if j.closed || j.prepareErr != nil {
-		m.mu.Unlock()
-		return
-	}
-	start := -1
-	order := ^uint64(0)
-	for index, d := range j.demands {
-		if d.count <= 0 || index == -1 && j.init != nil || index >= 0 && m.cache.has(j.id+"/"+strconv.Itoa(index)) {
-			continue
-		}
-		if d.order < order {
-			order = d.order
-			start = index
-			if start == -1 {
-				start = j.timeline.Segment(j.initial)
-			}
-		}
-	}
-	if start < 0 {
-		j.state = "ready"
-		m.mu.Unlock()
-		return
-	}
-	end := min(j.timeline.Len(), start+lookaheadSegments)
-	ctx, cancel := context.WithTimeout(j.ctx, m.cfg.WorkTimeout)
-	j.runCancel = cancel
-	j.generation++
-	generation := j.generation
-	j.running = true
-	j.state = "producing"
-	j.runs++
-	j.requested = j.timeline.Cuts[start]
-	j.runStartTicks = j.timeline.Cuts[max(0, start-1)]
-	j.produced = j.runStartTicks
-	j.runStarted = time.Now()
-	changed(j)
-	m.mu.Unlock()
-	valid := func() bool { return !j.closed && j.generation == generation }
-	err := runFFmpeg(ctx, m.cfg.FFmpegPath, runSpec{Input: m.inputBase + j.inputKey, Plan: j.plan, Timeline: j.timeline, Start: start, End: end,
-		Started: func(pid int) {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			if valid() {
-				j.pid = pid
-			}
-		},
-		Init: func(data []byte, tracks []movieTrack) error {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			if !valid() {
-				return context.Canceled
-			}
-			if j.init == nil {
-				j.init = append([]byte(nil), data...)
-				j.tracks = tracks
-				changed(j)
-			} else if !sameTracks(j.tracks, tracks) {
-				return ErrSource
-			}
-			return nil
-		},
-		Writer: func(index int) (*cacheWriter, error) {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			if !valid() {
-				return nil, context.Canceled
-			}
-			return m.cache.begin(j.id + "/" + strconv.Itoa(index))
-		},
-		Commit: func(index int, w *cacheWriter) error {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			if !valid() {
-				return context.Canceled
-			}
-			if err := w.commit(); err != nil {
-				return err
-			}
-			j.produced = j.timeline.Cuts[index+1]
-			changed(j)
-			return nil
-		},
-	})
-	cancel()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	j.running = false
-	j.runCancel = nil
-	j.pid = 0
-	if !j.closed {
-		j.state = "ready"
-		if err != nil && !errors.Is(err, context.Canceled) {
-			j.state = "failed"
-			j.failure = errorCode(err)
-		}
-		changed(j)
-		if j.failure == "" {
-			for index := range j.demands {
-				if index == -1 && j.init == nil || index >= 0 && !m.cache.has(j.id+"/"+strconv.Itoa(index)) {
-					m.enqueue(j)
-					break
-				}
-			}
-		}
-	}
-}
 
 func (m *Manager) StopEncoding(owner, id string) bool {
 	m.mu.Lock()
@@ -600,16 +629,33 @@ func (m *Manager) StopEncoding(owner, id string) bool {
 	if err != nil {
 		return false
 	}
+	if j.retireOnStop {
+		m.end(j)
+		return true
+	}
 	if replacement, err := m.get(owner, j.replacement); err == nil && replacement.identity.ItemID == j.identity.ItemID {
 		m.end(j)
 		return true
 	}
 	j.generation++
-	if j.runCancel != nil {
-		j.runCancel()
+	stopTimer(&j.preemptTimer)
+	stopTimer(&j.retryTimer)
+	m.dequeueRemoveLocked(j)
+	if j.run != nil {
+		j.run.cancel(context.Canceled)
 	}
-	j.failure = ""
-	j.lastUse = time.Now()
+	for _, demand := range j.demands {
+		demand.err = context.Canceled
+	}
+	clear(j.demands)
+	j.stopRequested = true
+	if j.terminalFailure == "" {
+		j.failure, j.transientFailures, j.retryAfter = "", 0, time.Time{}
+		if j.run == nil && !j.preparing {
+			j.state = "ready"
+		}
+	}
+	j.lastUse = m.now()
 	changed(j)
 	return true
 }
@@ -626,7 +672,53 @@ func (m *Manager) LinkReplacement(owner, previousID, nextID string) {
 	}
 	previous.replacement = nextID
 	next.playbackID = previous.playbackID
+	if previous.stopRequested {
+		m.end(previous)
+	}
 }
+
+// RetireOnStop marks an existing plan for retirement when the client switches
+// the same item away from local conversion (for example to direct play or an
+// upstream fallback). If stop-encoding already arrived, the old plan ends now.
+func (m *Manager) RetireOnStop(owner, id, itemID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, err := m.get(owner, id)
+	if err != nil || j.identity.ItemID != itemID {
+		return
+	}
+	j.retireOnStop = true
+	if j.stopRequested {
+		m.end(j)
+	}
+}
+
+// RetireSuperseded ends stale owner plans for the same item once playback
+// transitions to a different play session (marked on PlaybackInfo or starting
+// direct play/direct stream while an older local plan is idle).
+func (m *Manager) RetireSuperseded(owner, itemID, activeID string, directPlayStart bool) {
+	activeID = strings.TrimSpace(activeID)
+	if activeID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if strings.HasPrefix(activeID, "eag-") {
+		active, err := m.get(owner, activeID)
+		if err != nil || active.identity.ItemID != itemID {
+			return
+		}
+	}
+	for _, j := range m.jobs {
+		if j.identity.Owner != owner || j.identity.ItemID != itemID || j.id == activeID {
+			continue
+		}
+		if j.retireOnStop || (directPlayStart && m.isIdleLocked(j)) {
+			m.end(j)
+		}
+	}
+}
+
 func (m *Manager) End(owner, id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -640,14 +732,16 @@ func (m *Manager) End(owner, id string) bool {
 func (m *Manager) end(j *job) {
 	j.closed = true
 	j.state = "stopped"
-	if j.failure != "" {
+	if j.terminalFailure != "" {
 		j.state = "failed"
 	}
+	stopTimer(&j.preemptTimer)
+	stopTimer(&j.retryTimer)
+	m.dequeueRemoveLocked(j)
 	j.cancel()
 	j.generation++
 	changed(j)
 	delete(m.jobs, j.id)
-	delete(m.inputs, j.inputKey)
 	m.cache.dropPrefix(j.id + "/")
 	m.recent = append(m.recent, m.jobView(j, nil))
 	if len(m.recent) > 100 {
@@ -673,26 +767,32 @@ func (m *Manager) maintain() {
 		select {
 		case <-m.ctx.Done():
 			return
-		case now := <-ticker.C:
-			m.mu.Lock()
-			jobs := sortedJobs(m.jobs)
-			m.mu.Unlock()
-			valid := map[string]bool{}
-			for _, j := range jobs {
-				if _, checked := valid[j.identity.Owner]; !checked {
-					ctx, cancel := context.WithTimeout(m.ctx, 2*time.Second)
-					valid[j.identity.Owner] = j.source.Valid == nil || j.source.Valid(ctx)
-					cancel()
-				}
-				m.mu.Lock()
-				if !j.closed && (!valid[j.identity.Owner] || now.Sub(j.lastUse) > m.cfg.IdleTTL) {
-					m.end(j)
-				}
-				m.mu.Unlock()
-			}
+		case <-ticker.C:
+			m.sweepOnce()
 		}
 	}
 }
+
+func (m *Manager) sweepOnce() {
+	now := m.now()
+	m.mu.Lock()
+	jobs := sortedJobs(m.jobs)
+	m.mu.Unlock()
+	valid := map[string]bool{}
+	for _, j := range jobs {
+		if _, checked := valid[j.identity.Owner]; !checked {
+			ctx, cancel := context.WithTimeout(m.ctx, 2*time.Second)
+			valid[j.identity.Owner] = j.source.Valid == nil || j.source.Valid(ctx)
+			cancel()
+		}
+		m.mu.Lock()
+		if !j.closed && (!valid[j.identity.Owner] || m.jobExpiredLocked(j, now)) {
+			m.end(j)
+		}
+		m.mu.Unlock()
+	}
+}
+
 func (m *Manager) NotePlayback(owner, id string, position *int64, paused *bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -700,7 +800,7 @@ func (m *Manager) NotePlayback(owner, id string, position *int64, paused *bool) 
 	if err != nil {
 		return
 	}
-	now := time.Now()
+	now := m.now()
 	j.lastUse = now
 	if position != nil {
 		value := *position
@@ -710,13 +810,19 @@ func (m *Manager) NotePlayback(owner, id string, position *int64, paused *bool) 
 	if paused != nil {
 		value := *paused
 		j.paused = &value
+		if value && j.waitingHorizon {
+			changed(j)
+		}
 	}
 }
 func (m *Manager) HasActiveWork() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(m.inputs) > 0 {
+		return true
+	}
 	for _, j := range m.jobs {
-		if j.running || j.preparing {
+		if j.preparing || j.queued {
 			return true
 		}
 	}
@@ -727,6 +833,7 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		m.wg.Wait()
 		return nil
 	}
 	m.closed = true
@@ -735,10 +842,15 @@ func (m *Manager) Close() error {
 	}
 	m.cancel()
 	m.mu.Unlock()
-	_ = m.server.Close()
+	if m.server != nil {
+		_ = m.server.Close()
+	}
 	m.wg.Wait()
 	err := os.RemoveAll(m.cache.root)
-	return errors.Join(err, m.lock.Close())
+	if m.lock != nil {
+		return errors.Join(err, m.lock.Close())
+	}
+	return err
 }
 
 func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
@@ -748,15 +860,16 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/input/")
 	m.mu.Lock()
-	j := m.inputs[key]
-	if j == nil || j.closed || !j.running {
+	claim := m.inputs[key]
+	if claim == nil || claim.ctx.Err() != nil {
 		m.mu.Unlock()
 		http.NotFound(w, r)
 		return
 	}
-	source := j.source
-	ctx := j.ctx
+	claim.inputHandlers.Add(1)
 	m.mu.Unlock()
+	defer claim.inputHandlers.Done()
+	source := claim.job.source
 	start, end := int64(0), source.Media.Size-1
 	partial := false
 	if raw := r.Header.Get("Range"); raw != "" {
@@ -791,20 +904,36 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 		partial = true
 	}
 	requestCtx, cancel := context.WithCancel(r.Context())
-	stop := context.AfterFunc(ctx, cancel)
+	stop := context.AfterFunc(claim.ctx, cancel)
 	defer func() { stop(); cancel() }()
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
 		w.Header().Set("Accept-Ranges", "bytes")
 		return
 	}
-	body, copyCtx, err := source.Open(requestCtx, start, end-start+1)
-	if err != nil {
-		if requestCtx.Err() != nil {
-			panic(http.ErrAbortHandler)
+	chunkSize := int64(initialInputChunkBytes)
+	headersSent := false
+	for pos := start; pos <= end; {
+		chunk := min(end-pos+1, chunkSize)
+		if !copyInputChunk(w, requestCtx, source, pos, chunk, !headersSent, start, end, partial) {
+			return
 		}
-		http.Error(w, "media source unavailable", http.StatusBadGateway)
-		return
+		headersSent = true
+		pos += chunk
+		if chunkSize < maxInputChunkBytes {
+			chunkSize = min(chunkSize*2, maxInputChunkBytes)
+		}
+	}
+}
+
+func copyInputChunk(w http.ResponseWriter, requestCtx context.Context, source Source, offset, length int64, sendHeaders bool, start, end int64, partial bool) bool {
+	body, copyCtx, err := source.Open(requestCtx, offset, length)
+	if err != nil {
+		if sendHeaders && requestCtx.Err() == nil {
+			http.Error(w, "media source unavailable", http.StatusBadGateway)
+			return false
+		}
+		panic(http.ErrAbortHandler)
 	}
 	defer body.Close()
 	writeDone := make(chan struct{})
@@ -820,22 +949,27 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 	if copyCtx.Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
-	w.Header().Set("Accept-Ranges", "bytes")
-	if partial {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, source.Media.Size))
-		w.WriteHeader(http.StatusPartialContent)
+	if sendHeaders {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.Header().Set("Accept-Ranges", "bytes")
+		if partial {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, source.Media.Size))
+			w.WriteHeader(http.StatusPartialContent)
+		}
 	}
-	if _, err = io.CopyN(w, body, end-start+1); err != nil || copyCtx.Err() != nil {
+	if _, err = io.CopyN(w, body, length); err != nil || copyCtx.Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
+	return true
 }
 
 func errorCode(err error) string {
 	switch {
 	case errors.Is(err, ErrIndex):
 		return "index_unavailable"
+	case errors.Is(err, ErrUnsupported):
+		return "media_not_supported"
 	case errors.Is(err, ErrSource):
 		return "source_unavailable"
 	case errors.Is(err, ErrCapacity):
@@ -850,6 +984,8 @@ func codeError(code string) error {
 	switch code {
 	case "index_unavailable":
 		return ErrIndex
+	case "media_not_supported":
+		return ErrUnsupported
 	case "source_unavailable":
 		return ErrSource
 	case "capacity_exhausted":

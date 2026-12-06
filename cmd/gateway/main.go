@@ -218,6 +218,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 			if err != nil {
 				return err
 			}
+			bindTranscodeSessionRetirement(e.App, audio)
 			registry.SetTranscodingProvider(audio.Snapshot)
 			e.App.OnTerminate().BindFunc(func(event *core.TerminateEvent) error { return errors.Join(audio.Close(), event.Next()) })
 		}
@@ -374,6 +375,29 @@ func startGatewayBackground(e *core.ServeEvent, gw *gateway.Server) {
 			e.App.Logger().Warn("Failed to refresh backend server info", "error", err)
 		}
 	}()
+}
+
+// bindTranscodeSessionRetirement retires an owner's local audio conversion jobs
+// as soon as their PocketBase session record is committed as revoked or deleted.
+func bindTranscodeSessionRetirement(app core.App, audio *transcode.Manager) {
+	if audio == nil {
+		return
+	}
+	retire := func(record *core.Record) {
+		if owner := record.GetString("gateway_token_hash"); owner != "" {
+			audio.EndOwner(owner)
+		}
+	}
+	app.OnRecordAfterUpdateSuccess("gateway_sessions").BindFunc(func(e *core.RecordEvent) error {
+		if !e.Record.GetDateTime("revoked_at").IsZero() {
+			retire(e.Record)
+		}
+		return e.Next()
+	})
+	app.OnRecordAfterDeleteSuccess("gateway_sessions").BindFunc(func(e *core.RecordEvent) error {
+		retire(e.Record)
+		return e.Next()
+	})
 }
 
 func cleanupGatewaySessions(app core.App, now time.Time) error {

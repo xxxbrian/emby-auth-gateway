@@ -98,9 +98,21 @@ func (m *Manager) jobView(j *job, entries map[string]int64) JobView {
 	}
 	view.PlaybackID = j.playbackID
 	view.SourceRef = j.identity.SourceRef
-	if j.running && j.produced > j.runStartTicks {
-		speed := float64(j.produced-j.runStartTicks) / float64(TicksPerSecond) / time.Since(j.runStarted).Seconds()
-		view.Speed = &speed
+	if j.run != nil && !j.waitingHorizon && j.produced > j.runStartTicks {
+		active := j.runActiveDuration
+		if !j.runActiveSince.IsZero() {
+			if delta := m.now().Sub(j.runActiveSince); delta > 0 {
+				active += delta
+			}
+		} else if !j.runStarted.IsZero() {
+			if delta := m.now().Sub(j.runStarted); delta > 0 {
+				active = delta
+			}
+		}
+		if active > 0 {
+			speed := float64(j.produced-j.runStartTicks) / float64(TicksPerSecond) / active.Seconds()
+			view.Speed = &speed
+		}
 	}
 	var indices []int
 	for key, size := range entries {

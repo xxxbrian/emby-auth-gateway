@@ -169,6 +169,9 @@ func (s *Server) handleLogout(ex *proxyExchange) {
 		http.Error(w, "session revoke failed", http.StatusInternalServerError)
 		return
 	}
+	if s.cfg.Transcoder != nil {
+		s.cfg.Transcoder.EndOwner(session.GatewayTokenHash)
+	}
 	if resourceCookieMatches(r, token) {
 		s.clearResourceCookie(w)
 	}

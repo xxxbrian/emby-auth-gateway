@@ -13,6 +13,34 @@ import (
 	"time"
 )
 
+func TestCopyInputChunkSourceOpenFailure(t *testing.T) {
+	t.Parallel()
+	source := Source{Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
+		return nil, nil, ErrSource
+	}}
+	for name, sendHeaders := range map[string]bool{"initial": true, "later": false} {
+		t.Run(name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			status, body := http.StatusBadGateway, "media source unavailable\n"
+			var wantAbort error
+			if !sendHeaders {
+				recorder.WriteHeader(http.StatusPartialContent)
+				recorder.WriteString("media")
+				status, body, wantAbort = http.StatusPartialContent, "media", http.ErrAbortHandler
+			}
+			defer func() {
+				abort := recover()
+				if abort != wantAbort || recorder.Code != status || recorder.Body.String() != body {
+					t.Fatalf("abort = %v, response = %d %q, want %v, %d %q", abort, recorder.Code, recorder.Body.String(), wantAbort, status, body)
+				}
+			}()
+			if copyInputChunk(recorder, t.Context(), source, 1, 1, sendHeaders, 1, 2, true) {
+				t.Error("copied chunk after source open failed")
+			}
+		})
+	}
+}
+
 func TestServeInputInterruptsBlockedWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		copyCtx, cancel := context.WithCancel(t.Context())
@@ -22,7 +50,7 @@ func TestServeInputInterruptsBlockedWrite(t *testing.T) {
 		source := Source{Media: MediaSource{Size: int64(len(media))}, Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
 			return sectionCloser{strings.NewReader(media), writer}, copyCtx, nil
 		}}
-		manager := &Manager{inputs: map[string]*job{"key": {source: source, ctx: t.Context(), running: true}}}
+		manager := &Manager{inputs: map[string]*runClaim{"key": {job: &job{source: source}, ctx: t.Context()}}}
 		outcome := make(chan any, 1)
 		go func() {
 			defer func() { outcome <- recover() }()
@@ -141,6 +169,9 @@ func TestManagerDemandSeekAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.LinkReplacement("owner", id, next)
+	if !m.OwnsItem("owner", id, "item") {
+		t.Fatal("linking retired an encoding that resumed after a stop")
+	}
 	m.StopEncoding("owner", id)
 	if m.OwnsItem("owner", id, "item") || !m.OwnsItem("owner", next, "item") {
 		t.Fatal("replacement ownership did not transition")

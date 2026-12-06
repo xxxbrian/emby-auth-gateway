@@ -2,12 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
+	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
 func newProductionGatewayApp(t *testing.T) *pocketbase.PocketBase {
@@ -136,7 +143,7 @@ func createTestUserWithName(t *testing.T, app core.App, username, syntheticUserI
 	return record.Id
 }
 
-func createGatewaySession(t *testing.T, app core.App, userID, tokenHash string, expiresAt time.Time, revokedAt *time.Time) {
+func createGatewaySession(t *testing.T, app core.App, userID, tokenHash string, expiresAt time.Time, revokedAt *time.Time) string {
 	t.Helper()
 	sessions, err := app.FindCollectionByNameOrId("gateway_sessions")
 	if err != nil {
@@ -153,5 +160,65 @@ func createGatewaySession(t *testing.T, app core.App, userID, tokenHash string, 
 	}
 	if err := app.Save(record); err != nil {
 		t.Fatalf("save gateway session: %v", err)
+	}
+	return record.Id
+}
+
+func TestBindTranscodeSessionRetirement(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil && os.Getenv("GATEWAY_REQUIRE_FFMPEG_TESTS") != "1" {
+		t.Skip("ffmpeg unavailable")
+	}
+	app := newProductionGatewayApp(t)
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	audio, err := transcode.New(t.Context(), transcode.Config{CacheDir: t.TempDir(), Workers: 1, CacheBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = audio.Close() })
+	bindTranscodeSessionRetirement(app, audio)
+
+	aliceID := createTestUser(t, app)
+	bobID := createTestUserWithName(t, app, "bob", "peer-user")
+	exp := time.Now().UTC().Add(time.Hour)
+	sessionID := createGatewaySession(t, app, aliceID, "alice-s1", exp, nil)
+	createGatewaySession(t, app, aliceID, "alice-s2", exp, nil)
+	createGatewaySession(t, app, bobID, "bob-s1", exp, nil)
+
+	src := transcode.Source{Open: func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
+		return nil, nil, transcode.ErrSource
+	}}
+	plan := transcode.Plan{Container: "mp4", AudioCodec: "copy", AudioChannels: 2}
+	create := func(owner string) string {
+		id, err := audio.Create(transcode.Identity{Owner: owner, ItemID: "item"}, src, plan, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	jobA1, jobA2, jobB1 := create("alice-s1"), create("alice-s2"), create("bob-s1")
+
+	// Rolled-back revocation must not retire active jobs.
+	rollbackErr := errors.New("abort transaction")
+	if err := app.RunInTransaction(func(txApp core.App) error {
+		if err := controlplane.RevokeSessionByID(t.Context(), txApp, sessionID); err != nil {
+			return err
+		}
+		return rollbackErr
+	}); !errors.Is(err, rollbackErr) || !audio.OwnsItem("alice-s1", jobA1, "item") {
+		t.Fatalf("rollback tx err=%v jobA1Owned=%v", err, audio.OwnsItem("alice-s1", jobA1, "item"))
+	}
+
+	// Single-session revocation retires only alice-s1; user disable retires alice-s2 without touching bob.
+	if err := controlplane.RevokeSessionByID(t.Context(), app, sessionID); err != nil {
+		t.Fatal(err)
+	}
+	if audio.OwnsItem("alice-s1", jobA1, "item") || !audio.OwnsItem("alice-s2", jobA2, "item") || !audio.OwnsItem("bob-s1", jobB1, "item") {
+		t.Fatal("single-session revocation did not isolate owner")
+	}
+	if err := controlplane.SetUserEnabled(t.Context(), app, aliceID, false); err != nil {
+		t.Fatal(err)
+	}
+	if audio.OwnsItem("alice-s2", jobA2, "item") || !audio.OwnsItem("bob-s1", jobB1, "item") {
+		t.Fatal("user disable did not retire remaining session without touching peer")
 	}
 }

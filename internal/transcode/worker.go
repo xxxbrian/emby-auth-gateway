@@ -21,6 +21,7 @@ type runSpec struct {
 	Plan       Plan
 	Timeline   Timeline
 	Start, End int // end is exclusive
+	Allow      func(int) error
 	Init       func([]byte, []movieTrack) error
 	Writer     func(int) (*cacheWriter, error)
 	Commit     func(int, *cacheWriter) error
@@ -31,14 +32,27 @@ func seconds(ticks int64) string {
 	return strconv.FormatFloat(float64(ticks)/float64(TicksPerSecond), 'f', 7, 64)
 }
 
+func parentContextError(parent context.Context) error {
+	err := parent.Err()
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if cause := context.Cause(parent); cause != nil {
+		return cause
+	}
+	return err
+}
+
 func runFFmpeg(parent context.Context, path string, spec runSpec) (err error) {
 	if parent == nil {
 		return ErrWorker
 	}
 	defer func() {
 		if recover() != nil {
-			err = parent.Err()
-			if err == nil {
+			if err = parentContextError(parent); err == nil {
 				err = ErrWorker
 			}
 		}
@@ -100,7 +114,7 @@ func runFFmpeg(parent context.Context, path string, spec runSpec) (err error) {
 	if errors.Is(parseErr, errWindowReady) {
 		return nil
 	}
-	if err := parent.Err(); err != nil {
+	if err := parentContextError(parent); err != nil {
 		return err
 	}
 	if parseErr != nil {
@@ -194,6 +208,11 @@ func splitFragments(r io.Reader, spec runSpec) error {
 				}
 				if next >= spec.End {
 					return errWindowReady
+				}
+				if next >= spec.Start && spec.Allow != nil {
+					if err = spec.Allow(next); err != nil {
+						return err
+					}
 				}
 				index = next
 				if index >= spec.Start {

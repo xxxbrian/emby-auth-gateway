@@ -18,6 +18,16 @@ async function loginViewer(page: Page, name: string) {
 }
 
 async function start(page: Page) {
+  await page.route(/\/audio\/eag-[a-f0-9]{32}\/index\.m3u8(?:\?|$)/, async route => {
+    const manifest = await route.fetch();
+    expect(manifest.status()).toBe(200);
+    const first = (await manifest.text()).split('\n').find(line => /^0\.(ts|m4s)(\?|$)/.test(line));
+    expect(first, 'first local segment in the startup playlist').toBeDefined();
+    const segment = await page.request.get(new URL(first!, manifest.url()).href);
+    expect(segment.status()).toBe(200);
+    expect((await segment.body()).length).toBeGreaterThan(0);
+    await route.fulfill({ response: manifest });
+  }, { times: 1 });
   const response = page.waitForResponse(r => {
     const u = new URL(r.url());
     return u.pathname.endsWith('/PlaybackInfo') && u.searchParams.get('IsPlayback') === 'true';
@@ -70,10 +80,36 @@ test.afterEach(async ({browser},info)=>{
 
 test('original Emby Web converts audio, seeks, switches tracks, and exposes isolated Admin tasks', async ({ page, browser }, testInfo) => {
   const mediaFailures: string[] = [];
+  const retirementRequested = new Set<string>();
+  const segmentURLs = new Map<string, string>();
   page.on('response', r => {
-    const u = new URL(r.url());
-    if (u.pathname.includes('/audio/eag-') && r.status() >= 400) mediaFailures.push(`${r.status()} ${u.pathname}`);
+    const { pathname } = new URL(r.url());
+    const match = pathname.match(/\/audio\/(eag-[a-f0-9]{32})\/([^/]+)$/);
+    if (!match) return;
+    const [, id, file] = match;
+    const isSegment = /^\d+\.(ts|m4s)$/.test(file);
+    if (isSegment && r.ok()) segmentURLs.set(id, r.url());
+    if (r.status() >= 400 && !(isSegment && r.status() === 404 && retirementRequested.has(id))) {
+      mediaFailures.push(`${r.status()} ${pathname}`);
+    }
   });
+  const waitForStop = async (id: string, kind: 'encoding' | 'playback') => {
+    const request = await page.waitForRequest(r => {
+      if (r.method() !== 'POST') return false;
+      const url = new URL(r.url());
+      return kind === 'encoding'
+        ? url.pathname.endsWith('/Videos/ActiveEncodings/Delete') && url.searchParams.get('PlaySessionId') === id
+        : url.pathname.endsWith('/Sessions/Playing/Stopped') && r.postDataJSON()?.PlaySessionId === id;
+    }, { timeout: 20_000 });
+    retirementRequested.add(id);
+    expect((await request.response())?.status()).toBe(204);
+  };
+  const expectRetiredSegment = async (id: string) => {
+    const segment = segmentURLs.get(id);
+    expect(segment, `a successfully served segment for ${id}`).toBeDefined();
+    expect((await page.request.get(segment!)).status()).toBe(404);
+  };
+
   await loginViewer(page, 'audio-one');
   const initialID = await start(page);
   await pause(page,true);
@@ -93,8 +129,11 @@ test('original Emby Web converts audio, seeks, switches tracks, and exposes isol
     const u = new URL(r.url());
     return u.pathname.endsWith('/PlaybackInfo') && u.searchParams.get('IsPlayback') === 'true' && u.searchParams.get('AudioStreamIndex') === '2';
   });
-  await page.getByRole('button', { name: 'English AAC 2 ch', exact: true }).click();
-  const switched = await switchedResponse;
+  const [switched] = await Promise.all([
+    switchedResponse,
+    waitForStop(initialID, 'encoding'),
+    page.getByRole('button', { name: 'English AAC 2 ch', exact: true }).click(),
+  ]);
   expect(switched.status()).toBe(200);
   const switchedID = ((await switched.json()) as { PlaySessionId: string }).PlaySessionId;
   expect(switchedID).not.toBe(initialID);
@@ -141,6 +180,7 @@ test('original Emby Web converts audio, seeks, switches tracks, and exposes isol
   }, { intervals: [500, 1000] }).toBe(true);
   const current = await jobs();
   expect(current.items.find(j => j.id === switchedID)?.playback_id).toBe(initialID);
+  await expectRetiredSegment(initialID);
   await admin.goto(`${base}/admin/#/transcoding?job=${switchedID}&boot=${current.boot_id}`);
   await expect(admin.getByRole('region', { name: 'Conversion task details' })).toBeVisible();
   await expect(admin.getByText('Generation progress, not watched progress', { exact: true })).toBeVisible();
@@ -165,8 +205,12 @@ test('original Emby Web converts audio, seeks, switches tracks, and exposes isol
   expect(await page.locator('video').evaluate(v => (v as HTMLVideoElement).currentTime)).toBeCloseTo(pausedTime, 1);
 
   await page.mouse.move(600, 600);
-  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await Promise.all([
+    waitForStop(switchedID, 'playback'),
+    page.getByRole('button', { name: 'Back', exact: true }).click(),
+  ]);
   await expect.poll(async () => (await jobs()).items.some(j => j.id === switchedID)).toBe(false);
+  await expectRetiredSegment(switchedID);
   // Stopping playback must end its history record.
   await expect.poll(async () => {
     const res = await adminContext.request.get(`${base}/admin/api/v1/history/playbacks?limit=100`);
