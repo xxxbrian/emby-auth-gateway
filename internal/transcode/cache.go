@@ -15,7 +15,8 @@ type cacheWriter struct{ *blobstore.Writer }
 func openAudioCache(dir string, budget int64) (*catalog, error) {
 	store, err := blobstore.New(blobstore.Config{
 		Dir: dir, MarkerFile: ".gateway-audio-cache", MarkerContent: "gateway-audio-cache-v1\n",
-		Subdir: "segments", BudgetBytes: budget, MaxEntries: maxCacheArtifacts,
+		// A new sibling leaves pre-P35 segments/ files untouched and unbudgeted.
+		Subdir: "segments-v2", BudgetBytes: budget, MaxEntries: maxCacheArtifacts,
 	})
 	if err != nil {
 		return nil, err
@@ -36,15 +37,6 @@ func mapCacheError(err error) error {
 func (c *catalog) protect(key string, delta int) { c.Protect(key, delta) }
 func (c *catalog) has(key string) bool           { return c.Has(key) }
 func (c *catalog) dropPrefix(prefix string)      { c.RetirePrefix(prefix)() }
-
-// retirePrefix tolerates an unopened catalog, like stats, so observation-only
-// managers retire without a store.
-func (c *catalog) retirePrefix(prefix string) func() {
-	if c == nil || c.Store == nil {
-		return func() {}
-	}
-	return c.RetirePrefix(prefix)
-}
 func (c *catalog) store(key string, data []byte) error {
 	return mapCacheError(c.Put(key, data))
 }

@@ -711,7 +711,9 @@ func (m *Manager) end(j *job) {
 	if len(m.recent) > 100 {
 		m.recent = append([]JobView(nil), m.recent[len(m.recent)-100:]...)
 	}
-	m.pending = append(m.pending, m.cache.retirePrefix(j.id+"/"))
+	if m.cache.Store != nil { // observation-only managers carry no store
+		m.pending = append(m.pending, m.cache.RetirePrefix(j.id+"/"))
+	}
 }
 
 func (m *Manager) EndOwner(owner string) {

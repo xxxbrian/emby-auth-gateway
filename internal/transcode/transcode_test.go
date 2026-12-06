@@ -471,31 +471,18 @@ func TestCacheProtectsPendingDemand(t *testing.T) {
 	if err = c.store("prefetch", []byte("x")); !errors.Is(err, ErrCapacity) {
 		t.Fatal("reader lost its pin")
 	}
+	// A retired key stays charged and pinned until its lease closes.
+	c.dropPrefix("wanted")
+	if used, _, pinned, _, _, _ := c.stats(); used != 8 || pinned != 8 {
+		_ = reader.Close()
+		t.Fatalf("retired lease stats: used=%d pinned=%d, want 8/8", used, pinned)
+	}
+	if err = c.store("prefetch", []byte("x")); !errors.Is(err, ErrCapacity) {
+		t.Fatal("retired bytes were refunded before unlink")
+	}
 	_ = reader.Close()
 	if err = c.store("prefetch", []byte("x")); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestCacheRetiredLeaseKeepsPinnedAccounting(t *testing.T) {
-	c := newTestCache(t, 16)
-	if err := c.store("job/0", []byte("12345678")); err != nil {
-		t.Fatal(err)
-	}
-	lease, err := c.open("job/0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.dropPrefix("job/")
-	if used, _, pinned, _, _, _ := c.stats(); used != 8 || pinned != 8 {
-		_ = lease.Close()
-		t.Fatalf("retired leased stats: used=%d pinned=%d, want 8/8", used, pinned)
-	}
-	if err := lease.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if used, _, pinned, _, _, _ := c.stats(); used != 0 || pinned != 0 {
-		t.Fatalf("after lease close: used=%d pinned=%d, want 0/0", used, pinned)
 	}
 }
 

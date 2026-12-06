@@ -223,7 +223,7 @@ func TestManagerCanceledWaiterAndCacheRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
-	segments := filepath.Join(m.cfg.CacheDir, "segments")
+	segments := filepath.Join(m.cfg.CacheDir, "segments-v2")
 	entries, err := os.ReadDir(segments)
 	if err != nil {
 		t.Fatal(err)
@@ -322,5 +322,63 @@ func TestCanceledGenerationCannotPublish(t *testing.T) {
 	}
 	if err = w.commit(func() bool { return false }); err == nil || c.has("job/0") {
 		t.Fatal("canceled generation published a visible segment")
+	}
+}
+
+// TestOpenAudioCacheIgnoresLegacySegments covers upgrading a 0.13.x cache root
+// after an unclean shutdown: segments/ holds the writer's finalized part-*.m4s
+// and its unsuffixed staging file. Startup owns a marked sibling, so those files
+// are never read, served, counted or modified.
+func TestOpenAudioCacheIgnoresLegacySegments(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock", "segments/part-1.m4s": "finalized", "segments/part-2": "staging"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lock, err := os.Stat(filepath.Join(dir, ".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := openAudioCache(dir, 1<<20)
+	if err != nil {
+		t.Fatalf("legacy cache root refused: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if used, _, _, _, _, _ := c.stats(); used != 0 {
+		t.Fatalf("legacy bytes counted: used=%d", used)
+	}
+	w, err := c.begin("job/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write([]byte("fresh")); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.commit(func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := c.open("job/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(lease)
+	_ = lease.Close()
+	if string(body) != "fresh" {
+		t.Fatalf("served %q", body)
+	}
+	if entries, err := os.ReadDir(filepath.Join(dir, "segments-v2")); err != nil || len(entries) < 2 {
+		t.Fatalf("new segment not in the marked sibling: %v %v", entries, err)
+	}
+	for name, want := range map[string]string{"part-1.m4s": "finalized", "part-2": "staging"} {
+		if got, err := os.ReadFile(filepath.Join(dir, "segments", name)); err != nil || string(got) != want {
+			t.Fatalf("legacy %s modified: %q %v", name, got, err)
+		}
+	}
+	if after, err := os.Stat(filepath.Join(dir, ".lock")); err != nil || !os.SameFile(lock, after) {
+		t.Fatal("lock inode not preserved")
 	}
 }

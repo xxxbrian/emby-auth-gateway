@@ -15,8 +15,8 @@ Scanning a high-bitrate movie to repair that endpoint can transfer tens of
 gigabytes, contend with playback, and repeat work when languages change.
 
 The approved design calls for shared source ranges and separate subtitle
-artifacts. The initial implementation deliberately limits recovery to indexed
-Matroska text tracks. It can hide an unavailable Web track rather than introduce
+artifacts. Recovery covers upstream subtitle documents; the earlier indexed
+Matroska tracks are gone. It can hide an unavailable Web track rather than start
 unbounded work or destabilize established playback.
 
 ## Decisions
@@ -34,7 +34,7 @@ unbounded work or destabilize established playback.
   and no contradictory client/device/origin/fetch evidence. Browser-looking
   User-Agent, DeviceProfile, a VTT request, or cached content alone cannot opt in.
 - Native and unidentified clients retain original subtitle metadata and never
-  start probes or indexed preparation. Their media readers are not wrapped.
+  start probes or preparation. Their media readers are not wrapped.
 - Web filtering happens on the response projection, not shared catalog records.
   Playback progress, completion, and personal state remain gateway-local and
   independent of subtitle production.
@@ -54,10 +54,7 @@ bounded number of sources. Healthy ASS, SRT, or WebVTT is validated and saved as
 a complete document. A nonempty invalid document does not become available.
 
 Each supported track is prepared from its own upstream document; an empty or
-invalid embedded delivery stays hidden. A small preview budget exists because a
-hidden track cannot otherwise be selected in the stock Web UI. Local recovery
-needed about one origin request per cue, so it could not finish feature-length
-content inside a bounded wait.
+invalid delivery stays hidden behind a small preview budget.
 
 Only ready, currently authorized artifacts appear in Web `MediaStreams` and
 subtitle-presence indicators. Track indexes are preserved. Missing defaults or
@@ -69,7 +66,7 @@ to an already-open subtitle menu or of immediate subtitles on a first visit.
 HTTP delivery authenticates both the gateway session and a bounded opaque grant
 scoped to its owner, playback, item, source, and track. Even a cached upstream
 document rechecks the original delivery path policy and current upstream binding
-without a new origin request. Indexed artifacts also validate source identity
+without a new origin request. Saved documents also validate source identity
 before reuse. Actual playback takes over earlier preview
 admissions for the same viewer, item, and source, so stopping it also releases
 their work and grants. Selecting Off cancels obsolete preview preparation unless
@@ -84,11 +81,13 @@ The runtime keeps one bounded document store, `eag-subtitle-artifacts-v1`
 markers and an exclusive lock, and performs filesystem calls outside its catalog
 lock. The standalone default parent is `<system temp>/emby-gateway-subtitles`;
 Compose mounts a separate named volume at `/app/subtitle_cache`. Documents are
-process-scoped. There is no source range cache or capture writer.
+process-scoped. Audio segments use `segments-v2`, a marker-owned sibling of the
+0.13.x `segments` directory under `GATEWAY_AUDIO_CACHE_DIR`; it is never read,
+served, counted or evicted, so it sits outside the budget and may be deleted by
+hand. There is no source range cache or capture writer.
 
-Keys represent source identity, not signed URLs or login tokens. Rotating a
-credential does not by itself change the bytes, and authorization is checked on
-every reuse.
+Keys represent source identity, not URLs or tokens; rotation does not change the
+bytes and authorization is checked on reuse.
 
 Production composition uses these fixed bounds:
 
@@ -128,20 +127,19 @@ or FFmpeg dependency beyond the runtime already included for audio conversion.
 - MP4 subtitle indexing, embedded ASS recovery, PGS/VobSub conversion, OCR, and
   video/subtitle burn-in.
 - Incremental subtitle windows, partial coverage persistence, live Web-menu
-  updates, and a universal low-latency guarantee for all indexed media.
+  updates, and a universal low-latency guarantee for all media.
 - Wrapping the ordinary proxy or native media streams, general source-I/O
   priority scheduling, merging adjacent cache ranges, and a single disk budget
   governing all existing caches.
 
-These may be evaluated independently later. A missing index or exhausted budget
+These may be evaluated independently later. A missing document or exhausted
 currently yields a hidden Web choice rather than a sequential source scan.
 
 ## Verification and practical limits
 
-Package tests cover document validation, multi-viewer ownership/cancellation,
-cache bounds/eviction, upstream failure classification, and native/off isolation.
-Both committed Matroska languages are extracted through the document path, and a
-playback regression asserts that Web audio conversion no longer captures chunks.
+Package tests cover document validation, ownership/cancellation, cache
+bounds/eviction, upstream failures, and native/off isolation. Both committed
+Matroska languages are extracted through the document path.
 
 `bash web/admin/scripts/run-subtitle-e2e.sh` builds fresh temporary services and
 uses a pinned unmodified Emby Web package. The browser closure covers rendered
