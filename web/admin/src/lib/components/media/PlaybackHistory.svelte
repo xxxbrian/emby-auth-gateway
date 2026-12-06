@@ -16,14 +16,21 @@
   import QueryState from '../ui/QueryState.svelte';
   import Skeleton from '../ui/Skeleton.svelte';
 
-  let { userId, search = '', from, to, showUser = true }: { userId?: string; search?: string; from?: Date; to?: Date; showUser?: boolean } = $props();
+  let { userId, search = '', from, to, rolling = false, showUser = true }: { userId?: string; search?: string; from?: Date; to?: Date; rolling?: boolean; showUser?: boolean } = $props();
 
+  // Key and request share one bound pair: minute-aligned while rolling so a
+  // preset refetches once per minute, exact for an absolute range.
+  let bounds = $derived.by(() => {
+    if (!from || !to) return { from: '', to: '' };
+    if (rolling) return { from: minuteBucket(from), to: minuteBucket(to, 'ceil') };
+    return { from: from.toISOString(), to: to.toISOString() };
+  });
   const list = createInfiniteQuery(() => ({
-    queryKey: ['history', 'playbacks', userId ?? '', search, minuteBucket(from), minuteBucket(to, 'ceil')],
+    queryKey: ['history', 'playbacks', userId ?? '', search, bounds.from, bounds.to],
     initialPageParam: '',
     queryFn: ({ pageParam, signal }) =>
       api<Page<HistoryPlayback>>('/history/playbacks', {
-        query: { user_id: userId, q: search, from: from?.toISOString(), to: to?.toISOString(), cursor: pageParam || undefined, limit: 50 },
+        query: { user_id: userId, q: search, from: bounds.from || undefined, to: bounds.to || undefined, cursor: pageParam || undefined, limit: 50 },
         signal,
       }),
     getNextPageParam: (last: Page<HistoryPlayback>) => (last.has_more ? last.next_cursor : undefined),

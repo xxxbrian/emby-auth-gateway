@@ -42,11 +42,18 @@
 
   // Problems first: an empty list is the healthy answer; "all" is opt-in.
   let outcome = $derived(router.route.query.get('outcome') === 'all' ? '' : 'errors');
+  // The request bounds and the query key are the same values: minute-aligned
+  // for rolling presets so the rolling clock cannot refetch inside a minute,
+  // exact for absolute zooms.
+  let bounds = $derived.by(() => {
+    if (range.preset) return { from: minuteBucket(range.from), to: minuteBucket(range.to, 'ceil') };
+    return { from: range.from.toISOString(), to: range.to.toISOString() };
+  });
   const completed = createInfiniteQuery(() => ({
-    queryKey: ['history', 'streams', outcome, minuteBucket(range.from), minuteBucket(range.to, 'ceil')],
+    queryKey: ['history', 'streams', outcome, bounds.from, bounds.to],
     initialPageParam: '',
     queryFn: ({ pageParam, signal }) =>
-      api<Page<HistoryStream>>('/history/streams', { query: { outcome, from: range.from.toISOString(), to: range.to.toISOString(), cursor: pageParam || undefined, limit: 50 }, signal }),
+      api<Page<HistoryStream>>('/history/streams', { query: { outcome, from: bounds.from, to: bounds.to, cursor: pageParam || undefined, limit: 50 }, signal }),
     getNextPageParam: (last: Page<HistoryStream>) => (last.has_more ? last.next_cursor : undefined),
   }));
   let completedRows = $derived(completed.data?.pages.flatMap((p) => p.items) ?? []);

@@ -31,9 +31,15 @@
   let range = $derived(rollingRange());
 
   const metrics = createQuery(() => ({ ...metricsQuery(range.from, range.to) }));
+  // Same rule as the other history reads: key and request share one bound
+  // pair, minute-aligned while rolling and exact for an absolute range.
+  let bounds = $derived.by(() => {
+    if (range.preset) return { from: minuteBucket(range.from), to: minuteBucket(range.to, 'ceil') };
+    return { from: range.from.toISOString(), to: range.to.toISOString() };
+  });
   const summary = createQuery(() => ({
-    queryKey: ['history', 'summary', minuteBucket(range.from), minuteBucket(range.to, 'ceil')],
-    queryFn: ({ signal }) => api<PlaybackSummary>('/history/summary', { query: { from: range.from.toISOString(), to: range.to.toISOString() }, signal }),
+    queryKey: ['history', 'summary', bounds.from, bounds.to],
+    queryFn: ({ signal }) => api<PlaybackSummary>('/history/summary', { query: { from: bounds.from, to: bounds.to }, signal }),
   }));
   const system = createQuery(() => ({ queryKey: ['system'], queryFn: ({ signal }) => api<SystemInfo>('/system', { signal }), staleTime: 300_000 }));
   let minute = $derived(Math.floor(clockState.now / 60_000) * 60_000);

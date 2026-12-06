@@ -11,8 +11,9 @@
   import Skeleton from '../ui/Skeleton.svelte';
   import QueryState from '../ui/QueryState.svelte';
   import { api } from '../../api/client.svelte';
+  import { queryClient } from '../../api/queries';
   import type { HistoryPlayback, MediaItem, Page } from '../../api/types';
-  import { closeMedia, mediaQueryKey, selectedMedia } from '../../media.svelte';
+  import { closeMedia, mediaDetailState, mediaQueryKey, recordDetailOutcome, selectedMedia } from '../../media.svelte';
   import { clock, dateTime, episode, relative } from '../../format';
   import { t, tx } from '../../i18n/index.svelte';
   import { href } from '../../router.svelte';
@@ -21,19 +22,40 @@
   let copied = $state(false);
   let imgFailed = $state(false);
 
+  // Detail answers share the row's cache key but are tracked independently:
+  // batch summary writes renew the entry timestamp without answering the
+  // detail. Freshness derives algebraically from the detail track so batch
+  // writes can neither extend it nor spend the retry budget.
+  const DETAIL_TTL = 60_000;
   const detail = createQuery<MediaItem>(() => ({
     queryKey: mediaQueryKey(ref?.id ?? '', ref?.source),
     enabled: !!ref?.id && !!ref?.source,
     placeholderData: undefined,
     staleTime: (q) => {
-      const data = q.state.data;
-      if (!data) return 0;
-      if (data.status === 'available' && !data.stale) return data.media_streams !== undefined || data.overview !== undefined || data.genres !== undefined ? 60_000 : 0;
-      return 0;
+      const track = mediaDetailState(q.queryKey);
+      if (!track.fetchedAt) return 0;
+      return track.fetchedAt + DETAIL_TTL - q.state.dataUpdatedAt;
     },
-    queryFn: ({ signal }) => api<MediaItem>(`/media/items/${encodeURIComponent(ref!.id)}`, { query: { source_ref: ref!.source }, signal }),
-    // A slow catalogue answers "unavailable"; keep trying in the background.
-    refetchInterval: (q) => (q.state.data?.status === 'unavailable' && q.state.dataUpdateCount < 8 ? 4000 : false),
+    queryFn: async ({ signal, queryKey }) => {
+      const [, source, id] = queryKey as [unknown, string, string];
+      const data = await api<MediaItem>(`/media/items/${encodeURIComponent(id)}`, { query: { source_ref: source }, signal });
+      // Missing and source-changed are authoritative answers; a transient
+      // unavailable keeps the last usable entry on screen and retries.
+      if (data.status === 'unavailable') {
+        recordDetailOutcome(queryKey, 'retry');
+        const prev = queryClient.getQueryData<MediaItem>(queryKey);
+        if (prev?.status === 'available') return { ...prev, stale: true };
+        if (prev?.status === 'missing' || prev?.status === 'source_changed') return prev;
+        return data;
+      }
+      recordDetailOutcome(queryKey, 'usable');
+      return data;
+    },
+    // A slow catalogue keeps retrying in the background, bounded per item.
+    refetchInterval: (q) => {
+      const track = mediaDetailState(q.queryKey);
+      return track.attempts > 0 && track.attempts < 8 ? 4000 : false;
+    },
   }));
 
   const watchers = createQuery(() => ({

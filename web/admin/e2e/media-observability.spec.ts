@@ -25,6 +25,13 @@ const episode = {
   media_streams: [{ type: 'Video', codec: 'hevc', width: 1920, height: 1080 }, { type: 'Audio', codec: 'aac', channels: 2 }],
 };
 
+// The batch endpoint projects summaries only: detail-only fields (overview,
+// genres, container, streams, ratings) are absent even when known.
+function summaryOf(item: typeof episode): Partial<typeof episode> {
+  const { overview: _o, genres: _g, container: _c, media_streams: _m, ...summary } = item;
+  return summary;
+}
+
 const aggregate = {
   enabled: true, health: 'warning', health_reasons: ['upstream_stall'], hard_budget_bytes: 256 << 20, allocated_bytes: 8 << 20, owned_bytes: 4 << 20,
   free_bytes: 4 << 20, unallocated_optional_bytes: 248 << 20, private_base_bytes: 65536, queued_bytes: 1 << 20, writing_bytes: 0, active_requests: 2,
@@ -124,7 +131,7 @@ async function mockAPI(page: Page, opts: Options = {}) {
       if (opts.staleBoot) return json(route, { error: 'stale_boot', message: 'boot changed' }, 409);
       return json(route, { boot_id: 'boot-qa', item: stream });
     }
-    if (p === '/media/items') return json(route, { items: url.searchParams.get('ids')!.split(',').map((id) => (id === 'episode-6' ? episode : { id, source_ref: SOURCE, status: 'missing' })) });
+    if (p === '/media/items') return json(route, { items: url.searchParams.get('ids')!.split(',').map((id) => (id === 'episode-6' ? summaryOf(episode) : { id, source_ref: SOURCE, status: 'missing' })) });
     if (p === '/media/items/episode-6') {
       detailCalls++;
       if (opts.slowDetail && detailCalls === 1) return json(route, { id: 'episode-6', source_ref: SOURCE, status: 'unavailable' });
@@ -417,7 +424,7 @@ test('a failed metadata batch keeps the rows and the retry resolves them', async
       return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'upstream_timeout', message: 'Emby did not answer' }) });
     }
     const src = new URL(route.request().url()).searchParams.get('source_ref') ?? SOURCE;
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [{ ...episode, source_ref: src }] }) });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [{ ...summaryOf(episode), source_ref: src }] }) });
   });
 
   await open(page, '#/playback?tab=now');
@@ -432,7 +439,7 @@ test('a failed metadata batch keeps the rows and the retry resolves them', async
   expect(batches.length).toBeGreaterThanOrEqual(2);
 });
 
-test('kept metadata survives a failing refresh', async ({ page }) => {
+test('kept metadata survives failures, recovery clears stale, and watched rows outlive the GC window', async ({ page }) => {
   await page.clock.install();
   await mockAPI(page);
   let failBatches = false;
@@ -443,20 +450,52 @@ test('kept metadata survives a failing refresh', async ({ page }) => {
       return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'upstream_timeout', message: 'Emby did not answer' }) });
     }
     const src = new URL(route.request().url()).searchParams.get('source_ref') ?? SOURCE;
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [{ ...episode, source_ref: src }] }) });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [{ ...summaryOf(episode), source_ref: src }] }) });
   });
 
   await open(page, '#/playback?tab=now');
   await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
   expect(batches).toBe(1);
 
-  // Past the available TTL every refresh fails: the last known metadata stays on screen.
+  // A failing refresh past the available TTL keeps the last known metadata
+  // instead of reverting rows to the slow-catalogue state.
   failBatches = true;
   await page.clock.fastForward(11 * 60_000);
   await expect.poll(() => batches, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
   await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
   await expect(page.getByText('Beyond the Horizon · S01E06 · 2025').first()).toBeVisible();
   await expect(page.getByText('Waiting for Emby…')).toHaveCount(0);
+
+  // Recovery omits `stale`: the long TTL returns, no short-cadence re-fetch.
+  failBatches = false;
+  const recovered = batches;
+  await expect.poll(() => batches, { timeout: 15_000 }).toBeGreaterThan(recovered);
+  const healthy = batches;
+  await page.clock.fastForward(4 * 60_000);
+  await expect
+    .poll(
+      async () => {
+        await page.clock.fastForward(30_000);
+        return batches;
+      },
+      { timeout: 10_000, intervals: [500] },
+    )
+    .toBe(healthy);
+
+  // A continuously visible row keeps its metadata past the 15-minute
+  // unobserved-GC deadline; nothing re-fetches before the available TTL.
+  const beforeWindow = batches;
+  await page.clock.fastForward(4 * 60_000);
+  await expect
+    .poll(
+      async () => {
+        await page.clock.fastForward(30_000);
+        return batches;
+      },
+      { timeout: 10_000, intervals: [500] },
+    )
+    .toBe(beforeWindow);
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
 });
 
 test('malformed hash escape lands on not-found without throwing', async ({ page }) => {
@@ -505,6 +544,10 @@ test('Chinese bundle failure falls back to English without persisting zh', async
   expect(await page.evaluate(() => localStorage.getItem('gateway-admin.locale'))).toBe('zh');
 });
 
+async function signOutAndIn(page: Page) {
+  await signOutAndIn(page);
+}
+
 test('media metadata is source-scoped in TanStack Query and cleared on sign out', async ({ page }) => {
   const api = await mockAPI(page);
   let liveSource = SOURCE;
@@ -535,7 +578,7 @@ test('media metadata is source-scoped in TanStack Query and cleared on sign out'
     const src = u.searchParams.get('source_ref') ?? '';
     mediaBatchCalls.push(src);
     const name = src === 'catalogue-other' ? 'Other Source Title' : 'The Signal';
-    return json(route, { items: [{ ...episode, source_ref: src, name }] });
+    return json(route, { items: [{ ...summaryOf(episode), source_ref: src, name }] });
   });
 
   await open(page, '#/playback?tab=now');
@@ -553,5 +596,380 @@ test('media metadata is source-scoped in TanStack Query and cleared on sign out'
   await page.getByRole('button', { name: 'Sign In' }).click();
   await expect(page.getByRole('button', { name: 'View media: Other Source Title' })).toBeVisible();
   expect(mediaBatchCalls).toEqual([SOURCE, 'catalogue-other']);
+
+  // The same source and item in a third session must still re-fetch: the
+  // earlier cache belonged to the retired session even when nothing else
+  // changed.
+  liveSource = SOURCE;
+  await signOutAndIn(page);
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  expect(mediaBatchCalls).toEqual([SOURCE, 'catalogue-other', SOURCE]);
   expect(api.unmatched).toEqual([]);
+});
+
+test('media metadata is source-scoped within one session for the same item id', async ({ page }) => {
+  await mockAPI(page);
+  const OTHER = 'catalogue-other';
+  const mediaBatchCalls: string[] = [];
+  await page.route(/\/admin\/api\/v1\/media\/items(\?.*)?$/, (route) => {
+    const u = new URL(route.request().url());
+    const src = u.searchParams.get('source_ref') ?? '';
+    mediaBatchCalls.push(src);
+    const name = src === OTHER ? 'Other Source Title' : 'The Signal';
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [{ ...summaryOf(episode), source_ref: src, name }] }) });
+  });
+  await page.route(/\/admin\/api\/v1\/live(\?.*)?$/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: `data: ${JSON.stringify({ overview, playbacks: [playback, { ...playback, session_id: 's2', source_ref: OTHER }], transfers: [transfer] })}\n\n`,
+    }),
+  );
+
+  await open(page, '#/playback?tab=now');
+  // One item id on two sources resolves into two independent entries.
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'View media: Other Source Title' })).toBeVisible();
+  expect(mediaBatchCalls.sort()).toEqual([OTHER, SOURCE].sort());
+});
+
+test('a replacement session retires the media cache without a sign-out', async ({ page }) => {
+  await mockAPI(page);
+  let csrfToken = 'csrf-1';
+  let batches = 0;
+  await page.route(/\/admin\/api\/v1\/session(\/logout)?(\?.*)?$/, (route) => {
+    if (route.request().url().includes('/logout')) {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ csrf: csrfToken, superuser_id: 'su', email: 'qa@example.test', expires_at: iso(3600) }) });
+  });
+  await page.route(/\/admin\/api\/v1\/media\/items\?(.*)?$/, (route) => {
+    batches++;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [summaryOf(episode)] }) });
+  });
+
+  await open(page, '#/playback?tab=now');
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  expect(batches).toBe(1);
+
+  // Another tab signs in: the next session check adopts the replacement
+  // cookie, the old cache is retired and rows re-resolve.
+  csrfToken = 'csrf-2';
+  await expect.poll(() => batches, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+});
+
+test('a held batch from the retired session never reaches the new session cache', async ({ page }) => {
+  await mockAPI(page);
+  let authed = true;
+  await page.route(/\/admin\/api\/v1\/session(\/logout)?(\?.*)?$/, (route) => {
+    if (route.request().url().includes('/logout')) {
+      authed = false;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    }
+    if (route.request().method() === 'POST') {
+      authed = true;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ csrf: 'csrf-2', superuser_id: 'su', email: 'qa@example.test', expires_at: iso(3600) }) });
+    }
+    if (!authed) return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'unauthorized', message: 'Unauthorized' }) });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ csrf: 'csrf-1', superuser_id: 'su', email: 'qa@example.test', expires_at: iso(3600) }) });
+  });
+  let batches = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  await page.route(/\/admin\/api\/v1\/media\/items\?(.*)?$/, async (route) => {
+    batches++;
+    if (batches === 1) {
+      // The old session's batch resolves late: it may neither write the new
+      // session's cache nor end its session.
+      await gate;
+      return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'unauthorized', message: 'Unauthorized' }) });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [summaryOf(episode)] }) });
+  });
+
+  await open(page, '#/playback?tab=now');
+  await expect.poll(() => batches).toBe(1);
+  // Swap sessions while the old one's batch is still in flight.
+  await signOutAndIn(page);
+  release();
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible({ timeout: 20_000 });
+  expect(batches).toBe(2);
+  // The retired session's answer belongs to it: the new login survives and
+  // the rows stay resolved.
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toHaveCount(0);
+  await page.waitForTimeout(1500);
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toHaveCount(0);
+});
+
+test('an unavailable detail keeps warmed metadata and retries until the catalogue answers', async ({ page }) => {
+  await mockAPI(page);
+  let details = 0;
+  await page.route(/\/admin\/api\/v1\/media\/items\/episode-6(\?.*)?$/, (route) => {
+    details++;
+    if (details === 1) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ id: 'episode-6', source_ref: SOURCE, status: 'unavailable' }) });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(episode) });
+  });
+
+  await open(page, '#/playback?tab=now');
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  await page.getByRole('button', { name: 'View media: The Signal' }).click();
+  const dialog = page.getByRole('dialog');
+  // A transient 200 "unavailable" keeps the batch-warmed title and context
+  // on screen instead of reverting to a bare id.
+  await expect.poll(() => details).toBe(1);
+  await expect(dialog.getByRole('heading', { name: 'The Signal' })).toBeVisible();
+  await expect(dialog.getByText('Beyond the Horizon', { exact: false })).toBeVisible();
+  // The retry budget is independent of the batch writes; the detail succeeds.
+  await expect(dialog.getByText('A distress call pulls the crew off course.')).toBeVisible({ timeout: 15_000 });
+  expect(details).toBeGreaterThanOrEqual(2);
+});
+
+test('unexpected null, empty or malformed response bodies surface typed error states', async ({ page }) => {
+  const errors = collectErrors(page);
+  await mockAPI(page);
+  let mode: 'null' | 'empty204' | 'numeric' = 'null';
+  await page.route(/\/admin\/api\/v1\/users(\?.*)?$/, (route) => {
+    if (mode === 'null') return route.fulfill({ status: 200, contentType: 'application/json', body: 'null' });
+    if (mode === 'empty204') return route.fulfill({ status: 204, body: '' });
+    return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom', message: 42 }) });
+  });
+
+  await open(page, '#/users');
+  await expect(page.getByRole('alert')).toContainText(/empty response/i);
+  mode = 'empty204';
+  await page.getByRole('button', { name: 'Retry' }).click();
+  await expect(page.getByRole('alert')).toContainText(/empty response/i);
+  // A non-string envelope message cannot crash error rendering either.
+  mode = 'numeric';
+  await page.getByRole('button', { name: 'Retry' }).click();
+  await expect(page.getByRole('alert')).toContainText(/HTTP 500/);
+  expect(errors).toEqual([]);
+});
+
+test('a 401 with an unreadable body still ends the session', async ({ page }) => {
+  await mockAPI(page);
+  await page.route(/\/admin\/api\/v1\/users(\?.*)?$/, (route) =>
+    // Declared gzip without gzip bytes fails decoding: res.text() rejects
+    // and teardown must not depend on reading the body.
+    route.fulfill({ status: 401, contentType: 'application/json', headers: { 'content-encoding': 'gzip' }, body: 'not-a-valid-gzip-stream' }),
+  );
+  await open(page, '#/users');
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible({ timeout: 10_000 });
+});
+
+test('history request bounds match their query keys for rolling and absolute ranges', async ({ page }) => {
+  const api = await mockAPI(page);
+  await open(page, '#/playback?tab=history');
+  await expect.poll(() => api.calls.filter((c) => c.startsWith('GET /history/playbacks?')).length).toBeGreaterThanOrEqual(1);
+  const rollingCall = api.calls.filter((c) => c.startsWith('GET /history/playbacks?')).at(-1)!;
+  const params = new URL(`http://x/${rollingCall.slice(4)}`).searchParams;
+  for (const key of ['from', 'to']) {
+    const value = params.get(key)!;
+    const parsed = new Date(value);
+    expect(parsed.getSeconds(), `${key} is minute-aligned while rolling`).toBe(0);
+    expect(parsed.getMilliseconds()).toBe(0);
+  }
+
+  await open(page, `#/playback?tab=history&from=${encodeURIComponent('2026-01-01T10:15:30.500Z')}&to=${encodeURIComponent('2026-01-02T11:45:22.250Z')}`);
+  await expect.poll(() => api.calls.filter((c) => c.includes('10%3A15')).length).toBeGreaterThanOrEqual(1);
+  const absoluteCall = api.calls.filter((c) => c.includes('10%3A15')).at(-1)!;
+  expect(absoluteCall).toContain(encodeURIComponent('2026-01-01T10:15:30.500Z'));
+  expect(absoluteCall).toContain(encodeURIComponent('2026-01-02T11:45:22.250Z'));
+
+  await open(page, '#/performance?tab=buffer&range=1h');
+  await expect.poll(() => api.calls.filter((c) => c.startsWith('GET /history/streams?')).length).toBeGreaterThanOrEqual(1);
+  const streamCall = api.calls.filter((c) => c.startsWith('GET /history/streams?')).at(-1)!;
+  const streamParams = new URL(`http://x/${streamCall.slice(4)}`).searchParams;
+  expect(new Date(streamParams.get('from')!).getSeconds()).toBe(0);
+  expect(new Date(streamParams.get('to')!).getSeconds()).toBe(0);
+});
+
+interface UpstreamMock {
+  applies: { url: string; password: string; force: boolean }[];
+  setConfig: (url: string) => void;
+  holdApply: (status?: number) => void;
+  releaseApply: () => void;
+  reads: () => number;
+  reconfigures: () => number;
+}
+
+async function mockUpstreamFlow(page: Page, baseUrl = 'https://emby-a.example.test'): Promise<UpstreamMock> {
+  let currentUrl = baseUrl;
+  let reads = 0;
+  let release: () => void = () => {};
+  let gate: Promise<void> | null = null;
+  let releaseStatus = 200;
+  let entered = 0;
+  const applies: UpstreamMock['applies'] = [];
+  const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  await page.route('**/api/collections/_superusers/auth-with-password', (route) => json(route, { token: 'fresh-token' }));
+  await page.route(/\/admin\/api\/v1\/(upstream|upstream\/probe|upstream\/reconfigure|session\/reauth)(\?.*)?$/, async (route) => {
+    const p = new URL(route.request().url()).pathname.replace('/admin/api/v1', '');
+    if (p === '/upstream') {
+      reads++;
+      return json(route, { configured: true, server_id: 'srv', server_name: 'QA Emby', server_version: '4.9', backend_username: 'svc', password_set: true, token_set: true, auth_generation_set: true, base_url: currentUrl, token_updated_at: iso(-60) });
+    }
+    if (p === '/upstream/probe') return json(route, { server_id: 'srv', server_name: 'QA Emby', server_version: '4.9', backend_user_id: 'u', latency_ms: 42 });
+    if (p === '/session/reauth') return json(route, { reauth_ticket: 'ticket-1', expires_at: iso(300), csrf: 'csrf', superuser_id: 'su', email: 'qa@example.test' });
+    entered++;
+    if (gate) await gate;
+    const body = route.request().postDataJSON() as { emby_base_url: string; backend_password: string; force: boolean };
+    applies.push({ url: body.emby_base_url, password: body.backend_password, force: body.force });
+    if (releaseStatus !== 200) return json(route, { error: 'unauthorized', message: 'Unauthorized' }, releaseStatus);
+    return json(route, {
+      cleanup_warning: '',
+      upstream: { configured: true, server_id: 'srv', server_name: 'QA Emby', server_version: '4.9', backend_username: 'svc', password_set: true, token_set: true, auth_generation_set: true, base_url: body.emby_base_url, token_updated_at: iso(0) },
+    });
+  });
+  return {
+    applies,
+    setConfig: (url) => {
+      currentUrl = url;
+    },
+    holdApply: (status = 200) => {
+      releaseStatus = status;
+      gate = new Promise<void>((r) => (release = r));
+    },
+    releaseApply: () => release(),
+    reads: () => reads,
+    reconfigures: () => entered,
+  };
+}
+
+test('confirmation applies the probed draft even when a refetch resyncs a clean form', async ({ page }) => {
+  await page.clock.install();
+  await mockAPI(page);
+  const flow = await mockUpstreamFlow(page);
+  await open(page, '#/system');
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby-a.example.test');
+
+  // Probe the unchanged (clean) configuration and open the confirmation.
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByText('Connection works', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Apply…' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.locator('#reauth-password')).toBeVisible();
+
+  // A background refetch resyncs the clean form to a configuration the
+  // admin never reviewed while the modal waits.
+  flow.setConfig('https://emby-c.example.test');
+  await page.clock.fastForward(20_000);
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby-c.example.test', { timeout: 20_000 });
+
+  await dialog.locator('#reauth-password').fill('admin-password');
+  await dialog.getByRole('button', { name: 'Confirm' }).click();
+  await expect(page.getByText('Emby connection updated')).toBeVisible({ timeout: 10_000 });
+  // The applied body is the probed draft, not the resynced configuration.
+  expect(flow.applies.length).toBe(1);
+  expect(flow.applies[0].url).toBe('https://emby-a.example.test');
+});
+
+test('a delayed apply preserves edits made after the modal closes', async ({ page }) => {
+  await mockAPI(page);
+  const flow = await mockUpstreamFlow(page);
+  await open(page, '#/system');
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby-a.example.test');
+
+  await page.fill('#emby_base_url', 'https://emby-b.example.test');
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByText('Connection works', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Apply…' }).click();
+  const dialog = page.getByRole('dialog');
+  flow.holdApply();
+  await dialog.locator('#reauth-password').fill('admin-password');
+  await dialog.getByRole('button', { name: 'Confirm' }).click();
+  await expect.poll(() => flow.reconfigures(), { timeout: 5_000 }).toBe(1);
+  expect(flow.applies.length).toBe(0);
+
+  // Edits made after the modal closes must survive the late success.
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.fill('#emby_base_url', 'https://emby-d.example.test');
+  flow.releaseApply();
+  await expect(page.getByText('Emby connection updated')).toBeVisible({ timeout: 10_000 });
+  expect(flow.applies[0].url).toBe('https://emby-b.example.test');
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby-d.example.test');
+  // The consumed password field clears; it was part of the submitted draft.
+  await expect(page.locator('#backend_password')).toHaveValue('');
+});
+
+async function delayedApplyAcrossSignOut(page: Page, releaseStatus: number) {
+  await mockAPI(page);
+  let authed = true;
+  await page.route(/\/admin\/api\/v1\/session(\/logout)?(\?.*)?$/, (route) => {
+    if (route.request().url().includes('/logout')) {
+      authed = false;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    }
+    if (route.request().method() === 'POST') {
+      authed = true;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ csrf: 'csrf-2', superuser_id: 'su', email: 'qa@example.test', expires_at: iso(3600) }) });
+    }
+    if (!authed) return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'unauthorized', message: 'Unauthorized' }) });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ csrf: 'csrf-1', superuser_id: 'su', email: 'qa@example.test', expires_at: iso(3600) }) });
+  });
+  const flow = await mockUpstreamFlow(page);
+
+  await open(page, '#/system');
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby-a.example.test');
+  await page.fill('#emby_base_url', 'https://emby-b.example.test');
+  await page.getByRole('button', { name: 'Test connection' }).click();
+  await expect(page.getByText('Connection works', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Apply…' }).click();
+  const dialog = page.getByRole('dialog');
+  flow.holdApply(releaseStatus);
+  await dialog.locator('#reauth-password').fill('admin-password');
+  await dialog.getByRole('button', { name: 'Confirm' }).click();
+  // The apply is now in flight inside the old session, exactly like a
+  // mutation racing a sign-out.
+  await expect.poll(() => flow.reconfigures(), { timeout: 5_000 }).toBe(1);
+
+  // Close the modal; the apply continues regardless.
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  await signOutAndIn(page);
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby-a.example.test', { timeout: 15_000 });
+
+  // Neither a session teardown nor the retired session's cache/form write
+  // may reach the newer session.
+  flow.releaseApply();
+  await page.waitForTimeout(1500);
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toHaveCount(0);
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby-a.example.test');
+  expect(flow.applies.length).toBe(1);
+}
+
+test('a delayed successful apply from the retired session cannot repopulate the new session cache', async ({ page }) => {
+  await delayedApplyAcrossSignOut(page, 200);
+});
+
+test('a delayed 401 from the retired session cannot clear the newer login', async ({ page }) => {
+  await delayedApplyAcrossSignOut(page, 401);
+});
+
+test('a structurally invalid sign-in response fails as invalid instead of hanging', async ({ page }) => {
+  await mockAPI(page);
+  let authed = false;
+  await page.route(/\/admin\/api\/v1\/session(\?.*)?$/, (route) => {
+    if (route.request().method() === 'POST') {
+      // 200 with JSON but missing every required session field.
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ note: 'not a session' }) });
+    }
+    if (!authed) return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'unauthorized', message: 'Unauthorized' }) });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ csrf: 'csrf-1', superuser_id: 'su', email: 'qa@example.test', expires_at: iso(3600) }) });
+  });
+
+  // The session check answers 401, so the app starts on the login screen.
+  await page.goto('/admin/#/');
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await page.fill('#identity', 'qa@example.test');
+  await page.fill('#password', 'admin-password');
+  await page.getByRole('button', { name: 'Sign In' }).click();
+  // The malformed payload is rejected as invalid: the form shows the error
+  // instead of silently authenticating or hanging.
+  await expect(page.getByText(/invalid|unexpected/i).first()).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
 });

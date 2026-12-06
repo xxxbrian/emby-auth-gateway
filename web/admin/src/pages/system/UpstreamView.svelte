@@ -10,7 +10,7 @@
   import KeyValue from '../../lib/components/ui/KeyValue.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import ReauthModal from './ReauthModal.svelte';
-  import { api, ApiError } from '../../lib/api/client.svelte';
+  import { api, ApiError, sessionTag } from '../../lib/api/client.svelte';
   import { queryClient } from '../../lib/api/queries';
   import type { ProbeResult, Upstream } from '../../lib/api/types';
   import { dateTime, ms, relative } from '../../lib/format';
@@ -68,7 +68,9 @@
   });
 
   let probing = $state(false);
-  let probe = $state<{ result?: ProbeResult; error?: string; key: string } | null>(null);
+  // The probed draft is captured whole: the apply must send exactly what the
+  // admin reviewed, even if a refetch resyncs a clean form meanwhile.
+  let probe = $state<{ result?: ProbeResult; error?: string; key: string; draft: UpstreamForm } | null>(null);
   let probeValid = $derived(!!probe?.result && probe.key === formKey);
   let confirming = $state(false);
   let force = $state(false);
@@ -84,24 +86,52 @@
     e.preventDefault();
     probing = true;
     const key = formKey;
+    const draft = { ...form };
+    // Session-owned: a probe answer from the retired session must not become
+    // the basis of a confirmation under the new one.
+    const tag = sessionTag();
     try {
-      const result = await api<ProbeResult>('/upstream/probe', { method: 'POST', body: { ...form, force: false } });
-      probe = { result, key };
+      const result = await api<ProbeResult>('/upstream/probe', { method: 'POST', body: { ...draft, force: false } });
+      if (sessionTag() !== tag) return;
+      probe = { result, key, draft };
     } catch (err) {
-      probe = { error: errorText(err), key };
+      if (sessionTag() !== tag) return;
+      probe = { error: errorText(err), key, draft };
     } finally {
       probing = false;
     }
   }
 
   async function apply(ticket: string) {
+    const draft = probe?.draft;
+    if (!draft) throw new Error(t('upstream.probe_first'));
+    // Session-owned: a success that lands after the session ended must not
+    // repopulate the new session's cache or form.
+    const tag = sessionTag();
     try {
-      const res = await api<{ cleanup_warning: string; audit_warning?: string; upstream: Upstream }>('/upstream/reconfigure', { method: 'POST', body: { ...form, force }, reauth: ticket });
+      const res = await api<{ cleanup_warning: string; audit_warning?: string; upstream: Upstream }>('/upstream/reconfigure', { method: 'POST', body: { ...draft, force }, reauth: ticket });
+      if (sessionTag() !== tag) {
+        // The session that will consume this answer is gone; release the
+        // modal without adopting any of the retired session's state.
+        confirming = false;
+        probe = null;
+        return;
+      }
       confirming = false;
       probe = null;
       if (res.upstream) {
         queryClient.setQueryData(['upstream'], res.upstream);
-        syncForm(res.upstream);
+        // The submitted draft is now the server's configuration. Fields the
+        // admin has not edited since submitting resync to it; newer edits
+        // made while the apply was pending stay in the form.
+        const nextBaseline = JSON.stringify(formFromUpstream(res.upstream));
+        const submitted = JSON.stringify(draft);
+        if (formKey === submitted) {
+          syncForm(res.upstream);
+        } else {
+          if (form.backend_password === draft.backend_password) form.backend_password = '';
+          baseline = nextBaseline;
+        }
       } else {
         baseline = null;
       }
