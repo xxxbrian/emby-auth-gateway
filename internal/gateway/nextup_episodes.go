@@ -19,6 +19,7 @@ type nextUpEpisodeList struct {
 	items           []map[string]any
 	upstream        upstreamRequestSnapshot
 	complete        bool
+	cached          bool
 	learnChildCount bool
 }
 
@@ -33,6 +34,7 @@ type nextUpCachedEpisodes struct {
 }
 
 type nextUpEpisodeCache struct {
+	init    sync.Once
 	slots   chan struct{}
 	mu      sync.Mutex
 	entries map[nextUpEpisodeKey]nextUpCachedEpisodes
@@ -46,14 +48,16 @@ func nextUpListKey(up upstreamRequestSnapshot, seriesID string, query url.Values
 	}
 }
 
-func (cache *nextUpEpisodeCache) lookup(key nextUpEpisodeKey, now time.Time) ([]map[string]any, bool) {
+func (cache *nextUpEpisodeCache) snapshot(now time.Time) map[nextUpEpisodeKey][]map[string]any {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if entry, ok := cache.entries[key]; ok && now.Before(entry.expiresAt) {
-		return entry.items, true
+	retained := make(map[nextUpEpisodeKey][]map[string]any, len(cache.entries))
+	for key, entry := range cache.entries {
+		if now.Before(entry.expiresAt) {
+			retained[key] = entry.items
+		}
 	}
-	delete(cache.entries, key)
-	return nil, false
+	return retained
 }
 
 func (cache *nextUpEpisodeCache) remember(key nextUpEpisodeKey, items []map[string]any, now time.Time) {
@@ -96,10 +100,7 @@ func nextUpEpisodeQuery(query url.Values) url.Values {
 
 func (s *Server) loadNextUpEpisodes(ctx context.Context, ex *proxyExchange, seriesID string, query url.Values) nextUpEpisodeList {
 	cache := &s.nextUpEpisodes
-	key := nextUpListKey(ex.upstream, seriesID, query)
-	if items, ok := cache.lookup(key, time.Now()); ok {
-		return nextUpEpisodeList{items: items, upstream: ex.upstream, complete: true}
-	}
+	cache.init.Do(func() { cache.slots = make(chan struct{}, nextUpFetchConcurrency) })
 	select {
 	case cache.slots <- struct{}{}:
 		defer func() { <-cache.slots }()
@@ -108,9 +109,6 @@ func (s *Server) loadNextUpEpisodes(ctx context.Context, ex *proxyExchange, seri
 	}
 	if ctx.Err() != nil {
 		return nextUpEpisodeList{}
-	}
-	if items, ok := cache.lookup(key, time.Now()); ok {
-		return nextUpEpisodeList{items: items, upstream: ex.upstream, complete: true}
 	}
 	items, complete, upstream := s.fetchCompleteEpisodes(ctx, ex, "/Shows/"+url.PathEscape(seriesID)+"/Episodes", query)
 	totalKnown := complete

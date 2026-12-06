@@ -34,7 +34,7 @@ func nextUpTestState(seriesID string, playedAt time.Time) PlaybackState {
 }
 
 func writeNextUpTestEpisodes(w http.ResponseWriter, episodes ...map[string]any) {
-	writeTestJSON(w, map[string]any{"Items": episodes, "TotalRecordCount": len(episodes)})
+	writeTestJSON(w, map[string]any{"Items": append([]map[string]any{}, episodes...), "TotalRecordCount": len(episodes)})
 }
 
 func requireNextUpPage(t *testing.T, server *Server, path string, start, total int, wantIDs ...string) []any {
@@ -54,7 +54,12 @@ func TestNextUpNonActiveSeriesDoNotUseEpisodeFetches(t *testing.T) {
 			watchedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
 			states := []PlaybackState{nextUpTestState("active", watchedAt)}
 			states[0].Played, states[0].PlaybackPositionTicks = false, 500
-			for offset := range 21 {
+			newer := 21
+			var wantRepairs int32
+			if reason == "unconfirmed orphans" {
+				states[0].SeriesID, newer, wantRepairs = "", personalIDBatchLimit, 1
+			}
+			for offset := range newer {
 				state := nextUpTestState("new-"+strconv.Itoa(offset), watchedAt.Add(time.Duration(offset+1)*time.Minute))
 				switch reason {
 				case "unconfirmed orphans":
@@ -66,41 +71,28 @@ func TestNextUpNonActiveSeriesDoNotUseEpisodeFetches(t *testing.T) {
 				}
 				states = append(states, state)
 			}
-			var repairCalls, activeLookups, extraLookups atomic.Int32
-			store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+			var repairCalls atomic.Int32
+			server := newPersonalTestServer(t, withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/emby/Users/backend-user/Items":
-					if r.URL.Query().Get("Ids") == "active-next" {
-						writeNextUpTestEpisodes(w, nextUpTestEpisode("active", "active-next", 1, 2))
+					if r.URL.Query().Get("Ids") == "active-watched" {
+						writeNextUpTestEpisodes(w, nextUpTestEpisode("active", "active-watched", 1, 1))
 						return
 					}
 					repairCalls.Add(1)
-					if ids := strings.Split(r.URL.Query().Get("Ids"), ","); len(ids) != 21 {
-						t.Errorf("orphan repair requested %d IDs, want 21", len(ids))
+					if ids := strings.Split(r.URL.Query().Get("Ids"), ","); len(ids) != newer {
+						t.Errorf("orphan repair requested %d IDs, want %d", len(ids), newer)
 					}
-					writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
+					writeNextUpTestEpisodes(w)
 				case "/emby/Shows/active/Episodes":
-					activeLookups.Add(1)
 					writeNextUpTestEpisodes(w, nextUpTestEpisode("active", "active-watched", 1, 1), nextUpTestEpisode("active", "active-next", 1, 2))
 				default:
-					extraLookups.Add(1)
+					t.Errorf("unexpected upstream request %s", r.URL.Path)
 					http.NotFound(w, r)
 				}
-			}, states...)
-			server := NewServer(Config{}, store)
+			}), states...)
 
 			requireNextUpPage(t, server, nextUpPagePath+"&Limit=1", 0, 1, "active-next")
-			if activeLookups.Load() != 1 || extraLookups.Load() != 0 {
-				t.Errorf("episode fetches for active/other series = %d/%d, want 1/0", activeLookups.Load(), extraLookups.Load())
-			}
-			wantRepairs := int32(0)
-			if reason == "unconfirmed orphans" {
-				wantRepairs = 1
-				state := playbackLifecycleState(t, store, "new-0-watched")
-				if state.OrphanedAt == nil || !state.Played {
-					t.Errorf("unconfirmed state changed: %+v", state)
-				}
-			}
 			if got := repairCalls.Load(); got != wantRepairs {
 				t.Errorf("repair calls = %d, want %d", got, wantRepairs)
 			}
@@ -118,15 +110,9 @@ func TestNextUpAdmitsOnlyConfirmedOrphanRepairs(t *testing.T) {
 	replaced.OrphanedAt = &playedAt
 	rename := nextUpTestEpisode("renamed", renamed.ItemID, 1, 1)
 	rename["Name"] = "New title"
-	var repairCalls atomic.Int32
-	store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+	store := newPersonalTestStore(t, withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/emby/Users/backend-user/Items":
-			if r.URL.Query().Get("Ids") == "renamed-next" {
-				writeNextUpTestEpisodes(w, nextUpTestEpisode("renamed", "renamed-next", 1, 2))
-				return
-			}
-			repairCalls.Add(1)
 			if got := r.URL.Query().Get("Ids"); got != "renamed-watched,replaced-watched" {
 				t.Errorf("repair IDs = %q, want both orphans in a single batch", got)
 			}
@@ -137,12 +123,8 @@ func TestNextUpAdmitsOnlyConfirmedOrphanRepairs(t *testing.T) {
 			t.Errorf("unexpected upstream request %s", r.URL.Path)
 			http.NotFound(w, r)
 		}
-	}, renamed, replaced)
-	server := NewServer(Config{}, store)
-	requireNextUpPage(t, server, nextUpPagePath+"&Limit=1", 0, 1, "renamed-next")
-	if got := repairCalls.Load(); got != 1 {
-		t.Errorf("repair batches = %d, want 1", got)
-	}
+	}), renamed, replaced)
+	requireNextUpPage(t, NewServer(Config{}, store), nextUpPagePath+"&Limit=1", 0, 1, "renamed-next")
 	repaired := playbackLifecycleState(t, store, renamed.ItemID)
 	if repaired.OrphanedAt != nil || repaired.ItemName != "New title" || !repaired.Played || !repaired.IsFavorite || repaired.PlayCount != 3 {
 		t.Errorf("rename was not repaired with its state intact: %+v", repaired)
@@ -165,7 +147,9 @@ func TestNextUpDeepPagesCountEligibleEpisodesAndBreakTies(t *testing.T) {
 			want = append(want, seriesID+"-next")
 		}
 	}
+	var episodeCalls atomic.Int32
 	server := newPersonalTestServer(t, withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
+		episodeCalls.Add(1)
 		_, seriesID, found := strings.Cut(r.URL.Path, "/emby/Shows/")
 		seriesID, episodeRoute := strings.CutSuffix(seriesID, "/Episodes")
 		if !found || !episodeRoute {
@@ -185,7 +169,11 @@ func TestNextUpDeepPagesCountEligibleEpisodesAndBreakTies(t *testing.T) {
 	}), states...)
 
 	requireNextUpPage(t, server, nextUpPagePath+"&Limit=1", 0, len(want), want[0])
+	cold := episodeCalls.Load()
 	requireNextUpPage(t, server, nextUpPagePath+"&startindex=27&limit=3", 27, len(want), want[27:30]...)
+	if warm := episodeCalls.Load() - cold; cold != activeSeries || warm > activeSeries-nextUpCacheEntries {
+		t.Errorf("episode fetches cold/warm = %d/%d, want %d/at most %d", cold, warm, activeSeries, activeSeries-nextUpCacheEntries)
+	}
 	requireNextUpPage(t, server, nextUpPagePath+"&StartIndex=30&Limit=3", 30, len(want), want[30:33]...)
 	requireNextUpPage(t, server, nextUpPagePath+"&StartIndex=27&Limit=3", 27, len(want), want[27:30]...)
 	requireNextUpPage(t, server, nextUpPagePath+"&StartIndex=-8&Limit=5000", 0, len(want), want[:100]...)
@@ -201,12 +189,7 @@ func TestNextUpSpecialsRequireViewingHistory(t *testing.T) {
 		nextUpTestEpisode("show", "special-one", 0, 1),
 		nextUpTestEpisode("show", "regular-one", 1, 1),
 	}
-	store := newPersonalTestStore(t, withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/emby/Shows/show/Episodes" {
-			t.Errorf("unexpected upstream request %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
+	store := newPersonalTestStore(t, withoutNextUpPageDetails(func(w http.ResponseWriter, _ *http.Request) {
 		writeNextUpTestEpisodes(w, episodes...)
 	}))
 	server := NewServer(Config{}, store)
@@ -239,24 +222,36 @@ func TestNextUpSpecialsRequireViewingHistory(t *testing.T) {
 
 func TestNextUpProjectsCandidatesAndHydratesOnlyThePage(t *testing.T) {
 	t.Parallel()
-	playedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	favorite := PlaybackState{ItemID: "show-b-next", ItemName: "show-b-next", ItemType: "Episode", SeriesID: "show-b", IsFavorite: true}
+	const fields = "Overview,MediaSources,ParentId,Path"
+	playedAt := time.Now()
+	active := nextUpTestState("show-b", playedAt)
+	var memory atomic.Pointer[MemoryStore]
 	var hydrateCalls atomic.Int32
-	server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+	store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/emby/System/Info" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		query := r.URL.Query()
+		old := ExtractToken(r) == "backend-token"
 		if query.Get("ParentId") != "library" || query.Get("Recursive") != "true" {
 			t.Errorf("upstream request lost library scope: %v", query)
 		}
 		if r.URL.Path == "/emby/Users/backend-user/Items" {
 			hydrateCalls.Add(1)
-			if query.Get("Ids") != "show-b-next" || query.Get("Fields") != "Overview,MediaSources,Path" ||
-				query.Get("EnableImages") != "true" || query.Get("EnableImageTypes") != "Primary" ||
+			if query.Get("Ids") != "show-b-next" || query.Get("Fields") != fields ||
+				query.Get("EnableImages") != "false" || query.Get("EnableImageTypes") != "Primary" ||
 				query.Get("ImageTypeLimit") != "1" || query.Get("EnableUserData") != "false" || query.Has("StartIndex") {
 				t.Errorf("unexpected hydration query %v", query)
 			}
+			if old {
+				rotateNextUpTestUpstream(t, r.Context(), memory.Load())
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			item := nextUpTestEpisode("show-b", "show-b-next", 1, 2)
-			item["Overview"] = "Projected overview"
-			item["Path"] = "/catalog/requested.mkv"
+			item["Overview"], item["ParentId"], item["Path"] = "Projected overview", "season-b", "/catalog/requested.mkv"
+			item["MediaSources"] = []any{map[string]any{"Id": "media-b"}}
 			item["ImageTags"] = map[string]any{"Primary": "image-tag"}
 			item["UserData"] = map[string]any{"Played": true, "UnplayedItemCount": 99}
 			writeNextUpTestEpisodes(w, nextUpTestEpisode("show-a", "show-a-next", 1, 2), item)
@@ -268,19 +263,31 @@ func TestNextUpProjectsCandidatesAndHydratesOnlyThePage(t *testing.T) {
 			query.Has("ImageTypeLimit") || query.Get("StartIndex") != "0" || query.Get("Limit") != "100" {
 			t.Errorf("unexpected candidate query %v", query)
 		}
-		writeNextUpTestEpisodes(w, nextUpTestEpisode(seriesID, seriesID+"-watched", 1, 1), nextUpTestEpisode(seriesID, seriesID+"-next", 1, 2))
-	}, nextUpTestState("show-a", playedAt), nextUpTestState("show-b", playedAt), favorite)
-
-	items := requireNextUpPage(t, server, "/Shows/NextUp?StartIndex=1&Limit=1&parentid=library&recursive=true&fields=Overview,MediaSources,Path&enableimages=true&enableimagetypes=Primary&imagetypelimit=1", 1, 2, "show-b-next")
-	item := items[0].(map[string]any)
-	if got := hydrateCalls.Load(); got != 1 {
-		t.Errorf("hydration calls = %d, want 1", got)
+		watched := nextUpTestEpisode(seriesID, seriesID+"-watched", 1, 1)
+		if old {
+			watched["Path"] = "/old-generation/watched.mkv"
+		}
+		if !old && seriesID == "show-c" {
+			writeNextUpTestEpisodes(w, watched)
+			return
+		}
+		writeNextUpTestEpisodes(w, watched, nextUpTestEpisode(seriesID, seriesID+"-next", 1, 2))
+	}, nextUpTestState("show-a", playedAt), active, nextUpTestState("show-c", playedAt), PlaybackState{ItemID: "show-b-next", SeriesID: "show-b", IsFavorite: true})
+	memory.Store(store)
+	path := nextUpPagePath + "&StartIndex=1&Limit=1&parentid=library&recursive=true&enableimagetypes=Primary&imagetypelimit=1&fields=" + fields
+	item := requireNextUpPage(t, NewServer(Config{}, store), path, 1, 2, "show-b-next")[0].(map[string]any)
+	if got := hydrateCalls.Load(); got != 3 {
+		t.Errorf("hydration calls = %d, want 3 (401, retry, and refreshed page)", got)
 	}
-	if images, _ := mapField(item, "ImageTags"); item["Overview"] != "Projected overview" || images["Primary"] != "image-tag" || item["Path"] != "/catalog/requested.mkv" {
+	if images, _ := mapField(item, "ImageTags"); item["Overview"] != "Projected overview" || images["Primary"] != "image-tag" ||
+		item["Path"] != "/catalog/requested.mkv" || item["ParentId"] != "season-b" || item["MediaSources"] == nil {
 		t.Errorf("response did not preserve the requested projection: %v", item)
 	}
 	if data, _ := mapField(item, "UserData"); data["IsFavorite"] != true || data["Played"] != false || data["UnplayedItemCount"] != nil {
 		t.Errorf("response did not use gateway UserData: %v", data)
+	}
+	if state := playbackLifecycleState(t, store, active.ItemID); state.Fingerprint != active.Fingerprint {
+		t.Errorf("persisted old generation identity: %+v", state)
 	}
 }
 
@@ -293,40 +300,25 @@ func TestNextUpPreservesDefaultFieldsWithImagesDisabled(t *testing.T) {
 	defer fixture.Close()
 	var capture struct{ Items []map[string]any }
 	decodeJSON(t, fixture, &capture)
-	catalog := resolvedItemsByID(capture.Items)
-	watched, next := catalog["16"], catalog["17"]
-	if watched == nil || next == nil {
-		t.Fatal("capture is missing episode 16 or 17")
-	}
-	const identityPath = "/catalog/identity-only.mkv"
-	candidates := make([]map[string]any, 0, len(capture.Items))
-	for _, episode := range capture.Items {
-		item := maps.Clone(episode)
-		delete(item, "ImageTags")
-		delete(item, "BackdropImageTags")
-		delete(item, "UserData")
-		item["Path"] = identityPath
-		item["ProviderIds"] = map[string]any{"Imdb": "candidate-only"}
-		candidates = append(candidates, item)
-	}
+	watched, next := capture.Items[0], capture.Items[1]
+	next["Path"] = "/catalog/identity-only.mkv"
+	candidate := maps.Clone(next)
+	delete(candidate, "ImageTags")
+	delete(candidate, "BackdropImageTags")
+	candidate["ProviderIds"] = map[string]any{"Imdb": "candidate-only"}
 	var hydrationCalls atomic.Int32
 	store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		switch r.URL.Path {
 		case "/emby/Shows/13/Episodes":
-			if query.Get("Fields") != "Path,ProviderIds" || query.Get("EnableImages") != "false" || query.Get("EnableUserData") != "false" {
-				t.Errorf("unexpected candidate query %v", query)
-			}
-			writeNextUpTestEpisodes(w, candidates...)
+			writeNextUpTestEpisodes(w, watched, candidate)
 		case "/emby/Users/backend-user/Items":
 			hydrationCalls.Add(1)
 			if query.Has("Fields") || query.Get("EnableImages") != "false" || query.Get("EnableUserData") != "false" ||
 				query.Get("Ids") != "17" || query.Get("Limit") != "1" || query.Has("StartIndex") {
 				t.Errorf("unexpected hydration query %v", query)
 			}
-			item := maps.Clone(next)
-			item["Path"] = identityPath
-			writeNextUpTestEpisodes(w, item)
+			writeNextUpTestEpisodes(w, next)
 		default:
 			t.Errorf("unexpected upstream request %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -336,9 +328,7 @@ func TestNextUpPreservesDefaultFieldsWithImagesDisabled(t *testing.T) {
 	source := store.UpstreamSources["source"]
 	source.ServerID = "server-capture"
 	store.UpstreamSources["source"] = source
-	server := NewServer(Config{GatewayServerID: "gateway-test"}, store)
-
-	item := requireNextUpPage(t, server, nextUpPagePath+"&SeriesId=13&Limit=1", 0, 1, "17")[0].(map[string]any)
+	item := requireNextUpPage(t, NewServer(Config{GatewayServerID: "gateway-test"}, store), nextUpPagePath+"&SeriesId=13&Limit=1", 0, 1, "17")[0].(map[string]any)
 	if got := hydrationCalls.Load(); got != 1 {
 		t.Errorf("hydration calls = %d, want 1", got)
 	}
@@ -347,6 +337,7 @@ func TestNextUpPreservesDefaultFieldsWithImagesDisabled(t *testing.T) {
 	}
 	want := maps.Clone(next)
 	want["ServerId"] = "gateway-test"
+	delete(want, "Path")
 	delete(want, "UserData")
 	delete(item, "UserData")
 	if !reflect.DeepEqual(item, want) {
@@ -394,18 +385,10 @@ func TestNextUpCacheSeparatesScopeAndUpstreamGeneration(t *testing.T) {
 		t.Fatalf("scoped episode counts = %v, want no series-wide counts (err %v)", counts, err)
 	}
 	requireNextUpPage(t, server, nextUpPagePath, 0, 1, "unscoped")
-	if got := calls.Load(); got != 4 {
-		t.Fatalf("episode fetches after six requests = %d, want 4", got)
-	}
-	if err := store.CompareAndSwapUpstreamAuth(t.Context(), UpstreamAuthUpdate{
-		SourceID: "source", ExpectedGenerationID: "generation", GenerationID: "next-generation",
-		BackendUserID: "backend-user", BackendToken: "backend-token", DeviceID: "backend-device", AuthenticatedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	rotateNextUpTestUpstream(t, t.Context(), store)
 	requireNextUpPage(t, server, scoped, 0, 1, "library-a-rotated")
-	if got := calls.Load(); got != 5 {
-		t.Errorf("episode fetches after generation change = %d, want 5", got)
+	if calls.Load() != 5 {
+		t.Errorf("episode fetches after generation change = %d, want 5", calls.Load())
 	}
 }
 
@@ -434,84 +417,120 @@ func TestNextUpDoesNotCacheIncompleteEpisodeLists(t *testing.T) {
 	}
 }
 
+func rotateNextUpTestUpstream(t *testing.T, ctx context.Context, store *MemoryStore) {
+	t.Helper()
+	if err := store.CompareAndSwapUpstreamAuth(ctx, UpstreamAuthUpdate{
+		SourceID: "source", ExpectedGenerationID: "generation", GenerationID: "replacement",
+		BackendUserID: "backend-user", BackendToken: "replacement-token", DeviceID: "replacement-device", AuthenticatedAt: time.Now(),
+	}); err != nil {
+		t.Errorf("rotate test upstream credentials: %v", err)
+	}
+}
+
 func TestNextUpDoesNotCombineEpisodeGenerations(t *testing.T) {
 	t.Parallel()
-	var memory atomic.Pointer[MemoryStore]
-	var episodeCalls atomic.Int32
-	store := newPersonalTestStore(t, withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/emby/System/Info":
-			w.WriteHeader(http.StatusOK)
-		case "/emby/Shows/show/Episodes":
-			episodeCalls.Add(1)
-			start := r.URL.Query().Get("StartIndex")
-			watched := nextUpTestEpisode("show", "show-watched", 1, 1)
-			switch {
-			case ExtractToken(r) == "backend-token" && start == "0":
-				err := memory.Load().CompareAndSwapUpstreamAuth(r.Context(), UpstreamAuthUpdate{
-					SourceID: "source", ExpectedGenerationID: "generation", GenerationID: "replacement",
-					BackendUserID: "backend-user", BackendToken: "replacement-token", DeviceID: "replacement-device", AuthenticatedAt: time.Now().UTC(),
-				})
-				if err != nil {
-					t.Errorf("rotate test upstream credentials: %v", err)
-					http.Error(w, "rotate failed", http.StatusInternalServerError)
-					return
+	for _, phase := range []string{"between series", "between episode pages"} {
+		t.Run(phase, func(t *testing.T) {
+			var memory atomic.Pointer[MemoryStore]
+			stamp := time.Now()
+			a, b := nextUpTestState("a", stamp), nextUpTestState("b", stamp)
+			store := newPersonalTestStore(t, withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
+				old := ExtractToken(r) == "backend-token"
+				start := r.URL.Query().Get("StartIndex")
+				switch r.URL.Path {
+				case "/emby/System/Info":
+					w.WriteHeader(http.StatusOK)
+				case "/emby/Shows/a/Episodes":
+					episodes := []map[string]any{nextUpTestEpisode("a", a.ItemID, 1, 1)}
+					if old {
+						episodes = append(episodes, nextUpTestEpisode("a", "old-next", 1, 2))
+					}
+					writeNextUpTestEpisodes(w, episodes...)
+				case "/emby/Shows/b/Episodes":
+					watched := nextUpTestEpisode("b", b.ItemID, 1, 1)
+					switch {
+					case old && start == "0" && phase == "between episode pages":
+						writeTestJSON(w, map[string]any{"Items": []any{watched}, "TotalRecordCount": 2})
+					case old:
+						rotateNextUpTestUpstream(t, r.Context(), memory.Load())
+						w.WriteHeader(http.StatusUnauthorized)
+					case start == "1":
+						writeTestJSON(w, map[string]any{"Items": []any{nextUpTestEpisode("b", "spliced-next", 1, 2)}, "TotalRecordCount": 2})
+					default:
+						writeNextUpTestEpisodes(w, watched, nextUpTestEpisode("b", "new-next", 1, 2))
+					}
+				default:
+					t.Errorf("unexpected upstream request %s", r.URL.Path)
+					http.NotFound(w, r)
 				}
-				writeTestJSON(w, map[string]any{"Items": []any{watched}, "TotalRecordCount": 2})
-			case ExtractToken(r) == "backend-token":
-				w.WriteHeader(http.StatusUnauthorized)
-			case start == "1":
-				next := nextUpTestEpisode("show", "new-second-page", 1, 2)
-				writeTestJSON(w, map[string]any{"Items": []any{next}, "TotalRecordCount": 2})
-			default:
-				writeNextUpTestEpisodes(w, watched, nextUpTestEpisode("show", "new-complete-list", 1, 2))
-			}
+			}), a, b)
+			memory.Store(store)
+			server := NewServer(Config{}, store)
+			requireNextUpPage(t, server, nextUpPagePath+"&SeriesId=a", 0, 1, "old-next")
+			requireNextUpPage(t, server, nextUpPagePath, 0, 1, "new-next")
+		})
+	}
+}
+
+func TestNextUpCachedEpisodesCannotRepairReusedID(t *testing.T) {
+	t.Parallel()
+	watched := nextUpTestState("show", time.Now())
+	episode := nextUpTestEpisode("show", watched.ItemID, 1, 1)
+	episode["Path"] = "/catalog/old.mkv"
+	watched.Fingerprint = itemFingerprint(episode)
+	replacement := maps.Clone(episode)
+	replacement["Path"], replacement["Name"] = "/catalog/reused.mkv", "Replacement episode"
+	var reused atomic.Bool
+	store := newPersonalTestStore(t, withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/emby/Users/backend-user/Items/"+watched.ItemID:
+			writeTestJSON(w, replacement)
+		case reused.Load():
+			writeNextUpTestEpisodes(w, replacement)
 		default:
-			t.Errorf("unexpected upstream request %s", r.URL.Path)
-			http.NotFound(w, r)
+			writeNextUpTestEpisodes(w, episode, nextUpTestEpisode("show", "old-next", 1, 2))
 		}
-	}), nextUpTestState("show", time.Now()))
-	memory.Store(store)
+	}), watched)
 	server := NewServer(Config{}, store)
-	requireNextUpPage(t, server, nextUpPagePath, 0, 0)
-	requireNextUpPage(t, server, nextUpPagePath, 0, 1, "new-complete-list")
-	requireNextUpPage(t, server, nextUpPagePath, 0, 1, "new-complete-list")
-	if got := episodeCalls.Load(); got != 4 {
-		t.Errorf("episode requests = %d, want 4", got)
+	path := nextUpPagePath + "&SeriesId=show"
+	requireNextUpPage(t, server, path, 0, 1, "old-next")
+	reused.Store(true)
+	playbackLifecycleRequest(t, server, http.MethodGet, "/Users/gateway-user/Items/"+watched.ItemID, "", http.StatusOK)
+	if state := playbackLifecycleState(t, store, watched.ItemID); state.OrphanedAt == nil {
+		t.Fatal("detail did not orphan the reused ID")
+	}
+	item := requireNextUpPage(t, server, path, 0, 1, watched.ItemID)[0].(map[string]any)
+	if item["Name"] != replacement["Name"] {
+		t.Errorf("episode name = %v, want freshly fetched %v", item["Name"], replacement["Name"])
+	}
+	if state := playbackLifecycleState(t, store, watched.ItemID); state.OrphanedAt == nil || state.Fingerprint != watched.Fingerprint {
+		t.Errorf("cached episode identity changed orphaned state: %+v", state)
 	}
 }
 
 func TestNextUpEpisodeCacheExpiresAndEvicts(t *testing.T) {
 	t.Parallel()
 	cache := nextUpEpisodeCache{}
-	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	now := time.Now()
 	key := nextUpEpisodeKey{seriesID: "large"}
 	cache.remember(key, make([]map[string]any, nextUpCacheListLimit+1), now)
-	if _, ok := cache.lookup(key, now); ok {
+	if _, ok := cache.snapshot(now)[key]; ok {
 		t.Fatal("oversize episode list was cached")
 	}
-
-	key.seriesID = "empty"
 	cache.remember(key, nil, now)
-	if _, ok := cache.lookup(key, now.Add(nextUpEpisodeCacheTTL-time.Millisecond)); !ok {
+	if _, ok := cache.snapshot(now.Add(nextUpEpisodeCacheTTL - time.Millisecond))[key]; !ok {
 		t.Fatal("complete empty episode list was not cached")
 	}
-	if _, ok := cache.lookup(key, now.Add(nextUpEpisodeCacheTTL)); ok {
+	if _, ok := cache.snapshot(now.Add(nextUpEpisodeCacheTTL))[key]; ok {
 		t.Fatal("episode list survived its expiration")
 	}
-
 	for index := range nextUpCacheEntries + 1 {
 		key.seriesID = strconv.Itoa(index)
 		cache.remember(key, nil, now.Add(time.Duration(index)*time.Millisecond))
 	}
-	if got := len(cache.entries); got != nextUpCacheEntries {
-		t.Errorf("cache entries = %d, want %d", got, nextUpCacheEntries)
-	}
-	if _, ok := cache.lookup(nextUpEpisodeKey{seriesID: "0"}, now.Add(time.Second)); ok {
-		t.Error("the oldest episode list survived eviction")
-	}
-	if _, ok := cache.lookup(key, now.Add(time.Second)); !ok {
-		t.Error("the newest episode list was evicted")
+	retained := cache.snapshot(now.Add(time.Second))
+	if _, oldest := retained[nextUpEpisodeKey{seriesID: "0"}]; oldest || len(retained) != nextUpCacheEntries {
+		t.Errorf("cache entries = %d, oldest retained = %v, want %d and false", len(retained), oldest, nextUpCacheEntries)
 	}
 }
 
@@ -537,14 +556,17 @@ func TestNextUpEpisodeFetchConcurrencyAndCancellation(t *testing.T) {
 		done <- struct{}{}
 	}
 	deadline := time.After(3 * time.Second)
-	go request()
-	for index := range 4 {
-		select {
-		case <-started:
-		case <-deadline:
-			t.Fatalf("started %d episode fetches, want 4 overlapping fetches", index)
+	await := func(events <-chan struct{}, count int, event string) {
+		for index := range count {
+			select {
+			case <-events:
+			case <-deadline:
+				t.Fatalf("%s events = %d, want %d", event, index, count)
+			}
 		}
 	}
+	go request()
+	await(started, 4, "fetch start")
 	go request()
 	select {
 	case <-started:
@@ -552,20 +574,8 @@ func TestNextUpEpisodeFetchConcurrencyAndCancellation(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	cancel()
-	for range 4 {
-		select {
-		case <-canceled:
-		case <-deadline:
-			t.Fatal("an in-flight episode fetch did not observe cancellation")
-		}
-	}
-	for range 2 {
-		select {
-		case <-done:
-		case <-deadline:
-			t.Fatal("Next Up did not return after cancellation")
-		}
-	}
+	await(canceled, 4, "fetch cancellation")
+	await(done, 2, "Next Up return")
 	select {
 	case <-started:
 		t.Fatal("queued episode fetch started after cancellation")

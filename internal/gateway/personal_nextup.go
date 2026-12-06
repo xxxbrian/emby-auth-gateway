@@ -15,13 +15,25 @@ import (
 const (
 	nextUpDefaultLimit = 20
 	nextUpMaxLimit     = 100
+	nextUpScanAttempts = 3
 )
 
 type nextUpResult struct {
 	item     map[string]any
 	seriesID string
-	upstream upstreamRequestSnapshot
 	recency  time.Time
+}
+
+type nextUpIdentityChange struct {
+	before PlaybackState
+	item   map[string]any
+}
+
+type nextUpScan struct {
+	now     time.Time
+	states  map[string]*PlaybackState
+	changes []nextUpIdentityChange
+	counts  []ItemChildCount
 }
 
 func (s *Server) writeNextUpItems(ex *proxyExchange) {
@@ -39,60 +51,135 @@ func (s *Server) writeNextUpItems(ex *proxyExchange) {
 		http.Error(w, "next up unavailable", http.StatusInternalServerError)
 		return
 	}
-	byID := make(map[string]*PlaybackState, len(states))
-	for index := range states {
-		byID[states[index].ItemID] = &states[index]
-	}
-	seriesID := strings.TrimSpace(query.Get("SeriesId"))
-	var series []string
-	if seriesID != "" {
-		series = []string{seriesID}
-	} else {
-		s.repairNextUpStates(ctx, ex, query, states, byID)
-		series = activeNextUpSeries(states)
-	}
-
-	var results []nextUpResult
-	if len(series) != 0 && ctx.Err() == nil {
-		if upstream, err := s.personalUpstreamSnapshot(ctx, session); err == nil {
-			ex = ex.forUpstream(upstream)
-			results = s.nextUpResults(ctx, ex, query, series, byID)
-		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
 	page := localPageFromQuery(query)
 	page.limit = min(max(intQueryFold(query, "Limit", nextUpDefaultLimit), 1), nextUpMaxLimit)
-	paged, total := pageSlice(results, page)
-	items := s.hydrateNextUpPage(ctx, ex, query, paged)
+	items, total := s.nextUpPage(ctx, ex, query, states, page)
 	if ctx.Err() == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
 	}
 }
 
-func (s *Server) repairNextUpStates(ctx context.Context, ex *proxyExchange, query url.Values, states []PlaybackState, byID map[string]*PlaybackState) {
-	var pending []*PlaybackState
-	for index := range states {
-		state := &states[index]
-		if nextUpActive(state) && (state.OrphanedAt != nil || playbackStateNeedsMetadata(state)) {
-			pending = append(pending, state)
+func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, states []PlaybackState, page localPage) ([]map[string]any, int) {
+	empty := []map[string]any{}
+	seriesID := strings.TrimSpace(query.Get("SeriesId"))
+	if seriesID == "" && !slices.ContainsFunc(states, func(state PlaybackState) bool { return nextUpActive(&state) }) {
+		return empty, 0
+	}
+	upstream, err := s.personalUpstreamSnapshot(ctx, ex.session)
+	if err != nil {
+		return empty, 0
+	}
+	for range nextUpScanAttempts {
+		if ctx.Err() != nil {
+			break
+		}
+		ex = ex.forUpstream(upstream)
+		scan := nextUpScan{now: time.Now().UTC(), states: make(map[string]*PlaybackState, len(states))}
+		working := slices.Clone(states)
+		for index := range working {
+			scan.states[working[index].ItemID] = &working[index]
+		}
+		series := []string{seriesID}
+		if seriesID == "" {
+			if snapshot := s.repairNextUpStates(ctx, ex, nextUpEpisodeQuery(query), &scan); snapshot != upstream {
+				upstream = snapshot
+				continue
+			}
+			series = activeNextUpSeries(working)
+		}
+		results, snapshot := s.nextUpResults(ctx, ex, query, series, &scan)
+		if snapshot != upstream {
+			upstream = snapshot
+			continue
+		}
+		paged, total := pageSlice(results, page)
+		items, snapshot := s.hydrateNextUpPage(ctx, ex, query, paged, &scan)
+		if snapshot != upstream {
+			upstream = snapshot
+			continue
+		}
+		for _, change := range scan.changes {
+			if ctx.Err() != nil {
+				return empty, 0
+			}
+			id := change.before.ItemID
+			if _, err := s.reconcileReadState(ctx, &change.before, change.item, change.item != nil, scan.now); err != nil {
+				s.noteOverlayFailure(ctx, ex)
+				delete(scan.states, id)
+			} else {
+				scan.states[id] = &change.before
+			}
+		}
+		if len(scan.counts) != 0 && ctx.Err() == nil {
+			_ = s.store.SaveItemChildCounts(ctx, scan.counts)
+		}
+		rewrite := ex.responseRewriter()
+		filterSubtitles := !ex.subtitlesFiltered && s.isSubtitleWebRequest(ex.r, ex.session)
+		for index, item := range items {
+			if filterSubtitles {
+				s.filterWebSubtitles(ctx, ex, item, false)
+			}
+			items[index] = rewrite.rewriteJSONValue(item).(map[string]any)
+			if isBaseItemJSON(item) {
+				s.overlayUserData(items[index:index+1], ex.session, scan.states, PlaybackAggregates{})
+			}
+		}
+		return items, total
+	}
+	return empty, 0
+}
+
+func (s *Server) repairNextUpStates(ctx context.Context, ex *proxyExchange, query url.Values, scan *nextUpScan) upstreamRequestSnapshot {
+	var enrich, orphans []*PlaybackState
+	for _, state := range scan.states {
+		if !nextUpActive(state) {
+			continue
+		}
+		if state.OrphanedAt != nil {
+			orphans = append(orphans, state)
+		} else if playbackStateNeedsMetadata(state) {
+			enrich = append(enrich, state)
 		}
 	}
-	slices.SortFunc(pending, func(left, right *PlaybackState) int {
-		return cmp.Or(stateRecency(*right).Compare(stateRecency(*left)), cmp.Compare(left.ItemID, right.ItemID))
-	})
-	pending = pending[:min(len(pending), personalIDBatchLimit)]
-	ids := make([]string, 0, len(pending))
-	for _, state := range pending {
-		ids = append(ids, state.ItemID)
+	for group, pending := range [][]*PlaybackState{enrich, orphans} {
+		if len(pending) == 0 || ctx.Err() != nil {
+			continue
+		}
+		slices.SortFunc(pending, func(left, right *PlaybackState) int {
+			if group == 0 && (left.SeriesID == "") != (right.SeriesID == "") {
+				return cmp.Compare(len(left.SeriesID), len(right.SeriesID))
+			}
+			return cmp.Or(stateRecency(*right).Compare(stateRecency(*left)), cmp.Compare(left.ItemID, right.ItemID))
+		})
+		pending = pending[:min(len(pending), personalIDBatchLimit)]
+		ids := make([]string, 0, len(pending))
+		for _, state := range pending {
+			ids = append(ids, state.ItemID)
+		}
+		batch, err := s.fetchIDResolutionBatch(ctx, ex, ex.upstream, query, ids)
+		if batch.upstream != ex.upstream {
+			return batch.upstream
+		}
+		if err != nil {
+			continue
+		}
+		items := resolvedItemsByID(batch.items)
+		for _, state := range pending {
+			if item := items[state.ItemID]; item != nil || batch.orphanMissing {
+				state.SyntheticUserID = ex.session.SyntheticUserID
+				scan.observe(state, item)
+			}
+		}
 	}
-	_, _ = s.resolveItemsByID(ctx, ex, itemResolutionRequest{
-		ids:           ids,
-		query:         nextUpEpisodeQuery(query),
-		preloaded:     byID,
-		failSoftStore: true,
-	})
+	return ex.upstream
+}
+
+func (scan *nextUpScan) observe(state *PlaybackState, item map[string]any) {
+	before := *state
+	reconcileResolvedItem(state, item, item != nil, scan.now)
+	if state.ItemResolutionChangedFrom(before) {
+		scan.changes = append(scan.changes, nextUpIdentityChange{before: before, item: item})
+	}
 }
 
 func activeNextUpSeries(states []PlaybackState) []string {
@@ -112,56 +199,85 @@ func nextUpActive(state *PlaybackState) bool {
 		(state.Played || state.IsResumable())
 }
 
-func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url.Values, series []string, states map[string]*PlaybackState) []nextUpResult {
+func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url.Values, series []string, scan *nextUpScan) ([]nextUpResult, upstreamRequestSnapshot) {
 	episodeQuery := nextUpEpisodeQuery(query)
 	episodeQuery.Set("UserId", ex.session.SyntheticUserID)
-	explicit := strings.TrimSpace(query.Get("SeriesId")) != ""
-	unscoped := !hasRestrictiveScope(episodeQuery)
+	explicit, unscoped := strings.TrimSpace(query.Get("SeriesId")) != "", !hasRestrictiveScope(episodeQuery)
+	retained := s.nextUpEpisodes.snapshot(scan.now)
 	results := make([]nextUpResult, 0, len(series))
-	var counts []ItemChildCount
 	for batch := range slices.Chunk(series, nextUpFetchConcurrency) {
+		if ctx.Err() != nil {
+			return nil, ex.upstream
+		}
 		var workers sync.WaitGroup
 		var lists [nextUpFetchConcurrency]nextUpEpisodeList
 		for index, id := range batch {
+			key := nextUpListKey(ex.upstream, id, episodeQuery)
+			if items, ok := retained[key]; ok && scan.canReuseEpisodes(id, items) {
+				lists[index] = nextUpEpisodeList{items: items, upstream: ex.upstream, complete: true, cached: true}
+				continue
+			}
 			workers.Go(func() {
 				lists[index] = s.loadNextUpEpisodes(ctx, ex, id, episodeQuery)
 			})
 		}
 		workers.Wait()
 		if ctx.Err() != nil {
-			return nil
+			return nil, ex.upstream
 		}
 		for index, seriesID := range batch {
 			list := lists[index]
-			if unscoped && list.learnChildCount && len(list.items) > 0 {
-				counts = append(counts, ItemChildCount{ItemID: episodeCountKey("Series", seriesID), ChildCount: len(list.items)})
+			if list.upstream != ex.upstream {
+				return nil, list.upstream
 			}
-			if item, recency := s.chooseNextUpEpisode(ctx, seriesID, list, states, explicit); item != nil {
-				results = append(results, nextUpResult{item: item, seriesID: seriesID, upstream: list.upstream, recency: recency})
+			if unscoped && list.learnChildCount && len(list.items) > 0 {
+				scan.counts = append(scan.counts, ItemChildCount{ItemID: episodeCountKey("Series", seriesID), ChildCount: len(list.items)})
+			}
+			if item, recency := scan.chooseEpisode(seriesID, list, explicit); item != nil {
+				results = append(results, nextUpResult{item: item, seriesID: seriesID, recency: recency})
 			}
 		}
-	}
-	if len(counts) > 0 && ctx.Err() == nil {
-		_ = s.store.SaveItemChildCounts(ctx, counts)
 	}
 	slices.SortFunc(results, func(left, right nextUpResult) int {
 		return cmp.Or(right.recency.Compare(left.recency), cmp.Compare(left.seriesID, right.seriesID))
 	})
-	return results
+	return results, ex.upstream
 }
 
-func (s *Server) chooseNextUpEpisode(ctx context.Context, seriesID string, list nextUpEpisodeList, states map[string]*PlaybackState, explicit bool) (map[string]any, time.Time) {
-	now, recency := time.Now().UTC(), time.Time{}
+func (scan *nextUpScan) episodeState(seriesID string, episode map[string]any) *PlaybackState {
+	id, _ := stringField(episode, "Id")
+	if state := scan.states[id]; state != nil && (state.SeriesID == "" || state.SeriesID == seriesID) {
+		return state
+	}
+	return nil
+}
+
+func (scan *nextUpScan) canReuseEpisodes(seriesID string, items []map[string]any) bool {
+	for _, episode := range items {
+		if state := scan.episodeState(seriesID, episode); state != nil {
+			preview := *state
+			reconcileResolvedItem(&preview, episode, true, scan.now)
+			if preview.ItemResolutionChangedFrom(*state) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (scan *nextUpScan) chooseEpisode(seriesID string, list nextUpEpisodeList, explicit bool) (map[string]any, time.Time) {
+	var recency time.Time
 	last := episodeIndex{}
 	active, includeSpecials := false, false
 	for _, episode := range list.items {
-		id, _ := stringField(episode, "Id")
-		state := states[id]
-		if state == nil || (state.SeriesID != "" && state.SeriesID != seriesID) {
+		state := scan.episodeState(seriesID, episode)
+		if state == nil {
 			continue
 		}
-		outcome, _ := s.reconcileReadState(ctx, state, episode, true, now)
-		if outcome != resolutionKeep || !nextUpActive(state) || !nextUpEpisodeInSeries(episode, seriesID) {
+		if !list.cached {
+			scan.observe(state, episode)
+		}
+		if state.OrphanedAt != nil || !nextUpActive(state) || !nextUpEpisodeInSeries(episode, seriesID) {
 			continue
 		}
 		active = true
@@ -181,7 +297,7 @@ func (s *Server) chooseNextUpEpisode(ctx context.Context, seriesID string, list 
 	var next map[string]any
 	for _, episode := range list.items {
 		id, _ := stringField(episode, "Id")
-		state := states[id]
+		state := scan.states[id]
 		if !nextUpEpisodeInSeries(episode, seriesID) || (state != nil && state.OrphanedAt == nil && state.Played) {
 			continue
 		}
@@ -203,10 +319,10 @@ func nextUpEpisodeInSeries(episode map[string]any, seriesID string) bool {
 	return (kind == "" || strings.EqualFold(kind, "Episode")) && (series == "" || series == seriesID)
 }
 
-func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, page []nextUpResult) []map[string]any {
+func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, page []nextUpResult, scan *nextUpScan) ([]map[string]any, upstreamRequestSnapshot) {
 	items := make([]map[string]any, 0, len(page))
 	if len(page) == 0 {
-		return items
+		return items, ex.upstream
 	}
 	projection := queryForIDResolution(query, true)
 	for _, name := range []string{"Fields", "EnableImages", "EnableImageTypes", "ImageTypeLimit"} {
@@ -227,6 +343,9 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 	}
 	setIDResolutionBatch(projection, ids)
 	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, userItemsPath(ex.session.SyntheticUserID), projection.Encode())
+	if upstream != ex.upstream {
+		return nil, upstream
+	}
 	var hydrated map[string]map[string]any
 	if err == nil && status >= 200 && status < 300 {
 		hydrated = resolvedItemsByID(extractItems(value))
@@ -236,8 +355,11 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 		delete(item, "Path")
 		delete(item, "ProviderIds")
 		id, _ := stringField(item, "Id")
-		if projected := hydrated[id]; projected != nil && upstream == result.upstream &&
+		if projected := hydrated[id]; projected != nil &&
 			nextUpEpisodeInSeries(projected, result.seriesID) && fingerprintsCompatible(itemFingerprint(result.item), itemFingerprint(projected)) {
+			if state := scan.states[id]; state != nil {
+				scan.observe(state, projected)
+			}
 			for name, value := range projected {
 				if strings.EqualFold(name, "UserData") || (!includePath && strings.EqualFold(name, "Path")) {
 					continue
@@ -245,11 +367,9 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 				item[name] = value
 			}
 		}
-		if rewritten, ok := s.rewriteProxyJSON(ctx, ex.forUpstream(result.upstream), item).(map[string]any); ok {
-			items = append(items, rewritten)
-		}
+		items = append(items, item)
 	}
-	return items
+	return items, upstream
 }
 
 type episodeIndex struct {

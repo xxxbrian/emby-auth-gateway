@@ -325,7 +325,7 @@ func (s *Server) fetchBackendJSONFrom(ctx context.Context, ex *proxyExchange, up
 		audit: ex.refreshAudit("after unauthorized response", escapedRel),
 	})
 	if err != nil {
-		return nil, 0, upstreamRequestSnapshot{}, err
+		return nil, 0, result.upstream, err
 	}
 	resp, upstream := result.resp, result.upstream
 	defer resp.Body.Close()
