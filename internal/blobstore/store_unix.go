@@ -33,7 +33,13 @@ type Config struct {
 	Dir, TempPrefix, MarkerFile, MarkerContent, Subdir string
 	BudgetBytes                                        int64
 	MaxEntries                                         int
-	CleanupLegacy                                      func(name string) bool
+	// CleanupLegacy removes recognized flat cache files of an earlier layout.
+	CleanupLegacy func(name string) bool
+	// CleanupLegacyDir and CleanupLegacyEntry retire a child directory of an
+	// earlier layout. Only entries the layout's writer could have produced are
+	// removed; the directory itself goes once it is empty.
+	CleanupLegacyDir   string
+	CleanupLegacyEntry func(entry os.DirEntry) bool
 }
 
 type Stats struct {
@@ -181,18 +187,56 @@ func verifyMarker(root *os.Root, cfg Config) error {
 	if content, e := root.ReadFile(cfg.MarkerFile); e != nil || string(content) != cfg.MarkerContent {
 		return fmt.Errorf("cache ownership marker is invalid")
 	}
-	if cfg.CleanupLegacy == nil {
-		return nil
-	}
-	entries, err := readDir(root, -1)
-	for _, entry := range entries {
-		if name := entry.Name(); name != ".lock" && name != cfg.MarkerFile && name != cfg.Subdir && cfg.CleanupLegacy(name) {
-			if info, e := root.Lstat(name); e == nil && info.Mode().IsRegular() {
-				_ = root.Remove(name)
+	if cfg.CleanupLegacy != nil {
+		entries, err := readDir(root, 16)
+		for _, entry := range entries {
+			if name := entry.Name(); name != ".lock" && name != cfg.MarkerFile && name != cfg.Subdir && cfg.CleanupLegacy(name) {
+				if info, e := root.Lstat(name); e == nil && info.Mode().IsRegular() {
+					_ = root.Remove(name)
+				}
 			}
 		}
+		if err != nil {
+			return err
+		}
 	}
-	return err
+	cleanupLegacyDir(root, cfg)
+	return nil
+}
+
+// cleanupLegacyDir removes recognized artifacts a previous layout left in one of
+// its children. Only regular files that the layout's own writer could have
+// produced go: links are never followed or removed, and anything unrecognized is
+// left for an operator. This optional cleanup never fails startup, and the child
+// itself only disappears once it is empty.
+func cleanupLegacyDir(root *os.Root, cfg Config) {
+	if cfg.CleanupLegacyDir == "" || cfg.CleanupLegacyEntry == nil {
+		return
+	}
+	if st, err := root.Lstat(cfg.CleanupLegacyDir); err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	legacy, err := root.OpenRoot(cfg.CleanupLegacyDir)
+	if err != nil {
+		return
+	}
+	entries, err := readDir(legacy, -1)
+	if err != nil {
+		_ = legacy.Close()
+		return
+	}
+	for _, entry := range entries {
+		if !cfg.CleanupLegacyEntry(entry) {
+			continue
+		}
+		if info, e := legacy.Lstat(entry.Name()); e == nil && info.Mode().IsRegular() {
+			_ = legacy.Remove(entry.Name())
+		}
+	}
+	_ = legacy.Close()
+	// Root.Remove only takes an empty directory, so a child that still holds
+	// unrecognized content stays exactly where the operator left it.
+	_ = root.Remove(cfg.CleanupLegacyDir)
 }
 
 // resetSubdir recreates the store's data directory. Its data is disposable, but

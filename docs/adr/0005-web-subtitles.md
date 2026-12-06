@@ -79,9 +79,11 @@ tabs whose final playback report did not arrive.
 The runtime keeps one bounded document store, `eag-subtitle-artifacts-v1`
 (128 MiB, 4096 entries) under `GATEWAY_SUBTITLE_CACHE_DIR`, with ownership
 markers and an exclusive lock. Compose mounts `/app/subtitle_cache`. Audio writes
-to marked `segments-v2`; unused `GATEWAY_AUDIO_CACHE_DIR/segments` files sit
-outside the budget and are deletable by hand. No source range cache or capture
-writer exists.
+to marked `segments-v2`. The retired `GATEWAY_AUDIO_CACHE_DIR/segments` child is
+cleaned on the first start after an upgrade: its `part-*` staging files and
+`part-*.m4s` segments are removed, then the empty directory. Any other entry is
+left untouched and outside the cache, and needs manual cleanup. No source range
+cache or capture writer exists.
 
 Keys represent source identity, not URLs or tokens; rotation changes no bytes.
 
