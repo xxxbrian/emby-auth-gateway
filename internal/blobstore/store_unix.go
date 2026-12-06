@@ -33,7 +33,13 @@ type Config struct {
 	Dir, TempPrefix, MarkerFile, MarkerContent, Subdir string
 	BudgetBytes                                        int64
 	MaxEntries                                         int
-	CleanupLegacy                                      func(name string) bool
+	// CleanupLegacy removes recognized flat cache files of an earlier layout.
+	CleanupLegacy func(name string) bool
+	// CleanupLegacyDir and CleanupLegacyEntry retire a child directory of an
+	// earlier layout. Only entries the layout's writer could have produced are
+	// removed; the directory itself goes once it is empty.
+	CleanupLegacyDir   string
+	CleanupLegacyEntry func(entry os.DirEntry) bool
 }
 
 type Stats struct {
@@ -181,18 +187,77 @@ func verifyMarker(root *os.Root, cfg Config) error {
 	if content, e := root.ReadFile(cfg.MarkerFile); e != nil || string(content) != cfg.MarkerContent {
 		return fmt.Errorf("cache ownership marker is invalid")
 	}
-	if cfg.CleanupLegacy == nil {
-		return nil
-	}
-	entries, err := readDir(root, -1)
-	for _, entry := range entries {
-		if name := entry.Name(); name != ".lock" && name != cfg.MarkerFile && name != cfg.Subdir && cfg.CleanupLegacy(name) {
-			if info, e := root.Lstat(name); e == nil && info.Mode().IsRegular() {
-				_ = root.Remove(name)
+	if cfg.CleanupLegacy != nil {
+		entries, err := readDir(root, -1)
+		for _, entry := range entries {
+			if name := entry.Name(); name != ".lock" && name != cfg.MarkerFile && name != cfg.Subdir && cfg.CleanupLegacy(name) {
+				if info, e := root.Lstat(name); e == nil && info.Mode().IsRegular() {
+					_ = root.Remove(name)
+				}
 			}
 		}
+		if err != nil {
+			return err
+		}
 	}
-	return err
+	cleanupLegacyDir(root, cfg)
+	return nil
+}
+
+// cleanupLegacyDir removes recognized artifacts a previous layout left in one of
+// its children. Only regular files that the layout's own writer could have
+// produced go: links are never followed or removed, and anything unrecognized is
+// left for an operator. This optional cleanup never fails startup, and the child
+// itself only disappears once it is empty.
+//
+// Every operation is anchored to a descriptor rather than to the name: the child
+// is opened with O_NOFOLLOW and scanned and unlinked through it, and it is
+// removed from the parent only while it still is the directory that was scanned.
+// An operator can rename entries at any time without taking the store lock.
+func cleanupLegacyDir(root *os.Root, cfg Config) {
+	if cfg.CleanupLegacyDir == "" || cfg.CleanupLegacyEntry == nil {
+		return
+	}
+	parent, err := root.Open(".")
+	if err != nil {
+		return
+	}
+	defer func() { _ = parent.Close() }()
+	// os.Root.OpenFile resolves its final component without honouring O_NOFOLLOW.
+	fd, err := unix.Openat(int(parent.Fd()), cfg.CleanupLegacyDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	legacy := os.NewFile(uintptr(fd), cfg.CleanupLegacyDir)
+	if legacy == nil {
+		_ = unix.Close(fd)
+		return
+	}
+	defer func() { _ = legacy.Close() }()
+	entries, err := legacy.ReadDir(-1)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !cfg.CleanupLegacyEntry(entry) {
+			continue
+		}
+		var st unix.Stat_t
+		if unix.Fstatat(fd, entry.Name(), &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+			continue
+		}
+		_ = unix.Unlinkat(fd, entry.Name(), 0)
+	}
+	// A name that no longer resolves to the scanned directory holds someone
+	// else's data, and AT_REMOVEDIR never unlinks a file or link in its place.
+	var named, scanned unix.Stat_t
+	if unix.Fstatat(int(parent.Fd()), cfg.CleanupLegacyDir, &named, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return
+	}
+	if unix.Fstat(fd, &scanned) != nil || named.Dev != scanned.Dev || named.Ino != scanned.Ino {
+		return
+	}
+	_ = unix.Unlinkat(int(parent.Fd()), cfg.CleanupLegacyDir, unix.AT_REMOVEDIR)
 }
 
 // resetSubdir recreates the store's data directory. Its data is disposable, but
