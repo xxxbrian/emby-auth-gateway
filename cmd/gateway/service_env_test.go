@@ -17,8 +17,7 @@ func parseEnv(t *testing.T, env map[string]string) (serviceEnv, []string, error)
 	return parseServiceEnv(lookupEnv(env))
 }
 
-func warningsFor(warnings []string, key string) []string {
-	var out []string
+func warningsFor(warnings []string, key string) (out []string) {
 	for _, w := range warnings {
 		if strings.Contains(w, key) {
 			out = append(out, w)
@@ -67,10 +66,10 @@ func TestServiceEnvTable(t *testing.T) {
 			}},
 		{name: "explicit zero keeps its per-key meaning",
 			env: map[string]string{
-				"GATEWAY_ADMIN_HISTORY_MINUTE_DAYS": "0", "GATEWAY_ADMIN_HISTORY_STREAM_DAYS": "0",
-				"GATEWAY_ADMIN_AUDIT_RETENTION_DAYS": "0", "GATEWAY_AUDIO_TRANSCODING_ENABLED": "true",
-				"GATEWAY_AUDIO_TRANSCODING_WORKERS": "0", "GATEWAY_MEDIA_BUFFER_ENABLED": "true",
-				"GATEWAY_MEDIA_BUFFER_BUDGET": "0B", "GATEWAY_WEB_SUBTITLES_ENABLED": "true", "GATEWAY_SUBTITLE_CACHE_BUDGET": "0B",
+				"GATEWAY_ADMIN_HISTORY_MINUTE_DAYS": "0", "GATEWAY_ADMIN_HISTORY_STREAM_DAYS": "0", "GATEWAY_ADMIN_AUDIT_RETENTION_DAYS": "0",
+				"GATEWAY_AUDIO_TRANSCODING_ENABLED": "true", "GATEWAY_AUDIO_TRANSCODING_WORKERS": "0",
+				"GATEWAY_MEDIA_BUFFER_ENABLED": "true", "GATEWAY_MEDIA_BUFFER_BUDGET": "0B",
+				"GATEWAY_WEB_SUBTITLES_ENABLED": "true", "GATEWAY_SUBTITLE_CACHE_BUDGET": "0B",
 			},
 			errKeys:  []string{"GATEWAY_AUDIO_TRANSCODING_WORKERS", "GATEWAY_MEDIA_BUFFER_BUDGET"},
 			warnKeys: []string{"GATEWAY_ADMIN_AUDIT_RETENTION_DAYS", "GATEWAY_SUBTITLE_CACHE_BUDGET"},
@@ -86,8 +85,8 @@ func TestServiceEnvTable(t *testing.T) {
 			}},
 		{name: "disabled features never evaluate invalid tuning",
 			env: map[string]string{
-				"GATEWAY_AUDIO_TRANSCODING_ENABLED": "false", "GATEWAY_AUDIO_CACHE_BUDGET": "bad", "GATEWAY_AUDIO_CACHE_DIR": " ",
-				"GATEWAY_SUBTITLE_CACHE_BUDGET": "invalid", "GATEWAY_MEDIA_BUFFER_ENABLED": "false", "GATEWAY_MEDIA_BUFFER_BUDGET": "junk",
+				"GATEWAY_AUDIO_TRANSCODING_ENABLED": "f", "GATEWAY_AUDIO_CACHE_BUDGET": "bad", "GATEWAY_AUDIO_CACHE_DIR": " ",
+				"GATEWAY_WEB_SUBTITLES_ENABLED": "FALSE", "GATEWAY_SUBTITLE_CACHE_BUDGET": "invalid", "GATEWAY_MEDIA_BUFFER_ENABLED": "0", "GATEWAY_MEDIA_BUFFER_BUDGET": "junk",
 			},
 			check: func(t *testing.T, cfg serviceEnv) {
 				if cfg.Audio.Enabled || cfg.Subtitles.Enabled || cfg.Subtitles.Invalid || cfg.MediaBuffer.Enabled {
@@ -103,7 +102,7 @@ func TestServiceEnvTable(t *testing.T) {
 				}
 			}},
 		{name: "non-boolean subtitle enablement disables only the module",
-			env:      map[string]string{"GATEWAY_WEB_SUBTITLES_ENABLED": "junk"},
+			env:      map[string]string{"GATEWAY_WEB_SUBTITLES_ENABLED": " true"},
 			warnKeys: []string{"GATEWAY_WEB_SUBTITLES_ENABLED"},
 			check: func(t *testing.T, cfg serviceEnv) {
 				if cfg.Subtitles.Enabled || !cfg.Subtitles.Invalid {
@@ -123,10 +122,10 @@ func TestServiceEnvTable(t *testing.T) {
 			}},
 		{name: "valid values parse to typed config with their units",
 			env: map[string]string{
-				"GATEWAY_AUDIO_TRANSCODING_ENABLED": "true", "GATEWAY_AUDIO_TRANSCODING_WORKERS": "8",
+				"GATEWAY_AUDIO_TRANSCODING_ENABLED": "1", "GATEWAY_AUDIO_TRANSCODING_WORKERS": "8",
 				"GATEWAY_AUDIO_CACHE_BUDGET": "2GiB", "GATEWAY_AUDIO_CACHE_DIR": "/cache", "GATEWAY_FFMPEG_PATH": "/opt/ffmpeg",
-				"GATEWAY_WEB_SUBTITLES_ENABLED": "true", "GATEWAY_SUBTITLE_CACHE_BUDGET": "32MiB", "GATEWAY_SUBTITLE_CACHE_DIR": "/subs",
-				"GATEWAY_MEDIA_BUFFER_ENABLED": "true", "GATEWAY_MEDIA_BUFFER_BUDGET": "33KiB",
+				"GATEWAY_WEB_SUBTITLES_ENABLED": "t", "GATEWAY_SUBTITLE_CACHE_BUDGET": "32MiB", "GATEWAY_SUBTITLE_CACHE_DIR": "/subs",
+				"GATEWAY_MEDIA_BUFFER_ENABLED": "TRUE", "GATEWAY_MEDIA_BUFFER_BUDGET": "33KiB",
 				"GATEWAY_ADMIN_HISTORY_MINUTE_DAYS": "7", "GATEWAY_ADMIN_HISTORY_HOUR_DAYS": "0",
 				"GATEWAY_ADMIN_HISTORY_PLAYBACK_DAYS": "36500", "GATEWAY_ADMIN_AUDIT_RETENTION_DAYS": "14",
 				"GATEWAY_MIN_RESUME_PCT": "5", "GATEWAY_MAX_RESUME_PCT": "90", "GATEWAY_MIN_RESUME_DURATION_SECONDS": "120",
@@ -180,6 +179,8 @@ func TestServiceEnvFatalKeys(t *testing.T) {
 		key  string
 	}{
 		{"audio enablement not boolean", map[string]string{"GATEWAY_AUDIO_TRANSCODING_ENABLED": "junk"}, "GATEWAY_AUDIO_TRANSCODING_ENABLED"},
+		{"audio enablement empty", map[string]string{"GATEWAY_AUDIO_TRANSCODING_ENABLED": ""}, "GATEWAY_AUDIO_TRANSCODING_ENABLED"},
+		{"audio enablement whitespace rejected", map[string]string{"GATEWAY_AUDIO_TRANSCODING_ENABLED": "true "}, "GATEWAY_AUDIO_TRANSCODING_ENABLED"},
 		{"audio workers out of range", with("GATEWAY_AUDIO_TRANSCODING_WORKERS", "33"), "GATEWAY_AUDIO_TRANSCODING_WORKERS"},
 		{"audio workers not numeric", with("GATEWAY_AUDIO_TRANSCODING_WORKERS", "junk"), "GATEWAY_AUDIO_TRANSCODING_WORKERS"},
 		{"audio cache budget too small", with("GATEWAY_AUDIO_CACHE_BUDGET", "1MiB"), "GATEWAY_AUDIO_CACHE_BUDGET"},
@@ -187,6 +188,8 @@ func TestServiceEnvFatalKeys(t *testing.T) {
 		{"audio cache dir empty", with("GATEWAY_AUDIO_CACHE_DIR", "  "), "GATEWAY_AUDIO_CACHE_DIR"},
 		{"audio ffmpeg path empty", with("GATEWAY_FFMPEG_PATH", " "), "GATEWAY_FFMPEG_PATH"},
 		{"media buffer enablement not boolean", map[string]string{"GATEWAY_MEDIA_BUFFER_ENABLED": "yes"}, "GATEWAY_MEDIA_BUFFER_ENABLED"},
+		{"media buffer enablement empty", map[string]string{"GATEWAY_MEDIA_BUFFER_ENABLED": ""}, "GATEWAY_MEDIA_BUFFER_ENABLED"},
+		{"media buffer enablement whitespace rejected", map[string]string{"GATEWAY_MEDIA_BUFFER_ENABLED": " true"}, "GATEWAY_MEDIA_BUFFER_ENABLED"},
 		{"media buffer budget invalid", map[string]string{"GATEWAY_MEDIA_BUFFER_ENABLED": "true", "GATEWAY_MEDIA_BUFFER_BUDGET": "32767B"}, "GATEWAY_MEDIA_BUFFER_BUDGET"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

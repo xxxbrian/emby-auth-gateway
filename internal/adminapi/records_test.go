@@ -246,71 +246,94 @@ func (deadlineMediaReader) AdminMediaImage(ctx context.Context, _, _, _, _ strin
 	return nil, "", 503, context.DeadlineExceeded
 }
 
-func TestUserMediaDeadlineDoesNotMarkRowsSourceChanged(t *testing.T) {
-	// A catalogue read that outlives the caller's deadline must stay an
-	// unknown: re-proving source identity under an expired context is what
-	// mislabeled timed-out rows as source_changed.
-	restore := userMediaTimeout
-	userMediaTimeout = 300 * time.Millisecond
-	defer func() { userMediaTimeout = restore }()
-
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+// mountUserMedia wires one enabled user with one saved playback row behind
+// the given media reader — the shared fixture for handleUserMedia tests.
+func mountUserMedia(t *testing.T, reader adminmedia.Reader) (http.Handler, *http.Cookie, string) {
+	t.Helper()
 	app := newTestApp(t)
-	srv, err := New(Config{App: app, AcquireReconfigure: noMediaGate, Media: adminmedia.New(deadlineMediaReader{}), MatchMediaIdentity: gateway.MediaFingerprintMatches})
-	must(err)
+	srv, err := New(Config{App: app, AcquireReconfigure: noMediaGate, Media: adminmedia.New(reader), MatchMediaIdentity: gateway.MediaFingerprintMatches})
+	must(t, err)
 	router, err := apis.NewRouter(app)
-	must(err)
+	must(t, err)
 	srv.Mount(router)
 	h, err := router.BuildMux()
-	must(err)
+	must(t, err)
 	cookie := recordSession(t, app, h)
-	u := seedUserMediaState(t, app, "deadline")
-
-	rr := phase2Get(t, h, cookie, "/admin/api/v1/users/"+u+"/media?view=resume")
-	if rr.Code != 200 {
-		t.Fatalf("user media: %d %s", rr.Code, rr.Body.String())
-	}
-	var page adminquery.UserMediaPage
-	must(json.Unmarshal(rr.Body.Bytes(), &page))
-	if len(page.Items) != 1 {
-		t.Fatalf("lost saved local state: %+v", page)
-	}
-	if row := page.Items[0]; row.MetadataStatus != "unavailable" {
-		t.Fatalf("caller deadline mislabeled the row: metadata_status = %q, want unavailable: %+v", row.MetadataStatus, row)
-	}
-}
-
-// seedUserMediaState creates one enabled user with one saved playback row
-// and returns the user id.
-func seedUserMediaState(t *testing.T, app core.App, name string) string {
-	t.Helper()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	col, err := app.FindCollectionByNameOrId("users")
-	must(err)
+	must(t, err)
 	u := core.NewRecord(col)
-	u.SetEmail(name + "@example.test")
+	u.SetEmail("media@example.test")
 	u.SetPassword("Password1234!")
-	u.Set("username", name)
-	u.Set("synthetic_user_id", name+"-synthetic")
+	u.Set("username", "media")
+	u.Set("synthetic_user_id", "media-synthetic")
 	u.Set("enabled", true)
-	must(app.Save(u))
+	must(t, app.Save(u))
 	col, err = app.FindCollectionByNameOrId("user_item_data")
-	must(err)
+	must(t, err)
 	r := core.NewRecord(col)
 	r.Set("gateway_user", u.Id)
 	r.Set("item_id", "a")
 	r.Set("item_name", "Saved episode")
 	r.Set("playback_position_ticks", 10000000)
-	must(app.Save(r))
-	return u.Id
+	must(t, app.Save(r))
+	return h, cookie, u.Id
+}
+
+func readUserMediaRow(t *testing.T, h http.Handler, cookie *http.Cookie, userID string) adminquery.UserMediaItem {
+	t.Helper()
+	rr := phase2Get(t, h, cookie, "/admin/api/v1/users/"+userID+"/media?view=resume")
+	if rr.Code != 200 {
+		t.Fatalf("user media: %d %s", rr.Code, rr.Body.String())
+	}
+	var page adminquery.UserMediaPage
+	must(t, json.Unmarshal(rr.Body.Bytes(), &page))
+	if len(page.Items) != 1 {
+		t.Fatalf("lost saved local state: %+v", page)
+	}
+	return page.Items[0]
+}
+
+func TestUserMediaDeadlineDoesNotMarkRowsSourceChanged(t *testing.T) {
+	// A catalogue read that outlives the caller's deadline must stay an
+	// unknown: re-proving source identity under an expired context is what
+	// mislabeled timed-out rows as source_changed.
+	h, cookie, userID := mountUserMedia(t, deadlineMediaReader{})
+	if row := readUserMediaRow(t, h, cookie, userID); row.MetadataStatus != "unavailable" {
+		t.Fatalf("caller deadline mislabeled the row: metadata_status = %q, want unavailable: %+v", row.MetadataStatus, row)
+	}
+}
+
+func TestUserMediaGenuineSourceChangeClearsReferences(t *testing.T) {
+	// Distinguishing errors from mismatches must not weaken the genuine
+	// change path: a proven different source strips references and the
+	// rows read as source_changed.
+	h, cookie, userID := mountUserMedia(t, &flipMediaReader{})
+	if row := readUserMediaRow(t, h, cookie, userID); row.SourceRef != "" || row.MetadataStatus != "source_changed" {
+		t.Fatalf("genuine source change not surfaced: %+v", row)
+	}
+}
+
+// flipMediaReader reports a source that changes between the first read and
+// the final recheck, while its catalogue data itself stays fetchable.
+type flipMediaReader struct{ calls int }
+
+func (f *flipMediaReader) AdminMediaSourceRef(context.Context) (string, error) {
+	f.calls++
+	if f.calls == 1 {
+		return "source-a", nil
+	}
+	return "source-b", nil
+}
+func (f *flipMediaReader) AdminMediaItems(context.Context, string, []string, bool) ([]byte, int, error) {
+	return []byte(`{"Items":[{"Id":"a","Type":"Episode","Name":"Genuine episode"}]}`), 200, nil
+}
+func (f *flipMediaReader) AdminMediaImage(context.Context, string, string, string, string) ([]byte, string, int, error) {
+	return nil, "", 404, nil
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }

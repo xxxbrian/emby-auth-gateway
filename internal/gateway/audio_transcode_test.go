@@ -340,7 +340,16 @@ func TestPlaybackReportsRetainTranscodingTelemetry(t *testing.T) {
 	// The client omits PlaySessionId on ordinary progress reports; telemetry
 	// must keep associating the playback with its conversion.
 	post(playing+"/Progress", `{"ItemId":"item-1","PositionTicks":50000000}`, http.StatusNoContent)
-	time.Sleep(50 * time.Millisecond)
+	// Wait for a positive signal — the position landing in the playback —
+	// so a slow emitter cannot make this negative assertion pass vacuously.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if p, ok := playback(); ok && p.PositionTicks == 50000000 {
+			break
+		}
+	}
+	if p, ok := playback(); !ok || p.PositionTicks != 50000000 {
+		t.Fatalf("progress never landed in the playback: %+v ok=%v", p, ok)
+	}
 	if got := referenceJob(); got != id {
 		t.Fatalf("omitted-id progress cleared the reference: job = %q, want %q", got, id)
 	}

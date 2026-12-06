@@ -30,16 +30,13 @@ func TestTranscodingReferenceAcrossPlaybackReports(t *testing.T) {
 		}
 		return nil
 	}
-	job := func() string {
-		if ref := reference(); ref != nil {
-			return ref.JobID
-		}
-		return ""
-	}
-
 	wantJob := func(want string) {
 		t.Helper()
-		if got := job(); got != want {
+		got := ""
+		if ref := reference(); ref != nil {
+			got = ref.JobID
+		}
+		if got != want {
 			t.Fatalf("reference job = %q, want %q", got, want)
 		}
 	}

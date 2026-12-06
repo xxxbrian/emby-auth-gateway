@@ -18,12 +18,9 @@ func (s *Server) handleAuditDetail(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, item)
 }
 
-// userMediaTimeout bounds one media page read. It is a variable so tests
-// can shrink it while exercising the deadline path end to end.
-var userMediaTimeout = 5 * time.Second
-
 func (s *Server) handleUserMedia(e *core.RequestEvent) error {
-	ctx, cancel := context.WithTimeout(e.Request.Context(), userMediaTimeout)
+	// One media page read is bounded so enrichment never outlives the client.
+	ctx, cancel := context.WithTimeout(e.Request.Context(), 5*time.Second)
 	defer cancel()
 	q := e.Request.URL.Query()
 	limit := 50

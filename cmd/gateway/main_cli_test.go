@@ -519,6 +519,7 @@ func TestDirectCommandsIgnoreInvalidServiceEnvironment(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	assertGatewayCLIExitCode(t, 0, "version")
 	assertGatewayCLIExitCode(t, 1, "setup", "unknown")
+	assertGatewayCLIExitCode(t, 0, "--dir", filepath.Join(t.TempDir(), "su"), "superuser", "create", "admin@example.test", "test-password")
 	assertGatewayCLIExitCode(t, 1, "--dir", dataDir, "retired-command")
 	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
 		t.Fatalf("invalid service environment caused a bootstrap: %v", err)

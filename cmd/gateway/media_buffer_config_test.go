@@ -446,12 +446,6 @@ func TestCgroupV1UnlimitedSentinels(t *testing.T) {
 }
 
 func TestInjectMediaBufferStartupStopsBeforeServingAndInjectsController(t *testing.T) {
-	// Fatal env never reaches injection: invalid values fail in the parse
-	// pass before any service starts.
-	if _, _, err := parseServiceEnv((&mediaBufferStartupFake{env: map[string]string{mediaBufferEnabledEnv: "invalid"}}).lookup); err == nil {
-		t.Fatal("invalid enablement did not fail the parse pass")
-	}
-
 	newFailingMachine := func(why string) mediaBufferMachineDeps {
 		return mediaBufferMachineDeps{
 			ReadFile:       func(string) ([]byte, error) { return nil, errors.New(why) },
@@ -593,7 +587,6 @@ type mediaBufferStartupFake struct {
 	fileErrors     map[string]error
 	physical       uint64
 	physicalErr    error
-	lookups        []string
 	reads          []string
 	failOnRead     bool
 	failOnPhysical bool
@@ -604,7 +597,6 @@ func newMediaBufferStartupFake(env map[string]string) *mediaBufferStartupFake {
 }
 
 func (f *mediaBufferStartupFake) lookup(name string) (string, bool) {
-	f.lookups = append(f.lookups, name)
 	value, ok := f.env[name]
 	return value, ok
 }
