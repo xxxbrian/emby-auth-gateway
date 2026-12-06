@@ -40,6 +40,9 @@ type viewer struct {
 	touched  time.Time
 	selected *int
 	playback bool
+	// probe records that this admission asked the manager to work, so a
+	// ready-only projection does not become a priority source.
+	probe bool
 }
 
 type job struct {
@@ -171,10 +174,10 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 	}
 	existing := j.viewers[vk]
 	created := existing == nil
-	admission := &viewer{input: in, touched: now, selected: selected, playback: selection.Playback}
+	admission := &viewer{input: in, touched: now, selected: selected, playback: selection.Playback, probe: selection.Probe}
 	if existing != nil && existing.playback && !selection.Playback {
 		// Browsing the same item must not demote an active Web playback lease.
-		admission.playback, admission.selected = true, existing.selected
+		admission.playback, admission.probe, admission.selected = true, existing.probe || selection.Probe, existing.selected
 	}
 	// Each call gets a distinct admission pointer, so cancellation of an older
 	// request cannot detach a newer request using this same viewer/source.
@@ -258,9 +261,10 @@ func (m *Manager) adoptPreviewsLocked(j *job, actualKey string, in Input, retire
 		return
 	}
 	// Explicit Off must not inherit preview-only work. Another viewer's active
-	// selection remains a valid reason to finish shared preparation.
+	// selection remains a valid reason to finish shared preparation, but a
+	// ready-only projection is not a work owner.
 	for _, v := range j.viewers {
-		if v.selected != nil && *v.selected >= 0 {
+		if selectedInput(v) {
 			return
 		}
 	}
@@ -317,7 +321,7 @@ func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
 			if err != nil {
 				continue
 			}
-			if !m.store.Protect(t.artifact, 1) {
+			if !m.store.Pin(t.artifact) {
 				t.state = "unknown"
 				continue
 			}
@@ -466,9 +470,20 @@ func (m *Manager) run(ctx context.Context, j *job) {
 	}
 }
 
+// selectedInput reports the input of an admitted viewer that explicitly chose a
+// track. A ready-only projection (Probe:false, Playback:false) must not reorder
+// or widen worker priority: recovery used to supply that predicate, so keep the
+// active-playback and explicit-probe boundary now that it is gone.
+func selectedInput(v *viewer) bool {
+	return (v.playback || v.probe) && v.selected != nil && *v.selected >= 0
+}
+
 func (m *Manager) inputLocked(j *job, index int, selectedOnly bool) (Input, bool) {
 	for _, v := range j.viewers {
-		if !selectedOnly || v.selected != nil && *v.selected == index {
+		if !selectedOnly {
+			return v.input, true
+		}
+		if selectedInput(v) && *v.selected == index {
 			return v.input, true
 		}
 	}

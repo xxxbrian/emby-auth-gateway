@@ -285,7 +285,7 @@ func TestLongSegmentCommitsEveryFragment(t *testing.T) {
 	err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: 0, End: 1,
 		Init:   func(_ []byte, found []movieTrack) error { tracks = found; return nil },
 		Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
-		Commit: func(index int, w *cacheWriter) error { return w.commit() },
+		Commit: func(index int, w *cacheWriter) error { return w.commit(func() bool { return true }) },
 	})
 	if err != nil {
 		t.Fatalf("conversion of the long segment: %v", err)
@@ -396,7 +396,7 @@ func TestRealFFmpegWindows(t *testing.T) {
 				return nil
 			},
 			Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
-			Commit: func(index int, w *cacheWriter) error { return w.commit() },
+			Commit: func(index int, w *cacheWriter) error { return w.commit(nil) },
 		})
 		if err != nil {
 			t.Fatalf("window %d: %v", start, err)

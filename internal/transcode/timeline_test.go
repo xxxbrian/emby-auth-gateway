@@ -210,6 +210,9 @@ func TestReadTimelineMatroskaIndexesAndGuards(t *testing.T) {
 			entries = append(entries, append([]byte{0xec, 0xff}, make([]byte, 127)...))
 		case "longid":
 			entries = append(entries, []byte{0x08, 0x01, 0x02, 0x03, 0x04, 0x80})
+		case "clusters":
+			// RFC 9559 allows a SeekHead to name distinct Cluster elements.
+			entries = append(entries, seek(0x1f43b675, base+int64(50<<30)), seek(0x1f43b675, int64(50<<30)))
 		}
 		head := node(0x114d9b74, entries...)
 		void := func(s, e int64) { pieces[s] = bytes.Join([][]byte{idBytes(0xec), sizeBytes(uint64(e - s - 9))}, nil) }
@@ -241,10 +244,32 @@ func TestReadTimelineMatroskaIndexesAndGuards(t *testing.T) {
 			},
 		}, &readBytes
 	}
+	// A final byte at a very large declared size must stay inside the last
+	// aligned page instead of advancing to a negative offset.
+	t.Run("final page", func(t *testing.T) {
+		const size = int64(1 << 62)
+		final := size - 1
+		reader := &indexReader{ctx: context.Background(), blocks: map[int64][]byte{}, source: Source{
+			Media: MediaSource{ID: "mkv", Size: size, RunTimeTicks: 40 * TicksPerSecond},
+			Open: func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
+				if offset < 0 || length < 0 || offset > final || length > size-offset {
+					return nil, nil, ErrIndex
+				}
+				buf := make([]byte, int(length))
+				if offset <= final {
+					buf[final-offset] = 0x2a
+				}
+				return io.NopCloser(bytes.NewReader(buf)), ctx, nil
+			},
+		}}
+		if got, err := reader.read(final, 1); err != nil || len(got) != 1 || got[0] != 0x2a {
+			t.Fatalf("read final byte = %x, %v", got, err)
+		}
+	})
 	for _, tc := range []struct {
 		mode    string
 		wantErr bool
-	}{{"secondary", false}, {"void", false}, {"conflict", true}, {"unknown", true}, {"longid", true}} {
+	}{{"secondary", false}, {"void", false}, {"clusters", false}, {"conflict", true}, {"unknown", true}, {"longid", true}} {
 		t.Run(tc.mode, func(t *testing.T) {
 			src, readBytes := build(tc.mode)
 			// One video track: the sparse single-video fallback binds it.

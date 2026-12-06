@@ -80,13 +80,16 @@ func (r *indexReader) read(offset, n int64) ([]byte, error) {
 		return r.fetch(offset, n)
 	}
 	first, last := offset/4096*4096, (offset+n-1)/4096*4096
-	for page := first; page <= last; page += 4096 {
+	for page := first; ; page += 4096 {
 		if r.blocks[page] == nil {
 			b, err := r.fetch(page, min(4096, r.source.Media.Size-page))
 			if err != nil {
 				return nil, err
 			}
 			r.blocks[page] = b
+		}
+		if page == last {
+			break
 		}
 	}
 	if first == last {

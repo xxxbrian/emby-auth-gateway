@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -221,6 +223,30 @@ func TestManagerCanceledWaiterAndCacheRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
+	segments := filepath.Join(m.cfg.CacheDir, "segments")
+	entries, err := os.ReadDir(segments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".") {
+			if err = os.Remove(filepath.Join(segments, entry.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// A segment whose file vanished is retired, so the request ends at its own
+	// deadline instead of spinning, and a later demand regenerates it.
+	short, cancelShort := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	_, _, err = m.Open(short, "owner", id, 0)
+	cancelShort()
+	if !errors.Is(err, context.DeadlineExceeded) || m.cache.has(id+"/0") {
+		t.Fatalf("vanished segment: %v cached=%v", err, m.cache.has(id+"/0"))
+	}
+	if f, _, err = m.Open(context.Background(), "owner", id, 0); err != nil {
+		t.Fatalf("segment was not regenerated: %v", err)
+	}
+	_ = f.Close()
 	m.publishObservation()
 	observation := m.Snapshot()
 	if len(observation.Jobs) != 1 || observation.Jobs[0].AudioOutputChannels != 6 {
@@ -280,5 +306,25 @@ func TestServeInputRejectsMalformedRanges(t *testing.T) {
 		if recorder.Code != http.StatusPartialContent || recorder.Body.String() != test.body || recorder.Header().Get("Content-Range") != test.contentRange {
 			t.Fatalf("Range %q: status %d body %q range %q", test.header, recorder.Code, recorder.Body.String(), recorder.Header().Get("Content-Range"))
 		}
+	}
+}
+
+// TestCanceledGenerationCannotPublish covers the gap between the run's validity
+// check and catalog publication.
+func TestCanceledGenerationCannotPublish(t *testing.T) {
+	c, err := openAudioCache(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	w, err := c.begin("job/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write([]byte("segment")); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.commit(func() bool { return false }); err == nil || c.has("job/0") {
+		t.Fatal("canceled generation published a visible segment")
 	}
 }

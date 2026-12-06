@@ -57,8 +57,8 @@ func (w *cacheWriter) Write(p []byte) (int, error) {
 	n, err := w.Writer.Write(p)
 	return n, mapCacheError(err)
 }
-func (w *cacheWriter) abort()        { w.Abort() }
-func (w *cacheWriter) commit() error { return mapCacheError(w.Commit()) }
+func (w *cacheWriter) abort()                        { w.Abort() }
+func (w *cacheWriter) commit(gate func() bool) error { return mapCacheError(w.Commit(gate)) }
 
 func (c *catalog) stats() (used, reserved, pinned int64, hits, misses, evictions uint64) {
 	if c == nil || c.Store == nil {

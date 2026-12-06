@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -38,7 +37,6 @@ type Manager struct {
 	queueWake   chan struct{}
 	probes      chan struct{}
 	cache       *catalog
-	lock        *os.File
 	server      *http.Server
 	inputBase   string
 	version     string
@@ -223,7 +221,6 @@ func checkFFmpeg(ctx context.Context, path string) (string, map[string]bool, err
 	decoders["dts"] = decoders["dca"]
 	return version, decoders, nil
 }
-
 
 // Create registers an immutable plan. Source metadata and media are loaded only
 // when the player requests its manifest or segments.
@@ -717,6 +714,7 @@ func (m *Manager) End(owner, id string) bool {
 	cleanup()
 	return true
 }
+
 // end detaches j from the manager. It returns the cleanup that retires the job's
 // cached segments; callers run it after releasing m.mu because retiring bytes
 // has to stay off the manager lock.

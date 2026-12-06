@@ -56,7 +56,7 @@ func TestRealTransportWindows(t *testing.T) {
 			t.Fatal(err)
 		}
 		plan.Container = "ts"
-		err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: start, End: start + 2, Writer: func(i int) (*cacheWriter, error) { return c.begin(fmt.Sprint(i)) }, Commit: func(i int, w *cacheWriter) error { return w.commit() }})
+		err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: start, End: start + 2, Writer: func(i int) (*cacheWriter, error) { return c.begin(fmt.Sprint(i)) }, Commit: func(i int, w *cacheWriter) error { return w.commit(nil) }})
 		if err != nil {
 			t.Fatalf("window %d: %v", start, err)
 		}

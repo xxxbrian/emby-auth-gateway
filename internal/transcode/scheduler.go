@@ -453,26 +453,43 @@ func (m *Manager) runJob(claim *runClaim) {
 			return nil
 		},
 		Writer: func(index int) (*cacheWriter, error) {
+			key := j.id + "/" + strconv.Itoa(index)
 			m.mu.Lock()
-			defer m.mu.Unlock()
-			if !valid() {
+			ok, deduplicated := valid(), m.cache.has(key)
+			m.mu.Unlock()
+			if !ok {
 				return nil, context.Canceled
 			}
-			key := j.id + "/" + strconv.Itoa(index)
-			if m.cache.has(key) {
+			if deduplicated {
 				return nil, nil
 			}
+			// Beginning a writer touches the filesystem, so it stays outside m.mu.
 			return m.cache.begin(key)
 		},
 		Commit: func(index int, w *cacheWriter) error {
 			m.mu.Lock()
-			defer m.mu.Unlock()
-			if !valid() {
+			ok := valid()
+			m.mu.Unlock()
+			if !ok {
 				return context.Canceled
 			}
-			if err := w.commit(); err != nil {
+			// The store rechecks the run's own context under its own lock right
+			// before publishing. Every invalidation path (stop, preemption, end,
+			// owner retirement) cancels that context, so a run canceled in
+			// between cannot expose a segment. Reading it takes no m.mu, so the
+			// gate cannot invert the manager and store lock order.
+			if err := w.commit(func() bool { return claim.ctx.Err() == nil }); err != nil {
 				return err
 			}
+			m.mu.Lock()
+			stale := !valid()
+			m.mu.Unlock()
+			if stale {
+				m.cache.dropPrefix(j.id + "/" + strconv.Itoa(index))
+				return context.Canceled
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
 			j.produced, j.runCursor = max(j.produced, j.timeline.Cuts[index+1]), max(j.runCursor, index+1)
 			if d := j.demands[index]; d != nil && d.count > 0 && d.err == nil && index > j.runLastServed {
 				j.runLastServed = index

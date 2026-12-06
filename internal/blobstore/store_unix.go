@@ -17,6 +17,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	subdirMarker = ".cache-data"
+	cfgMarker    = "gateway-cache-data-v1\n"
+)
+
 var (
 	ErrNotFound = errors.New("blob not found")
 	ErrCapacity = errors.New("blob store capacity exhausted")
@@ -128,11 +133,16 @@ func New(cfg Config) (*Store, error) {
 	if err = verifyMarker(s.root, cfg); err != nil {
 		return fail(err)
 	}
-	s.owned = true
-	if err = errors.Join(s.root.RemoveAll(cfg.Subdir), s.root.Mkdir(cfg.Subdir, 0700)); err != nil {
+	// Claim ownership after the data directory is proven ours, so a refused
+	// foreign tree is never removed by closeDir.
+	if err = resetSubdir(s.root, cfg.Subdir); err != nil {
 		return fail(err)
 	}
+	s.owned = true
 	if s.data, err = s.root.OpenRoot(cfg.Subdir); err != nil {
+		return fail(err)
+	}
+	if err = s.data.WriteFile(subdirMarker, []byte(cfgMarker), 0600); err != nil {
 		return fail(err)
 	}
 	return s, nil
@@ -185,6 +195,35 @@ func verifyMarker(root *os.Root, cfg Config) error {
 	return err
 }
 
+// resetSubdir recreates the store's data directory. Its data is disposable, but
+// only a nested marker proves this directory is ours: an older layout used the
+// same root for flat files, so an unmarked non-empty directory is refused rather
+// than deleted.
+func resetSubdir(root *os.Root, subdir string) error {
+	if st, err := root.Lstat(subdir); errors.Is(err, os.ErrNotExist) {
+		return root.Mkdir(subdir, 0700)
+	} else if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("cache data directory is invalid")
+	}
+	nested, err := root.OpenRoot(subdir)
+	if err != nil {
+		return err
+	}
+	content, readErr := nested.ReadFile(subdirMarker)
+	owned := readErr == nil && string(content) == cfgMarker
+	_ = nested.Close()
+	if !owned {
+		if entries, e := readDir(nested, 1); e != nil || len(entries) != 0 {
+			return fmt.Errorf("cache data directory is not empty or gateway-owned")
+		}
+		return nil
+	}
+	if err = root.RemoveAll(subdir); err != nil {
+		return err
+	}
+	return root.Mkdir(subdir, 0700)
+}
+
 func (s *Store) closeDir() error {
 	var err error
 	if s.data != nil {
@@ -221,10 +260,10 @@ func (s *Store) Has(key string) bool {
 	return !s.closed && s.entries[key] != nil
 }
 
-// Protect adjusts a demand/grant protection count for key without blocking
-// retirement. A positive delta also dedupes a live key from a concurrent
-// eviction and reports whether the entry exists.
-func (s *Store) Protect(key string, delta int) bool {
+// Protect adjusts a demand/grant protection count. Positive deltas may precede
+// publication so they need no live entry, and callers must balance them. Use Pin
+// when reuse requires the protection and the entry together.
+func (s *Store) Protect(key string, delta int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if next := s.protected[key] + delta; next <= 0 {
@@ -232,10 +271,22 @@ func (s *Store) Protect(key string, delta int) bool {
 	} else {
 		s.protected[key] = next
 	}
+	if delta > 0 {
+		if e := s.entries[key]; !s.closed && e != nil {
+			s.lru.MoveToFront(e.lru)
+		}
+	}
+}
+
+// Pin protects a live entry for immediate reuse, or reports it is gone.
+func (s *Store) Pin(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	e := s.entries[key]
-	if delta <= 0 || s.closed || e == nil {
+	if s.closed || e == nil {
 		return false
 	}
+	s.protected[key]++
 	s.lru.MoveToFront(e.lru)
 	return true
 }
@@ -252,7 +303,6 @@ func (s *Store) releasePin(e *entry) {
 	if e.pins--; e.pins == 0 {
 		s.pinnedBytes -= e.size
 		if e.retired {
-			s.used -= e.size
 			target = []unlinkTarget{{file: e.file, size: e.size}}
 		}
 	}
@@ -281,8 +331,6 @@ func (s *Store) Open(key string) (*Lease, error) {
 		s.pinnedBytes += e.size
 	}
 	e.pins++
-	s.hits++
-	s.lru.MoveToFront(e.lru)
 	file, size := e.file, e.size
 	s.opWG.Add(1)
 	s.mu.Unlock()
@@ -295,9 +343,18 @@ func (s *Store) Open(key string) (*Lease, error) {
 		}
 	}
 	if err != nil {
+		// A missing file is a stale entry, not a hit: retire it so callers
+		// regenerate instead of retrying forever.
+		s.Delete(key)
 		s.releasePin(e)
 		return nil, ErrNotFound
 	}
+	s.mu.Lock()
+	if s.entries[key] == e {
+		s.hits++
+		s.lru.MoveToFront(e.lru)
+	}
+	s.mu.Unlock()
 	return &Lease{File: f, Size: size, store: s, entry: e}, nil
 }
 
@@ -368,11 +425,15 @@ func (w *Writer) Abort() {
 	w.bytes = 0
 	s.mu.Lock()
 	s.reserved -= bytes
+	s.used += bytes
 	s.mu.Unlock()
 	_ = s.unlink([]unlinkTarget{{file: w.name, size: bytes}})
 }
 
-func (w *Writer) Commit() error {
+// Commit finalizes the file and publishes its key. gate runs under the lock
+// immediately before publication; a false result keeps the object invisible and
+// removes it. Filesystem work never runs while holding the lock.
+func (w *Writer) Commit(gate func() bool) error {
 	if w.done {
 		return ErrStorage
 	}
@@ -384,11 +445,20 @@ func (w *Writer) Commit() error {
 	s.mu.Lock()
 	var victims []unlinkTarget
 	var err error
+	if gate != nil && !gate() {
+		err = ErrClosed
+		s.mu.Unlock()
+		w.Abort()
+		return err
+	}
 	switch {
 	case s.closed:
 		err = ErrClosed
 	case s.entries[w.key] != nil:
+		// Another request published the same object; keep its entry.
 		s.lru.MoveToFront(s.entries[w.key].lru)
+		s.reserved -= w.bytes
+		w.bytes = 0
 	default:
 		if v, ok := s.evictLocked(0, len(s.entries) >= s.maxEntries); !ok {
 			err = ErrCapacity
@@ -396,7 +466,9 @@ func (w *Writer) Commit() error {
 			e := &entry{key: w.key, file: w.name, size: w.bytes}
 			e.lru = s.lru.PushFront(e)
 			s.entries[w.key], victims = e, v
-			s.reserved, s.used, w.bytes, w.done = s.reserved-w.bytes, s.used+w.bytes, 0, true
+			s.reserved -= w.bytes
+			s.used += w.bytes
+			w.bytes, w.done = 0, true
 		}
 	}
 	s.mu.Unlock()
@@ -423,7 +495,7 @@ func (s *Store) Put(key string, data []byte) error {
 	if _, err := w.Write(data); err != nil {
 		return err
 	}
-	return w.Commit()
+	return w.Commit(nil)
 }
 
 func (s *Store) evictLocked(needBytes int64, needSlot bool) ([]unlinkTarget, bool) {
@@ -445,28 +517,34 @@ func (s *Store) evictLocked(needBytes int64, needSlot bool) ([]unlinkTarget, boo
 	targets := make([]unlinkTarget, 0, len(pick))
 	for _, e := range pick {
 		s.dropLocked(e)
-		s.used -= e.size
 		s.evictions++
 		targets = append(targets, unlinkTarget{file: e.file, size: e.size})
 	}
 	return targets, true
 }
 
+// unlink removes retired files. Their bytes stay charged until removal succeeds;
+// the syscalls run outside mu.
 func (s *Store) unlink(targets []unlinkTarget) error {
 	if len(targets) == 0 || !s.enterIO() {
 		return nil
 	}
 	defer s.opWG.Done()
-	var unreclaimed int64
+	var freed int64
+	var failed bool
 	for _, t := range targets {
 		if err := s.data.Remove(t.file); err != nil && !errors.Is(err, os.ErrNotExist) {
-			unreclaimed += t.size
+			failed = true
+			continue
 		}
+		freed += t.size
 	}
-	if unreclaimed > 0 {
+	if freed > 0 {
 		s.mu.Lock()
-		s.used += unreclaimed
+		s.used -= freed
 		s.mu.Unlock()
+	}
+	if failed {
 		return ErrStorage
 	}
 	return nil
@@ -489,7 +567,6 @@ func (s *Store) retire(match func(string) bool) func() {
 		}
 		s.dropLocked(e)
 		if e.pins == 0 {
-			s.used -= e.size
 			targets = append(targets, unlinkTarget{file: e.file, size: e.size})
 		}
 	}
