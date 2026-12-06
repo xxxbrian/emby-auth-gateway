@@ -34,7 +34,11 @@ func makeTimeline(keys []int64, duration int64) (Timeline, error) {
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 	unique := make([]int64, 0, len(keys))
 	for _, k := range keys {
-		if k >= 0 && k < duration && (len(unique) == 0 || k > unique[len(unique)-1]) {
+		// Keys keeps every scanned keyframe, even at or beyond the reported
+		// duration: fragment numbering counts them, and a rounded duration
+		// must not drop the terminal fragment's identity. Only keys inside
+		// the duration open segments.
+		if k >= 0 && (len(unique) == 0 || k > unique[len(unique)-1]) {
 			unique = append(unique, k)
 		}
 	}
@@ -44,7 +48,7 @@ func makeTimeline(keys []int64, duration int64) (Timeline, error) {
 	cuts := []int64{0}
 	next := segmentTarget
 	for _, k := range unique {
-		if k >= next {
+		if k < duration && k >= next {
 			cuts = append(cuts, k)
 			next = k + segmentTarget
 		}

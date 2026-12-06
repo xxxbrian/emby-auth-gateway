@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"sort"
 	"strconv"
 	"time"
 )
@@ -223,14 +224,15 @@ func splitFragments(r io.Reader, spec runSpec) error {
 				}
 			}
 			moof = append(header, b...)
-			// Fragment sequence numbers identify one physical fragment by its
-			// presentation time, so they increase in emission order and stay
-			// stable across regenerated windows even when the fragment's
-			// keyframe is absent from the retained timeline. The 72-hour
-			// duration cap keeps millisecond timestamps inside uint32.
+			// Fragment sequence numbers count the indexed keyframes up to the
+			// fragment's presentation time. Counting is injective for distinct
+			// keyframes however closely spaced, so numbers increase in emission
+			// order even inside one millisecond, and as a pure function of the
+			// indexed content they stay stable across regenerated windows.
+			sequence := uint32(sort.Search(len(spec.Timeline.Keys), func(i int) bool { return spec.Timeline.Keys[i] > pts }) + 1)
 			_ = walkBoxes(b, func(box mp4Box) error {
 				if box.kind == "mfhd" && len(box.data) >= 8 {
-					binary.BigEndian.PutUint32(box.data[4:], uint32(pts/(TicksPerSecond/1000))+1)
+					binary.BigEndian.PutUint32(box.data[4:], sequence)
 				}
 				return nil
 			})

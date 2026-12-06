@@ -385,17 +385,16 @@ func TestSelectedSubtitlesKeepTheirDeliveryContract(t *testing.T) {
 	}
 }
 
-// fragmentStamp is one moof's video decode time and mfhd sequence number, in
-// the order the segment emits them.
+// fragmentStamp is one moof's video fragment time and mfhd sequence number.
 type fragmentStamp struct {
 	decodeTime uint64
 	sequence   uint32
 }
 
-// fragmentStamps reads one committed segment's moof/mfhd sequence numbers in
-// emission order. Sequence numbers must increase fragment for fragment there,
-// and the decode time correlates overlapping windows.
-func fragmentStamps(t *testing.T, data []byte) []fragmentStamp {
+// fragmentStamps reads one committed segment's mfhd sequence numbers in
+// emission order. The video fragment time correlates overlapping windows:
+// matching by the last traf could join audio to video across windows.
+func fragmentStamps(t *testing.T, tracks []movieTrack, data []byte) []fragmentStamp {
 	t.Helper()
 	var out []fragmentStamp
 	reader := bytes.NewReader(data)
@@ -416,25 +415,19 @@ func fragmentStamps(t *testing.T, data []byte) []fragmentStamp {
 		}
 		var stamp fragmentStamp
 		err = walkBoxes(payload, func(box mp4Box) error {
-			switch box.kind {
-			case "mfhd":
-				if len(box.data) >= 8 {
-					stamp.sequence = binary.BigEndian.Uint32(box.data[4:])
-				}
-			case "traf":
-				tfdt, err := child(box.data, "tfdt")
-				if err == nil && len(tfdt) >= 8 {
-					stamp.decodeTime = uint64(binary.BigEndian.Uint32(tfdt[4:]))
-					if tfdt[0] == 1 && len(tfdt) >= 12 {
-						stamp.decodeTime = binary.BigEndian.Uint64(tfdt[4:])
-					}
-				}
+			if box.kind == "mfhd" && len(box.data) >= 8 {
+				stamp.sequence = binary.BigEndian.Uint32(box.data[4:])
 			}
 			return nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		pts, err := fragmentTime(payload, tracks)
+		if err != nil {
+			t.Fatalf("moof without a video fragment time: %v", err)
+		}
+		stamp.decodeTime = uint64(pts)
 		out = append(out, stamp)
 	}
 }
@@ -454,12 +447,16 @@ func fragmentWindows(t *testing.T, path, container string, durationTicks int64) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Window 0 emits segments 0-2 from the start; window 1 covers segment 2
+	// onward with one segment of preroll, giving physical overlap from
+	// different emission pipelines.
 	segments = map[int]map[int][]fragmentStamp{}
-	for _, start := range []int{0, 1} {
-		end := min(start+2, timeline.Len())
+	for _, start := range []int{0, 2} {
+		end := min(start+3, timeline.Len())
 		cache := &catalog{root: t.TempDir(), budget: 32 << 20, entries: map[string]*artifact{}}
+		var tracks []movieTrack
 		err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: start, End: end,
-			Init:   func([]byte, []movieTrack) error { return nil },
+			Init:   func(_ []byte, found []movieTrack) error { tracks = found; return nil },
 			Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
 			Commit: func(index int, w *cacheWriter) error { return w.commit() },
 		})
@@ -477,7 +474,7 @@ func fragmentWindows(t *testing.T, path, container string, durationTicks int64) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			segments[start][index] = fragmentStamps(t, data)
+			segments[start][index] = fragmentStamps(t, tracks, data)
 		}
 	}
 	return timeline, segments
@@ -497,42 +494,53 @@ func assertFragmentsOrderedAndStable(t *testing.T, segments map[int]map[int][]fr
 			}
 		}
 	}
-	// Regenerated windows overlap: one physical fragment must keep one
-	// sequence number, or a player joining windows sees the numbering rewind.
-	first, second := segments[0][1], segments[1][1]
+	// Regenerated windows overlap on segment 2: one physical fragment must
+	// keep one sequence number, and the match must prove nonempty overlap —
+	// vacuous equality would hide windows that never share a fragment.
+	first, second := segments[0][2], segments[2][2]
 	if first == nil || second == nil {
-		return // media too short to produce overlapping windows
+		t.Fatalf("windows lack their overlapping segment: %+v", segments)
 	}
 	stable := map[uint64]uint32{}
 	for _, stamp := range second {
 		stable[stamp.decodeTime] = stamp.sequence
 	}
+	matched := 0
 	for _, stamp := range first {
-		if sequence, ok := stable[stamp.decodeTime]; ok && sequence != stamp.sequence {
-			t.Fatalf("fragment at decode time %d changed sequence %d -> %d across windows", stamp.decodeTime, stamp.sequence, sequence)
+		if sequence, ok := stable[stamp.decodeTime]; ok {
+			matched++
+			if sequence != stamp.sequence {
+				t.Fatalf("fragment at video time %d changed sequence %d -> %d across windows", stamp.decodeTime, stamp.sequence, sequence)
+			}
 		}
+	}
+	if matched == 0 {
+		t.Fatalf("windows share no video fragment times: %+v vs %+v", first, second)
 	}
 }
 
 func TestFragmentSequenceNumbersIncreaseAcrossMultiFragmentSegments(t *testing.T) {
 	for _, test := range []struct {
-		name         string
-		container    string
-		args         []string
-		duration     int64
-		minFragments int
+		name, container string
+		args            []string
+		duration        int64
+		minFragments    int
 	}{
 		// A 2-second GOP inside 4-second segments produces two moof boxes per
 		// segment; each one must carry its own, increasing sequence number.
 		{name: "two second gop", container: "mkv", duration: 40 * TicksPerSecond, minFragments: 2,
 			args: []string{"-t", "40", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "eac3", "-ac", "6", "-b:a", "384k"}},
-		// A final keyframe at the exact duration never enters the timeline, so
-		// key-indexed numbering would stamp its fragment like the key before.
+		// At 25 fps with a 2-second GOP the content outlasts its rounded 10.00
+		// second metadata duration, so the final keyframe at exactly 10.000 s
+		// scans in but opens no segment; numbering must still distinguish it.
 		{name: "final keyframe at the duration", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
-			args: []string{"-t", "10", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
-		// All-keyframe media crowds keys closer than the old sequence bias.
-		{name: "every frame a keyframe", container: "mkv", duration: 5 * TicksPerSecond, minFragments: 1,
-			args: []string{"-t", "5", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "1", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
+			args: []string{"-t", "10.04", "-vf", "fps=25", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
+		// Moving one all-keyframe frame half a millisecond after its neighbor
+		// produces fragments inside one millisecond; truncating their times to
+		// milliseconds collides them.
+		{name: "sub-millisecond keyframe spacing", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
+			args: []string{"-t", "10", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "1", "-bf", "0", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2",
+				"-bsf:v", "setts=ts=if(eq(N\\,97)\\,96012\\,N*1000):time_base=1/24000:prescale=1", "-video_track_timescale", "24000"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := ffmpegMake(t, test.container, test.args...)
