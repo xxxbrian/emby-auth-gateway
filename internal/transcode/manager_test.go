@@ -319,15 +319,23 @@ func TestCanceledGenerationCannotPublish(t *testing.T) {
 
 func TestOpenAudioCacheCleansLegacySegments(t *testing.T) {
 	// The 0.13.x writer staged os.CreateTemp("part-") and renamed the file to
-	// part-*.m4s on commit, so those two shapes are the only owned artifacts.
+	// part-*.m4s on commit, so part-<digits> and part-<digits>.m4s are the only
+	// owned artifacts. Everything else named here is an operator file that
+	// merely resembles one.
 	for _, test := range []struct {
 		name           string
 		legacy, remove []string
-		kept           []string
+		kept, dirs     []string
 		gone           bool
 	}{
 		{name: "owned", legacy: []string{"part-1", "part-2.m4s"}, remove: []string{"part-1", "part-2.m4s"}, gone: true},
-		{name: "mixed", legacy: []string{"part-1", "notes.txt", "import.m4s"}, remove: []string{"part-1"}, kept: []string{"notes.txt", "import.m4s"}},
+		{
+			name:   "mixed",
+			legacy: []string{"part-1", "part-1234.m4s.tmp", "part-1a", "part-1a.m4s", "part-x", "part-12a34", "notes.txt", "segments", "import.m4s"},
+			remove: []string{"part-1"},
+			kept:   []string{"part-1234.m4s.tmp", "part-1a", "part-1a.m4s", "part-x", "part-12a34", "notes.txt", "segments", "import.m4s"},
+			dirs:   []string{"job", "part-7"},
+		},
 		{name: "unknown", legacy: []string{"import.m4s", "part-.m4s", "PART-1.m4s"}, kept: []string{"import.m4s", "part-.m4s", "PART-1.m4s"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -336,6 +344,10 @@ func TestOpenAudioCacheCleansLegacySegments(t *testing.T) {
 			requireError(t, os.MkdirAll(legacy, 0700), nil)
 			for _, name := range test.legacy {
 				requireError(t, os.WriteFile(filepath.Join(legacy, name), []byte(name), 0600), nil)
+			}
+			for _, name := range test.dirs {
+				requireError(t, os.MkdirAll(filepath.Join(legacy, name), 0700), nil)
+				requireError(t, os.WriteFile(filepath.Join(legacy, name, "keep"), []byte("keep"), 0600), nil)
 			}
 			// A link named like an artifact must not remove its target, and an
 			// unrelated one must survive. Only the cases that keep content carry
@@ -369,6 +381,11 @@ func TestOpenAudioCacheCleansLegacySegments(t *testing.T) {
 					t.Fatalf("kept %s = %q, %v", name, got, err)
 				}
 			}
+			for _, name := range test.dirs {
+				if got, err := os.ReadFile(filepath.Join(legacy, name, "keep")); err != nil || string(got) != "keep" {
+					t.Fatalf("nested %s contents = %q, %v", name, got, err)
+				}
+			}
 			if linked {
 				if got, err := os.ReadFile(target); err != nil || string(got) != "target" {
 					t.Fatalf("link target modified: %q %v", got, err)
@@ -398,6 +415,36 @@ func TestOpenAudioCacheCleansLegacySegments(t *testing.T) {
 			requireError(t, again.Close(), nil)
 			if after, err := os.Stat(filepath.Join(dir, ".lock")); err != nil || !os.SameFile(lock, after) {
 				t.Fatalf("lock inode not preserved: %v", err)
+			}
+		})
+	}
+}
+
+func TestOpenAudioCacheDoesNotFollowLegacyChildLink(t *testing.T) {
+	// A link where the retired child belongs must not be followed even when it
+	// resolves inside the root, which an *os.Root will happily traverse: its
+	// target is not cache data, so every file there has to survive.
+	for name, link := range map[string]string{"relative": "sibling", "absolute": filepath.Join(t.TempDir(), "sibling")} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "sibling")
+			if name == "absolute" {
+				target = link
+			}
+			requireError(t, os.MkdirAll(target, 0700), nil)
+			requireError(t, os.WriteFile(filepath.Join(target, "part-1"), []byte("keep"), 0600), nil)
+			requireError(t, os.Symlink(link, filepath.Join(dir, "segments")), nil)
+			for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock"} {
+				requireError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0600), nil)
+			}
+			c, err := openAudioCache(dir, 1<<20)
+			requireError(t, err, nil)
+			requireError(t, c.Close(), nil)
+			if got, err := os.ReadFile(filepath.Join(target, "part-1")); err != nil || string(got) != "keep" {
+				t.Fatalf("link target modified: %q %v", got, err)
+			}
+			if info, err := os.Lstat(filepath.Join(dir, "segments")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("link removed or replaced: %v %v", info, err)
 			}
 		})
 	}
