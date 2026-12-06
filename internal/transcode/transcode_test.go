@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -297,8 +299,205 @@ func TestLongSegmentCommitsEveryFragment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fragments := len(fragmentStamps(t, tracks, data)); fragments <= 32768 {
-		t.Fatalf("committed segment carries %d video fragments, want more than 32768", fragments)
+	stamps := fragmentStamps(t, tracks, data)
+	assertSegmentOrdinals(t, map[int]map[int][]fragmentStamp{0: {0: stamps}}, 32769)
+	// FFmpeg 9.0.2 merges the first two all-keyframe samples into one fragment where 8.0.1 emits both, so the count cannot be the
+	// assertion. Coverage can: the committed segment must end on the source's last video sample, however the encoder grouped them.
+	samples := videoSampleTicks(t, path)
+	if len(samples) == 0 {
+		t.Fatal("fixture has no video samples")
+	}
+	if got, want := stamps[len(stamps)-1].decodeTime, uint64(samples[len(samples)-1]); got != want {
+		t.Fatalf("last fragment decodes at %d, want the last video sample %d", got, want)
+	}
+	if len(samples)-len(stamps) > 1 {
+		t.Fatalf("committed %d fragments for %d video samples", len(stamps), len(samples))
+	}
+}
+
+// videoSampleTicks reads every video sample presentation time in ticks, in decode order.
+func videoSampleTicks(t *testing.T, path string) []int64 {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe: %v: %s", err, out)
+	}
+	var ticks []int64
+	for _, field := range strings.Fields(strings.TrimSpace(string(out))) {
+		seconds, err := strconv.ParseFloat(strings.TrimSuffix(field, ","), 64)
+		if err != nil {
+			t.Fatalf("sample time %q: %v", field, err)
+		}
+		ticks = append(ticks, int64(math.Round(seconds*float64(TicksPerSecond))))
+	}
+	return ticks
+}
+
+// assertSegmentOrdinals requires every committed segment to carry the ordinals 1..n in emission order: contiguous numbering cannot
+// alias two fragments, gap or cap a segment, or reserve fixed ranges across the file.
+func assertSegmentOrdinals(t *testing.T, segments map[int]map[int][]fragmentStamp, minFragments int) {
+	t.Helper()
+	for start, windows := range segments {
+		for index, stamps := range windows {
+			if len(stamps) < minFragments {
+				t.Fatalf("window %d segment %d carries %d fragments, want at least %d", start, index, len(stamps), minFragments)
+			}
+			for i, stamp := range stamps {
+				if stamp.sequence != uint32(i+1) {
+					t.Fatalf("window %d segment %d fragment %d numbered %d", start, index, i, stamp.sequence)
+				}
+			}
+		}
+	}
+}
+
+// stripAlternateCuePoints rewrites every other CuePoint id inside the Cues element as a same-length EBML Void, leaving a legal selective index
+// that keeps half the keyframes (RFC 9559 section 22.1). A hit counts as Cues only when its payload tiles exactly into CuePoint elements.
+func stripAlternateCuePoints(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripped := 0
+	for search := 0; stripped == 0; {
+		hit := bytes.Index(data[search:], []byte{0x1c, 0x53, 0xbb, 0x6b})
+		if hit < 0 {
+			t.Fatal("no Cues element found in fixture")
+		}
+		at := search + hit
+		search = at + 1
+		size, sw, err := ebmlVint(data[at+4:], false)
+		if err != nil {
+			continue
+		}
+		pos, end := at+4+sw, at+4+sw+int(size)
+		if end > len(data) {
+			continue
+		}
+		points, count := 0, 0
+		for scan := pos; scan+4 <= end; {
+			id, iw, err1 := ebmlVint(data[scan:end], true)
+			csize, cw, err2 := ebmlVint(data[scan+iw:end], false)
+			if err1 != nil || err2 != nil || scan+iw+cw+int(csize) > end || id != 0xbb {
+				break
+			}
+			points++
+			if points%2 == 0 {
+				// A Void id is one byte wherever this one was, so the rewrite
+				// keeps the element length byte-for-byte.
+				data[scan] = 0xec
+				count++
+			}
+			scan += iw + cw + int(csize)
+		}
+		if points > 4 && pos+int(size) == end {
+			stripped = count
+		}
+	}
+	if stripped < 2 {
+		t.Fatalf("stripped %d cue points, want several", stripped)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fragmentWindows runs overlapping conversion windows over the fixture and returns each committed segment's fragment stamps in emission order.
+func fragmentWindows(t *testing.T, path, container string, durationTicks int64, starts []int) (Timeline, map[int]map[int][]fragmentStamp, []movieTrack) {
+	t.Helper()
+	source := fileSource(t, path, container, durationTicks)
+	timeline, err := ReadTimeline(context.Background(), source, source.Media.MediaStreams[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, path) }))
+	t.Cleanup(server.Close)
+	plan, err := Choose(source.Media, Request{Profile: testProfile("2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	segments := map[int]map[int][]fragmentStamp{}
+	var tracks []movieTrack
+	for _, start := range starts {
+		end := min(start+3, timeline.Len())
+		cache, err := openAudioCache(t.TempDir(), 64<<20)
+		requireError(t, err, nil)
+		err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: start, End: end,
+			Init:   func(_ []byte, found []movieTrack) error { tracks = found; return nil },
+			Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
+			Commit: func(index int, w *cacheWriter) error { return w.commit(nil) },
+		})
+		if err != nil {
+			t.Fatalf("window %d: %v", start, err)
+		}
+		segments[start] = map[int][]fragmentStamp{}
+		for index := start; index < end; index++ {
+			f, err := cache.open(fmt.Sprint(index))
+			if err != nil {
+				t.Fatalf("segment %d: %v", index, err)
+			}
+			data, _ := io.ReadAll(f)
+			_ = f.Close()
+			segments[start][index] = fragmentStamps(t, tracks, data)
+		}
+		requireError(t, cache.Close(), nil)
+	}
+	return timeline, segments, tracks
+}
+
+// TestFragmentOrdinalsStayStableWithinCompleteSegments emits the same complete segments from windows that seek to different preroll
+// cuts and requires every fragment to keep its ordinal, while ordinals increase strictly inside a segment however the media rounds.
+func TestFragmentOrdinalsStayStableWithinCompleteSegments(t *testing.T) {
+	for _, test := range []struct {
+		name, container string
+		args            []string
+		duration        int64
+		minFragments    int
+		mutate          func(t *testing.T, path string)
+	}{
+		// At 25 fps with a 2-second GOP the content outlasts its rounded 10.00 s duration: the final keyframe at exactly 10.000 s scans in but opens no segment.
+		{name: "final keyframe at the duration", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
+			args: []string{"-t", "10.04", "-vf", "fps=25", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
+		// One all-keyframe frame inside its neighbor's millisecond truncates to one timestamp; TB works in timebase units, so FFmpeg 8.0 builds the same collision.
+		{name: "sub-millisecond keyframe spacing", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 2,
+			args: []string{"-t", "10", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "1", "-bf", "0", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2",
+				"-bsf:v", "setts=ts=if(eq(N\\,97)\\,4.0005/TB\\,N/24/TB)", "-video_track_timescale", "24000"}},
+		// The edit list shifts media by one frame; the index rounds sample times in two operations while the fragment parser converts in one.
+		{name: "edit-list timestamp rounding", container: "mp4", duration: 18 * TicksPerSecond, minFragments: 1,
+			args: []string{"-t", "18", "-vf", "setpts=PTS+1", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "47", "-keyint_min", "47", "-bf", "3", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
+		// Matroska cues may index a subset of keyframes (RFC 9559 section 22.1); fragments then fall between indexed timestamps.
+		{name: "selective matroska cues", container: "mkv", duration: 40 * TicksPerSecond, minFragments: 2, mutate: stripAlternateCuePoints,
+			args: []string{"-t", "40", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "eac3", "-ac", "6", "-b:a", "384k", "-write_crc32", "0"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := ffmpegMake(t, test.container, test.args...)
+			if test.mutate != nil {
+				test.mutate(t, path)
+			}
+			// Window 0 emits segments 0-2 from the start; window 2 seeks to segment 1 before emitting segment 2 onward.
+			timeline, segments, tracks := fragmentWindows(t, path, test.container, test.duration, []int{0, 2})
+			if timeline.Len() < 3 {
+				t.Fatalf("timeline.Len() = %d, want the overlapping segment", timeline.Len())
+			}
+			if len(tracks) == 0 {
+				t.Fatal("fixture produced no movie tracks")
+			}
+			assertSegmentOrdinals(t, segments, test.minFragments)
+			// Segment 2 is emitted whole by both windows: window 0 reaches it with two preroll segments, window 2 seeks into segment 1 and prerolls from there.
+			first, second := segments[0][2], segments[2][2]
+			if len(first) == 0 || len(second) == 0 {
+				t.Fatalf("windows lack their overlapping segment: %+v", segments)
+			}
+			if len(first) != len(second) {
+				t.Fatalf("fragment count changed between prerolls: %d vs %d", len(first), len(second))
+			}
+			for i := range first {
+				if first[i] != second[i] {
+					t.Fatalf("fragment %d changed across prerolls: %+v -> %+v", i, first[i], second[i])
+				}
+			}
+		})
 	}
 }
 
