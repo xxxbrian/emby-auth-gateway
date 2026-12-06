@@ -454,25 +454,41 @@ func (m *Manager) runJob(claim *runClaim) {
 		},
 		Writer: func(index int) (*cacheWriter, error) {
 			m.mu.Lock()
-			defer m.mu.Unlock()
 			if !valid() {
+				m.mu.Unlock()
 				return nil, context.Canceled
 			}
 			key := j.id + "/" + strconv.Itoa(index)
-			if m.cache.has(key) {
+			deduplicated := m.cache.has(key)
+			m.mu.Unlock()
+			if deduplicated {
 				return nil, nil
 			}
 			return m.cache.begin(key)
 		},
 		Commit: func(index int, w *cacheWriter) error {
+			key := j.id + "/" + strconv.Itoa(index)
 			m.mu.Lock()
-			defer m.mu.Unlock()
-			if !valid() {
+			ok := valid()
+			m.mu.Unlock()
+			if !ok {
 				return context.Canceled
 			}
-			if err := w.commit(); err != nil {
+			// Every invalidation path (stop, preemption, end, owner retirement)
+			// cancels the run context, so the gate needs no m.mu and cannot
+			// invert the manager/store lock order. The store rechecks it under
+			// its own lock immediately before publishing.
+			stale := func() bool { return claim.ctx.Err() != nil }
+			if err := w.commit(func() bool { return !stale() }); err != nil {
 				return err
 			}
+			m.mu.Lock()
+			if stale() {
+				m.mu.Unlock()
+				m.cache.dropPrefix(key)
+				return context.Canceled
+			}
+			defer m.mu.Unlock()
 			j.produced, j.runCursor = max(j.produced, j.timeline.Cuts[index+1]), max(j.runCursor, index+1)
 			if d := j.demands[index]; d != nil && d.count > 0 && d.err == nil && index > j.runLastServed {
 				j.runLastServed = index

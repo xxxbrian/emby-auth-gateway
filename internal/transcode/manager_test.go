@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -221,6 +223,28 @@ func TestManagerCanceledWaiterAndCacheRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
+	segments := filepath.Join(m.cfg.CacheDir, "segments-v2")
+	entries, err := os.ReadDir(segments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".") {
+			if err = os.Remove(filepath.Join(segments, entry.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	short, cancelShort := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	_, _, err = m.Open(short, "owner", id, 0)
+	cancelShort()
+	if !errors.Is(err, context.DeadlineExceeded) || m.cache.has(id+"/0") {
+		t.Fatalf("vanished segment: %v cached=%v", err, m.cache.has(id+"/0"))
+	}
+	if f, _, err = m.Open(context.Background(), "owner", id, 0); err != nil {
+		t.Fatalf("segment was not regenerated: %v", err)
+	}
+	_ = f.Close()
 	m.publishObservation()
 	observation := m.Snapshot()
 	if len(observation.Jobs) != 1 || observation.Jobs[0].AudioOutputChannels != 6 {
@@ -280,5 +304,53 @@ func TestServeInputRejectsMalformedRanges(t *testing.T) {
 		if recorder.Code != http.StatusPartialContent || recorder.Body.String() != test.body || recorder.Header().Get("Content-Range") != test.contentRange {
 			t.Fatalf("Range %q: status %d body %q range %q", test.header, recorder.Code, recorder.Body.String(), recorder.Header().Get("Content-Range"))
 		}
+	}
+}
+
+func TestCanceledGenerationCannotPublish(t *testing.T) {
+	c := newTestCache(t, 1<<20)
+	w, err := c.begin("job/0")
+	requireError(t, err, nil)
+	requireError(t, func() error { _, e := w.Write([]byte("segment")); return e }(), nil)
+	if err = w.commit(func() bool { return false }); err == nil || c.has("job/0") {
+		t.Fatal("canceled generation published a visible segment")
+	}
+}
+
+func TestOpenAudioCacheIgnoresLegacySegments(t *testing.T) {
+	dir := t.TempDir()
+	legacy := map[string]string{"part-1.m4s": "finalized", "part-2": "staging"}
+	for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock", "segments/part-1.m4s": "finalized", "segments/part-2": "staging"} {
+		requireError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0700), nil)
+		requireError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0600), nil)
+	}
+	lock, err := os.Stat(filepath.Join(dir, ".lock"))
+	requireError(t, err, nil)
+	c, err := openAudioCache(dir, 1<<20)
+	requireError(t, err, nil)
+	defer func() { _ = c.Close() }()
+	if used, _, _, _, _, _ := c.stats(); used != 0 || c.has("segments/part-1.m4s") || c.has("segments/part-2") {
+		t.Fatalf("legacy entries counted or addressable: used=%d", used)
+	}
+	requireError(t, c.store("job/0", []byte("fresh")), nil)
+	lease, err := c.open("job/0")
+	requireError(t, err, nil)
+	body, _ := io.ReadAll(lease)
+	requireError(t, lease.Close(), nil)
+	if string(body) != "fresh" {
+		t.Fatalf("served %q", body)
+	}
+	fresh, err := os.ReadDir(filepath.Join(dir, "segments-v2"))
+	requireError(t, err, nil)
+	if retired, err := os.ReadDir(filepath.Join(dir, "segments")); err != nil || len(fresh) < 2 || len(retired) != len(legacy) {
+		t.Fatalf("fresh=%v retired=%v, want 2/%d", len(fresh), len(retired), len(legacy))
+	}
+	for name, want := range legacy {
+		if got, err := os.ReadFile(filepath.Join(dir, "segments", name)); err != nil || string(got) != want {
+			t.Fatalf("legacy %s modified: %q %v", name, got, err)
+		}
+	}
+	if after, err := os.Stat(filepath.Join(dir, ".lock")); err != nil || !os.SameFile(lock, after) {
+		t.Fatalf("lock inode not preserved: %v", err)
 	}
 }

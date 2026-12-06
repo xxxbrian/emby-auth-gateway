@@ -87,8 +87,11 @@ func clockScale(b []byte) (uint32, error) {
 func mp4Timeline(r *indexReader, planned Stream) (Timeline, error) {
 	var moov []byte
 	for offset, n := int64(0), 0; offset < r.source.Media.Size && n < 256; n++ {
-		b, err := r.read(offset, int(min(16, r.source.Media.Size-offset)))
+		b, err := r.read(offset, min(16, r.source.Media.Size-offset))
 		if err != nil || len(b) < 8 {
+			if r.ctx.Err() != nil {
+				return Timeline{}, r.ctx.Err()
+			}
 			return Timeline{}, ErrIndex
 		}
 		size := uint64(binary.BigEndian.Uint32(b))
@@ -106,7 +109,7 @@ func mp4Timeline(r *indexReader, planned Stream) (Timeline, error) {
 			return Timeline{}, ErrIndex
 		}
 		if string(b[4:8]) == "moov" {
-			moov, err = r.read(offset+header, int(size)-int(header))
+			moov, err = r.read(offset+header, int64(size)-header)
 			if err != nil {
 				return Timeline{}, err
 			}

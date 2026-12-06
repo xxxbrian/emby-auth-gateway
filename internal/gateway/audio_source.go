@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xxxbrian/emby-auth-gateway/internal/subtitles"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
@@ -30,30 +29,8 @@ type audioSourceAccess struct {
 }
 
 func (s *Server) audioSource(ex *proxyExchange, itemID string, media transcode.MediaSource) transcode.Source {
-	r, session, upstream := ex.r, ex.session, ex.upstream
 	access := s.newAudioSourceAccess(ex.responseRewriter(), itemID, media)
-	open := access.open
-	if s.cfg.Subtitles != nil && s.isSubtitleWebRequest(r, session) {
-		// Optional capture consumes exactly what the existing audio worker
-		// reads. Native and feature-disabled source readers remain unchanged.
-		open = func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
-			body, copyCtx, err := access.open(ctx, offset, length)
-			if err != nil {
-				return nil, nil, err
-			}
-			current, _ := body.(*audioSourceBody)
-			etag := ""
-			if current != nil {
-				etag = current.etag
-			}
-			if strings.HasPrefix(etag, "\"") && strings.HasSuffix(etag, "\"") {
-				key := subtitles.SourceGenerationKey(subtitleSourceKey(upstream, itemID, media), etag)
-				return s.cfg.Subtitles.CaptureSource(key, offset, body), copyCtx, nil
-			}
-			return body, copyCtx, nil
-		}
-	}
-	return transcode.Source{Media: media, Open: open, Valid: access.valid}
+	return transcode.Source{Media: media, Open: access.open, Valid: access.valid}
 }
 
 func (s *Server) newAudioSourceAccess(rw proxyRewriter, itemID string, media transcode.MediaSource) *audioSourceAccess {
@@ -206,7 +183,7 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 			_ = response.Body.Close()
 		})
 		return &audioSourceBody{
-			Reader: io.LimitReader(response.Body, length), body: response.Body, meter: a.server.meter, etag: etag,
+			Reader: io.LimitReader(response.Body, length), body: response.Body, meter: a.server.meter,
 			release: func() {
 				if !stop() {
 					<-closed
@@ -225,7 +202,6 @@ type audioSourceBody struct {
 	meter   TrafficMeter
 	once    sync.Once
 	err     error
-	etag    string // validator on this response, not the access object's retained validator
 }
 
 func (b *audioSourceBody) Read(p []byte) (int, error) {

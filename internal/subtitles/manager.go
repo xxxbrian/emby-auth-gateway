@@ -13,8 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xxxbrian/emby-auth-gateway/internal/sourcecache"
-	"github.com/xxxbrian/emby-auth-gateway/internal/subtitleindex"
+	"github.com/xxxbrian/emby-auth-gateway/internal/blobstore"
 )
 
 const (
@@ -28,14 +27,12 @@ const (
 )
 
 type trackState struct {
-	track                            Track
-	state, reason, artifact, version string
-	mode                             string
-	indexed, strong                  bool
-	format                           string
-	cues, requests                   int
-	readBytes                        int64
-	checked                          time.Time
+	track                   Track
+	state, reason, artifact string
+	format                  string
+	cues                    int
+	bytes                   int64
+	checked                 time.Time
 }
 
 type viewer struct {
@@ -43,7 +40,9 @@ type viewer struct {
 	touched  time.Time
 	selected *int
 	playback bool
-	recover  bool
+	// probe records that this admission asked the manager to work, so a
+	// ready-only projection does not become a priority source.
+	probe bool
 }
 
 type job struct {
@@ -60,9 +59,7 @@ type job struct {
 type grant struct {
 	id, owner, playback, item, jobKey string
 	index                             int
-	artifact, version                 string
-	indexed                           bool
-	strong                            bool
+	artifact, format                  string
 	input                             Input
 	last                              time.Time
 }
@@ -78,17 +75,13 @@ type Manager struct {
 	wg        sync.WaitGroup
 	jobs      map[string]*job
 	grants    map[string]*grant
-	store     *store
-	source    *sourcecache.Cache
+	store     *blobstore.Store
 	active    int
 }
 
 func New(cfg Config) (*Manager, error) {
 	if cfg.CacheBytes == 0 {
 		cfg.CacheBytes = 128 << 20
-	}
-	if cfg.SourceCacheBytes == 0 {
-		cfg.SourceCacheBytes = 256 << 20
 	}
 	if cfg.Workers == 0 {
 		cfg.Workers = 1
@@ -99,13 +92,7 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.WorkTimeout == 0 {
 		cfg.WorkTimeout = 30 * time.Second
 	}
-	if cfg.MaxReadBytes == 0 {
-		cfg.MaxReadBytes = 64 << 20
-	}
-	if cfg.MaxRequests == 0 {
-		cfg.MaxRequests = 2048
-	}
-	if cfg.CacheBytes < 1 || cfg.SourceCacheBytes < 1 || cfg.Workers < 1 || cfg.Workers > 4 || cfg.PrepareTimeout < 0 || cfg.PrepareTimeout > 5*time.Second || cfg.WorkTimeout < 0 || cfg.WorkTimeout > 2*time.Minute || cfg.MaxReadBytes < 1 || cfg.MaxReadBytes > 128<<20 || cfg.MaxRequests < 1 || cfg.MaxRequests > 8192 {
+	if cfg.CacheBytes < 1 || cfg.Workers < 1 || cfg.Workers > 4 || cfg.PrepareTimeout < 0 || cfg.PrepareTimeout > 5*time.Second || cfg.WorkTimeout < 0 || cfg.WorkTimeout > 2*time.Minute {
 		return nil, fmt.Errorf("invalid subtitle resource limits")
 	}
 	if cfg.BootID == "" {
@@ -119,13 +106,8 @@ func New(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	ranges, err := sourcecache.New(sourcecache.Config{Dir: cfg.Dir, BudgetBytes: cfg.SourceCacheBytes, MaxEntries: 4096})
-	if err != nil {
-		_ = s.close()
-		return nil, err
-	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{cfg: cfg, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, grants: map[string]*grant{}, store: s, source: ranges}
+	m := &Manager{cfg: cfg, ctx: ctx, cancel: cancel, jobs: map[string]*job{}, grants: map[string]*grant{}, store: s}
 	m.wg.Add(1)
 	go m.maintain()
 	return m, nil
@@ -192,10 +174,10 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 	}
 	existing := j.viewers[vk]
 	created := existing == nil
-	admission := &viewer{input: in, touched: now, selected: selected, playback: selection.Playback, recover: selection.Recover}
+	admission := &viewer{input: in, touched: now, selected: selected, playback: selection.Playback, probe: selection.Probe}
 	if existing != nil && existing.playback && !selection.Playback {
 		// Browsing the same item must not demote an active Web playback lease.
-		admission.playback, admission.selected, admission.recover = true, existing.selected, existing.recover
+		admission.playback, admission.probe, admission.selected = true, existing.probe || selection.Probe, existing.selected
 	}
 	// Each call gets a distinct admission pointer, so cancellation of an older
 	// request cannot detach a newer request using this same viewer/source.
@@ -278,10 +260,11 @@ func (m *Manager) adoptPreviewsLocked(j *job, actualKey string, in Input, retire
 	if !retired || j.cancel == nil {
 		return
 	}
-	// Explicit Off must not inherit preview-only extraction. A different
-	// viewer's requested recovery remains a valid reason to finish shared work.
+	// Explicit Off must not inherit preview-only work. Another viewer's active
+	// selection remains a valid reason to finish shared preparation, but a
+	// ready-only projection is not a work owner.
 	for _, v := range j.viewers {
-		if (v.playback || v.recover) && v.selected != nil && *v.selected >= 0 {
+		if selectedInput(v) {
 			return
 		}
 	}
@@ -323,11 +306,6 @@ func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
 		if t == nil || t.state != "ready" {
 			continue
 		}
-		a := m.store.files[t.artifact]
-		if a == nil {
-			t.state = "unknown"
-			continue
-		}
 		var g *grant
 		for _, existing := range m.grants {
 			if existing.owner == in.Owner && existing.playback == in.PlaybackID && existing.item == in.ItemID && existing.jobKey == j.key && existing.index == track.Index && existing.artifact == t.artifact {
@@ -343,14 +321,21 @@ func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
 			if err != nil {
 				continue
 			}
-			g = &grant{id: id, owner: in.Owner, playback: in.PlaybackID, item: in.ItemID, jobKey: j.key, index: track.Index, artifact: t.artifact, version: t.version, indexed: t.indexed, strong: t.strong, input: in, last: time.Now()}
+			if !m.store.Pin(t.artifact) {
+				t.state = "unknown"
+				continue
+			}
+			g = &grant{id: id, owner: in.Owner, playback: in.PlaybackID, item: in.ItemID, jobKey: j.key, index: track.Index, artifact: t.artifact, format: t.format, input: in, last: time.Now()}
 			m.grants[id] = g
-			a.pins++
 		} else {
+			if !m.store.Has(t.artifact) {
+				t.state = "unknown"
+				continue
+			}
 			g.input = in
 			g.last = time.Now()
 		}
-		ready = append(ready, Ready{Index: track.Index, ID: g.id, Format: a.format})
+		ready = append(ready, Ready{Index: track.Index, ID: g.id, Format: g.format})
 	}
 	return ready
 }
@@ -368,12 +353,7 @@ func (m *Manager) startLocked(j *job) {
 	// Do not re-probe known failures on every Web poll.
 	wanted := false
 	for _, t := range j.tracks {
-		_, selected := m.inputLocked(j, t.track.Index, true)
-		if selected && t.reason == "upstream_empty" && !t.track.External && (strings.EqualFold(t.track.Codec, "subrip") || strings.EqualFold(t.track.Codec, "srt")) {
-			wanted = true
-			break
-		}
-		if t.state == "unknown" || t.state != "ready" && time.Since(t.checked) >= retryDelay || t.state == "ready" && !t.indexed && time.Since(t.checked) >= probeLifetime {
+		if t.state == "unknown" || t.state != "ready" && time.Since(t.checked) >= retryDelay || t.state == "ready" && time.Since(t.checked) >= probeLifetime {
 			wanted = true
 			break
 		}
@@ -400,8 +380,6 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		m.signalLocked(j)
 		m.mu.Unlock()
 	}()
-	// Probe upstream documents before any expensive indexed recovery, so a
-	// good external ASS track is not held behind a slow MKV extraction.
 	m.mu.Lock()
 	indices := make([]int, 0, len(j.tracks))
 	for index := range j.tracks {
@@ -436,10 +414,9 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		m.mu.Lock()
 		t := j.tracks[index]
 		in, ok := m.inputLocked(j, index, false)
-		probe := t.state == "unknown" || t.state != "ready" && time.Since(t.checked) >= retryDelay || t.state == "ready" && !t.indexed && time.Since(t.checked) >= probeLifetime
+		probe := t.state == "unknown" || t.state != "ready" && time.Since(t.checked) >= retryDelay || t.state == "ready" && time.Since(t.checked) >= probeLifetime
 		if probe {
 			t.state = "probing"
-			t.mode = "upstream"
 			t.reason = ""
 			m.signalLocked(j)
 		}
@@ -489,42 +466,24 @@ func (m *Manager) run(ctx context.Context, j *job) {
 			continue
 		}
 		key := hash("upstream-v1", m.cfg.BootID, in.SourceKey, strconv.Itoa(index), t.track.Codec, hash(string(data)))
-		m.publish(ctx, j, t, key, data, format, cues, "", false, false, 0, 0)
+		m.publish(ctx, j, t, key, data, format, cues)
 	}
-	for _, index := range indices {
-		if ctx.Err() != nil {
-			return
-		}
-		m.mu.Lock()
-		t := j.tracks[index]
-		in, ok := m.inputLocked(j, index, true)
-		eligible := ok && t.reason == "upstream_empty" && !t.track.External && (strings.EqualFold(t.track.Codec, "subrip") || strings.EqualFold(t.track.Codec, "srt"))
-		if eligible {
-			t.state = "extracting"
-			t.mode = "indexed"
-			t.reason = ""
-			m.signalLocked(j)
-		}
-		m.mu.Unlock()
-		if !eligible {
-			continue
-		}
-		m.mu.Lock()
-		playback := false
-		for _, v := range j.viewers {
-			if v.playback && v.selected != nil && *v.selected == index {
-				playback = true
-				break
-			}
-		}
-		m.mu.Unlock()
-		m.extract(ctx, j, t, in, playback)
-	}
+}
+
+// selectedInput reports the input of an admitted viewer that explicitly chose a
+// track. A ready-only projection (Probe:false, Playback:false) must not reorder
+// or widen worker priority: recovery used to supply that predicate, so keep the
+// active-playback and explicit-probe boundary now that it is gone.
+func selectedInput(v *viewer) bool {
+	return (v.playback || v.probe) && v.selected != nil && *v.selected >= 0
 }
 
 func (m *Manager) inputLocked(j *job, index int, selectedOnly bool) (Input, bool) {
 	for _, v := range j.viewers {
-		if !selectedOnly || (v.playback || v.recover) && v.selected != nil && *v.selected == index {
+		if !selectedOnly {
+			return v.input, true
+		}
+		if selectedInput(v) && *v.selected == index {
 			return v.input, true
 		}
 	}
@@ -540,132 +499,42 @@ func (m *Manager) failed(j *job, t *trackState, reason string) {
 	m.signalLocked(j)
 }
 
-func (m *Manager) extract(ctx context.Context, j *job, t *trackState, in Input, playback bool) {
-	readLimit, requestLimit := m.cfg.MaxReadBytes, m.cfg.MaxRequests
-	if !playback {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		readLimit = min(readLimit, 8<<20)
-		requestLimit = min(requestLimit, 128)
-	}
-	if in.Validate == nil || in.Open == nil || !in.Valid(ctx) {
-		m.failed(j, t, "source_unavailable")
-		return
-	}
-	version, strong, err := in.Validate(ctx)
-	if err != nil {
-		m.failed(j, t, "source_unavailable")
-		return
-	}
-	if !strong || version == "" {
-		// Indexed packets may span many range responses. Without a strong
-		// validator we cannot prove they belong to one immutable source, even
-		// within this process. Prefer no caption to a speculative mixed result.
-		m.failed(j, t, "source_validator_missing")
-		return
-	}
-	key := hash("indexed-v1", in.SourceKey, version, strconv.Itoa(t.track.Index), t.track.Codec, t.track.Language)
+func (m *Manager) publish(ctx context.Context, j *job, t *trackState, key string, data []byte, format string, cues int) {
 	m.mu.Lock()
-	a := m.store.files[key]
-	var cached []byte
-	if a != nil {
-		if f, e := m.store.read(a); e == nil {
-			cached, _ = io.ReadAll(io.LimitReader(f, maxOutput+1))
-			_ = f.Close()
-		}
-	}
+	canceled := m.closed || ctx.Err() != nil || len(j.viewers) == 0
 	m.mu.Unlock()
-	if len(cached) > 0 {
-		if data, format, cues, e := normalizeText(cached, "vtt"); e == nil {
-			m.publish(ctx, j, t, key, data, format, cues, version, true, strong, 0, 0)
-			return
-		}
+	var putErr error
+	if !canceled {
+		m.store.Protect(key, 1)
+		defer m.store.Protect(key, -1)
+		putErr = m.store.Put(key, data)
 	}
-	if a != nil {
-		m.mu.Lock()
-		removed := m.store.discard(a)
-		m.mu.Unlock()
-		if !removed {
-			m.failed(j, t, "cache_capacity_or_storage")
-			return
-		}
-	}
-	open := func(readCtx context.Context, offset, length int64) (io.ReadCloser, error) {
-		if !in.Valid(readCtx) {
-			return nil, ErrUnavailable
-		}
-		return m.ReadSource(readCtx, SourceGenerationKey(in.SourceKey, version), offset, length, in.Open)
-	}
-	result, err := subtitleindex.Extract(ctx, subtitleindex.Source{Size: in.Size, Container: in.Container, Open: open}, subtitleindex.Track{Index: t.track.Index, Codec: t.track.Codec, Language: t.track.Language, Name: t.track.Name}, subtitleindex.Limits{MaxReadBytes: readLimit, MaxRequests: requestLimit, MaxOutputBytes: maxOutput, MaxCues: 20000})
-	if err != nil {
-		reason := "source_unavailable"
-		switch {
-		case errors.Is(err, subtitleindex.ErrLimit):
-			reason = "resource_limit"
-		case errors.Is(err, subtitleindex.ErrIndex):
-			reason = "missing_index"
-		case errors.Is(err, subtitleindex.ErrUnsupported):
-			reason = "unsupported"
-		case errors.Is(err, subtitleindex.ErrEmpty):
-			reason = "empty_indexed_packets"
-		case ctx.Err() != nil:
-			reason = "canceled_or_timeout"
-		}
-		m.mu.Lock()
-		t.readBytes = result.ReadBytes
-		t.requests = result.Requests
-		m.mu.Unlock()
-		m.failed(j, t, reason)
-		return
-	}
-	// Validate once more before publishing: partial content from different
-	// versions must never become a reusable subtitle artifact.
-	endVersion, endStrong, err := in.Validate(ctx)
-	if err != nil || endVersion != version || strong && !endStrong || !in.Valid(ctx) {
-		m.failed(j, t, "source_changed")
-		return
-	}
-	data, format, cues, err := normalizeText(result.Data, result.Format)
-	if err != nil {
-		m.failed(j, t, "invalid_subtitle")
-		return
-	}
-	m.publish(ctx, j, t, key, data, format, cues, version, true, strong, result.ReadBytes, result.Requests)
-}
-
-func (m *Manager) publish(ctx context.Context, j *job, t *trackState, key string, data []byte, format string, cues int, version string, indexed, strong bool, readBytes int64, requests int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || ctx.Err() != nil || len(j.viewers) == 0 {
+	if canceled || m.closed || ctx.Err() != nil || len(j.viewers) == 0 {
 		t.state = "unavailable"
 		t.reason = "canceled_or_timeout"
 		t.checked = time.Now()
 		m.signalLocked(j)
 		return
 	}
-	a, err := m.store.put(key, format, data)
-	if err != nil {
+	if putErr != nil {
 		t.state = "unavailable"
 		t.reason = "cache_capacity_or_storage"
 	} else {
 		t.state = "ready"
 		t.reason = ""
-		t.artifact = a.key
+		t.artifact = key
 		t.format = format
 		t.cues = cues
-		t.version = version
-		t.indexed = indexed
-		t.strong = strong
+		t.bytes = int64(len(data))
 	}
-	t.readBytes = readBytes
-	t.requests = requests
 	t.checked = time.Now()
 	m.signalLocked(j)
 }
 
-// Open authenticates the scoped grant again, including current source identity
-// for extracted captions. It returns a pinned seekable file; caller must Close.
+// Open authenticates the scoped grant again and returns a pinned seekable file.
+// Callers must Close the returned reader.
 func (m *Manager) Open(ctx context.Context, owner, itemID, grantID string) (io.ReadSeekCloser, string, error) {
 	if m == nil {
 		return nil, "", ErrUnavailable
@@ -693,56 +562,19 @@ func (m *Manager) Open(ctx context.Context, owner, itemID, grantID string) (io.R
 			return nil, "", ErrUnavailable
 		}
 	}
-	if copy.indexed {
-		if copy.input.Validate == nil {
-			return nil, "", ErrUnavailable
-		}
-		version, strong, err := copy.input.Validate(ctx)
-		if err != nil || version != copy.version || copy.strong && !strong {
-			if err == nil {
-				m.mu.Lock()
-				if j := m.jobs[copy.jobKey]; j != nil {
-					if t := j.tracks[copy.index]; t != nil && t.artifact == copy.artifact {
-						t.state = "unavailable"
-						t.reason = "source_changed"
-						t.checked = time.Now()
-						m.signalLocked(j)
-					}
-				}
-				m.mu.Unlock()
-			}
-			return nil, "", ErrUnavailable
-		}
-	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed || m.grants[grantID] != g {
+		m.mu.Unlock()
 		return nil, "", ErrUnavailable
 	}
-	a := m.store.files[g.artifact]
-	if a == nil {
-		return nil, "", ErrUnavailable
-	}
-	f, err := m.store.read(a)
+	artifact, format := g.artifact, g.format
+	g.last = time.Now()
+	m.mu.Unlock()
+	lease, err := m.store.Open(artifact)
 	if err != nil {
 		return nil, "", ErrUnavailable
 	}
-	a.pins++
-	g.last = time.Now()
-	return &artifactReader{ReadSeekCloser: f, m: m, a: a}, a.format, nil
-}
-
-type artifactReader struct {
-	io.ReadSeekCloser
-	m    *Manager
-	a    *artifact
-	once sync.Once
-	err  error
-}
-
-func (r *artifactReader) Close() error {
-	r.once.Do(func() { r.err = r.ReadSeekCloser.Close(); r.m.mu.Lock(); r.a.pins--; r.m.mu.Unlock() })
-	return r.err
+	return lease, format, nil
 }
 
 func (m *Manager) End(owner, playbackID string) {
@@ -762,9 +594,7 @@ func (m *Manager) endLocked(owner, playbackID string) {
 	}
 	for id, g := range m.grants {
 		if g.owner == owner && g.playback == playbackID {
-			if a := m.store.files[g.artifact]; a != nil {
-				a.pins--
-			}
+			m.store.Protect(g.artifact, -1)
 			delete(m.grants, id)
 		}
 	}
@@ -867,33 +697,13 @@ func (m *Manager) HasActiveWork() bool {
 	return m.active > 0
 }
 
-// SourceGenerationKey must also be used by Web audio range capture to share
-// bytes with extraction without conflating mutable source generations.
-func SourceGenerationKey(base, version string) string {
-	return hash("source-generation-v1", base, version)
-}
-
-func (m *Manager) ReadSource(ctx context.Context, key string, offset, length int64, fetch func(context.Context, int64, int64) (io.ReadCloser, error)) (io.ReadCloser, error) {
-	if m == nil {
-		return fetch(ctx, offset, length)
-	}
-	return m.source.Open(ctx, hash(key), offset, length, fetch)
-}
-
-func (m *Manager) CaptureSource(key string, offset int64, body io.ReadCloser) io.ReadCloser {
-	if m == nil {
-		return body
-	}
-	return m.source.Capture(hash(key), offset, body)
-}
-
 func (m *Manager) Snapshot() Snapshot {
 	if m == nil {
 		return Snapshot{}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := Snapshot{Enabled: !m.closed, BootID: m.cfg.BootID, Workers: m.cfg.Workers, Active: m.active, CacheBytes: m.store.used, CacheBudget: m.cfg.CacheBytes, SourceCacheBudget: m.cfg.SourceCacheBytes, Grants: len(m.grants), Jobs: []JobView{}}
+	s := Snapshot{Enabled: !m.closed, BootID: m.cfg.BootID, Workers: m.cfg.Workers, Active: m.active, CacheBytes: m.store.Stats().Used, CacheBudget: m.cfg.CacheBytes, Grants: len(m.grants), Jobs: []JobView{}}
 	for _, j := range m.jobs {
 		v := JobView{ID: j.id, ItemID: j.itemID, SourceID: j.sourceID, SourceName: j.name, SourceSize: j.size, State: "idle", CreatedAt: j.created, UpdatedAt: j.updated, Viewers: len(j.viewers), Tracks: []TrackView{}}
 		if j.running {
@@ -901,23 +711,15 @@ func (m *Manager) Snapshot() Snapshot {
 		}
 		for _, t := range j.tracks {
 			size := int64(0)
-			if a := m.store.files[t.artifact]; a != nil {
-				size = a.size
+			if t.artifact != "" && m.store.Has(t.artifact) {
+				size = t.bytes
 			}
-			mode := t.mode
-			if mode == "" {
-				mode = "upstream"
-			}
-			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: t.state, Format: t.format, Mode: mode, Persistent: t.indexed && t.strong, Bytes: size, Cues: t.cues, ReadBytes: t.readBytes, Requests: t.requests, Reason: t.reason})
+			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: t.state, Format: t.format, Bytes: size, Cues: t.cues, Reason: t.reason})
 		}
 		sort.Slice(v.Tracks, func(i, k int) bool { return v.Tracks[i].Index < v.Tracks[k].Index })
 		s.Jobs = append(s.Jobs, v)
 	}
 	sort.Slice(s.Jobs, func(i, j int) bool { return s.Jobs[i].CreatedAt.After(s.Jobs[j].CreatedAt) })
-	ranges := m.source.Snapshot()
-	s.SourceCacheBytes = ranges.CachedBytes
-	s.SourceReadBytes = int64(ranges.SourceReadBytes)
-	s.SourceHitBytes = int64(ranges.CacheHitBytes)
 	return s
 }
 
@@ -931,10 +733,7 @@ func (m *Manager) Close() error {
 		m.cancel()
 		m.mu.Unlock()
 		m.wg.Wait()
-		m.closeErr = m.source.Close()
-		m.mu.Lock()
-		m.closeErr = errors.Join(m.closeErr, m.store.close())
-		m.mu.Unlock()
+		m.closeErr = m.store.Close()
 	})
 	return m.closeErr
 }

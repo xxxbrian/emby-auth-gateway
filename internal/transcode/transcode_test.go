@@ -277,12 +277,13 @@ func TestLongSegmentCommitsEveryFragment(t *testing.T) {
 	}
 	// The dense copy inflates past the small catalog budget other tests use, so this one reserves headroom and then
 	// serves the committed segment back through the real catalog lease.
-	cache := &catalog{root: t.TempDir(), budget: 1 << 40, entries: map[string]*artifact{}}
+	cache, err := openAudioCache(t.TempDir(), 1<<40)
+	requireError(t, err, nil)
 	var tracks []movieTrack
 	err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: 0, End: 1,
 		Init:   func(_ []byte, found []movieTrack) error { tracks = found; return nil },
 		Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
-		Commit: func(index int, w *cacheWriter) error { return w.commit() },
+		Commit: func(index int, w *cacheWriter) error { return w.commit(nil) },
 	})
 	if err != nil {
 		t.Fatalf("conversion of the long segment: %v", err)
@@ -370,7 +371,7 @@ func TestRealFFmpegWindows(t *testing.T) {
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, path) }))
 	defer server.Close()
-	cache := &catalog{root: t.TempDir(), budget: 32 << 20, entries: map[string]*artifact{}}
+	cache := newTestCache(t, 32<<20)
 	var firstTracks []movieTrack
 	var initData []byte
 	for _, start := range []int{0, 4, 1} {
@@ -389,7 +390,7 @@ func TestRealFFmpegWindows(t *testing.T) {
 				return nil
 			},
 			Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
-			Commit: func(index int, w *cacheWriter) error { return w.commit() },
+			Commit: func(index int, w *cacheWriter) error { return w.commit(nil) },
 		})
 		if err != nil {
 			t.Fatalf("window %d: %v", start, err)
@@ -419,7 +420,7 @@ func TestRealFFmpegWindows(t *testing.T) {
 	}
 }
 func TestCachePinsAndReservation(t *testing.T) {
-	c := &catalog{root: t.TempDir(), budget: 8, entries: map[string]*artifact{}}
+	c := newTestCache(t, 8)
 	if err := c.store("a", []byte("12345678")); err != nil {
 		t.Fatal(err)
 	}
@@ -446,13 +447,13 @@ func TestCachePinsAndReservation(t *testing.T) {
 	}
 	w.abort()
 	used, reserved, _, _, _, _ := c.stats()
-	if used+reserved > c.budget || reserved != 0 {
+	if used+reserved > 8 || reserved != 0 {
 		t.Fatalf("accounting used=%d reserved=%d", used, reserved)
 	}
 }
 
 func TestCacheProtectsPendingDemand(t *testing.T) {
-	c := &catalog{root: t.TempDir(), budget: 8, entries: map[string]*artifact{}}
+	c := newTestCache(t, 8)
 	c.protect("wanted", 1)
 	if err := c.store("wanted", []byte("12345678")); err != nil {
 		t.Fatal(err)
@@ -467,6 +468,15 @@ func TestCacheProtectsPendingDemand(t *testing.T) {
 	c.protect("wanted", -1)
 	if err = c.store("prefetch", []byte("x")); !errors.Is(err, ErrCapacity) {
 		t.Fatal("reader lost its pin")
+	}
+	// A retired key stays charged and pinned until its lease closes.
+	c.dropPrefix("wanted")
+	if used, _, pinned, _, _, _ := c.stats(); used != 8 || pinned != 8 {
+		_ = reader.Close()
+		t.Fatalf("retired lease stats: used=%d pinned=%d, want 8/8", used, pinned)
+	}
+	if err = c.store("prefetch", []byte("x")); !errors.Is(err, ErrCapacity) {
+		t.Fatal("retired bytes were refunded before unlink")
 	}
 	_ = reader.Close()
 	if err = c.store("prefetch", []byte("x")); err != nil {

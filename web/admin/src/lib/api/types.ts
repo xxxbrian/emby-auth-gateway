@@ -422,12 +422,8 @@ export interface SubtitleTrack {
   name: string;
   state: string;
   format?: string;
-  mode?: string;
-  persistent: boolean;
   bytes: number;
   cues: number;
-  read_bytes: number;
-  requests: number;
   reason?: string;
 }
 
@@ -452,10 +448,6 @@ export interface SubtitleSnapshot {
   active: number;
   cache_bytes: number;
   cache_budget: number;
-  source_cache_bytes: number;
-  source_cache_budget: number;
-  source_read_bytes: number;
-  source_hit_bytes: number;
   grants: number;
   jobs: SubtitleJob[];
   total_jobs: number;

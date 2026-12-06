@@ -15,8 +15,7 @@ import (
 // root; it must not stop the established proxy/audio services from starting.
 func subtitleConfig(lookup func(string) (string, bool), bootID string) (subtitles.Config, bool, error) {
 	cfg := subtitles.Config{BootID: bootID, Workers: 1, PrepareTimeout: 1500 * time.Millisecond,
-		WorkTimeout: 30 * time.Second, MaxReadBytes: 32 << 20, MaxRequests: 512,
-		CacheBytes: 128 << 20, SourceCacheBytes: 256 << 20}
+		WorkTimeout: 30 * time.Second, CacheBytes: 128 << 20}
 	raw, exists := lookup("GATEWAY_WEB_SUBTITLES_ENABLED")
 	if !exists {
 		return cfg, false, nil
@@ -35,18 +34,13 @@ func subtitleConfig(lookup func(string) (string, bool), bootID string) (subtitle
 		}
 		cfg.Dir = dir
 	}
-	for name, target := range map[string]*int64{
-		"GATEWAY_SUBTITLE_CACHE_BUDGET":        &cfg.CacheBytes,
-		"GATEWAY_SUBTITLE_SOURCE_CACHE_BUDGET": &cfg.SourceCacheBytes,
-	} {
-		if raw, exists := lookup(name); exists {
-			number, multiplier, valid := splitStrictByteQuantity(raw)
-			bytes, productValid := multiplyByteQuantity(number, multiplier)
-			if !valid || !productValid || bytes < 1<<20 || bytes > 16<<30 {
-				return cfg, true, fmt.Errorf("%s must be between 1MiB and 16GiB", name)
-			}
-			*target = int64(bytes)
+	if raw, exists := lookup("GATEWAY_SUBTITLE_CACHE_BUDGET"); exists {
+		number, multiplier, valid := splitStrictByteQuantity(raw)
+		bytes, productValid := multiplyByteQuantity(number, multiplier)
+		if !valid || !productValid || bytes < 1<<20 || bytes > 16<<30 {
+			return cfg, true, fmt.Errorf("GATEWAY_SUBTITLE_CACHE_BUDGET must be between 1MiB and 16GiB")
 		}
+		cfg.CacheBytes = int64(bytes)
 	}
 	return cfg, true, nil
 }

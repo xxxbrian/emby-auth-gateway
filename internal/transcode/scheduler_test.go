@@ -31,7 +31,7 @@ func newFakeManager(t *testing.T, cfg Config, deps runtimeDeps) *Manager {
 	defaults := defaultRuntimeDeps(cfg)
 	deps.retryBackoff = defaults.retryBackoff
 	deps.maxJobsPerOwner, deps.unpreparedTTL = defaults.maxJobsPerOwner, defaults.unpreparedTTL
-	m, err := startManager(t.Context(), cfg, t.TempDir(), nil, "fake", nil, deps)
+	m, err := startManager(t.Context(), cfg, newTestCache(t, cfg.CacheBytes), "fake", nil, deps)
 	requireError(t, err, nil)
 	t.Cleanup(func() { _ = m.Close() })
 	requireError(t, m.server.Close(), nil)
@@ -112,6 +112,15 @@ func mustOpenSeg(t *testing.T, m *Manager, owner, id string, index int) {
 	if size, err := openSegment(t.Context(), m, owner, id, index); err != nil || size == 0 {
 		t.Fatalf("Open(%s,%d): n=%d err=%v", owner, index, size, err)
 	}
+}
+
+// newTestCache opens an audio cache for the duration of the test.
+func newTestCache(t *testing.T, budget int64) *catalog {
+	t.Helper()
+	c, err := openAudioCache(t.TempDir(), budget)
+	requireError(t, err, nil)
+	t.Cleanup(func() { _ = c.Close() })
+	return c
 }
 
 func requireError(t *testing.T, err, want error) {
