@@ -31,17 +31,14 @@ func TestChooseAudioCapabilities(t *testing.T) {
 		direct, rejected bool
 	}{
 		{name: "stereo", channels: 2},
-		{name: "known stream bitrates", source: func(source *MediaSource) {
-			source.Bitrate = 0
-			source.MediaStreams[0].BitRate = 3_000_000
-		}, channels: 2},
+		{name: "known stream bitrates", channels: 2, source: func(s *MediaSource) { s.Bitrate = 0; s.MediaStreams[0].BitRate = 3_000_000 }},
 		{name: "surround", request: func(r *Request) { r.Profile = testProfile("6") }, channels: 6},
 		{name: "explicit stereo", request: func(r *Request) { r.Profile = testProfile("6"); r.MaxAudioChannels = 2 }, channels: 2},
 		{name: "compatible original", source: func(s *MediaSource) { s.MediaStreams[1].Codec = "aac" }, direct: true},
 		{name: "unsupported video", source: func(s *MediaSource) { s.MediaStreams[0].Codec = "mpeg2video" }, rejected: true},
-		{name: "video profile constraint", request: func(r *Request) {
+		{name: "video profile constraint", rejected: true, request: func(r *Request) {
 			r.Profile.CodecProfiles = []CodecProfile{{Type: "Video", Codec: "h264", Conditions: []Condition{{Property: "Width", Condition: "LessThanEqual", Value: "1280", IsRequired: true}}}}
-		}, rejected: true},
+		}},
 		{name: "bandwidth keeps audio-only copy", request: func(r *Request) { r.MaxStreamingBitrate = 1_000_000 }, channels: 2},
 		{name: "client refuses aac", request: func(r *Request) { r.Profile.TranscodingProfiles[0].AudioCodec = "opus" }, rejected: true},
 	} {
@@ -78,44 +75,36 @@ func TestChooseAudioCapabilities(t *testing.T) {
 }
 
 func TestChooseCopiesHEVCOnlyWhenTheProfileDecodesIt(t *testing.T) {
-	// Emby's HLS transcoding list names codecs the server would encode, so HEVC
-	// decode support appears elsewhere in the profile: DirectPlay codecs, the
-	// HLS list itself when the browser plays HEVC natively, or a CodecProfile.
+	// Emby's HLS transcoding list names codecs the server would encode, so HEVC decode support appears in DirectPlay codecs, the HLS list itself, or a CodecProfile.
 	h264Only := func(p *Profile) {
 		p.DirectPlayProfiles[0].VideoCodec = "h264,av1"
 		p.TranscodingProfiles[0].VideoCodec = "h264,av1"
 	}
+	videoProfile := func(base func(*Profile), kind, codec string) func(*Profile) {
+		return func(p *Profile) { base(p); p.CodecProfiles = []CodecProfile{{Type: kind, Codec: codec}} }
+	}
+	hlsList := func(p *Profile) {
+		p.DirectPlayProfiles[0].VideoCodec = "h264,av1"
+		p.TranscodingProfiles[0].VideoCodec = "h264,hevc"
+	}
+	emptyEntry := func(p *Profile) {
+		h264Only(p)
+		p.TranscodingProfiles = append(p.TranscodingProfiles, FormatProfile{Type: "Video", Context: "static"})
+	}
+	// Wildcard-empty codec lists constrain nothing when applied, but they
+	// declare no decode capability either.
 	for _, tc := range []struct {
 		name     string
 		declared bool
 		profile  func(*Profile)
 	}{
-		{name: "hevc absent everywhere", profile: h264Only},
-		{name: "hevc in direct play", declared: true, profile: func(p *Profile) {
-			p.DirectPlayProfiles[0].VideoCodec = "h264,hevc"
-		}},
-		{name: "hevc in the hls list", declared: true, profile: func(p *Profile) {
-			p.DirectPlayProfiles[0].VideoCodec = "h264,av1"
-			p.TranscodingProfiles[0].VideoCodec = "h264,hevc"
-		}},
-		{name: "hevc in a codec profile", declared: true, profile: func(p *Profile) {
-			h264Only(p)
-			p.CodecProfiles = []CodecProfile{{Type: "Video", Codec: "hevc"}}
-		}},
-		{name: "hevc only in an audio profile", profile: func(p *Profile) {
-			h264Only(p)
-			p.CodecProfiles = []CodecProfile{{Type: "VideoAudio", Codec: "hevc"}}
-		}},
-		// Wildcard-empty codec lists constrain nothing when applied, but they
-		// declare no decode capability either.
-		{name: "empty codec in a video constraint", profile: func(p *Profile) {
-			h264Only(p)
-			p.CodecProfiles = []CodecProfile{{Type: "Video"}}
-		}},
-		{name: "empty codec in a transcoding entry", profile: func(p *Profile) {
-			h264Only(p)
-			p.TranscodingProfiles = append(p.TranscodingProfiles, FormatProfile{Type: "Video", Context: "static"})
-		}},
+		{"hevc absent everywhere", false, h264Only},
+		{"hevc in direct play", true, func(p *Profile) { p.DirectPlayProfiles[0].VideoCodec = "h264,hevc" }},
+		{"hevc in the hls list", true, hlsList},
+		{"hevc in a codec profile", true, videoProfile(h264Only, "Video", "hevc")},
+		{"hevc only in an audio profile", false, videoProfile(h264Only, "VideoAudio", "hevc")},
+		{"empty codec in a video constraint", false, videoProfile(h264Only, "Video", "")},
+		{"empty codec in a transcoding entry", false, emptyEntry},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := testMedia()
@@ -130,11 +119,8 @@ func TestChooseCopiesHEVCOnlyWhenTheProfileDecodesIt(t *testing.T) {
 				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if plan == nil || plan.AudioCodec != "aac" || plan.AudioChannels != 2 || plan.Video.Codec != "hevc" {
-				t.Fatalf("expected audio-only HEVC copy plan, got %+v", plan)
+			if err != nil || plan == nil || plan.AudioCodec != "aac" || plan.AudioChannels != 2 || plan.Video.Codec != "hevc" {
+				t.Fatalf("expected audio-only HEVC copy plan, got %+v, %v", plan, err)
 			}
 		})
 	}
@@ -145,29 +131,18 @@ func TestChooseNormalizesCodecCaseAtTheNegotiationBoundary(t *testing.T) {
 	source.MediaStreams[0].Codec = "H264"
 	source.MediaStreams[1].Codec = "EAC3"
 	plan, err := Choose(source, Request{Profile: testProfile("2")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plan == nil || plan.AudioCodec != "aac" {
-		t.Fatalf("unexpected plan %+v", plan)
-	}
 	// Worker packaging and decoder lookup compare these names verbatim.
-	if plan.Video.Codec != "h264" || plan.Audio.Codec != "eac3" {
-		t.Fatalf("plan carries wire codec spellings: %+v", plan)
+	if err != nil || plan == nil || plan.AudioCodec != "aac" || plan.Video.Codec != "h264" || plan.Audio.Codec != "eac3" {
+		t.Fatalf("plan carries wire codec spellings: %+v, %v", plan, err)
 	}
-
-	// A compatible-but-limited client still remuxes: the copy path carries the
-	// wire codec verbatim until it reaches the boundary normalization.
+	// A compatible-but-limited client still remuxes: the copy path carries the wire codec verbatim until it reaches the boundary normalization.
 	copyable := testMedia()
 	copyable.MediaStreams[1].Codec = "DTS"
 	copyable.MediaStreams[1].Channels = 2
 	request := Request{Profile: testProfile("2")}
 	request.Profile.TranscodingProfiles[0].AudioCodec = "aac,dts"
 	plan, err = Choose(copyable, request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plan == nil || plan.AudioCodec != "copy" || plan.Audio.Codec != "dts" {
+	if err != nil || plan == nil || plan.AudioCodec != "copy" || plan.Audio.Codec != "dts" {
 		t.Fatalf("copy plan carries wire codec spellings: %+v, %v", plan, err)
 	}
 }
@@ -215,6 +190,81 @@ func ffmpegMake(t *testing.T, container string, args ...string) string {
 		t.Fatalf("fixture: %v: %s", err, out)
 	}
 	return path
+}
+
+// stripAlternateCuePoints rewrites every other CuePoint id inside the Cues element as a same-length EBML Void, leaving a legal selective index
+// that keeps half the keyframes (RFC 9559 section 22.1). A hit counts as Cues only when its payload tiles exactly into CuePoint elements.
+func stripAlternateCuePoints(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripped := 0
+	for search := 0; stripped == 0; {
+		hit := bytes.Index(data[search:], []byte{0x1c, 0x53, 0xbb, 0x6b})
+		if hit < 0 {
+			t.Fatal("no Cues element found in fixture")
+		}
+		at := search + hit
+		search = at + 1
+		size, sw, err := ebmlVint(data[at+4:], false)
+		if err != nil {
+			continue
+		}
+		pos, end := at+4+sw, at+4+sw+int(size)
+		if end > len(data) {
+			continue
+		}
+		points, count := 0, 0
+		for scan := pos; scan+4 <= end; {
+			id, iw, err1 := ebmlVint(data[scan:end], true)
+			csize, cw, err2 := ebmlVint(data[scan+iw:end], false)
+			if err1 != nil || err2 != nil || scan+iw+cw+int(csize) > end || id != 0xbb {
+				break
+			}
+			points++
+			if points%2 == 0 {
+				// A Void id is one byte wherever this one was, so the rewrite
+				// keeps the element length byte-for-byte.
+				data[scan] = 0xec
+				count++
+			}
+			scan += iw + cw + int(csize)
+		}
+		if points > 4 && pos+int(size) == end {
+			stripped = count
+		}
+	}
+	if stripped < 2 {
+		t.Fatalf("stripped %d cue points, want several", stripped)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTimelineRequiresAnInRangeVideoKey(t *testing.T) {
+	t.Parallel()
+	// Keys at 0.25 s and 0.50 s open nothing when the duration is 0.20 s or 0.25 s: an index without one in-range video key is unplayable.
+	for _, duration := range []int64{2 * TicksPerSecond / 10, 25 * TicksPerSecond / 100} {
+		if _, err := makeTimeline([]int64{25 * TicksPerSecond / 100, 5 * TicksPerSecond / 10}, duration); !errors.Is(err, ErrIndex) {
+			t.Fatalf("duration %d: got %v, want ErrIndex", duration, err)
+		}
+	}
+	// Keys at or past the duration stay indexed for numbering without opening segments; the final keyframe at exactly 10 s leaves three cuts.
+	for _, test := range []struct {
+		keys     []int64
+		duration int64
+		wantLen  int
+	}{
+		{[]int64{0, 4 * TicksPerSecond, 8 * TicksPerSecond, 10 * TicksPerSecond, 10*TicksPerSecond + 1}, 10 * TicksPerSecond, 3},
+		{[]int64{0, 8 * TicksPerSecond}, 12 * TicksPerSecond, 2},
+	} {
+		if timeline, err := makeTimeline(append([]int64(nil), test.keys...), test.duration); err != nil || timeline.Len() != test.wantLen {
+			t.Fatalf("keys %v: got %d segments, %v; want %d", test.keys, timeline.Len(), err, test.wantLen)
+		}
+	}
 }
 func TestCompositionSampleRuns(t *testing.T) {
 	t.Parallel()
@@ -391,9 +441,7 @@ type fragmentStamp struct {
 	sequence   uint32
 }
 
-// fragmentStamps reads one committed segment's mfhd sequence numbers in
-// emission order. The video fragment time correlates overlapping windows:
-// matching by the last traf could join audio to video across windows.
+// fragmentStamps reads one committed segment's mfhd numbers in emission order; the video time correlates windows since the last traf could be audio.
 func fragmentStamps(t *testing.T, tracks []movieTrack, data []byte) []fragmentStamp {
 	t.Helper()
 	var out []fragmentStamp
@@ -403,37 +451,34 @@ func fragmentStamps(t *testing.T, tracks []movieTrack, data []byte) []fragmentSt
 		if err == io.EOF {
 			return out
 		}
+		payload := make([]byte, n)
 		if err != nil {
 			t.Fatal(err)
 		}
-		payload := make([]byte, n)
-		if _, err := io.ReadFull(reader, payload); err != nil {
+		if _, err = io.ReadFull(reader, payload); err != nil {
 			t.Fatal(err)
 		}
 		if kind != "moof" {
 			continue
 		}
-		var stamp fragmentStamp
-		err = walkBoxes(payload, func(box mp4Box) error {
+		var sequence uint32
+		if err := walkBoxes(payload, func(box mp4Box) error {
 			if box.kind == "mfhd" && len(box.data) >= 8 {
-				stamp.sequence = binary.BigEndian.Uint32(box.data[4:])
+				sequence = binary.BigEndian.Uint32(box.data[4:])
 			}
 			return nil
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatal(err)
 		}
 		pts, err := fragmentTime(payload, tracks)
 		if err != nil {
 			t.Fatalf("moof without a video fragment time: %v", err)
 		}
-		stamp.decodeTime = uint64(pts)
-		out = append(out, stamp)
+		out = append(out, fragmentStamp{decodeTime: uint64(pts), sequence: sequence})
 	}
 }
 
-// fragmentWindows runs overlapping conversion windows over the fixture and
-// returns each committed segment's fragment stamps in emission order.
+// fragmentWindows runs overlapping conversion windows over the fixture and returns each committed segment's fragment stamps in emission order.
 func fragmentWindows(t *testing.T, path, container string, durationTicks int64) (timeline Timeline, segments map[int]map[int][]fragmentStamp) {
 	t.Helper()
 	source := fileSource(t, path, container, durationTicks)
@@ -447,9 +492,7 @@ func fragmentWindows(t *testing.T, path, container string, durationTicks int64) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Window 0 emits segments 0-2 from the start; window 1 covers segment 2
-	// onward with one segment of preroll, giving physical overlap from
-	// different emission pipelines.
+	// Window 0 emits segments 0-2 from the start; window 1 covers segment 2 onward with one preroll segment: physical overlap across pipelines.
 	segments = map[int]map[int][]fragmentStamp{}
 	for _, start := range []int{0, 2} {
 		end := min(start+3, timeline.Len())
@@ -469,11 +512,8 @@ func fragmentWindows(t *testing.T, path, container string, durationTicks int64) 
 			if err != nil {
 				t.Fatalf("segment %d: %v", index, err)
 			}
-			data, err := io.ReadAll(f)
+			data, _ := io.ReadAll(f)
 			_ = f.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
 			segments[start][index] = fragmentStamps(t, tracks, data)
 		}
 	}
@@ -494,9 +534,7 @@ func assertFragmentsOrderedAndStable(t *testing.T, segments map[int]map[int][]fr
 			}
 		}
 	}
-	// Regenerated windows overlap on segment 2: one physical fragment must
-	// keep one sequence number, and the match must prove nonempty overlap —
-	// vacuous equality would hide windows that never share a fragment.
+	// Regenerated windows overlap on segment 2: one physical fragment keeps one sequence number, and the nonempty match proves no vacuous equality.
 	first, second := segments[0][2], segments[2][2]
 	if first == nil || second == nil {
 		t.Fatalf("windows lack their overlapping segment: %+v", segments)
@@ -507,11 +545,12 @@ func assertFragmentsOrderedAndStable(t *testing.T, segments map[int]map[int][]fr
 	}
 	matched := 0
 	for _, stamp := range first {
-		if sequence, ok := stable[stamp.decodeTime]; ok {
+		sequence, ok := stable[stamp.decodeTime]
+		if ok && sequence != stamp.sequence {
+			t.Fatalf("fragment at video time %d changed sequence %d -> %d across windows", stamp.decodeTime, stamp.sequence, sequence)
+		}
+		if ok {
 			matched++
-			if sequence != stamp.sequence {
-				t.Fatalf("fragment at video time %d changed sequence %d -> %d across windows", stamp.decodeTime, stamp.sequence, sequence)
-			}
 		}
 	}
 	if matched == 0 {
@@ -525,25 +564,27 @@ func TestFragmentSequenceNumbersIncreaseAcrossMultiFragmentSegments(t *testing.T
 		args            []string
 		duration        int64
 		minFragments    int
+		mutate          func(t *testing.T, path string)
 	}{
-		// A 2-second GOP inside 4-second segments produces two moof boxes per
-		// segment; each one must carry its own, increasing sequence number.
-		{name: "two second gop", container: "mkv", duration: 40 * TicksPerSecond, minFragments: 2,
-			args: []string{"-t", "40", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "eac3", "-ac", "6", "-b:a", "384k"}},
-		// At 25 fps with a 2-second GOP the content outlasts its rounded 10.00
-		// second metadata duration, so the final keyframe at exactly 10.000 s
-		// scans in but opens no segment; numbering must still distinguish it.
+		// At 25 fps with a 2-second GOP the content outlasts its rounded 10.00 s duration: the final keyframe at exactly 10.000 s scans in but opens no segment.
 		{name: "final keyframe at the duration", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
 			args: []string{"-t", "10.04", "-vf", "fps=25", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
-		// One all-keyframe frame inside its neighbor's millisecond truncates to
-		// one timestamp. TB works in timebase units, so FFmpeg 8.0 without the
-		// prescale option builds the same collision.
+		// One all-keyframe frame inside its neighbor's millisecond truncates to one timestamp; TB works in timebase units, so FFmpeg 8.0 builds the same collision.
 		{name: "sub-millisecond keyframe spacing", container: "mp4", duration: 10 * TicksPerSecond, minFragments: 1,
 			args: []string{"-t", "10", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "1", "-bf", "0", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2",
 				"-bsf:v", "setts=ts=if(eq(N\\,97)\\,4.0005/TB\\,N/24/TB)", "-video_track_timescale", "24000"}},
+		// The edit list shifts media by one frame; the index rounds sample times in two operations while the fragment parser converts in one.
+		{name: "edit-list timestamp rounding", container: "mp4", duration: 18 * TicksPerSecond, minFragments: 1,
+			args: []string{"-t", "18", "-vf", "setpts=PTS+1", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "47", "-keyint_min", "47", "-bf", "3", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"}},
+		// Matroska cues may index a subset of keyframes (RFC 9559 section 22.1); fragments then fall between indexed timestamps.
+		{name: "selective matroska cues", container: "mkv", duration: 40 * TicksPerSecond, minFragments: 2, mutate: stripAlternateCuePoints,
+			args: []string{"-t", "40", "-c:v", "libx264", "-preset", "ultrafast", "-threads:v", "1", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "eac3", "-ac", "6", "-b:a", "384k", "-write_crc32", "0"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := ffmpegMake(t, test.container, test.args...)
+			if test.mutate != nil {
+				test.mutate(t, path)
+			}
 			_, segments := fragmentWindows(t, path, test.container, test.duration)
 			assertFragmentsOrderedAndStable(t, segments, test.minFragments)
 		})
@@ -560,14 +601,12 @@ func TestReadTimelineIndexesUnrecognizedSampleEntryCodecs(t *testing.T) {
 	if err != nil || timeline.Len() < 2 || len(timeline.Keys) < 2 {
 		t.Fatalf("dvh1 single-video file: timeline %+v, %v, want indexed segments and keys", timeline, err)
 	}
-	// Keyed on the wrong track the index must refuse rather than guess, while
-	// a lone video track tolerates a sparse metadata index.
+	// Keyed on the wrong track the index must refuse rather than guess, while a lone video track tolerates a sparse metadata index.
 	if _, err = ReadTimeline(context.Background(), source, streams[1]); !errors.Is(err, ErrIndex) {
 		t.Fatalf("audio stream accepted as the video track: %v", err)
 	}
-	sparse := streams[0]
-	sparse.Index = 7
-	if _, err = ReadTimeline(context.Background(), source, sparse); err != nil {
+	streams[0].Index = 7
+	if _, err = ReadTimeline(context.Background(), source, streams[0]); err != nil {
 		t.Fatalf("lone video track rejected over sparse metadata: %v", err)
 	}
 }

@@ -33,16 +33,23 @@ func makeTimeline(keys []int64, duration int64) (Timeline, error) {
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 	unique := make([]int64, 0, len(keys))
+	inRange := false
 	for _, k := range keys {
 		// Keys keeps every scanned keyframe, even at or beyond the reported
-		// duration: fragment numbering counts them, and a rounded duration
-		// must not drop the terminal fragment's identity. Only keys inside
-		// the duration open segments.
-		if k >= 0 && (len(unique) == 0 || k > unique[len(unique)-1]) {
+		// duration: a rounded duration must not drop the terminal fragment's
+		// identity. Only keys inside the duration open segments, and at least
+		// one must exist or the index admits nothing playable.
+		if k < 0 {
+			continue
+		}
+		if k < duration {
+			inRange = true
+		}
+		if len(unique) == 0 || k > unique[len(unique)-1] {
 			unique = append(unique, k)
 		}
 	}
-	if len(unique) == 0 || unique[0] > TicksPerSecond {
+	if len(unique) == 0 || !inRange || unique[0] > TicksPerSecond {
 		return Timeline{}, ErrIndex
 	}
 	cuts := []int64{0}

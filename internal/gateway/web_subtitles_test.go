@@ -487,8 +487,7 @@ func TestExplicitSubtitleOffWithoutDeviceProfileDoesNotExtract(t *testing.T) {
 }
 
 func TestWebSubtitleFilteringSkipsNonSuccessResponses(t *testing.T) {
-	// A playback error body carries no playable media. Filtering it would strip
-	// the subtitle tracks it happens to mention and probe upstream for nothing.
+	// A playback error body carries no playable media. Filtering it would strip the subtitle tracks it mentions and probe upstream for nothing.
 	probes := atomic.Int32{}
 	errorBody := `{"ErrorCode":"ffmpeg_error","PlaySessionId":"play","MediaSources":[{"Id":"source","Container":"mkv","Size":16,"RunTimeTicks":600000000,"DefaultSubtitleStreamIndex":2,"MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264"},{"Type":"Audio","Index":1,"Codec":"aac","Channels":2},{"Type":"Subtitle","Index":2,"Codec":"subrip","DeliveryMethod":"External","DeliveryUrl":"/Videos/item/source/Subtitles/2/0/Stream.vtt?api_key=backend-token"}]}]}`
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -520,26 +519,19 @@ func TestWebSubtitleFilteringSkipsNonSuccessResponses(t *testing.T) {
 	req := mustRequest(t, http.MethodGet, server.URL+"/emby/Items/item/PlaybackInfo?api_key=gateway-token", nil)
 	req.AddCookie(cookie)
 	response := do(t, req)
-	body, err := io.ReadAll(response.Body)
+	body, _ := io.ReadAll(response.Body)
 	_ = response.Body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if response.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status = %d: %s", response.StatusCode, body)
 	}
-	// Proxied playback JSON is re-marshaled canonically and delivery URLs are
-	// rescoped to the gateway token, so compare semantic content modulo that
-	// one required substitution: filtering must contribute nothing.
+	// Proxied playback JSON is re-marshaled canonically and delivery URLs are rescoped to the gateway token, so compare
+	// semantic content modulo that one required substitution: filtering must contribute nothing.
 	canonical := func(s string) string {
 		var value any
 		if err := json.Unmarshal([]byte(s), &value); err != nil {
 			t.Fatalf("non-JSON response: %v %s", err, s)
 		}
-		encoded, err := json.Marshal(value)
-		if err != nil {
-			t.Fatal(err)
-		}
+		encoded, _ := json.Marshal(value)
 		return string(encoded)
 	}
 	if got, want := canonical(string(body)), canonical(strings.ReplaceAll(errorBody, "backend-token", "gateway-token")); got != want {

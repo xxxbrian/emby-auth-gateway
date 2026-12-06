@@ -6,9 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"testing"
 )
 
@@ -119,56 +116,36 @@ func TestReadTimelineShortCompositionTable(t *testing.T) {
 	})
 }
 
-// twoVideoFixture builds one file whose two video tracks carry visibly
-// different keyframe cadences: stream 0 keys every 2 seconds, stream 1 keys
-// every 10 seconds. The track a timeline reader chooses is observable in the
-// key density it returns.
+// twoVideoFixture builds one file whose two video tracks carry visibly different keyframe cadences: stream 0 keys
+// every 2 seconds, stream 1 keys every 10 seconds. The track a timeline reader chooses is observable in its key density.
 func twoVideoFixture(t *testing.T, container string) string {
 	t.Helper()
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		if os.Getenv("GATEWAY_REQUIRE_FFMPEG_TESTS") == "1" {
-			t.Fatal(err)
-		}
-		t.Skip("ffmpeg is unavailable")
-	}
 	audio := "eac3"
 	if container != "mkv" {
 		audio = "aac"
 	}
-	path := filepath.Join(t.TempDir(), "twovid."+container)
-	args := []string{"-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "24",
+	return ffmpegMake(t, container, "-t", "24",
 		"-map", "0:v:0", "-map", "0:v:0", "-map", "1:a:0",
 		"-c:v:0", "libx264", "-preset", "ultrafast", "-threads:v:0", "1", "-g:v:0", "48", "-keyint_min:v:0", "48", "-sc_threshold:v:0", "0",
 		"-c:v:1", "libx264", "-preset", "ultrafast", "-threads:v:1", "1", "-g:v:1", "240", "-keyint_min:v:1", "240", "-sc_threshold:v:1", "0",
-		"-c:a", audio, "-ac", "2", "-b:a", "192k", path}
-	if out, err := exec.Command("ffmpeg", args...).CombinedOutput(); err != nil {
-		t.Fatalf("fixture: %v: %s", err, out)
-	}
-	return path
+		"-c:a", audio, "-ac", "2", "-b:a", "192k")
 }
 
 func TestReadTimelineSelectsThePlannedVideoTrack(t *testing.T) {
 	for _, container := range []string{"mkv", "mp4"} {
 		t.Run(container, func(t *testing.T) {
 			source := fileSource(t, twoVideoFixture(t, container), container, 24*TicksPerSecond)
-			for _, test := range []struct {
-				index        int
-				lower, upper int
-			}{
-				{index: 0, lower: 8, upper: 16}, // 2-second keys over 24 seconds
-				{index: 1, lower: 2, upper: 5},  // 10-second keys over 24 seconds
-			} {
-				timeline, err := ReadTimeline(context.Background(), source, Stream{Index: test.index, Type: "Video", Codec: "h264"})
+			for index, bounds := range [][2]int{{8, 16}, {2, 5}} { // 2-second and 10-second keys over 24 seconds
+				timeline, err := ReadTimeline(context.Background(), source, Stream{Index: index, Type: "Video", Codec: "h264"})
 				if err != nil {
-					t.Fatalf("video track %d: %v", test.index, err)
+					t.Fatalf("video track %d: %v", index, err)
 				}
-				if len(timeline.Keys) < test.lower || len(timeline.Keys) > test.upper {
-					t.Fatalf("video track %d: %d keys %v, want the %d-%d keys of its own cadence", test.index, len(timeline.Keys), timeline.Keys, test.lower, test.upper)
+				if len(timeline.Keys) < bounds[0] || len(timeline.Keys) > bounds[1] {
+					t.Fatalf("video track %d: %d keys %v, want the %d-%d keys of its own cadence", index, len(timeline.Keys), timeline.Keys, bounds[0], bounds[1])
 				}
 			}
-			// With two video tracks the index is the only binding: an audio
-			// position and an unbound sparse index must refuse rather than
-			// silently key on either video track.
+			// With two video tracks the index is the only binding: an audio position and an unbound sparse index must refuse
+			// rather than silently key on either video track.
 			for _, planned := range []Stream{
 				{Index: 2, Type: "Video", Codec: "h264"},
 				{Index: 2, Type: "Audio", Codec: "eac3"},

@@ -470,7 +470,7 @@ func TestSRTTimingLinesAreNormalizedOnEveryCue(t *testing.T) {
 			t.Fatalf("normalized output missing %q:\n%s", want, output)
 		}
 	}
-	for _, comma := range []string{"00:00:01,000 -->", "--> 00:00:03,000", "00:00:04,000 -->", "--> 00:00:05,000"} {
+	for _, comma := range []string{"00:00:01,000", "00:00:03,000", "00:00:04,000", "00:00:05,000"} {
 		if strings.Contains(output, comma) {
 			t.Fatalf("comma decimal %q survived conversion:\n%s", comma, output)
 		}

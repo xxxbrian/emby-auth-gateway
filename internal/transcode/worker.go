@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"sort"
 	"strconv"
 	"time"
 )
 
 const maxMetadataBox = 2 << 20
+
+// fragmentLaneWidth numbers fragments inside one segment. A 72-hour timeline
+// never exceeds 64800 four-second segments, so the lane product stays far
+// inside the 32-bit mfhd sequence field.
+const fragmentLaneWidth = 32768
 
 var errWindowReady = errors.New("requested output window is complete")
 
@@ -133,6 +137,7 @@ func splitFragments(r io.Reader, spec runSpec) error {
 	var current *cacheWriter
 	index := -1
 	var moof []byte
+	ordinal := 0
 	defer func() {
 		if current != nil {
 			current.abort()
@@ -216,6 +221,7 @@ func splitFragments(r io.Reader, spec runSpec) error {
 					}
 				}
 				index = next
+				ordinal = 0
 				if index >= spec.Start {
 					current, err = spec.Writer(index)
 					if err != nil {
@@ -224,12 +230,19 @@ func splitFragments(r io.Reader, spec runSpec) error {
 				}
 			}
 			moof = append(header, b...)
-			// Fragment sequence numbers count the indexed keyframes up to the
-			// fragment's presentation time. Counting is injective for distinct
-			// keyframes however closely spaced, so numbers increase in emission
-			// order even inside one millisecond, and as a pure function of the
-			// indexed content they stay stable across regenerated windows.
-			sequence := uint32(sort.Search(len(spec.Timeline.Keys), func(i int) bool { return spec.Timeline.Keys[i] > pts }) + 1)
+			// Fragment sequence numbers pair the segment with the fragment's
+			// emission ordinal inside it. The ordinal is free of indexed-key
+			// positions, so edit-list rounding or a selective cue index cannot
+			// alias two fragments, and because a complete segment emits the same
+			// fragments from any overlapping window the pair stays stable when
+			// windows regenerate shared segments. The lane width admits tens of
+			// thousands of fragments per segment while the duration cap keeps
+			// every reachable segment inside the mfhd field.
+			ordinal++
+			if ordinal >= fragmentLaneWidth {
+				return ErrIndex
+			}
+			sequence := uint32(index*fragmentLaneWidth + ordinal)
 			_ = walkBoxes(b, func(box mp4Box) error {
 				if box.kind == "mfhd" && len(box.data) >= 8 {
 					binary.BigEndian.PutUint32(box.data[4:], sequence)

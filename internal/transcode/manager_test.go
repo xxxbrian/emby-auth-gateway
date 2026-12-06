@@ -258,42 +258,27 @@ func TestServeInputRejectsMalformedRanges(t *testing.T) {
 		manager.serveInput(recorder, req)
 		return recorder
 	}
-	jobSource := Source{Media: MediaSource{Size: int64(len(media))}, Open: failOpen}
-	for _, test := range []struct {
-		name   string
-		header string
-		want   int
-	}{
-		{name: "letters for the first byte", header: "bytes=abc-50", want: http.StatusRequestedRangeNotSatisfiable},
-		{name: "letters for the last byte", header: "bytes=10-xyz", want: http.StatusRequestedRangeNotSatisfiable},
-		{name: "extra range part", header: "bytes=10-20-30", want: http.StatusRequestedRangeNotSatisfiable},
-		{name: "inverted range", header: "bytes=30-10", want: http.StatusRequestedRangeNotSatisfiable},
-		{name: "open-ended first bytes", header: "bytes=0-9", want: http.StatusPartialContent},
-		{name: "suffix bytes", header: "bytes=-5", want: http.StatusPartialContent},
+	// Malformed ranges are rejected without opening the media source at all.
+	claim := func(open func(context.Context, int64, int64) (io.ReadCloser, context.Context, error)) *Manager {
+		return &Manager{inputs: map[string]*runClaim{"key": {job: &job{source: Source{Media: MediaSource{Size: int64(len(media))}, Open: open}}, ctx: t.Context()}}}
+	}
+	for _, header := range []string{"bytes=abc-50", "bytes=10-xyz", "bytes=10-20-30", "bytes=30-10"} {
+		if recorder := serve(claim(failOpen), header); recorder.Code != http.StatusRequestedRangeNotSatisfiable {
+			t.Fatalf("Range %q: status = %d, want %d", header, recorder.Code, http.StatusRequestedRangeNotSatisfiable)
+		}
+	}
+	// Open-ended and suffix ranges serve exactly their bytes.
+	open := func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
+		return io.NopCloser(strings.NewReader(media[offset : offset+length])), ctx, nil
+	}
+	manager := claim(open)
+	for _, test := range []struct{ header, body, contentRange string }{
+		{"bytes=0-9", media[:10], "bytes 0-9/36"},
+		{"bytes=-5", media[len(media)-5:], "bytes 31-35/36"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			source := jobSource
-			if test.want == http.StatusPartialContent {
-				source.Open = func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
-					return io.NopCloser(strings.NewReader(media[offset : offset+length])), ctx, nil
-				}
-			}
-			manager := &Manager{inputs: map[string]*runClaim{"key": {job: &job{source: source}, ctx: t.Context()}}}
-			recorder := serve(manager, test.header)
-			if recorder.Code != test.want {
-				t.Fatalf("Range %q: status = %d, want %d", test.header, recorder.Code, test.want)
-			}
-			switch test.header {
-			case "bytes=0-9":
-				if recorder.Body.String() != media[:10] || recorder.Header().Get("Content-Range") != "bytes 0-9/36" {
-					t.Fatalf("open-ended range body = %q range %q", recorder.Body.String(), recorder.Header().Get("Content-Range"))
-				}
-			case "bytes=-5":
-				if recorder.Body.String() != media[len(media)-5:] || recorder.Header().Get("Content-Range") != "bytes 31-35/36" {
-					t.Fatalf("suffix range body = %q range %q", recorder.Body.String(), recorder.Header().Get("Content-Range"))
-				}
-			}
-		})
+		recorder := serve(manager, test.header)
+		if recorder.Code != http.StatusPartialContent || recorder.Body.String() != test.body || recorder.Header().Get("Content-Range") != test.contentRange {
+			t.Fatalf("Range %q: status %d body %q range %q", test.header, recorder.Code, recorder.Body.String(), recorder.Header().Get("Content-Range"))
+		}
 	}
 }

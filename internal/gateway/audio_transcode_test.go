@@ -278,8 +278,7 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 	}
 }
 func TestAudioStopRecognizesPlaySessionIdCaseInsensitively(t *testing.T) {
-	// Emby clients spell PlaySessionId in different cases; the local stop must
-	// match all of them, with the exact spelling winning over case variants.
+	// Emby clients spell PlaySessionId in different cases; the local stop must match all of them, exact spelling winning.
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(418) // any upstream response proves the stop missed the local path
 	}))
@@ -293,20 +292,17 @@ func TestAudioStopRecognizesPlaySessionIdCaseInsensitively(t *testing.T) {
 	gateway := httptest.NewServer(server)
 	defer gateway.Close()
 	for _, test := range []struct {
-		name  string
-		query string
-		want  int
+		name, query string
+		want        int
 	}{
-		{name: "canonical spelling", query: "PlaySessionId=eag-one", want: http.StatusNoContent},
-		{name: "lower spelling", query: "playsessionid=eag-one", want: http.StatusNoContent},
-		{name: "mixed spelling", query: "PlaySessionID=eag-one", want: http.StatusNoContent},
-		{name: "upstream spelling", query: "PlaySessionId=upstream-play", want: 418},
-		{name: "exact spelling wins over variant", query: "playsessionid=eag-one&PlaySessionId=upstream-play", want: 418},
-		// The canonical key's presence wins even when its value is empty, and
-		// competing aliases resolve in sorted key order; either way one request
-		// must dispatch identically every time.
-		{name: "empty canonical presence beats a variant", query: "PlaySessionId=&playsessionid=eag-one", want: 418},
-		{name: "competing aliases use the sorted first key", query: "playsessionid=upstream-play&PlaySessionID=eag-one", want: http.StatusNoContent},
+		{"canonical spelling", "PlaySessionId=eag-one", http.StatusNoContent},
+		{"lower spelling", "playsessionid=eag-one", http.StatusNoContent},
+		{"mixed spelling", "PlaySessionID=eag-one", http.StatusNoContent},
+		{"upstream spelling", "PlaySessionId=upstream-play", 418},
+		{"exact spelling wins over variant", "playsessionid=eag-one&PlaySessionId=upstream-play", 418},
+		// The canonical key's presence wins even when empty, and competing aliases resolve in sorted key order.
+		{"empty canonical presence beats a variant", "PlaySessionId=&playsessionid=eag-one", 418},
+		{"competing aliases use the sorted first key", "playsessionid=upstream-play&PlaySessionID=eag-one", http.StatusNoContent},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for _, method := range []string{http.MethodDelete, http.MethodPost} {
