@@ -42,9 +42,6 @@ export const en = {
   'unit.h': 'h',
   'unit.m': 'm',
   'unit.s': 's',
-  'step.minutes': '{n} min',
-  'step.hours': '{n} h',
-  'step.days': '{n} d',
   'time.just_now': 'just now',
 
   'live.connected': 'Live',

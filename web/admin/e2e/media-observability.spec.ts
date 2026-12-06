@@ -359,6 +359,106 @@ test('non-JSON 2xx API response surfaces an error state instead of crashing', as
   expect(errors).toEqual([]);
 });
 
+test('an empty 2xx API response surfaces an error state instead of null data', async ({ page }) => {
+  const errors = collectErrors(page);
+  await mockAPI(page);
+  await page.route(/\/admin\/api\/v1\/users(\?.*)?$/, (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: '' }),
+  );
+  await open(page, '#/users');
+  await expect(page.getByRole('alert')).toContainText(/empty response/i);
+  expect(errors).toEqual([]);
+});
+
+test('browser back and forward close and reopen the media sheet', async ({ page }) => {
+  await mockAPI(page);
+  await open(page, '#/playback?tab=now');
+  await page.getByRole('button', { name: 'View media: The Signal' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'The Signal' })).toBeVisible();
+  await expect(page).toHaveURL(/media=episode-6/);
+
+  await page.goBack();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page).not.toHaveURL(/media=/);
+  await expect(page).toHaveURL(/tab=now/);
+
+  await page.goForward();
+  await expect(dialog.getByRole('heading', { name: 'The Signal' })).toBeVisible();
+  await expect(page).toHaveURL(/media=episode-6/);
+
+  // Closing replaces the open entry, so Back from the closed sheet does not reopen it.
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.goBack();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page).not.toHaveURL(/media=/);
+});
+
+test('ordinary links navigate to user details and browser back returns', async ({ page }) => {
+  await mockAPI(page);
+  await open(page, '#/users');
+  await page.getByRole('link', { name: /alice/ }).first().click();
+  await expect(page).toHaveURL(/#\/users\/user-a/);
+  await expect(page.getByRole('heading', { name: 'alice', level: 1 })).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: 'Users', exact: true, level: 1 })).toBeVisible();
+  await expect(page).toHaveURL(/#\/users(\?|$)/);
+});
+
+test('a failed metadata batch keeps the rows and the retry resolves them', async ({ page }) => {
+  await mockAPI(page);
+  const batches: string[] = [];
+  let failFirst = true;
+  await page.route(/\/admin\/api\/v1\/media\/items\?(.*)?$/, (route) => {
+    batches.push(new URL(route.request().url()).searchParams.get('ids') ?? '');
+    if (failFirst) {
+      failFirst = false;
+      return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'upstream_timeout', message: 'Emby did not answer' }) });
+    }
+    const src = new URL(route.request().url()).searchParams.get('source_ref') ?? SOURCE;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [{ ...episode, source_ref: src }] }) });
+  });
+
+  await open(page, '#/playback?tab=now');
+  // Failed first batch: rows keep the playback fallback name and show the slow-catalogue state.
+  await expect(page.getByText('Waiting for Emby…').first()).toBeVisible();
+  await expect(page.getByText('Saved episode title').first()).toBeVisible();
+  expect(batches).toEqual(['episode-6']);
+
+  // The sweep re-requests after the retry TTL and the catalogue metadata replaces the fallback.
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText('Beyond the Horizon · S01E06 · 2025').first()).toBeVisible();
+  expect(batches.length).toBeGreaterThanOrEqual(2);
+});
+
+test('kept metadata survives a failing refresh', async ({ page }) => {
+  await page.clock.install();
+  await mockAPI(page);
+  let failBatches = false;
+  let batches = 0;
+  await page.route(/\/admin\/api\/v1\/media\/items\?(.*)?$/, (route) => {
+    batches++;
+    if (failBatches) {
+      return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'upstream_timeout', message: 'Emby did not answer' }) });
+    }
+    const src = new URL(route.request().url()).searchParams.get('source_ref') ?? SOURCE;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [{ ...episode, source_ref: src }] }) });
+  });
+
+  await open(page, '#/playback?tab=now');
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  expect(batches).toBe(1);
+
+  // Past the available TTL every refresh fails: the last known metadata stays on screen.
+  failBatches = true;
+  await page.clock.fastForward(11 * 60_000);
+  await expect.poll(() => batches, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  await expect(page.getByText('Beyond the Horizon · S01E06 · 2025').first()).toBeVisible();
+  await expect(page.getByText('Waiting for Emby…')).toHaveCount(0);
+});
+
 test('malformed hash escape lands on not-found without throwing', async ({ page }) => {
   const errors = collectErrors(page);
   await mockAPI(page);

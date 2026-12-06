@@ -43,9 +43,6 @@ export const zh: Record<MessageKey, string> = {
   'unit.h': '小时',
   'unit.m': '分',
   'unit.s': '秒',
-  'step.minutes': '{n} 分钟',
-  'step.hours': '{n} 小时',
-  'step.days': '{n} 天',
   'time.just_now': '刚刚',
 
   'live.connected': '实时',
