@@ -155,15 +155,12 @@ func main() {
 		case strings.Contains(path, "/Subtitles/"):
 			subtitleRequests.Add(1)
 			w.Header().Set("Content-Type", "text/vtt")
-			// Every embedded track and the external track deliver a normal
-			// upstream document; the gateway no longer reasons about containers.
-			switch {
-			case strings.Contains(path, "/Subtitles/3/"):
-				_, _ = io.WriteString(w, "WEBVTT\n\n00:00:01.000 --> 00:00:10.000\n第一句中文字幕\n\n00:00:20.000 --> 00:00:35.000\n后面的中文字幕\n")
-			case strings.Contains(path, "/Subtitles/4/"):
-				_, _ = io.WriteString(w, "WEBVTT\n\n00:00:01.000 --> 00:00:10.000\nFirst English subtitle\n\n00:00:20.000 --> 00:00:35.000\nLater English subtitle\n")
-			default:
+			if strings.Contains(path, "/Subtitles/5/") {
 				_, _ = io.WriteString(w, "WEBVTT\n\n00:00:01.000 --> 00:00:10.000\nExternal first cue\n\n00:00:20.000 --> 00:00:35.000\nExternal later cue\n")
+			} else if strings.Contains(path, "/Subtitles/3/") {
+				_, _ = io.WriteString(w, "WEBVTT\n\n00:00:01.000 --> 00:00:10.000\n第一句中文字幕\n\n00:00:20.000 --> 00:00:35.000\n后面的中文字幕\n")
+			} else if strings.Contains(path, "/Subtitles/4/") {
+				_, _ = io.WriteString(w, "WEBVTT\n\n00:00:01.000 --> 00:00:10.000\nFirst English subtitle\n\n00:00:20.000 --> 00:00:35.000\nLater English subtitle\n")
 			}
 			return
 		case path == "/embywebsocket" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket"):

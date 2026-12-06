@@ -16,7 +16,7 @@ gigabytes, contend with playback, and repeat work when languages change.
 
 The approved design calls for shared source ranges and separate subtitle
 artifacts. Recovery covers upstream subtitle documents; the earlier indexed
-Matroska tracks are gone. It can hide an unavailable Web track rather than start
+Matroska path is gone. It can hide an unavailable Web track rather than introduce
 unbounded work or destabilize established playback.
 
 ## Decisions
@@ -54,7 +54,7 @@ bounded number of sources. Healthy ASS, SRT, or WebVTT is validated and saved as
 a complete document. A nonempty invalid document does not become available.
 
 Each supported track is prepared from its own upstream document; an empty or
-invalid delivery stays hidden behind a small preview budget.
+invalid delivery stays hidden behind a preview budget.
 
 Only ready, currently authorized artifacts appear in Web `MediaStreams` and
 subtitle-presence indicators. Track indexes are preserved. Missing defaults or
@@ -77,17 +77,13 @@ tabs whose final playback report did not arrive.
 ### Cache ownership and limits
 
 The runtime keeps one bounded document store, `eag-subtitle-artifacts-v1`
-(128 MiB, 4096 entries), beneath `GATEWAY_SUBTITLE_CACHE_DIR`. It uses ownership
-markers and an exclusive lock, and performs filesystem calls outside its catalog
-lock. The standalone default parent is `<system temp>/emby-gateway-subtitles`;
-Compose mounts a separate named volume at `/app/subtitle_cache`. Documents are
-process-scoped. Audio segments use `segments-v2`, a marker-owned sibling of the
-0.13.x `segments` directory under `GATEWAY_AUDIO_CACHE_DIR`; it is never read,
-served, counted or evicted, so it sits outside the budget and may be deleted by
-hand. There is no source range cache or capture writer.
+(128 MiB, 4096 entries) under `GATEWAY_SUBTITLE_CACHE_DIR`, with ownership
+markers and an exclusive lock. Compose mounts `/app/subtitle_cache`. Audio writes
+to marked `segments-v2`; unused `GATEWAY_AUDIO_CACHE_DIR/segments` files sit
+outside the budget and are deletable by hand. No source range cache or capture
+writer exists.
 
-Keys represent source identity, not URLs or tokens; rotation does not change the
-bytes and authorization is checked on reuse.
+Keys represent source identity, not URLs or tokens; rotation changes no bytes.
 
 Production composition uses these fixed bounds:
 
@@ -133,13 +129,14 @@ or FFmpeg dependency beyond the runtime already included for audio conversion.
   governing all existing caches.
 
 These may be evaluated independently later. A missing document or exhausted
-currently yields a hidden Web choice rather than a sequential source scan.
+budget yields a hidden Web choice rather than a sequential source scan.
 
 ## Verification and practical limits
 
-Package tests cover document validation, ownership/cancellation, cache
-bounds/eviction, upstream failures, and native/off isolation. Both committed
-Matroska languages are extracted through the document path.
+Package tests cover document validation, multi-viewer ownership/cancellation,
+cache bounds/eviction, upstream failure classification, and native/off isolation.
+Both committed Matroska languages are extracted through the document path, and a
+playback regression asserts that Web audio conversion no longer captures chunks.
 
 `bash web/admin/scripts/run-subtitle-e2e.sh` builds fresh temporary services and
 uses a pinned unmodified Emby Web package. The browser closure covers rendered

@@ -331,40 +331,27 @@ func TestCanceledGenerationCannotPublish(t *testing.T) {
 // are never read, served, counted or modified.
 func TestOpenAudioCacheIgnoresLegacySegments(t *testing.T) {
 	dir := t.TempDir()
-	for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock", "segments/part-1.m4s": "finalized", "segments/part-2": "staging"} {
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
-			t.Fatal(err)
-		}
+	requireError(t, os.Mkdir(filepath.Join(dir, "segments"), 0700), nil)
+	legacy := map[string]string{"part-1.m4s": "finalized", "part-2": "staging"}
+	for name, body := range legacy {
+		requireError(t, os.WriteFile(filepath.Join(dir, "segments", name), []byte(body), 0600), nil)
+	}
+	for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock"} {
+		requireError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0600), nil)
 	}
 	lock, err := os.Stat(filepath.Join(dir, ".lock"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireError(t, err, nil)
 	c, err := openAudioCache(dir, 1<<20)
-	if err != nil {
-		t.Fatalf("legacy cache root refused: %v", err)
-	}
+	requireError(t, err, nil)
 	defer func() { _ = c.Close() }()
-	if used, _, _, _, _, _ := c.stats(); used != 0 {
-		t.Fatalf("legacy bytes counted: used=%d", used)
+	// Legacy bytes are outside the active budget and unaddressable.
+	used, _, _, _, _, _ := c.stats()
+	if used != 0 || c.has("segments/part-1.m4s") || c.has("segments/part-2") {
+		t.Fatalf("legacy entries counted or addressable: used=%d", used)
 	}
-	w, err := c.begin("job/0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = w.Write([]byte("fresh")); err != nil {
-		t.Fatal(err)
-	}
-	if err = w.commit(func() bool { return true }); err != nil {
-		t.Fatal(err)
-	}
+	requireError(t, c.store("job/0", []byte("fresh")), nil)
 	lease, err := c.open("job/0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireError(t, err, nil)
 	body, _ := io.ReadAll(lease)
 	_ = lease.Close()
 	if string(body) != "fresh" {
@@ -373,7 +360,7 @@ func TestOpenAudioCacheIgnoresLegacySegments(t *testing.T) {
 	if entries, err := os.ReadDir(filepath.Join(dir, "segments-v2")); err != nil || len(entries) < 2 {
 		t.Fatalf("new segment not in the marked sibling: %v %v", entries, err)
 	}
-	for name, want := range map[string]string{"part-1.m4s": "finalized", "part-2": "staging"} {
+	for name, want := range legacy {
 		if got, err := os.ReadFile(filepath.Join(dir, "segments", name)); err != nil || string(got) != want {
 			t.Fatalf("legacy %s modified: %q %v", name, got, err)
 		}
