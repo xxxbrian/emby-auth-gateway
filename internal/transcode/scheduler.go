@@ -453,28 +453,32 @@ func (m *Manager) runJob(claim *runClaim) {
 			return nil
 		},
 		Writer: func(index int) (*cacheWriter, error) {
-			key := j.id + "/" + strconv.Itoa(index)
 			m.mu.Lock()
-			ok := valid()
-			m.mu.Unlock()
-			if !ok {
+			if !valid() {
+				m.mu.Unlock()
 				return nil, context.Canceled
 			}
-			if m.cache.has(key) {
+			key := j.id + "/" + strconv.Itoa(index)
+			deduplicated := m.cache.has(key)
+			m.mu.Unlock()
+			if deduplicated {
 				return nil, nil
 			}
 			return m.cache.begin(key)
 		},
 		Commit: func(index int, w *cacheWriter) error {
 			key := j.id + "/" + strconv.Itoa(index)
+			m.mu.Lock()
+			ok := valid()
+			m.mu.Unlock()
+			if !ok {
+				return context.Canceled
+			}
 			// Every invalidation path (stop, preemption, end, owner retirement)
-			// cancels the run context, so this gate needs no m.mu and cannot
+			// cancels the run context, so the gate needs no m.mu and cannot
 			// invert the manager/store lock order. The store rechecks it under
 			// its own lock immediately before publishing.
 			stale := func() bool { return claim.ctx.Err() != nil }
-			if stale() {
-				return context.Canceled
-			}
 			if err := w.commit(func() bool { return !stale() }); err != nil {
 				return err
 			}

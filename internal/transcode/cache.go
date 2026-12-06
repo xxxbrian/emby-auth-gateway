@@ -36,6 +36,15 @@ func mapCacheError(err error) error {
 func (c *catalog) protect(key string, delta int) { c.Protect(key, delta) }
 func (c *catalog) has(key string) bool           { return c.Has(key) }
 func (c *catalog) dropPrefix(prefix string)      { c.RetirePrefix(prefix)() }
+
+// retirePrefix tolerates an unopened catalog, like stats, so observation-only
+// managers retire without a store.
+func (c *catalog) retirePrefix(prefix string) func() {
+	if c == nil || c.Store == nil {
+		return func() {}
+	}
+	return c.RetirePrefix(prefix)
+}
 func (c *catalog) store(key string, data []byte) error {
 	return mapCacheError(c.Put(key, data))
 }

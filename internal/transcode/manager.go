@@ -591,7 +591,11 @@ func (m *Manager) StopEncoding(owner, id string) bool {
 	if err != nil {
 		return false
 	}
-	if replacement, err := m.get(owner, j.replacement); j.retireOnStop || err == nil && replacement.identity.ItemID == j.identity.ItemID {
+	if j.retireOnStop {
+		m.end(j)
+		return true
+	}
+	if replacement, err := m.get(owner, j.replacement); err == nil && replacement.identity.ItemID == j.identity.ItemID {
 		m.end(j)
 		return true
 	}
@@ -707,7 +711,7 @@ func (m *Manager) end(j *job) {
 	if len(m.recent) > 100 {
 		m.recent = append([]JobView(nil), m.recent[len(m.recent)-100:]...)
 	}
-	m.pending = append(m.pending, m.cache.RetirePrefix(j.id+"/"))
+	m.pending = append(m.pending, m.cache.retirePrefix(j.id+"/"))
 }
 
 func (m *Manager) EndOwner(owner string) {
