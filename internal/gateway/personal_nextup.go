@@ -319,6 +319,12 @@ func nextUpEpisodeInSeries(episode map[string]any, seriesID string) bool {
 	return (kind == "" || strings.EqualFold(kind, "Episode")) && (series == "" || series == seriesID)
 }
 
+func (result nextUpResult) matchesProjection(id string, projected map[string]any) bool {
+	projectedID, ok := stringField(projected, "Id")
+	return ok && projectedID == id && nextUpEpisodeInSeries(projected, result.seriesID) &&
+		fingerprintsCompatible(itemFingerprint(result.item), itemFingerprint(projected))
+}
+
 func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, page []nextUpResult, scan *nextUpScan) ([]map[string]any, upstreamRequestSnapshot) {
 	items := make([]map[string]any, 0, len(page))
 	if len(page) == 0 {
@@ -330,9 +336,8 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 			projection[name] = values
 		}
 	}
-	includePath := slices.ContainsFunc(splitFilterValues(projection["Fields"]), func(name string) bool {
-		return strings.EqualFold(name, "Path")
-	})
+	fields := splitFilterValues(projection["Fields"])
+	requested := lowerSet(fields)
 	takeQueryValuesFold(projection, "EnableUserData")
 	takeQueryValuesFold(projection, "EnableUserDatas")
 	projection.Set("EnableUserData", "false")
@@ -350,21 +355,47 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 	if err == nil && status >= 200 && status < 300 {
 		hydrated = resolvedItemsByID(extractItems(value))
 	}
-	for _, result := range page {
+	if len(fields) == 0 {
+		fields = []string{"Path", "ProviderIds", "ParentId"}
+	} else if !requested["path"] {
+		fields = append(fields, "Path")
+	}
+	projection.Set("Fields", strings.Join(fields, ","))
+	projection.Del("Ids")
+	projection.Set("UserId", ex.session.SyntheticUserID)
+	projection.Set("Limit", "1")
+	projection.Set("EnableTotalRecordCount", "false")
+	for index, result := range page {
 		item := maps.Clone(result.item)
-		delete(item, "Path")
+		if !requested["path"] {
+			delete(item, "Path")
+		}
 		delete(item, "ProviderIds")
-		id, _ := stringField(item, "Id")
-		if projected := hydrated[id]; projected != nil &&
-			nextUpEpisodeInSeries(projected, result.seriesID) && fingerprintsCompatible(itemFingerprint(result.item), itemFingerprint(projected)) {
+		id := ids[index]
+		projected := hydrated[id]
+		matched := result.matchesProjection(id, projected)
+		if !matched {
+			projection.Set("StartItemId", id)
+			projected, upstream = s.fetchNextUpEpisodeProjection(ctx, ex, result.seriesID, projection)
+			if upstream != ex.upstream {
+				return nil, upstream
+			}
+			matched = result.matchesProjection(id, projected)
+		}
+		if matched {
 			if state := scan.states[id]; state != nil {
 				scan.observe(state, projected)
 			}
 			for name, value := range projected {
-				if strings.EqualFold(name, "UserData") || (!includePath && strings.EqualFold(name, "Path")) {
+				if strings.EqualFold(name, "UserData") || (!requested["path"] && strings.EqualFold(name, "Path")) {
 					continue
 				}
 				item[name] = value
+			}
+		}
+		if _, present := field(item, "ProviderIds"); !present && (len(requested) == 0 || requested["providerids"]) {
+			if providers, ok := mapField(result.item, "ProviderIds"); ok {
+				item["ProviderIds"] = maps.Clone(providers)
 			}
 		}
 		items = append(items, item)

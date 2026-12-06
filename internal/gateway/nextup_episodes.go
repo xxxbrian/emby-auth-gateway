@@ -98,18 +98,25 @@ func nextUpEpisodeQuery(query url.Values) url.Values {
 	return projection
 }
 
-func (s *Server) loadNextUpEpisodes(ctx context.Context, ex *proxyExchange, seriesID string, query url.Values) nextUpEpisodeList {
-	cache := &s.nextUpEpisodes
+func (cache *nextUpEpisodeCache) acquire(ctx context.Context) bool {
 	cache.init.Do(func() { cache.slots = make(chan struct{}, nextUpFetchConcurrency) })
 	select {
 	case cache.slots <- struct{}{}:
-		defer func() { <-cache.slots }()
+		if ctx.Err() == nil {
+			return true
+		}
+		<-cache.slots
 	case <-ctx.Done():
+	}
+	return false
+}
+
+func (s *Server) loadNextUpEpisodes(ctx context.Context, ex *proxyExchange, seriesID string, query url.Values) nextUpEpisodeList {
+	cache := &s.nextUpEpisodes
+	if !cache.acquire(ctx) {
 		return nextUpEpisodeList{}
 	}
-	if ctx.Err() != nil {
-		return nextUpEpisodeList{}
-	}
+	defer func() { <-cache.slots }()
 	items, complete, upstream := s.fetchCompleteEpisodes(ctx, ex, "/Shows/"+url.PathEscape(seriesID)+"/Episodes", query)
 	totalKnown := complete
 	for index, item := range items {
@@ -122,10 +129,23 @@ func (s *Server) loadNextUpEpisodes(ctx context.Context, ex *proxyExchange, seri
 	return nextUpEpisodeList{items: items, upstream: upstream, complete: complete, learnChildCount: totalKnown}
 }
 
+func (s *Server) fetchNextUpEpisodeProjection(ctx context.Context, ex *proxyExchange, seriesID string, query url.Values) (map[string]any, upstreamRequestSnapshot) {
+	cache := &s.nextUpEpisodes
+	if !cache.acquire(ctx) {
+		return nil, ex.upstream
+	}
+	defer func() { <-cache.slots }()
+	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, "/Shows/"+url.PathEscape(seriesID)+"/Episodes", query.Encode())
+	if items := extractItems(value); err == nil && status >= 200 && status < 300 && len(items) == 1 {
+		return items[0], upstream
+	}
+	return nil, upstream
+}
+
 func nextUpEpisodeFields(item map[string]any) map[string]any {
 	fields := [...]string{
 		"Id", "Name", "Type", "MediaType", "IsFolder", "ServerId", "SeriesId", "SeriesName", "SeasonId", "SeasonName",
-		"RunTimeTicks", "IndexNumber", "ParentIndexNumber", "Path", "ProviderIds",
+		"RunTimeTicks", "IndexNumber", "ParentIndexNumber", "ParentId", "Path", "ProviderIds",
 	}
 	projected := make(map[string]any, len(fields))
 	for _, name := range fields {

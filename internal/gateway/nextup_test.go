@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -60,7 +61,7 @@ func seedPlayedEpisode(t *testing.T, store *MemoryStore, n int, complete bool) P
 
 func nextUpItemIDs(t *testing.T, gw *httptest.Server, rawQuery string) []string {
 	t.Helper()
-	resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby"+nextUpPagePath+"&api_key=gateway-token&"+rawQuery, nil))
+	resp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Shows/NextUp?api_key=gateway-token&"+rawQuery, nil))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("next up status = %d, want 200", resp.StatusCode)
@@ -85,7 +86,12 @@ func withoutNextUpPageDetails(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		if r.URL.Path == "/emby/Users/backend-user/Items" && query.Has("Ids") && !query.Has("Fields") && query.Get("EnableUserData") == "false" {
-			http.NotFound(w, r)
+			ids := splitFilterValues(query["Ids"])
+			items := make([]map[string]any, len(ids))
+			for index, id := range ids {
+				items[index] = map[string]any{"Id": id}
+			}
+			writeNextUpTestEpisodes(w, items...)
 			return
 		}
 		handler(w, r)
@@ -94,16 +100,11 @@ func withoutNextUpPageDetails(handler http.HandlerFunc) http.HandlerFunc {
 
 func TestNextUpExplicitSeriesRepairsBlankPlayedEpisodeMetadata(t *testing.T) {
 	episodes := testSeriesEpisodes(10)
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/emby/Users/backend-user/Items" {
-			if ids := r.URL.Query().Get("Ids"); ids != "ep-10" || r.URL.Query().Has("Fields") {
-				t.Errorf("explicit SeriesId should only hydrate ep-10, got %s", r.URL.String())
-			}
-			writeTestJSON(w, map[string]any{"Items": episodes[9:], "TotalRecordCount": 1})
-			return
-		}
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
-			t.Fatalf("unexpected backend request %s", r.URL.String())
+			t.Errorf("unexpected backend request %s", r.URL.String())
+			http.NotFound(w, r)
+			return
 		}
 		writeTestJSON(w, map[string]any{"Items": episodes, "TotalRecordCount": 10})
 	}))
@@ -175,7 +176,7 @@ func TestNextUpUsesRepairedStateWhenResolutionSaveFails(t *testing.T) {
 	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
 	for _, query := range []string{"SeriesId=show-1&Limit=1", "Limit=1"} {
-		items, total, _ := getPersonalPage(t, server, nextUpPagePath+"&"+query)
+		items, total, _ := getPersonalPage(t, server, "/Shows/NextUp?"+query)
 		if ids := itemIDsFromResponse(items); total != 1 || strings.Join(ids, ",") != "ep-10" {
 			t.Fatalf("NextUp for %q = %v, total %d, want [ep-10], total 1", query, ids, total)
 		}
@@ -306,17 +307,21 @@ func TestNextUpEpisodeFetchFailureDoesNotOrphan(t *testing.T) {
 }
 
 func TestNextUpPartialEpisodeListDoesNotRewindOrOrphan(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var episodeCalls atomic.Int32
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" || query.Get("Limit") != strconv.Itoa(personalScanBatchLimit) {
 			t.Errorf("unexpected backend request %s", r.URL.String())
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		switch query.Get("StartIndex") {
-		case "0":
+		call := episodeCalls.Add(1)
+		switch start := query.Get("StartIndex"); {
+		case start == "0" && call == 1:
 			writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(8), "TotalRecordCount": 10})
-		case "8":
+		case start == "0":
+			writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(10), "TotalRecordCount": 10})
+		case start == "8":
 			writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 10})
 		default:
 			t.Errorf("unexpected episode StartIndex %q", query.Get("StartIndex"))
@@ -335,16 +340,20 @@ func TestNextUpPartialEpisodeListDoesNotRewindOrOrphan(t *testing.T) {
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
-	ids := nextUpItemIDs(t, gw, "SeriesId=show-1&Limit=1")
-	if strings.Join(ids, ",") == "ep-4" {
-		t.Fatalf("partial episode page rewound next up to ep-4: %v", ids)
-	}
-	if len(ids) != 0 {
+	if ids := nextUpItemIDs(t, gw, "SeriesId=show-1&Limit=1"); len(ids) != 0 {
 		t.Fatalf("incomplete episode list should fail soft, got %v", ids)
 	}
 	state, err := store.FindPlaybackState(context.Background(), "u1", "ep-9")
 	if err != nil || state.OrphanedAt != nil || !state.Played || state.IndexNumber != 9 {
 		t.Fatalf("partial episode list orphaned ep-9: %#v err=%v", state, err)
+	}
+	for range 2 {
+		if ids := nextUpItemIDs(t, gw, "SeriesId=show-1&Limit=1"); len(ids) != 1 || ids[0] != "ep-10" {
+			t.Fatalf("recovered Next Up = %v, want [ep-10]", ids)
+		}
+	}
+	if got := episodeCalls.Load(); got != 3 {
+		t.Errorf("episode fetches = %d, want 3 (partial pages, retry, then cache hit)", got)
 	}
 }
 
@@ -770,7 +779,7 @@ func TestNextUpRepairRespectsScopeAndOnlyOrphansGloballyMissing(t *testing.T) {
 	_ = nextUpItemIDs(t, gw, "Limit=1")
 	absent, err := store.FindPlaybackState(context.Background(), "u1", "ep-8")
 	if err != nil || absent.OrphanedAt == nil || !absent.Played {
-		t.Fatalf("complete TRC=0 should orphan absent requested id: %#v err=%v", absent, err)
+		t.Fatalf("complete TRC=1 should orphan absent requested id: %#v err=%v", absent, err)
 	}
 	repaired, err := store.FindPlaybackState(context.Background(), "u1", "ep-9")
 	if err != nil || repaired.SeriesID != "show-1" || repaired.OrphanedAt != nil || !repaired.Played {
