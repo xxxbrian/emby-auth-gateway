@@ -22,20 +22,6 @@ import (
 	"github.com/pocketbase/pocketbase/tools/types"
 )
 
-func TestAdminConfigFromEnv(t *testing.T) {
-	t.Setenv("GATEWAY_ADMIN_AUDIT_RETENTION_DAYS", "")
-	cfg := adminConfigFromEnv()
-	if cfg.AuditRetentionDays != 30 {
-		t.Fatalf("days=%d", cfg.AuditRetentionDays)
-	}
-
-	t.Setenv("GATEWAY_ADMIN_AUDIT_RETENTION_DAYS", "14")
-	cfg = adminConfigFromEnv()
-	if cfg.AuditRetentionDays != 14 {
-		t.Fatalf("%+v", cfg)
-	}
-}
-
 // noReconfigureGate is a reconfigure gate that never finds active media.
 func noReconfigureGate(context.Context, bool) (func(bool), error) { return func(bool) {}, nil }
 

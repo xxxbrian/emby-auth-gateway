@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -37,40 +35,6 @@ type adminConfig struct {
 }
 
 var newAdminAPIForMount = adminapi.New
-
-func adminConfigFromEnv() adminConfig {
-	days := 30
-	if v := strings.TrimSpace(os.Getenv("GATEWAY_ADMIN_AUDIT_RETENTION_DAYS")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			days = n
-		}
-	}
-	return adminConfig{
-		AuditRetentionDays: days,
-		HistoryRetention:   historyRetentionFromEnv(os.LookupEnv),
-	}
-}
-
-// historyRetentionFromEnv reads GATEWAY_ADMIN_HISTORY_{MINUTE,HOUR,PLAYBACK,STREAM}_DAYS.
-// 0 keeps rows forever; invalid or negative values keep the default.
-func historyRetentionFromEnv(lookup func(string) (string, bool)) history.Retention {
-	ret := history.DefaultRetention()
-	for name, dst := range map[string]*time.Duration{
-		"GATEWAY_ADMIN_HISTORY_MINUTE_DAYS":   &ret.Minute,
-		"GATEWAY_ADMIN_HISTORY_HOUR_DAYS":     &ret.Hour,
-		"GATEWAY_ADMIN_HISTORY_PLAYBACK_DAYS": &ret.Playback,
-		"GATEWAY_ADMIN_HISTORY_STREAM_DAYS":   &ret.Stream,
-	} {
-		v, ok := lookup(name)
-		if !ok {
-			continue
-		}
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 && n <= 36500 {
-			*dst = time.Duration(n) * 24 * time.Hour
-		}
-	}
-	return ret
-}
 
 // mountAdmin mounts the admin API and SPA and returns the mounted API.
 // Always reserves /admin/service/registration/{path} so the SPA cannot capture it:

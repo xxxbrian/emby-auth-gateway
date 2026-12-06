@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -84,10 +83,10 @@ const (
 var newCLIAppForRun = newCLIApp
 
 var (
-	mediaBufferStartupDepsForServe = productionMediaBufferStartupDeps
-	newGatewayServerForServe       = gateway.NewServer
-	mountGatewayRoutesForServe     = mountGatewayRoutes
-	mountAdminForServe             = mountAdmin
+	serviceEnvDepsForServe     = productionServiceEnvDeps
+	newGatewayServerForServe   = gateway.NewServer
+	mountGatewayRoutesForServe = mountGatewayRoutes
+	mountAdminForServe         = mountAdmin
 )
 
 func newCLIApp() *pocketbase.PocketBase {
@@ -204,8 +203,21 @@ func newGatewayApp() *pocketbase.PocketBase {
 		}()
 		runtime.server = e.Server
 
+		// Every validated setting parses exactly once here; consumers receive
+		// typed values and never read the environment again. Tolerated
+		// invalid values are loud ahead of the fail-fast release, and values
+		// that were always fatal still stop startup before any service runs.
+		envDeps := serviceEnvDepsForServe()
+		serviceCfg, configWarnings, configErr := parseServiceEnv(envDeps.LookupEnv)
+		for _, warning := range configWarnings {
+			e.App.Logger().Warn(warning)
+		}
+		if configErr != nil {
+			return configErr
+		}
+
 		var mediaBuffer *gateway.MediaBuffer
-		if err := injectMediaBufferStartup(mediaBufferStartupDepsForServe(), func(controller *gateway.MediaBuffer) {
+		if err := injectMediaBufferStartup(serviceCfg.MediaBuffer, envDeps.Machine, func(controller *gateway.MediaBuffer) {
 			mediaBuffer = controller
 		}); err != nil {
 			return err
@@ -214,10 +226,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 		startedAt := time.Now().UTC()
 		runtime.emitter = observe.NewEmitter(1024)
 		registry := telemetry.New(runtime.emitter)
-		audioCfg, audioEnabled, err := audioTranscodeConfig(os.LookupEnv, registry.BootID())
-		if err != nil {
-			return err
-		}
+		audioCfg, audioEnabled := serviceCfg.Audio.transcodeConfig(registry.BootID())
 		var audio *transcode.Manager
 		if audioEnabled {
 			audio, err = transcode.New(runtime.ctx, audioCfg)
@@ -236,7 +245,8 @@ func newGatewayApp() *pocketbase.PocketBase {
 		runtime.web = web
 		webReady := webReadyForRootRedirect(web)
 		trustedProxy := trustedProxyFromSettings(e.App)
-		captionCfg, captionEnabled, captionErr := subtitleConfig(os.LookupEnv, registry.BootID())
+		captionCfg, captionEnabled := serviceCfg.Subtitles.subtitleConfig(registry.BootID())
+		captionInvalid := serviceCfg.Subtitles.Invalid
 		var webMarker *webcontext.Manager
 		captionReason := ""
 		if captionEnabled && webReady {
@@ -245,7 +255,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 				captionReason = "context_unavailable"
 			}
 		}
-		if captionErr != nil {
+		if captionInvalid {
 			captionReason = "invalid_configuration"
 		} else if captionEnabled && !webReady {
 			captionReason = "web_unavailable"
@@ -274,9 +284,9 @@ func newGatewayApp() *pocketbase.PocketBase {
 			PublicBaseURL:            strings.TrimRight(os.Getenv("GATEWAY_PUBLIC_URL"), "/"),
 			GatewayBasePath:          fixedGatewayBasePath,
 			GatewayServerID:          envDefault("GATEWAY_SERVER_ID", "emby-auth-gateway"),
-			MinResumePct:             envFloatDefault("GATEWAY_MIN_RESUME_PCT", 0),
-			MaxResumePct:             envFloatDefault("GATEWAY_MAX_RESUME_PCT", 0),
-			MinResumeDurationSeconds: envFloatDefault("GATEWAY_MIN_RESUME_DURATION_SECONDS", 0),
+			MinResumePct:             serviceCfg.MinResumePct,
+			MaxResumePct:             serviceCfg.MaxResumePct,
+			MinResumeDurationSeconds: serviceCfg.MinResumeDurationSeconds,
 			Emitter:                  runtime.emitter,
 			Meter:                    registry.Meter(),
 			MediaBuffer:              mediaBuffer,
@@ -295,7 +305,10 @@ func newGatewayApp() *pocketbase.PocketBase {
 		}
 		mountGatewayRoutesForServe(e.Router, webHandler, gw, webReady)
 
-		adminCfg := adminConfigFromEnv()
+		adminCfg := adminConfig{
+			AuditRetentionDays: serviceCfg.AuditRetentionDays,
+			HistoryRetention:   serviceCfg.HistoryRetention,
+		}
 		recorder := history.NewRecorder(e.App, registry, adminCfg.HistoryRetention)
 		adminCfg.History = history.NewReader(e.App, adminCfg.HistoryRetention)
 		adminCfg.HistoryStatus = recorder.Status
@@ -382,16 +395,4 @@ func envDefault(name, fallback string) string {
 		return value
 	}
 	return fallback
-}
-
-func envFloatDefault(name string, fallback float64) float64 {
-	value := strings.TrimSpace(os.Getenv(name))
-	if value == "" {
-		return fallback
-	}
-	parsed, err := strconv.ParseFloat(value, 64)
-	if err != nil {
-		return fallback
-	}
-	return parsed
 }
