@@ -395,26 +395,23 @@ func TestSRTTimingLinesAreNormalizedOnEveryCue(t *testing.T) {
 }
 
 func TestProbeBatchPrioritizesSelectedAndExternalTracks(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	in.Tracks = nil
+	for i := 0; i < 32; i++ {
+		in.Tracks = append(in.Tracks, Track{Index: i, Codec: "subrip"})
+	}
+	in.Tracks[31].External = true
+	in.Tracks[31].Codec = "ass"
 	var mu sync.Mutex
 	var calls []int
-	fetch := func(_ context.Context, t Track) ([]byte, string, error) {
+	in.Fetch = func(_ context.Context, t Track) ([]byte, string, error) {
 		mu.Lock()
 		calls = append(calls, t.Index)
 		mu.Unlock()
 		return nil, "vtt", nil
 	}
-	wide := func() Input {
-		in := input()
-		in.Tracks = nil
-		for i := 0; i < 32; i++ {
-			in.Tracks = append(in.Tracks, Track{Index: i, Codec: "subrip"})
-		}
-		in.Tracks[31].External, in.Tracks[31].Codec = true, "ass"
-		in.Fetch = fetch
-		return in
-	}
-	m := newManager(t, Config{})
-	_ = m.Prepare(context.Background(), wide(), selected(10))
+	_ = m.Prepare(context.Background(), in, selected(10))
 	mu.Lock()
 	if len(calls) != 4 || calls[0] != 10 || calls[1] != 31 {
 		mu.Unlock()
@@ -425,7 +422,6 @@ func TestProbeBatchPrioritizesSelectedAndExternalTracks(t *testing.T) {
 	// A listing projection (no probe, no playback) must not promote its index:
 	// the normal selection boundary is what orders worker priority.
 	m = newManager(t, Config{})
-	in := wide()
 	projection, index := in, 20
 	projection.PlaybackID = "listing"
 	_ = m.Prepare(context.Background(), projection, Selection{Index: &index})
