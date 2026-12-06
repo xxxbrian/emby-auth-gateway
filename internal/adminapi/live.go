@@ -2,8 +2,11 @@ package adminapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -15,7 +18,7 @@ import (
 const (
 	liveInterval        = 2 * time.Second
 	liveRevalidateEvery = time.Minute
-	liveWriteTimeout    = 10 * time.Second
+	liveWriteTimeout    = 2 * liveInterval
 )
 
 // liveFrame is the single real-time feed of the admin UI: current health and
@@ -28,16 +31,13 @@ type liveFrame struct {
 }
 
 func (s *Server) liveFrame() liveFrame {
-	frame := liveFrame{Playbacks: []telemetry.Playback{}, Transfers: s.activeTransfers()}
-	if s.cfg.Telemetry != nil {
-		frame.Overview = adminSnapshot{Snapshot: s.cfg.Telemetry.LiveSnapshot(), MediaBuffer: s.mediaBufferAggregate()}
-		if items := s.cfg.Telemetry.ActivePlaybacks(); items != nil {
-			frame.Playbacks = items
-		}
-	} else {
-		frame.Overview = adminSnapshot{MediaBuffer: s.mediaBufferAggregate()}
+	transfers := s.activeTransfers()
+	overview := adminSnapshot{Snapshot: s.cfg.Telemetry.LiveSnapshot(), MediaBuffer: s.mediaBufferAggregate()}
+	playbacks := s.cfg.Telemetry.ActivePlaybacks()
+	if playbacks == nil {
+		playbacks = []telemetry.Playback{}
 	}
-	return frame
+	return liveFrame{Overview: overview, Playbacks: playbacks, Transfers: transfers}
 }
 
 // liveHub owns one producer across successive groups of subscribers. Only a
@@ -46,31 +46,48 @@ func (s *Server) liveFrame() liveFrame {
 type liveHub struct {
 	mu      sync.Mutex
 	active  *liveGroup
-	running bool
+	done    chan struct{}
+	stopped bool
 }
 
 type liveGroup struct {
 	subscribers int
 	idle        chan struct{}
 	changed     chan struct{}
-	latest      *liveEvent
+	latest      []byte
 }
 
-// liveEvent holds the immutable wire payload shared by all subscribers.
-type liveEvent struct {
-	data []byte
+// CloseLive stops subscriptions and waits for any in-flight frame build.
+func (s *Server) CloseLive(ctx context.Context) error {
+	hub := &s.live
+	hub.mu.Lock()
+	hub.stopped = true
+	hub.discardGroup()
+	done := hub.done
+	hub.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return fmt.Errorf("stop admin live producer: %w", ctx.Err())
+		}
+	}
+	return nil
 }
 
-func (s *Server) subscribeLive() *liveGroup {
+func (s *Server) subscribeLive(ctx context.Context) *liveGroup {
 	hub := &s.live
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
+	if hub.stopped || ctx.Err() != nil {
+		return nil
+	}
 	if hub.active == nil {
 		hub.active = &liveGroup{idle: make(chan struct{}), changed: make(chan struct{})}
 	}
 	hub.active.subscribers++
-	if !hub.running {
-		hub.running = true
+	if hub.done == nil {
+		hub.done = make(chan struct{})
 		go s.runLive()
 	}
 	return hub.active
@@ -80,67 +97,71 @@ func (s *Server) unsubscribeLive(group *liveGroup) {
 	s.live.mu.Lock()
 	defer s.live.mu.Unlock()
 	group.subscribers--
-	if group.subscribers == 0 {
-		s.live.active = nil
-		group.latest = nil
-		close(group.idle)
+	if group.subscribers == 0 && s.live.active == group {
+		s.live.discardGroup()
 	}
 }
 
-func (s *Server) currentLiveEvent(group *liveGroup) (*liveEvent, <-chan struct{}) {
-	s.live.mu.Lock()
-	defer s.live.mu.Unlock()
-	return group.latest, group.changed
+func (hub *liveHub) discardGroup() {
+	if group := hub.active; group != nil {
+		group.latest = nil
+		close(group.idle)
+		hub.active = nil
+	}
 }
 
 func (s *Server) runLive() {
-	for {
-		s.live.mu.Lock()
-		group := s.live.active
-		if group == nil {
-			s.live.running = false
-			s.live.mu.Unlock()
-			return
-		}
-		s.live.mu.Unlock()
-		s.publishLive(group)
-	}
-}
-
-func (s *Server) publishLive(group *liveGroup) {
+	hub := &s.live
 	ticker := time.NewTicker(liveInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-group.idle:
-			return
-		default:
+	hub.mu.Lock()
+	var lastGroup *liveGroup
+	for hub.active != nil {
+		group := hub.active
+		if group != lastGroup {
+			ticker.Reset(liveInterval)
+			lastGroup = group
 		}
+		hub.mu.Unlock()
 
-		var event bytes.Buffer
-		event.WriteString("data: ")
-		frame := &liveEvent{}
-		if err := json.NewEncoder(&event).Encode(s.liveFrame()); err == nil {
-			event.WriteByte('\n')
-			frame.data = event.Bytes()
+		frame := s.buildLivePayload()
+		hub.mu.Lock()
+		if hub.active != group {
+			continue
 		}
-
-		s.live.mu.Lock()
-		if s.live.active != group {
-			s.live.mu.Unlock()
-			return
+		if frame == nil {
+			hub.discardGroup()
+			continue
 		}
 		group.latest = frame
 		close(group.changed)
 		group.changed = make(chan struct{})
-		s.live.mu.Unlock()
+		hub.mu.Unlock()
 
 		select {
 		case <-group.idle:
-			return
 		case <-ticker.C:
 		}
+		hub.mu.Lock()
 	}
+	ticker.Stop()
+	close(hub.done)
+	hub.done = nil
+	hub.mu.Unlock()
+}
+
+func (s *Server) buildLivePayload() []byte {
+	defer func() {
+		if failure := recover(); failure != nil {
+			slog.Error("admin live frame construction panicked", "panic_type", fmt.Sprintf("%T", failure))
+		}
+	}()
+	var event bytes.Buffer
+	event.WriteString("data: ")
+	if err := json.NewEncoder(&event).Encode(s.liveFrame()); err != nil {
+		return nil
+	}
+	event.WriteByte('\n')
+	return event.Bytes()
 }
 
 func (s *Server) handleLive(e *core.RequestEvent) error {
@@ -152,16 +173,26 @@ func (s *Server) handleLive(e *core.RequestEvent) error {
 	if _, ok := w.(http.Flusher); !ok {
 		return e.InternalServerError("streaming unsupported", nil)
 	}
-	group := s.subscribeLive()
+	lastCheck := time.Now()
+	group := s.subscribeLive(ctx)
+	if group == nil {
+		return nil
+	}
 	defer s.unsubscribeLive(group)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
 	controller := http.NewResponseController(w)
 	write := func(data []byte) bool {
 		if err := controller.SetWriteDeadline(time.Now().Add(liveWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-group.idle:
+			return false
+		default:
 		}
 		if _, err := w.Write(data); err != nil {
 			return false
@@ -170,12 +201,15 @@ func (s *Server) handleLive(e *core.RequestEvent) error {
 	}
 
 	var last <-chan struct{}
-	var lastCheck time.Time
 	for {
-		frame, changed := s.currentLiveEvent(group)
+		s.live.mu.Lock()
+		frame, changed := group.latest, group.changed
+		s.live.mu.Unlock()
 		if frame == nil || changed == last {
 			select {
 			case <-ctx.Done():
+				return nil
+			case <-group.idle:
 				return nil
 			case <-changed:
 				continue
@@ -184,25 +218,20 @@ func (s *Server) handleLive(e *core.RequestEvent) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if last != nil {
-			_, err := s.cfg.Sessions.Touch(sess.ID)
-			if err == nil && time.Since(lastCheck) >= liveRevalidateEvery {
-				lastCheck = time.Now()
-				_, err = s.loadSession(e)
-				if err != nil && !errors.Is(err, errInvalidSuperuserToken) {
-					return err
-				}
-			}
-			if err != nil {
-				write([]byte("event: session\ndata: expired\n\n"))
-				return nil
+		_, err := s.cfg.Sessions.Touch(sess.ID)
+		if err == nil && time.Since(lastCheck) >= liveRevalidateEvery {
+			lastCheck = time.Now()
+			_, err = s.loadSession(e)
+			if err != nil && !errors.Is(err, errInvalidSuperuserToken) {
+				return err
 			}
 		}
-		if len(frame.data) == 0 || !write(frame.data) {
+		if err != nil {
+			write([]byte("event: session\ndata: expired\n\n"))
 			return nil
 		}
-		if last == nil {
-			lastCheck = time.Now()
+		if !write(frame) {
+			return nil
 		}
 		last = changed
 	}

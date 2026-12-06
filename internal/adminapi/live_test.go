@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -95,12 +96,7 @@ func TestLiveSubscriberChurnDuringBuild(t *testing.T) {
 		initial := startLiveClient(t, handler, nil, nil)
 		synctest.Wait()
 		initial.cancel()
-		synctest.Wait()
-		select {
-		case <-initial.done:
-		default:
-			t.Fatal("canceled subscriber waited for frame construction")
-		}
+		initial.requireDone(t)
 		for range 3 {
 			var clients [8]*liveTestClient
 			for index := range clients {
@@ -120,6 +116,57 @@ func TestLiveSubscriberChurnDuringBuild(t *testing.T) {
 		unblock()
 		if got, want := first.next(t), second.next(t); got != want || builds.Load() != 2 {
 			t.Fatalf("builds after restart = %d, shared frame = %t", builds.Load(), got == want)
+		}
+	})
+}
+
+func TestLiveFirstFrameChecksRevokedSession(t *testing.T) {
+	t.Parallel()
+	reg := telemetry.New(nil)
+	handler, revoked, sessions := historyHandler(t, nil, reg)
+	prior, err := sessions.Get(revoked.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid, err := sessions.Create(prior.Token, adminauth.Claims{SuperuserID: prior.SuperuserID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		reg.SetTranscodingProvider(func() transcode.Observation {
+			<-release
+			return transcode.Observation{}
+		})
+		first := startLiveClient(t, handler, revoked, nil)
+		second := startLiveClient(t, handler, &http.Cookie{Name: adminauth.CookieDev, Value: valid.ID}, nil)
+		synctest.Wait()
+		sessions.Delete(revoked.Value)
+		close(release)
+		if got := first.next(t); got != "event: session\ndata: expired\n\n" {
+			t.Fatal("revoked subscriber did not receive expiration as its first event")
+		}
+		if got := second.next(t); !strings.HasPrefix(got, "data: {") {
+			t.Fatal("valid subscriber did not receive the first data frame")
+		}
+	})
+}
+
+func TestLiveProducerContainsSamplerPanic(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var failure sync.Once
+		handler := liveTestHandler(t, func() {
+			failure.Do(func() { panic("synthetic sampler failure") })
+		})
+		first := startLiveClient(t, handler, nil, nil)
+		first.requireDone(t)
+		if len(first.frames) != 0 {
+			t.Fatal("failed build wrote a frame")
+		}
+		later := startLiveClient(t, handler, nil, nil)
+		if got := later.next(t); !strings.HasPrefix(got, "data: {") {
+			t.Fatal("later subscriber did not receive data after the panic")
 		}
 	})
 }
@@ -162,11 +209,7 @@ func TestLiveSubscribersAuthorizeIndependently(t *testing.T) {
 		if firstLast != "event: session\ndata: expired\n\n" || secondLast == "" || firstLast == secondLast {
 			t.Fatalf("revoked stream ended with %q, valid stream sent a frame = %t", firstLast, secondLast != "" && firstLast != secondLast)
 		}
-		select {
-		case <-first.done:
-		default:
-			t.Fatal("revoked stream is still open")
-		}
+		first.requireDone(t)
 		if _, err := sessions.Get(firstCookie.Value); err != adminauth.ErrSessionMissing {
 			t.Fatalf("revoked session lookup = %v, want missing", err)
 		}
@@ -248,6 +291,16 @@ func startLiveClient(t *testing.T, handler http.Handler, cookie *http.Cookie, un
 func (client *liveTestClient) stop() {
 	client.cancel()
 	<-client.done
+}
+
+func (client *liveTestClient) requireDone(t *testing.T) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case <-client.done:
+	default:
+		t.Fatal("live subscriber did not exit")
+	}
 }
 
 func (client *liveTestClient) Write(data []byte) (int, error) {
