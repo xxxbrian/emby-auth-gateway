@@ -899,17 +899,34 @@ func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := Snapshot{Enabled: !m.closed, BootID: m.cfg.BootID, Workers: m.cfg.Workers, Active: m.active, CacheBytes: m.store.Stats().Used, CacheBudget: m.cfg.CacheBytes, Grants: len(m.grants), Jobs: []JobView{}}
+	queued := make(map[*job]bool, len(m.queue))
+	for _, j := range m.queue {
+		queued[j] = true
+	}
 	for _, j := range m.jobs {
 		v := JobView{ID: j.id, ItemID: j.itemID, SourceID: j.sourceID, SourceName: j.name, SourceSize: j.size, State: "idle", CreatedAt: j.created, UpdatedAt: j.updated, Viewers: len(j.viewers), Tracks: []TrackView{}}
 		if j.running {
 			v.State = "preparing"
+		} else if queued[j] {
+			// A job refused for worker capacity is waiting, not idle.
+			v.State = "queued"
 		}
 		for _, t := range j.tracks {
-			size := int64(0)
+			// One readiness rule for totals, rows and details: a ready phase
+			// whose artifact the cache no longer holds is not prepared. Request
+			// policy is not an input; this describes the local cache only.
+			state, reason, size := t.state, t.reason, int64(0)
 			if t.artifact != "" && m.store.Has(t.artifact) {
 				size = t.bytes
+			} else if state == phaseReady {
+				state, reason = phaseUnavailable, reasonCacheUnusable
 			}
-			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: string(t.state), Format: t.format, Bytes: size, Cues: t.cues, Reason: t.reason})
+			if state == phaseReady {
+				s.ReadyTracks++
+			} else {
+				s.PendingTracks++
+			}
+			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: string(state), Format: t.format, Bytes: size, Cues: t.cues, Reason: reason})
 		}
 		sort.Slice(v.Tracks, func(i, k int) bool { return v.Tracks[i].Index < v.Tracks[k].Index })
 		s.Jobs = append(s.Jobs, v)

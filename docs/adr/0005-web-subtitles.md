@@ -57,7 +57,11 @@ Each supported track is prepared from its own upstream document; an empty or
 invalid delivery stays hidden behind a preview budget.
 
 Only ready, currently authorized artifacts appear in Web `MediaStreams` and
-subtitle-presence indicators. Track indexes are preserved. Missing defaults or
+subtitle-presence indicators. Track indexes are preserved, and the projected
+`Language` is the upstream metadata with string aliases normalized to one BCP 47
+tag and script or region retained; absent or non-string metadata is passed
+through unchanged because identity is the stream index, not the language.
+Missing defaults or
 requests resolve to subtitles Off so subtitle failure does not independently
 reject audio/video negotiation. Availability can reappear on later metadata
 refresh. The vendor Web code is unchanged: there is no promise of a live update
@@ -110,8 +114,10 @@ Composition occurs in `cmd/gateway`. Telemetry exposes only an in-memory snapsho
 through a provider; observations cannot schedule source access or preparation.
 The superuser-only `GET /admin/api/v1/subtitles` uses bounded pagination and a
 100 KiB response limit. Admin shows enablement/failure reason, source size,
-workers, managed cache bytes, grants, per-track output bytes/cues, and why a Web
-choice is hidden. It does not expose source URLs,
+workers, managed cache bytes, grants, per-track output bytes/cues, whether a
+source is queued or preparing, and the pending/ready track totals derived from
+the cached artifacts themselves. It describes local preparation, not any one
+request's delivery authority. It does not expose source URLs,
 credentials, subtitle text, or cache keys as capabilities.
 
 The service still ships as one Go process and the existing Docker image. The

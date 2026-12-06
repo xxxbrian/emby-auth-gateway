@@ -81,6 +81,8 @@ function metrics(url: URL) {
 interface Options {
   slowDetail?: boolean;
   staleBoot?: boolean;
+  // subtitles enables a prepared, queued and invalidated subtitle snapshot.
+  subtitles?: boolean;
 }
 
 // Unmocked admin API calls of the running test; asserted empty after each test.
@@ -134,7 +136,24 @@ async function mockAPI(page: Page, opts: Options = {}) {
     if (p === '/users') return json(route, { items: [{ id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-86400 * 30), updated: iso(-86400) }] });
     if (p === '/users/user-a') return json(route, { id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-86400 * 30), updated: iso(-86400) });
     if (p === '/sessions') return json(route, { items: [] });
-    if (p === '/subtitles') return json(route, { enabled: false, boot_id: 'boot-qa', jobs: [], total_jobs: 0, next_cursor: '' });
+    if (p === '/subtitles') {
+      if (!opts.subtitles) return json(route, { enabled: false, boot_id: 'boot-qa', jobs: [], total_jobs: 0, next_cursor: '' });
+      return json(route, {
+        enabled: true, boot_id: 'boot-qa', workers: 1, active: 1, cache_bytes: 4096, cache_budget: 1 << 20, grants: 2,
+        pending_tracks: 2, ready_tracks: 1, total_jobs: 1, next_cursor: '',
+        jobs: [
+          {
+            id: 'job-1', item_id: 'episode-6', source_id: 'source-a', source_name: 'The Signal · S01E06', source_size: 2 << 30,
+            state: 'queued', created_at: iso(-120), updated_at: iso(-5), viewers: 1,
+            tracks: [
+              { index: 0, language: 'zh', name: 'Chinese', state: 'ready', format: 'vtt', bytes: 2048, cues: 640, reason: '' },
+              { index: 1, language: 'en', name: 'English', state: 'unknown', format: '', bytes: 0, cues: 0, reason: '' },
+              { index: 2, language: 'und', name: 'Comments', state: 'unavailable', format: 'vtt', bytes: 0, cues: 0, reason: 'cache_capacity_or_storage' },
+            ],
+          },
+        ],
+      });
+    }
     if (p === '/transcoding/jobs') return json(route, { boot_id: 'boot-qa', at: iso(0), aggregate: { enabled: false }, items: [], next_cursor: '' });
     unmatched.push(`${route.request().method()} ${p}${url.search}`);
     return json(route, { error: 'not_mocked', message: `unmocked ${p}` }, 501);
@@ -272,6 +291,26 @@ test('phone layout keeps sheets and charts inside the screen', async ({ page }) 
   const box = await page.getByRole('dialog').boundingBox();
   expect(box!.x).toBeGreaterThanOrEqual(0);
   expect(box!.width).toBeLessThanOrEqual(390);
+});
+
+test('subtitle preparation reports pending, ready and invalidated state', async ({ page }) => {
+  const errors = collectErrors(page);
+  const api = await mockAPI(page, { subtitles: true });
+  await open(page, '#/performance?tab=subtitles');
+  // One status line covers the whole snapshot, and the source row counts only
+  // what is actually prepared.
+  await expect(page.getByText('2 tracks have no prepared subtitle yet; 1 are prepared and cached.')).toBeVisible();
+  await expect(page.getByText('1/3 ready')).toBeVisible();
+  await expect(page.getByText('Queued').first()).toBeVisible();
+  // The details panel presents the same preparation state per track.
+  await page.getByRole('button', { name: 'Subtitle details for The Signal · S01E06' }).click();
+  const sheet = page.getByRole('dialog');
+  await expect(sheet.getByText('Chinese')).toBeVisible();
+  await expect(sheet.getByText('Prepared and cached for delivery.')).toBeVisible();
+  await expect(sheet.getByText('Hidden until preparation succeeds.')).toBeVisible();
+  await expect(sheet.getByText('The subtitle cache is full or storage is unavailable.')).toBeVisible();
+  expect(api.calls.some((c) => c.startsWith('GET /subtitles'))).toBeTruthy();
+  expect(errors).toEqual([]);
 });
 
 test('a refused upstream change retries with the same reauth ticket', async ({ page }) => {

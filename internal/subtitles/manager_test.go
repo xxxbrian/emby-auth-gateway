@@ -286,6 +286,21 @@ func TestWorkerCapacityAndLastViewerCancellation(t *testing.T) {
 	if got := m.Prepare(context.Background(), other, selected(0)); len(got) != 0 || calls.Load() != 0 {
 		t.Fatal("worker capacity was exceeded")
 	}
+	// A cold scoped denial admits no work at all: no job, no worker, no fetch.
+	denied := input()
+	denied.SourceID, denied.SourceKey = "denied-source", "denied-key"
+	var deniedCalls atomic.Int32
+	denied.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		deniedCalls.Add(1)
+		return []byte(vtt), "vtt", nil
+	}
+	deny := &Authority{Valid: func(context.Context) bool { return false }, ValidTrack: func(context.Context, Track) bool { return true }}
+	if got := m.Prepare(context.Background(), denied, Selection{Probe: true, Authority: deny}); got != nil {
+		t.Fatalf("cold scoped denial projected %#v", got)
+	}
+	if _, ok := m.jobs[hash(denied.SourceKey, denied.SourceID)]; ok || deniedCalls.Load() != 0 {
+		t.Fatalf("cold scoped denial admitted work: %d fetches", deniedCalls.Load())
+	}
 	m.End(peer.Owner, peer.PlaybackID)
 	select {
 	case <-canceled:
@@ -772,6 +787,10 @@ func TestSRTNormalizationEscapesLiteralMarkup(t *testing.T) {
 	if strings.Contains(body, "<script>") || strings.Contains(body, "1 < 2") {
 		t.Fatalf("literal markup not escaped: %q", body)
 	}
+	// Emphasis keeps the SRT tag spelling, including the case Emby wrote.
+	if got := escapeSRTCueText("a<I>b</I>c"); got != "a<I>b</I>c" {
+		t.Fatalf("emphasis tag was escaped: %q", got)
+	}
 	// Timing converts to WebVTT decimals and keeps the cue settings verbatim.
 	if !strings.Contains(body, "00:00:01.000 --> 00:00:03.000 position:50%") {
 		t.Fatalf("timing or settings changed: %q", body)
@@ -790,5 +809,148 @@ func TestWebVTTAndASSAreNotRewritten(t *testing.T) {
 	ass := "[Script Info]\nTitle: T\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}x{\\i0}\n"
 	if data, format, _, err := normalizeText([]byte(ass), "ass"); err != nil || format != "ass" || !strings.Contains(string(data), "{\\i1}x{\\i0}") {
 		t.Fatalf("ass rewritten: %q err=%v", data, err)
+	}
+}
+
+// blockedFetch starts a probing job whose first document fetch blocks until
+// released, so a second admission has to wait in the queue.
+func blockedFetch(t *testing.T, m *Manager, in Input, selection Selection) func() {
+	t.Helper()
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	in.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+			return []byte(vtt), "vtt", nil
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	go m.Prepare(context.Background(), in, selection)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("blocked fetch never started")
+	}
+	return func() { close(release) }
+}
+
+// Admin reports what preparation actually holds: a job deferred for worker
+// capacity is queued rather than idle, a finished artifact counts ready, and
+// the deferred job still runs once a worker frees up.
+func TestSnapshotReportsQueueAndArtifactTruthfully(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	release := blockedFetch(t, m, input(), selected(0))
+	deferred := input()
+	deferred.Owner, deferred.PlaybackID, deferred.SourceID, deferred.SourceKey = "b", "b-play", "b-source", "b-key"
+	var fetched atomic.Int32
+	deferred.Fetch = func(context.Context, Track) ([]byte, string, error) { fetched.Add(1); return []byte(vtt), "vtt", nil }
+	if got := m.Prepare(context.Background(), deferred, selected(0)); len(got) != 0 || fetched.Load() != 0 {
+		t.Fatalf("deferred job ran while the only worker was busy: %#v", got)
+	}
+	states := map[string]string{}
+	for _, view := range m.Snapshot().Jobs {
+		states[view.SourceID] = view.State
+	}
+	if states[deferred.SourceID] != "queued" {
+		t.Fatalf("capacity-deferred job state = %q, want queued", states[deferred.SourceID])
+	}
+	release()
+	waitIdle(t, m)
+	if s := m.Snapshot(); s.ReadyTracks == 0 || s.PendingTracks != 0 {
+		t.Fatalf("prepared tracks: pending=%d ready=%d", s.PendingTracks, s.ReadyTracks)
+	}
+	if got := m.Prepare(context.Background(), deferred, Selection{}); len(got) != 1 {
+		t.Fatalf("deferred job produced no prepared track: %#v", got)
+	}
+}
+
+// A queued waiter stopped before it runs leaves the queue, records why, and
+// keeps its idle timestamp so eviction can still reclaim it.
+func TestStoppedQueuedWaiterLeavesTheQueue(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	release := blockedFetch(t, m, input(), selected(0))
+	waiter := input()
+	waiter.Owner, waiter.PlaybackID, waiter.SourceID, waiter.SourceKey = "waiting", "waiting-play", "waiting-source", "waiting-key"
+	waiter.Fetch = func(context.Context, Track) ([]byte, string, error) { return []byte(vtt), "vtt", nil }
+	if got := m.Prepare(context.Background(), waiter, selected(0)); len(got) != 0 {
+		t.Fatalf("queued waiter ran while the only worker was busy: %#v", got)
+	}
+	m.mu.Lock()
+	queued := len(m.queue)
+	// The other job is unrelated to this stop and must not be kept alive.
+	otherAt := m.jobs[hash("source-key", "source")].updated
+	m.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queue holds %d jobs, want the stopped waiter", queued)
+	}
+	m.End(waiter.Owner, waiter.PlaybackID)
+	m.mu.Lock()
+	remaining := len(m.queue)
+	job := m.jobs[hash(waiter.SourceKey, waiter.SourceID)]
+	other := m.jobs[hash("source-key", "source")]
+	m.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("stopped waiter stayed queued: %d entries", remaining)
+	}
+	if job == nil || !job.updated.After(otherAt) {
+		t.Fatalf("stopped waiter did not record its own transition: %v", job.updated)
+	}
+	if other == nil || !other.updated.Equal(otherAt) {
+		t.Fatalf("an unrelated stop refreshed another job: %v -> %v", otherAt, other.updated)
+	}
+	for _, view := range m.Snapshot().Jobs {
+		if view.SourceID != waiter.SourceID {
+			continue
+		}
+		if view.State == "queued" || view.State == "preparing" {
+			t.Fatalf("stopped waiter still reported %q", view.State)
+		}
+		for _, track := range view.Tracks {
+			if track.Reason != reasonViewerLeft {
+				t.Fatalf("stopped waiter reason = %q", track.Reason)
+			}
+		}
+	}
+	release()
+	waitIdle(t, m)
+}
+
+// A track selected while a pass is running is prepared by the follow-up, and an
+// independent peer admitted before adoption keeps its own document probe.
+func TestLateSelectionAndIndependentPeerSurvive(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	in := input()
+	peer := input()
+	peer.Owner, peer.PlaybackID = "peer", "peer-play"
+	peerDone := make(chan []Ready, 1)
+	release := blockedFetch(t, m, in, selected(0))
+	go func() { peerDone <- m.Prepare(context.Background(), peer, Selection{Probe: true}) }()
+	late := in
+	late.PlaybackID = "late-play"
+	late.Tracks = append(append([]Track(nil), in.Tracks...), Track{Index: 1, Codec: "subrip", Language: "chi"})
+	index := 1
+	go m.Prepare(context.Background(), late, Selection{Playback: true, Probe: true, Index: &index})
+	release()
+	waitIdle(t, m)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if snapshot := m.Snapshot(); len(snapshot.Jobs) == 1 && len(snapshot.Jobs[0].Tracks) == 2 &&
+			snapshot.Jobs[0].Tracks[1].State == "ready" && !m.HasActiveWork() {
+			break
+		}
+	}
+	if snapshot := m.Snapshot(); len(snapshot.Jobs) != 1 || len(snapshot.Jobs[0].Tracks) != 2 ||
+		snapshot.Jobs[0].Tracks[1].State != "ready" {
+		t.Fatalf("late selection was not prepared: %#v", snapshot)
+	}
+	select {
+	case <-peerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer preparation did not return")
+	}
+	// The peer keeps its own prepared document once the shared pass finishes.
+	if ready := m.Prepare(context.Background(), peer, Selection{}); len(ready) != 1 {
+		t.Fatalf("independent peer lost its prepared document: %#v", m.Snapshot())
 	}
 }
