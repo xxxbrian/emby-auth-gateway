@@ -35,6 +35,8 @@ export const en = {
   'common.status': 'Status',
   'common.conflict': 'Changed elsewhere. Reload and try again',
   'common.action_failed': 'Action failed',
+  'common.reload': 'Reload',
+  'common.page_load_body': 'The connection dropped or the gateway was updated. Try again or reload the app.',
 
   'unit.d': 'd',
   'unit.h': 'h',
@@ -51,6 +53,7 @@ export const en = {
   'live.paused': 'Paused',
 
   'prefs.language': 'Switch language',
+  'prefs.language_failed': 'Could not load language pack',
   'prefs.theme': 'Theme',
   'prefs.theme.system': 'System',
   'prefs.theme.light': 'Light',
@@ -651,6 +654,7 @@ export const en = {
   'upstream.probe_ok': 'Connection works · {latency}',
   'upstream.probe_failed': 'Connection test failed',
   'upstream.apply': 'Apply…',
+  'upstream.reset': 'Reset edits',
   'upstream.confirm_title': 'Apply new Emby connection',
   'upstream.confirm_body': 'Confirm your admin password to replace the shared Emby sign-in. Gateway users stay signed in.',
   'upstream.active_now': '{n} playbacks or streams are active right now.',

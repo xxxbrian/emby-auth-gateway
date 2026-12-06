@@ -10,7 +10,6 @@
   import Progress from '../lib/components/ui/Progress.svelte';
   import Segmented from '../lib/components/ui/Segmented.svelte';
   import EmptyState from '../lib/components/ui/EmptyState.svelte';
-  import ErrorState from '../lib/components/ui/ErrorState.svelte';
   import QueryState from '../lib/components/ui/QueryState.svelte';
   import NowPlaying from '../lib/components/media/NowPlaying.svelte';
   import MediaTitle from '../lib/components/media/MediaTitle.svelte';

@@ -9,11 +9,10 @@
   import Badge from '../ui/Badge.svelte';
   import KeyValue from '../ui/KeyValue.svelte';
   import Skeleton from '../ui/Skeleton.svelte';
-  import ErrorState from '../ui/ErrorState.svelte';
   import QueryState from '../ui/QueryState.svelte';
   import { api } from '../../api/client.svelte';
   import type { HistoryPlayback, MediaItem, Page } from '../../api/types';
-  import { closeMedia, publishMedia, selectedMedia, cachedMedia } from '../../media.svelte';
+  import { closeMedia, mediaQueryKey, selectedMedia } from '../../media.svelte';
   import { clock, dateTime, episode, relative } from '../../format';
   import { t, tx } from '../../i18n/index.svelte';
   import { href } from '../../router.svelte';
@@ -22,16 +21,17 @@
   let copied = $state(false);
   let imgFailed = $state(false);
 
-  const detail = createQuery(() => ({
-    queryKey: ['media', ref?.source ?? '', ref?.id ?? ''],
+  const detail = createQuery<MediaItem>(() => ({
+    queryKey: mediaQueryKey(ref?.id ?? '', ref?.source),
     enabled: !!ref?.id && !!ref?.source,
     placeholderData: undefined,
-    staleTime: 60_000,
-    queryFn: async ({ signal }) => {
-      const item = await api<MediaItem>(`/media/items/${encodeURIComponent(ref!.id)}`, { query: { source_ref: ref!.source }, signal });
-      if (item.status === 'available') publishMedia(item, ref!.source!);
-      return item;
+    staleTime: (q) => {
+      const data = q.state.data;
+      if (!data) return 0;
+      if (data.status === 'available' && !data.stale) return data.media_streams !== undefined || data.overview !== undefined || data.genres !== undefined ? 60_000 : 0;
+      return 0;
     },
+    queryFn: ({ signal }) => api<MediaItem>(`/media/items/${encodeURIComponent(ref!.id)}`, { query: { source_ref: ref!.source }, signal }),
     // A slow catalogue answers "unavailable"; keep trying in the background.
     refetchInterval: (q) => (q.state.data?.status === 'unavailable' && q.state.dataUpdateCount < 8 ? 4000 : false),
   }));
@@ -42,7 +42,7 @@
     queryFn: ({ signal }) => api<Page<HistoryPlayback>>('/history/playbacks', { query: { item_id: ref!.id, limit: 50 }, signal }),
   }));
 
-  let item = $derived<MediaItem | undefined>(detail.data ?? cachedMedia(ref?.id, ref?.source));
+  let item = $derived<MediaItem | undefined>(detail.data);
   // One row per viewer: how often and when they last watched.
   let viewers = $derived.by(() => {
     const byUser = new Map<string, { id: string; name: string; plays: number; last: string; device: string }>();

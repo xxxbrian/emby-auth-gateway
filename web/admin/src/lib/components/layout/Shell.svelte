@@ -6,7 +6,7 @@
   import { href, router } from '../../router.svelte';
   import { i18n, setLocale, t } from '../../i18n/index.svelte';
   import { live } from '../../live.svelte';
-  import { setTheme, theme, type ThemeChoice } from '../../ui.svelte';
+  import { setTheme, theme, toast, type ThemeChoice } from '../../ui.svelte';
   import { currentEmail, signOut } from '../../api/client.svelte';
   import StatusDot from '../ui/StatusDot.svelte';
   import type { Tone } from '../ui/Badge.svelte';
@@ -18,6 +18,11 @@
   let liveTone = $derived<Tone>(live.status === 'open' ? 'good' : live.status === 'reconnecting' ? 'warning' : 'neutral');
   let liveLabel = $derived(live.status === 'open' ? t('live.connected') : live.status === 'reconnecting' ? t('live.reconnecting') : live.status === 'connecting' ? t('live.connecting') : t('live.paused'));
   let email = $derived(currentEmail());
+
+  async function toggleLocale() {
+    const ok = await setLocale(i18n.locale === 'zh' ? 'en' : 'zh');
+    if (!ok) toast('error', t('prefs.language_failed'));
+  }
 </script>
 
 <div class="min-h-dvh lg:pl-60">
@@ -52,8 +57,9 @@
     </span>
     <button
       type="button"
-      class="inline-flex h-8 items-center gap-1.5 px-2 font-mono text-[11px] text-ink-3 hover:bg-hover hover:text-ink"
-      onclick={() => setLocale(i18n.locale === 'zh' ? 'en' : 'zh')}
+      class="inline-flex h-8 items-center gap-1.5 px-2 font-mono text-[11px] text-ink-3 hover:bg-hover hover:text-ink disabled:opacity-50"
+      disabled={i18n.loading}
+      onclick={() => void toggleLocale()}
       aria-label={t('prefs.language')}
     >
       <Languages class="size-3.5" />{i18n.locale === 'zh' ? 'EN' : '中文'}

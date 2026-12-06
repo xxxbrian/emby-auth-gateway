@@ -46,12 +46,18 @@ function setSession(session: Session | null) {
   }
 }
 
-async function readJSON(res: Response): Promise<any> {
-  if (res.status === 204) return null;
+async function readJSON(res: Response, { allowEmpty = false, strict = res.ok }: { allowEmpty?: boolean; strict?: boolean } = {}): Promise<any> {
+  if (res.status === 204 || res.status === 205) return null;
+  const text = await res.text();
+  if (!text.trim()) {
+    if (allowEmpty || !strict) return null;
+    throw new ApiError(res.status, `Unexpected empty response (HTTP ${res.status})`, 'invalid_response');
+  }
   try {
-    return await res.json();
+    return JSON.parse(text);
   } catch {
-    return null;
+    if (!strict) return null;
+    throw new ApiError(res.status, `Unexpected non-JSON response (HTTP ${res.status})`, 'invalid_response');
   }
 }
 
@@ -64,36 +70,41 @@ export interface RequestOptions extends Omit<RequestInit, 'body'> {
   body?: unknown;
   query?: Record<string, string | number | boolean | null | undefined>;
   reauth?: string;
+  allowEmpty?: boolean;
 }
 
 /** Calls /admin/api/v1. Writes carry the CSRF token; any 401 ends the session. */
 export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  const method = (opts.method || 'GET').toUpperCase();
-  const headers: Record<string, string> = { ...(opts.headers as Record<string, string>) };
+  const { body: payload, query, reauth, allowEmpty, headers: rawHeaders, method: rawMethod, ...rest } = opts;
+  const method = (rawMethod || 'GET').toUpperCase();
+  const headers: Record<string, string> = { ...(rawHeaders as Record<string, string>) };
   let url = ADMIN_API + path;
-  if (opts.query) {
+  if (query) {
     const q = new URLSearchParams();
-    for (const [k, v] of Object.entries(opts.query)) {
+    for (const [k, v] of Object.entries(query)) {
       if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
     }
     const s = q.toString();
     if (s) url += (url.includes('?') ? '&' : '?') + s;
   }
   let body: BodyInit | undefined;
-  if (opts.body !== undefined) {
+  if (payload !== undefined) {
     headers['Content-Type'] = 'application/json';
-    body = JSON.stringify(opts.body);
+    body = JSON.stringify(payload);
   }
   if (method !== 'GET' && method !== 'HEAD' && csrf) headers['X-CSRF-Token'] = csrf;
-  if (opts.reauth) headers['X-Admin-Reauth'] = opts.reauth;
-  const res = await fetch(url, { ...opts, method, headers, body, credentials: 'include' });
-  const data = await readJSON(res);
+  if (reauth) headers['X-Admin-Reauth'] = reauth;
+  const res = await fetch(url, { ...rest, method, headers, body, credentials: 'include' });
   if (res.status === 401) {
+    const data = await readJSON(res, { strict: false });
     setSession(null);
-    throw new ApiError(401, 'Unauthorized', 'unauthorized');
+    throw new ApiError(401, (data && typeof data === 'object' && typeof data.message === 'string' && data.message) || 'Unauthorized', (data && typeof data === 'object' && typeof data.error === 'string' && data.error) || 'unauthorized', data?.data);
   }
-  if (!res.ok) throw errorFrom(res, data);
-  return data as T;
+  if (!res.ok) {
+    const data = await readJSON(res, { strict: false });
+    throw errorFrom(res, data);
+  }
+  return (await readJSON(res, { allowEmpty })) as T;
 }
 
 /**
@@ -114,10 +125,14 @@ export async function checkSession(): Promise<SessionCheck> {
     return 'invalid';
   }
   if (!res.ok) return undecided();
-  const data = (await readJSON(res)) as Session | null;
-  if (!data) return undecided();
-  setSession(data);
-  return 'valid';
+  try {
+    const data = (await readJSON(res)) as Session | null;
+    if (!data || typeof data.csrf !== 'string') return undecided();
+    setSession(data);
+    return 'valid';
+  } catch {
+    return undecided();
+  }
 }
 
 /** Keeps the current session; at startup there is none yet, so show sign-in. */
@@ -126,14 +141,19 @@ function undecided(): SessionCheck {
   return 'unknown';
 }
 
-async function exchange(token: string): Promise<Session> {
-  const res = await fetch(`${ADMIN_API}/session`, {
+async function postJSON(url: string, body: unknown, opts: { credentials?: RequestCredentials; headers?: Record<string, string> } = {}): Promise<{ res: Response; data: any }> {
+  const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token }),
-    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...opts.headers },
+    body: JSON.stringify(body),
+    credentials: opts.credentials,
   });
-  const data = await readJSON(res);
+  const data = await readJSON(res, { strict: res.ok });
+  return { res, data };
+}
+
+async function exchange(token: string): Promise<Session> {
+  const { res, data } = await postJSON(`${ADMIN_API}/session`, { token }, { credentials: 'include' });
   if (!res.ok) throw errorFrom(res, data);
   setSession(data as Session);
   return data as Session;
@@ -143,12 +163,7 @@ export type PasswordResult = { kind: 'token'; token: string } | { kind: 'mfa'; m
 
 /** PocketBase superuser password step (may require a second factor). */
 export async function passwordStep(identity: string, password: string): Promise<PasswordResult> {
-  const res = await fetch(`${PB_AUTH}/auth-with-password`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ identity, password }),
-  });
-  const data = await readJSON(res);
+  const { res, data } = await postJSON(`${PB_AUTH}/auth-with-password`, { identity, password });
   if (!res.ok) {
     if (data?.mfaId) return { kind: 'mfa', mfaId: data.mfaId };
     throw errorFrom(res, data);
@@ -158,23 +173,13 @@ export async function passwordStep(identity: string, password: string): Promise<
 }
 
 export async function requestOtp(email: string): Promise<string> {
-  const res = await fetch(`${PB_AUTH}/request-otp`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email }),
-  });
-  const data = await readJSON(res);
+  const { res, data } = await postJSON(`${PB_AUTH}/request-otp`, { email });
   if (!res.ok || !data?.otpId) throw errorFrom(res, data);
   return data.otpId as string;
 }
 
 export async function otpStep(otpId: string, otp: string, mfaId: string): Promise<string> {
-  const res = await fetch(`${PB_AUTH}/auth-with-otp`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ otpId, password: otp, mfaId }),
-  });
-  const data = await readJSON(res);
+  const { res, data } = await postJSON(`${PB_AUTH}/auth-with-otp`, { otpId, password: otp, mfaId });
   if (!res.ok || !data?.token) throw errorFrom(res, data);
   return data.token as string;
 }
@@ -188,22 +193,20 @@ export const signIn = exchange;
  * token stay the same.
  */
 export async function reauthTicket(token: string): Promise<string> {
-  const res = await fetch(`${ADMIN_API}/session/reauth`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(csrf ? { 'X-CSRF-Token': csrf } : {}) },
-    body: JSON.stringify({ token }),
+  const { res, data } = await postJSON(`${ADMIN_API}/session/reauth`, { token }, {
     credentials: 'include',
+    headers: csrf ? { 'X-CSRF-Token': csrf } : undefined,
   });
-  const data = (await readJSON(res)) as ReauthResponse | null;
   if (!res.ok || !data) {
     if (res.status === 401) setSession(null);
     throw errorFrom(res, data);
   }
+  const body = data as ReauthResponse;
   // expires_at here is the ticket's, not the session's.
   const current = auth.value.status === 'authenticated' ? auth.value.session : null;
-  setSession({ ...(current ?? { expires_at: data.expires_at }), csrf: data.csrf, superuser_id: data.superuser_id, email: data.email });
+  setSession({ ...(current ?? { expires_at: body.expires_at }), csrf: body.csrf, superuser_id: body.superuser_id, email: body.email });
   refreshListeners.forEach((fn) => fn());
-  return data.reauth_ticket;
+  return body.reauth_ticket;
 }
 
 export async function signOut(): Promise<void> {

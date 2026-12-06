@@ -67,6 +67,11 @@ export interface ConfirmRequest {
 export const confirmState = $state<{ request: ConfirmRequest | null }>({ request: null });
 
 export function confirmAction(opts: Omit<ConfirmRequest, 'resolve'>): Promise<boolean> {
+  if (confirmState.request) {
+    const prev = confirmState.request;
+    confirmState.request = null;
+    prev.resolve(false);
+  }
   return new Promise((resolve) => {
     confirmState.request = { ...opts, resolve };
   });

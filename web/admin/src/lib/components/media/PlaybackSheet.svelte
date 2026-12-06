@@ -6,7 +6,6 @@
   import Sheet from '../ui/Sheet.svelte';
   import KeyValue from '../ui/KeyValue.svelte';
   import Badge from '../ui/Badge.svelte';
-  import ErrorState from '../ui/ErrorState.svelte';
   import QueryState from '../ui/QueryState.svelte';
   import Skeleton from '../ui/Skeleton.svelte';
   import MediaTitle from './MediaTitle.svelte';

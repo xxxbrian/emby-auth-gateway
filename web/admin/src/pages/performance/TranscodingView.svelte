@@ -9,7 +9,6 @@
   import KeyValue from '../../lib/components/ui/KeyValue.svelte';
   import Segmented from '../../lib/components/ui/Segmented.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
-  import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import MediaTitle from '../../lib/components/media/MediaTitle.svelte';
   import { api, ApiError } from '../../lib/api/client.svelte';

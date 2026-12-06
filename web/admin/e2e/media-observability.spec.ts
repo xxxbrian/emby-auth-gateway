@@ -321,3 +321,137 @@ test('a refused upstream change retries with the same reauth ticket', async ({ p
   expect(passwordLogins).toBe(1);
   expect(reauths).toBe(1);
 });
+
+test('upstream edits survive background token rotation and reset explicitly', async ({ page }) => {
+  await page.clock.install();
+  await mockAPI(page);
+  let reads = 0;
+  const upstreamBase = { configured: true, server_id: 'srv', server_name: 'QA Emby', server_version: '4.9', backend_username: 'svc', password_set: true, token_set: true, auth_generation_set: true, base_url: 'https://emby.example.test', token_updated_at: iso(-60) };
+  await page.route(/\/admin\/api\/v1\/upstream(\?.*)?$/, (route) => {
+    reads++;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ...upstreamBase, token_updated_at: iso(-60 + reads * 10) }) });
+  });
+
+  await open(page, '#/system');
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby.example.test');
+  await page.fill('#emby_base_url', 'https://edited.example.test');
+  await page.fill('#backend_password', 'new-secret');
+  // Advance past TanStack Query's 15 s staleTime and trigger visibilitychange refetch.
+  await page.clock.fastForward(20_000);
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+  await expect.poll(() => reads).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://edited.example.test');
+  await expect(page.locator('#backend_password')).toHaveValue('new-secret');
+
+  await page.getByRole('button', { name: 'Reset edits' }).click();
+  await expect(page.locator('#emby_base_url')).toHaveValue('https://emby.example.test');
+  await expect(page.locator('#backend_password')).toHaveValue('');
+});
+
+test('non-JSON 2xx API response surfaces an error state instead of crashing', async ({ page }) => {
+  const errors = collectErrors(page);
+  await mockAPI(page);
+  await page.route(/\/admin\/api\/v1\/users(\?.*)?$/, (route) =>
+    route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>proxy login</body></html>' }),
+  );
+  await open(page, '#/users');
+  await expect(page.getByRole('alert')).toContainText(/non-JSON/i);
+  expect(errors).toEqual([]);
+});
+
+test('malformed hash escape lands on not-found without throwing', async ({ page }) => {
+  const errors = collectErrors(page);
+  await mockAPI(page);
+  await open(page, '#/users/%E0%A4%A');
+  await expect(page.getByRole('heading', { name: 'Page not found', level: 1 })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('page chunk failure shows recovery UI and recovers on retry', async ({ page }) => {
+  await mockAPI(page);
+  await open(page, '#/');
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true, level: 1 })).toBeVisible();
+  let failOnce = true;
+  await page.route(/\/admin\/assets\/Users-[^/]+\.js$/, (route) => {
+    if (failOnce) {
+      failOnce = false;
+      return route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+    }
+    return route.continue();
+  });
+  await page.getByRole('navigation', { name: 'Main' }).first().getByRole('link', { name: 'Users', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText(/connection dropped|gateway was updated/i);
+  await expect(page.getByRole('button', { name: 'Reload' })).toBeVisible();
+  await page.getByRole('button', { name: 'Retry' }).click();
+  await expect(page.getByRole('heading', { name: 'Users', exact: true, level: 1 })).toBeVisible();
+});
+
+test('Chinese bundle failure falls back to English without persisting zh', async ({ page }) => {
+  await mockAPI(page);
+  let blockZh = true;
+  await page.route(/\/admin\/assets\/zh-[^/]+\.js$/, (route) => {
+    if (blockZh) return route.fulfill({ status: 404, contentType: 'text/plain', body: 'missing' });
+    return route.continue();
+  });
+  await open(page, '#/');
+  await page.getByRole('button', { name: 'Switch language' }).click();
+  await expect(page.getByText('Could not load language pack')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true, level: 1 })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('gateway-admin.locale'))).not.toBe('zh');
+
+  blockZh = false;
+  await page.getByRole('button', { name: 'Switch language' }).click();
+  await expect(page.getByRole('heading', { name: '概览', exact: true, level: 1 })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('gateway-admin.locale'))).toBe('zh');
+});
+
+test('media metadata is source-scoped in TanStack Query and cleared on sign out', async ({ page }) => {
+  const api = await mockAPI(page);
+  let liveSource = SOURCE;
+  let authed = true;
+  const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  await page.route(/\/admin\/api\/v1\/session(\/logout)?(\?.*)?$/, (route) => {
+    if (route.request().url().includes('/logout')) {
+      authed = false;
+      return json(route, { ok: true });
+    }
+    if (route.request().method() === 'POST') {
+      authed = true;
+      return json(route, { csrf: 'csrf-2', superuser_id: 'su', email: 'qa@example.test', expires_at: iso(3600) });
+    }
+    if (!authed) return json(route, { error: 'unauthorized', message: 'Unauthorized' }, 401);
+    return json(route, { csrf: 'csrf', superuser_id: 'su', email: 'qa@example.test', expires_at: iso(3600) });
+  });
+  await page.route(/\/admin\/api\/v1\/live(\?.*)?$/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: `data: ${JSON.stringify({ overview, playbacks: [{ ...playback, source_ref: liveSource }], transfers: [{ ...transfer, source_ref: liveSource }] })}\n\n`,
+    }),
+  );
+  const mediaBatchCalls: string[] = [];
+  await page.route(/\/admin\/api\/v1\/media\/items(\?.*)?$/, (route) => {
+    const u = new URL(route.request().url());
+    const src = u.searchParams.get('source_ref') ?? '';
+    mediaBatchCalls.push(src);
+    const name = src === 'catalogue-other' ? 'Other Source Title' : 'The Signal';
+    return json(route, { items: [{ ...episode, source_ref: src, name }] });
+  });
+
+  await open(page, '#/playback?tab=now');
+  await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  expect(mediaBatchCalls).toEqual([SOURCE]);
+
+  // Sign out clears cached media so a new session must re-fetch from the new source.
+  liveSource = 'catalogue-other';
+  await page.getByRole('button', { name: 'Account' }).click();
+  await page.getByRole('menuitem', { name: 'Sign out' }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+
+  await page.fill('#identity', 'qa@example.test');
+  await page.fill('#password', 'admin-password');
+  await page.getByRole('button', { name: 'Sign In' }).click();
+  await expect(page.getByRole('button', { name: 'View media: Other Source Title' })).toBeVisible();
+  expect(mediaBatchCalls).toEqual([SOURCE, 'catalogue-other']);
+  expect(api.unmatched).toEqual([]);
+});

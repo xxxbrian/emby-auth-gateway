@@ -15,11 +15,11 @@
   import EmptyState from '../lib/components/ui/EmptyState.svelte';
   import { pick, bootMarkers } from '../lib/components/charts/series';
   import { api } from '../lib/api/client.svelte';
-  import { metricsQuery } from '../lib/api/queries';
+  import { metricsQuery, minuteBucket } from '../lib/api/queries';
   import type { AuditPage, PlaybackSummary, SystemInfo } from '../lib/api/types';
   import { live } from '../lib/live.svelte';
   import { clockState, rollingRange, setAbsolute, syncRangeFromURL } from '../lib/time.svelte';
-  import { compact, duration, mbps, ms, num, pct, relative, bytes, humanize, stepLabel } from '../lib/format';
+  import { compact, duration, mbps, ms, num, pct, relative, bytes, humanize } from '../lib/format';
   import { t, tx } from '../lib/i18n/index.svelte';
   import { href, router } from '../lib/router.svelte';
 
@@ -32,7 +32,7 @@
 
   const metrics = createQuery(() => ({ ...metricsQuery(range.from, range.to) }));
   const summary = createQuery(() => ({
-    queryKey: ['history', 'summary', range.from.toISOString().slice(0, 16), range.to.toISOString().slice(0, 16)],
+    queryKey: ['history', 'summary', minuteBucket(range.from), minuteBucket(range.to, 'ceil')],
     queryFn: ({ signal }) => api<PlaybackSummary>('/history/summary', { query: { from: range.from.toISOString(), to: range.to.toISOString() }, signal }),
   }));
   const system = createQuery(() => ({ queryKey: ['system'], queryFn: ({ signal }) => api<SystemInfo>('/system', { signal }), staleTime: 300_000 }));

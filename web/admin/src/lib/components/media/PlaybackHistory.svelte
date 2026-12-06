@@ -3,6 +3,7 @@
   // Playback page (all users) and on a user's page (userId set).
   import { createInfiniteQuery } from '@tanstack/svelte-query';
   import { api } from '../../api/client.svelte';
+  import { minuteBucket } from '../../api/queries';
   import type { HistoryPlayback, Page } from '../../api/types';
   import { bytes, dateTime, duration, relative, clock } from '../../format';
   import { t, tx } from '../../i18n/index.svelte';
@@ -12,14 +13,13 @@
   import Badge from '../ui/Badge.svelte';
   import LoadMore from '../ui/LoadMore.svelte';
   import EmptyState from '../ui/EmptyState.svelte';
-  import ErrorState from '../ui/ErrorState.svelte';
   import QueryState from '../ui/QueryState.svelte';
   import Skeleton from '../ui/Skeleton.svelte';
 
   let { userId, search = '', from, to, showUser = true }: { userId?: string; search?: string; from?: Date; to?: Date; showUser?: boolean } = $props();
 
   const list = createInfiniteQuery(() => ({
-    queryKey: ['history', 'playbacks', userId ?? '', search, from?.toISOString().slice(0, 16) ?? '', to?.toISOString().slice(0, 16) ?? ''],
+    queryKey: ['history', 'playbacks', userId ?? '', search, minuteBucket(from), minuteBucket(to, 'ceil')],
     initialPageParam: '',
     queryFn: ({ pageParam, signal }) =>
       api<Page<HistoryPlayback>>('/history/playbacks', {
@@ -27,7 +27,6 @@
         signal,
       }),
     getNextPageParam: (last: Page<HistoryPlayback>) => (last.has_more ? last.next_cursor : undefined),
-    refetchInterval: 30_000,
   }));
 
   let rows = $derived(list.data?.pages.flatMap((p) => p.items) ?? []);

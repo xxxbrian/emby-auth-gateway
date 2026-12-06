@@ -198,7 +198,7 @@ test('native playback stays untouched; original Web recovers, displays, seeks an
   expect(mediaFailures).toEqual([]);
 
   await admin.bringToFront();
-  await admin.goto(`${base}/admin/#/subtitles`);
+  await admin.goto(`${base}/admin/#/performance?tab=subtitles`);
   await expect(admin.getByRole('heading', { name: 'Web subtitles', exact: true })).toBeVisible();
   await admin.getByRole('button', { name: 'Subtitle details for Subtitle compatibility sample', exact: true }).click();
   const details = admin.getByRole('region', { name: 'Subtitle track details', exact: true });

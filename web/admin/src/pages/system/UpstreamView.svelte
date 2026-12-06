@@ -8,7 +8,6 @@
   import Button from '../../lib/components/ui/Button.svelte';
   import Badge from '../../lib/components/ui/Badge.svelte';
   import KeyValue from '../../lib/components/ui/KeyValue.svelte';
-  import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import ReauthModal from './ReauthModal.svelte';
   import { api, ApiError } from '../../lib/api/client.svelte';
@@ -22,30 +21,64 @@
   const upstream = createQuery(() => ({ queryKey: ['upstream'], queryFn: ({ signal }) => api<Upstream>('/upstream', { signal }) }));
   let u = $derived(upstream.data);
 
-  let form = $state({ emby_base_url: '', backend_username: '', backend_password: '', backend_user_agent: '', backend_authorization_client: '', backend_authorization_device: '', backend_authorization_version: '' });
-  let loadedFrom = $state<string | null>(null);
-  $effect(() => {
-    if (!u || loadedFrom === u.token_updated_at + (u.base_url ?? '')) return;
-    loadedFrom = u.token_updated_at + (u.base_url ?? '');
-    form = {
-      emby_base_url: u.base_url ?? '',
-      backend_username: u.backend_username ?? '',
+  interface UpstreamForm {
+    emby_base_url: string;
+    backend_username: string;
+    backend_password: string;
+    backend_user_agent: string;
+    backend_authorization_client: string;
+    backend_authorization_device: string;
+    backend_authorization_version: string;
+  }
+
+  function formFromUpstream(src: Upstream): UpstreamForm {
+    return {
+      emby_base_url: src.base_url ?? '',
+      backend_username: src.backend_username ?? '',
       backend_password: '',
-      backend_user_agent: u.backend_user_agent ?? '',
-      backend_authorization_client: u.backend_authorization_client ?? '',
-      backend_authorization_device: u.backend_authorization_device ?? '',
-      backend_authorization_version: u.backend_authorization_version ?? '',
+      backend_user_agent: src.backend_user_agent ?? '',
+      backend_authorization_client: src.backend_authorization_client ?? '',
+      backend_authorization_device: src.backend_authorization_device ?? '',
+      backend_authorization_version: src.backend_authorization_version ?? '',
     };
+  }
+
+  // Configuration revision excludes volatile auth rotation fields like token_updated_at.
+  function configRevision(src: Upstream): string {
+    return JSON.stringify(formFromUpstream(src));
+  }
+
+  let form = $state<UpstreamForm>({ emby_base_url: '', backend_username: '', backend_password: '', backend_user_agent: '', backend_authorization_client: '', backend_authorization_device: '', backend_authorization_version: '' });
+  let baseline = $state<string | null>(null);
+  let formKey = $derived(JSON.stringify(form));
+  let dirty = $derived(baseline !== null && formKey !== baseline);
+
+  function syncForm(src: Upstream) {
+    const next = formFromUpstream(src);
+    form = next;
+    baseline = JSON.stringify(next);
+  }
+
+  $effect(() => {
+    if (!u) return;
+    const rev = configRevision(u);
+    if (baseline === null || (!dirty && baseline !== rev)) {
+      syncForm(u);
+    }
   });
 
   let probing = $state(false);
   let probe = $state<{ result?: ProbeResult; error?: string; key: string } | null>(null);
-  let formKey = $derived(JSON.stringify(form));
   let probeValid = $derived(!!probe?.result && probe.key === formKey);
   let confirming = $state(false);
   let force = $state(false);
-  let applyError = $state('');
   let activeMedia = $derived((live.frame?.playbacks.length ?? 0) + (live.frame?.transfers.length ?? 0));
+
+  function resetEdits() {
+    if (!u) return;
+    syncForm(u);
+    probe = null;
+  }
 
   async function runProbe(e: SubmitEvent) {
     e.preventDefault();
@@ -62,11 +95,16 @@
   }
 
   async function apply(ticket: string) {
-    applyError = '';
     try {
       const res = await api<{ cleanup_warning: string; audit_warning?: string; upstream: Upstream }>('/upstream/reconfigure', { method: 'POST', body: { ...form, force }, reauth: ticket });
       confirming = false;
       probe = null;
+      if (res.upstream) {
+        queryClient.setQueryData(['upstream'], res.upstream);
+        syncForm(res.upstream);
+      } else {
+        baseline = null;
+      }
       toast('success', t('upstream.applied'), [res.cleanup_warning, res.audit_warning].filter(Boolean).join(' '));
       void queryClient.invalidateQueries({ queryKey: ['upstream'] });
       void queryClient.invalidateQueries({ queryKey: ['endpoints'] });
@@ -138,10 +176,12 @@
         {/if}
 
         <div class="flex flex-wrap justify-end gap-2">
+          {#if dirty}
+            <Button variant="ghost" onclick={resetEdits}>{t('upstream.reset')}</Button>
+          {/if}
           <Button type="submit" loading={probing}>{t('upstream.probe')}</Button>
-          <Button variant="danger" disabled={!probeValid} onclick={() => { force = false; applyError = ''; confirming = true; }}>{t('upstream.apply')}</Button>
+          <Button variant="danger" disabled={!probeValid} onclick={() => { force = false; confirming = true; }}>{t('upstream.apply')}</Button>
         </div>
-        
       </form>
     </Card>
   </div>
@@ -156,6 +196,5 @@
       <input type="checkbox" class="mt-1" bind:checked={force} />
       <span>{t('upstream.force')}<span class="block text-xs text-ink-3">{t('upstream.force_help')}</span></span>
     </label>
-    {#if applyError}<p class="text-sm text-critical-ink">{applyError}</p>{/if}
   {/snippet}
 </ReauthModal>

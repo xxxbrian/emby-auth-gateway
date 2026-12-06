@@ -36,6 +36,8 @@ export const zh: Record<MessageKey, string> = {
   'common.status': '状态',
   'common.conflict': '已被其他人修改，请刷新后重试',
   'common.action_failed': '操作失败',
+  'common.reload': '刷新页面',
+  'common.page_load_body': '连接已断开或网关刚刚更新。请重试或刷新页面。',
 
   'unit.d': '天',
   'unit.h': '小时',
@@ -52,6 +54,7 @@ export const zh: Record<MessageKey, string> = {
   'live.paused': '已暂停',
 
   'prefs.language': '切换语言',
+  'prefs.language_failed': '无法加载语言包',
   'prefs.theme': '主题',
   'prefs.theme.system': '跟随系统',
   'prefs.theme.light': '浅色',
@@ -652,6 +655,7 @@ export const zh: Record<MessageKey, string> = {
   'upstream.probe_ok': '连接正常 · {latency}',
   'upstream.probe_failed': '连接测试失败',
   'upstream.apply': '应用…',
+  'upstream.reset': '放弃修改',
   'upstream.confirm_title': '应用新的 Emby 连接',
   'upstream.confirm_body': '请确认管理员密码以替换共享的 Emby 登录。网关用户不会被退出。',
   'upstream.active_now': '当前有 {n} 个播放或数据流正在进行。',

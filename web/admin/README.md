@@ -9,5 +9,6 @@ Svelte 5 single-page app embedded into the gateway binary under `/admin`.
 - `bash scripts/run-admin-e2e.sh` – build everything and run the Playwright suite against a fresh gateway
 
 Layout: `src/pages` (one file per section), `src/lib/components` (ui, charts, media, layout),
-`src/lib/i18n` (en/zh dictionaries), `src/lib/api` (client, types, query client),
+`src/lib/i18n` (English built in; Chinese loaded on demand), `src/lib/api` (client, types, query client),
+`src/lib/media.svelte.ts` (batched media lookups in the shared TanStack Query cache),
 `src/lib/live.svelte.ts` (SSE feed), `src/lib/time.svelte.ts` (shared time range).

@@ -5,7 +5,6 @@
   import Card from '../../lib/components/ui/Card.svelte';
   import KeyValue from '../../lib/components/ui/KeyValue.svelte';
   import Badge from '../../lib/components/ui/Badge.svelte';
-  import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
   import type { HistoryStatus, SystemInfo } from '../../lib/api/types';
@@ -63,7 +62,7 @@
         ]}
       />
     {:else if history.error}
-      <ErrorState error={history.error} />
+      <QueryState query={history} />
     {:else}
       <div class="h-40 animate-pulse bg-surface-2"></div>
     {/if}
