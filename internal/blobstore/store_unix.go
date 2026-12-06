@@ -209,34 +209,55 @@ func verifyMarker(root *os.Root, cfg Config) error {
 // produced go: links are never followed or removed, and anything unrecognized is
 // left for an operator. This optional cleanup never fails startup, and the child
 // itself only disappears once it is empty.
+//
+// Every operation is anchored to a descriptor rather than to the name: the child
+// is opened with O_NOFOLLOW and scanned and unlinked through it, and it is
+// removed from the parent only while it still is the directory that was scanned.
+// An operator can rename entries at any time without taking the store lock.
 func cleanupLegacyDir(root *os.Root, cfg Config) {
 	if cfg.CleanupLegacyDir == "" || cfg.CleanupLegacyEntry == nil {
 		return
 	}
-	if st, err := root.Lstat(cfg.CleanupLegacyDir); err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-		return
-	}
-	legacy, err := root.OpenRoot(cfg.CleanupLegacyDir)
+	parent, err := root.Open(".")
 	if err != nil {
 		return
 	}
-	entries, err := readDir(legacy, -1)
+	defer func() { _ = parent.Close() }()
+	// os.Root.OpenFile resolves its final component without honouring O_NOFOLLOW.
+	fd, err := unix.Openat(int(parent.Fd()), cfg.CleanupLegacyDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		_ = legacy.Close()
+		return
+	}
+	legacy := os.NewFile(uintptr(fd), cfg.CleanupLegacyDir)
+	if legacy == nil {
+		_ = unix.Close(fd)
+		return
+	}
+	defer func() { _ = legacy.Close() }()
+	entries, err := legacy.ReadDir(-1)
+	if err != nil {
 		return
 	}
 	for _, entry := range entries {
 		if !cfg.CleanupLegacyEntry(entry) {
 			continue
 		}
-		if info, e := legacy.Lstat(entry.Name()); e == nil && info.Mode().IsRegular() {
-			_ = legacy.Remove(entry.Name())
+		var st unix.Stat_t
+		if unix.Fstatat(fd, entry.Name(), &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+			continue
 		}
+		_ = unix.Unlinkat(fd, entry.Name(), 0)
 	}
-	_ = legacy.Close()
-	// Root.Remove only takes an empty directory, so a child that still holds
-	// unrecognized content stays exactly where the operator left it.
-	_ = root.Remove(cfg.CleanupLegacyDir)
+	// A name that no longer resolves to the scanned directory holds someone
+	// else's data, and AT_REMOVEDIR never unlinks a file or link in its place.
+	var named, scanned unix.Stat_t
+	if unix.Fstatat(int(parent.Fd()), cfg.CleanupLegacyDir, &named, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		return
+	}
+	if unix.Fstat(fd, &scanned) != nil || named.Dev != scanned.Dev || named.Ino != scanned.Ino {
+		return
+	}
+	_ = unix.Unlinkat(int(parent.Fd()), cfg.CleanupLegacyDir, unix.AT_REMOVEDIR)
 }
 
 // resetSubdir recreates the store's data directory. Its data is disposable, but
