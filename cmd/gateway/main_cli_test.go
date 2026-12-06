@@ -242,19 +242,19 @@ func TestInvalidMediaBufferEnvDoesNotAffectUnrelatedCommands(t *testing.T) {
 	}
 }
 
-func TestTerminateRunsHookAndClearsBootstrap(t *testing.T) {
+func TestTerminateClearsBootstrapAfterHookError(t *testing.T) {
 	t.Chdir(t.TempDir())
 	app := newCLIApp()
 	terminated := 0
-	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
+	app.OnTerminate().BindFunc(func(*core.TerminateEvent) error {
 		terminated++
-		return e.Next()
+		return context.DeadlineExceeded
 	})
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)
 	}
-	if err := terminate(app); err != nil {
-		t.Fatal(err)
+	if err := terminate(app); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("terminate = %v, want hook error", err)
 	}
 	if terminated != 1 || app.IsBootstrapped() {
 		t.Fatalf("terminated=%d bootstrapped=%v", terminated, app.IsBootstrapped())

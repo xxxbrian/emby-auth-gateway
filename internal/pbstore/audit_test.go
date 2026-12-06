@@ -84,7 +84,9 @@ func TestAuditQueueReportsDeadlineAndLateDrops(t *testing.T) {
 		defer cancel()
 		time.AfterFunc(2*time.Millisecond, func() { close(releaseReport) })
 		begin := time.Now()
-		queue.close(closeCtx)
+		if err := queue.close(closeCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("close = %v, want deadline exceeded while the writer is active", err)
+		}
 		synctest.Wait()
 		if elapsed := time.Since(begin); len(drops) != 1 || <-drops != (auditDrops{abandoned: 4}) || elapsed != time.Millisecond {
 			t.Errorf("shutdown at %v, want 1ms with 4 abandoned events reported and the sink still stalled", elapsed)

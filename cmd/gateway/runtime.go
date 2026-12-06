@@ -29,6 +29,8 @@ const (
 	historyShutdownLimit  = 11 * time.Second
 )
 
+var errShutdownIncomplete = errors.New("gateway shutdown incomplete")
+
 // gatewayRuntime owns the mounted server. mu gates admissions during shutdown.
 type gatewayRuntime struct {
 	app     core.App
@@ -55,8 +57,8 @@ type gatewayRuntime struct {
 	historyDone   chan struct{}
 }
 
-// bindGatewayRuntime brackets PocketBase v0.40's HTTP shutdown hook (-9999). The second
-// hook releases resources before Next can clear the bootstrap state.
+// bindGatewayRuntime brackets PocketBase v0.40's HTTP shutdown hook (-9999).
+// The second hook allows bootstrap cleanup only after runtime users have stopped.
 func bindGatewayRuntime(app core.App) *gatewayRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &gatewayRuntime{app: app, ctx: ctx, cancel: cancel}
@@ -65,7 +67,11 @@ func bindGatewayRuntime(app core.App) *gatewayRuntime {
 		return event.Next()
 	}})
 	app.OnTerminate().Bind(&hook.Handler[*core.TerminateEvent]{Priority: -9998, Func: func(event *core.TerminateEvent) error {
-		return errors.Join(r.close(), event.Next())
+		err := r.close()
+		if errors.Is(err, errShutdownIncomplete) {
+			return err
+		}
+		return errors.Join(err, event.Next())
 	}})
 	return r
 }
@@ -190,17 +196,26 @@ func (r *gatewayRuntime) close() error {
 			r.closeErr = r.server.Close()
 		}
 		r.closeErr = errors.Join(r.closeErr, r.stopWorkers())
+		if errors.Is(r.closeErr, errShutdownIncomplete) {
+			return
+		}
 		if r.store != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			r.store.CloseAudits(ctx)
+			err := r.store.CloseAudits(ctx)
 			cancel()
+			if err != nil {
+				r.closeErr = errors.Join(r.closeErr, fmt.Errorf("drain gateway audits: %w: %w", errShutdownIncomplete, err))
+				return
+			}
 		}
 		r.emitter.Close()
 		if r.telemetryStop != nil {
-			if err := awaitShutdown(r.telemetryDone, 2*time.Second); err != nil {
-				r.closeErr = errors.Join(r.closeErr, fmt.Errorf("drain telemetry: %w", err))
-			}
+			err := awaitShutdown(r.telemetryDone, 2*time.Second)
 			r.telemetryStop()
+			if err != nil {
+				r.closeErr = errors.Join(r.closeErr, fmt.Errorf("drain telemetry: %w", err))
+				return
+			}
 		}
 		if r.historyStop != nil {
 			r.historyStop()
@@ -213,7 +228,10 @@ func (r *gatewayRuntime) close() error {
 }
 
 func (r *gatewayRuntime) stopWorkers() error {
-	closers := []func() error{r.web.Close, func() error { r.work.Wait(); return nil }}
+	closers := []func() error{func() error {
+		r.work.Wait()
+		return r.web.Close()
+	}}
 	if r.gateway != nil {
 		closers = append(closers, r.gateway.Close)
 	}
@@ -237,7 +255,7 @@ func (r *gatewayRuntime) stopWorkers() error {
 		case closeErr := <-results:
 			err = errors.Join(err, closeErr)
 		case <-deadline:
-			return errors.Join(err, fmt.Errorf("stop gateway workers: %w", context.DeadlineExceeded))
+			return errors.Join(err, fmt.Errorf("stop gateway workers: %w: %w", errShutdownIncomplete, context.DeadlineExceeded))
 		}
 	}
 	return err
@@ -248,6 +266,6 @@ func awaitShutdown(done <-chan struct{}, limit time.Duration) error {
 	case <-done:
 		return nil
 	case <-time.After(limit):
-		return context.DeadlineExceeded
+		return fmt.Errorf("%w: %w", errShutdownIncomplete, context.DeadlineExceeded)
 	}
 }

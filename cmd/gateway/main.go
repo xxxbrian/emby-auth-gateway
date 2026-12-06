@@ -160,11 +160,14 @@ func commandFlagRequested(command *cobra.Command, name string) bool {
 	return flag != nil && flag.Changed
 }
 
-// terminate triggers OnTerminate and always releases the bootstrap state,
-// even when a terminate hook fails without calling Next.
+// terminate triggers OnTerminate and releases bootstrap state after runtime
+// users have stopped, including when a hook returns an ordinary error.
 func terminate(app *pocketbase.PocketBase) error {
 	event := &core.TerminateEvent{App: app}
 	terminateErr := app.OnTerminate().Trigger(event, func(*core.TerminateEvent) error { return nil })
+	if errors.Is(terminateErr, errShutdownIncomplete) {
+		return terminateErr
+	}
 	return errors.Join(terminateErr, app.ClearBootstrap())
 }
 

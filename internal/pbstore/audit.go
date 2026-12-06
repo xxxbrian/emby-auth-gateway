@@ -66,9 +66,10 @@ func (s *Store) RecordAudit(_ context.Context, entry gateway.AuditLog) error {
 	return nil
 }
 
-// CloseAudits stops admission and drains the gateway audit queue until ctx expires.
-func (s *Store) CloseAudits(ctx context.Context) {
-	s.audits.close(ctx)
+// CloseAudits stops admission and drains the gateway audit queue.
+// It returns ctx.Err() if the drain is interrupted before the writer stops.
+func (s *Store) CloseAudits(ctx context.Context) error {
+	return s.audits.close(ctx)
 }
 
 func (q *auditQueue) enqueue(entry gateway.AuditLog) {
@@ -166,7 +167,7 @@ func (q *auditQueue) flush(ctx context.Context) {
 	q.mu.Unlock()
 }
 
-func (q *auditQueue) close(ctx context.Context) {
+func (q *auditQueue) close(ctx context.Context) error {
 	q.mu.Lock()
 	if !q.closed {
 		q.closed = true
@@ -177,17 +178,19 @@ func (q *auditQueue) close(ctx context.Context) {
 	done, cancel := q.done, q.cancel
 	q.mu.Unlock()
 
+	var err error
 	if done != nil {
 		select {
 		case <-done:
 		case <-ctx.Done():
+			err = ctx.Err()
 		}
 	}
 
 	q.mu.Lock()
 	if q.drainFinished {
 		q.mu.Unlock()
-		return
+		return err
 	}
 	q.drainFinished = true
 	q.unreported.add(auditDrops{rejected: q.rejected, abandoned: q.inFlight + q.pendingEvents})
@@ -198,6 +201,7 @@ func (q *auditQueue) close(ctx context.Context) {
 	if cancel != nil {
 		cancel()
 	}
+	return err
 }
 
 // scheduleDropReportLocked allows one report in flight while new drops accumulate.

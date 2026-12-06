@@ -8,12 +8,67 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
+	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 )
+
+func TestGatewayShutdownKeepsResourcesOpenOnMissedJoin(t *testing.T) {
+	app := pocketbase.NewWithConfig(pocketbase.Config{DefaultDataDir: t.TempDir()})
+	if err := app.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.ClearBootstrap() })
+	db := app.ConcurrentDB()
+
+	synctest.Test(t, func(t *testing.T) {
+		runtime := bindGatewayRuntime(app)
+		if err := runtime.beginStartup(); err != nil {
+			t.Fatal(err)
+		}
+		close(runtime.startup)
+		runtime.emitter = observe.NewEmitter(1)
+		defer runtime.emitter.Close()
+		if !runtime.enter() {
+			t.Fatal("producer was not admitted")
+		}
+		release, queried := make(chan struct{}), make(chan error, 1)
+		go func() {
+			defer runtime.work.Done()
+			<-release
+			var value int
+			queried <- db.NewQuery("SELECT 1").Row(&value)
+		}()
+		defer func() {
+			close(release)
+			if err := <-queried; err != nil {
+				t.Errorf("producer could not use PocketBase after the missed join: %v", err)
+			}
+		}()
+		nextCalled := false
+		app.OnTerminate().BindFunc(func(event *core.TerminateEvent) error {
+			nextCalled = true
+			return event.Next()
+		})
+
+		started := time.Now()
+		err := terminate(app)
+		if elapsed := time.Since(started); !errors.Is(err, context.DeadlineExceeded) || elapsed != workerShutdownLimit {
+			t.Errorf("termination returned %v after %s, want deadline after %s", err, elapsed, workerShutdownLimit)
+		}
+		if nextCalled || !app.IsBootstrapped() {
+			t.Errorf("terminate advanced = %t, PocketBase bootstrapped = %t", nextCalled, app.IsBootstrapped())
+		}
+		if !runtime.emitter.TryEmit(observe.Event{}) {
+			t.Error("emitter closed before the producer joined")
+		}
+	})
+}
 
 func TestGatewayShutdownPersistsImmediateRequest(t *testing.T) {
 	t.Setenv(mediaBufferEnabledEnv, "false")
