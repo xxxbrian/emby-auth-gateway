@@ -62,14 +62,8 @@ func TestParseExplicitMediaBufferBudget(t *testing.T) {
 
 func TestMediaBufferDisabledNeverTouchesTheMachine(t *testing.T) {
 	machine := mediaBufferMachineDeps{
-		ReadFile: func(string) ([]byte, error) {
-			t.Fatal("disabled mode read cgroup files")
-			return nil, nil
-		},
-		PhysicalMemory: func() (uint64, error) {
-			t.Fatal("disabled mode discovered physical memory")
-			return 0, nil
-		},
+		ReadFile:       func(string) ([]byte, error) { t.Fatal("disabled mode read cgroup files"); return nil, nil },
+		PhysicalMemory: func() (uint64, error) { t.Fatal("disabled mode discovered physical memory"); return 0, nil },
 	}
 	for _, env := range []mediaBufferEnv{{}, {BudgetSet: true, Budget: 32 << 10}} {
 		controller, err := resolveMediaBufferStartup(env, machine)
@@ -81,14 +75,8 @@ func TestMediaBufferDisabledNeverTouchesTheMachine(t *testing.T) {
 
 func TestMediaBufferExplicitBudgetBypassesDiscovery(t *testing.T) {
 	machine := mediaBufferMachineDeps{
-		ReadFile: func(string) ([]byte, error) {
-			t.Fatal("explicit budget read cgroup files")
-			return nil, nil
-		},
-		PhysicalMemory: func() (uint64, error) {
-			t.Fatal("explicit budget discovered physical memory")
-			return 0, nil
-		},
+		ReadFile:       func(string) ([]byte, error) { t.Fatal("explicit budget read cgroup files"); return nil, nil },
+		PhysicalMemory: func() (uint64, error) { t.Fatal("explicit budget discovered physical memory"); return 0, nil },
 	}
 	env := mediaBufferEnv{Enabled: true, BudgetSet: true, Budget: 2 << 30, GoMemLimit: 1}
 	controller, err := resolveMediaBufferStartup(env, machine)
@@ -464,12 +452,14 @@ func TestInjectMediaBufferStartupStopsBeforeServingAndInjectsController(t *testi
 		t.Fatal("invalid enablement did not fail the parse pass")
 	}
 
-	failing := mediaBufferMachineDeps{
-		ReadFile:       func(string) ([]byte, error) { return nil, errors.New("nothing readable") },
-		PhysicalMemory: func() (uint64, error) { return 0, errors.New("unavailable") },
+	newFailingMachine := func(why string) mediaBufferMachineDeps {
+		return mediaBufferMachineDeps{
+			ReadFile:       func(string) ([]byte, error) { return nil, errors.New(why) },
+			PhysicalMemory: func() (uint64, error) { return 0, errors.New(why) },
+		}
 	}
 	failedInjectionCalled := false
-	err := injectMediaBufferStartup(mediaBufferEnv{Enabled: true}, failing, func(*gateway.MediaBuffer) {
+	err := injectMediaBufferStartup(mediaBufferEnv{Enabled: true}, newFailingMachine("nothing readable"), func(*gateway.MediaBuffer) {
 		failedInjectionCalled = true
 	})
 	if err == nil || failedInjectionCalled {
@@ -477,17 +467,14 @@ func TestInjectMediaBufferStartupStopsBeforeServingAndInjectsController(t *testi
 	}
 
 	injected := false
-	machine := mediaBufferMachineDeps{
-		ReadFile:       func(string) ([]byte, error) { return nil, errors.New("unexpected cgroup discovery") },
-		PhysicalMemory: func() (uint64, error) { return 0, errors.New("unexpected physical memory discovery") },
-	}
+	machine := newFailingMachine("unexpected discovery with an explicit budget")
 	if err := injectMediaBufferStartup(mediaBufferEnv{Enabled: true, BudgetSet: true, Budget: 32 << 10}, machine, func(controller *gateway.MediaBuffer) {
 		injected = controller != nil
 	}); err != nil || !injected {
 		t.Fatalf("error=%v injected=%v", err, injected)
 	}
 
-	if err := injectMediaBufferStartup(mediaBufferEnv{}, failing, func(controller *gateway.MediaBuffer) {
+	if err := injectMediaBufferStartup(mediaBufferEnv{}, newFailingMachine("unreachable while disabled"), func(controller *gateway.MediaBuffer) {
 		if controller != nil {
 			t.Fatal("disabled startup injected a controller")
 		}

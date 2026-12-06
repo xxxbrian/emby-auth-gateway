@@ -315,32 +315,25 @@ func TestPlaybackReportsRetainTranscodingTelemetry(t *testing.T) {
 		t.Fatalf("local playback not negotiated: %+v", body)
 	}
 
-	referenceJob := func() string {
+	playback := func() (telemetry.Playback, bool) {
 		for _, p := range registry.ActivePlaybacks() {
 			if p.SessionID == HashToken("gateway-token") && p.ItemID == "item-1" {
-				if p.Transcoding != nil {
-					return p.Transcoding.JobID
-				}
-				return ""
+				return p, true
 			}
+		}
+		return telemetry.Playback{}, false
+	}
+	referenceJob := func() string {
+		if p, ok := playback(); ok && p.Transcoding != nil {
+			return p.Transcoding.JobID
 		}
 		return ""
 	}
-	waitFor := func(want string) string {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if got := referenceJob(); got == want {
-				return got
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		return referenceJob()
-	}
-
 	const playing = "/Sessions/Playing"
 	post(playing, `{"ItemId":"item-1","PlaySessionId":"`+id+`"}`, http.StatusNoContent)
-	if got := waitFor(id); got != id {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && referenceJob() != id; time.Sleep(5 * time.Millisecond) {
+	}
+	if got := referenceJob(); got != id {
 		t.Fatalf("initial conversion reference = %q, want %q", got, id)
 	}
 
@@ -354,23 +347,13 @@ func TestPlaybackReportsRetainTranscodingTelemetry(t *testing.T) {
 
 	// A stop ends the playback even without the conversion id.
 	post(playing+"/Stopped", `{"ItemId":"item-1"}`, http.StatusNoContent)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		present := false
-		for _, p := range registry.ActivePlaybacks() {
-			if p.SessionID == HashToken("gateway-token") && p.ItemID == "item-1" {
-				present = true
-			}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, ok := playback(); !ok {
+			return
 		}
-		if !present {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	for _, p := range registry.ActivePlaybacks() {
-		if p.SessionID == HashToken("gateway-token") && p.ItemID == "item-1" {
-			t.Fatalf("stopped playback still active: %+v", p)
-		}
+	if p, ok := playback(); ok {
+		t.Fatalf("stopped playback still active: %+v", p)
 	}
 }
 
