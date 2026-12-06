@@ -28,11 +28,7 @@ func TestPublishObservationIncludesMetricsOnce(t *testing.T) {
 // Observation used to copy up to 16384 cache keys under m.mu, blocking Open,
 // serveInput and worker callbacks. Grouping belongs to the catalog.
 func TestCacheSizesByJob(t *testing.T) {
-	c, err := openAudioCache(t.TempDir(), 4096)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
+	c := newTestCache(t, 4096)
 	for key, size := range map[string]int{"job-a/0": 100, "job-a/1": 200, "retired/0": 999, "noindex": 1} {
 		if err := c.store(key, make([]byte, size)); err != nil {
 			t.Fatal(err)

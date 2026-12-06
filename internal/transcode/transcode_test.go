@@ -373,11 +373,7 @@ func TestRealFFmpegWindows(t *testing.T) {
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, path) }))
 	defer server.Close()
-	cache, err := openAudioCache(t.TempDir(), 32<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = cache.Close() }()
+	cache := newTestCache(t, 32<<20)
 	var firstTracks []movieTrack
 	var initData []byte
 	for _, start := range []int{0, 4, 1} {
@@ -426,11 +422,7 @@ func TestRealFFmpegWindows(t *testing.T) {
 	}
 }
 func TestCachePinsAndReservation(t *testing.T) {
-	c, err := openAudioCache(t.TempDir(), 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
+	c := newTestCache(t, 8)
 	if err := c.store("a", []byte("12345678")); err != nil {
 		t.Fatal(err)
 	}
@@ -463,11 +455,7 @@ func TestCachePinsAndReservation(t *testing.T) {
 }
 
 func TestCacheProtectsPendingDemand(t *testing.T) {
-	c, err := openAudioCache(t.TempDir(), 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
+	c := newTestCache(t, 8)
 	c.protect("wanted", 1)
 	if err := c.store("wanted", []byte("12345678")); err != nil {
 		t.Fatal(err)
@@ -490,11 +478,7 @@ func TestCacheProtectsPendingDemand(t *testing.T) {
 }
 
 func TestCacheRetiredLeaseKeepsPinnedAccounting(t *testing.T) {
-	c, err := openAudioCache(t.TempDir(), 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
+	c := newTestCache(t, 16)
 	if err := c.store("job/0", []byte("12345678")); err != nil {
 		t.Fatal(err)
 	}

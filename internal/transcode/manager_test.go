@@ -312,11 +312,7 @@ func TestServeInputRejectsMalformedRanges(t *testing.T) {
 // TestCanceledGenerationCannotPublish covers the gap between the run's validity
 // check and catalog publication.
 func TestCanceledGenerationCannotPublish(t *testing.T) {
-	c, err := openAudioCache(t.TempDir(), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close() }()
+	c := newTestCache(t, 1<<20)
 	w, err := c.begin("job/0")
 	if err != nil {
 		t.Fatal(err)

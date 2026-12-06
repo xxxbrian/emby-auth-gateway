@@ -209,10 +209,9 @@ func resetSubdir(root *os.Root, subdir string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = nested.Close() }()
 	content, readErr := nested.ReadFile(subdirMarker)
-	owned := readErr == nil && string(content) == cfgMarker
-	_ = nested.Close()
-	if !owned {
+	if readErr != nil || string(content) != cfgMarker {
 		if entries, e := readDir(nested, 1); e != nil || len(entries) != 0 {
 			return fmt.Errorf("cache data directory is not empty or gateway-owned")
 		}

@@ -45,6 +45,7 @@ type Manager struct {
 	wg          sync.WaitGroup
 	observation atomic.Pointer[Observation]
 	recent      []JobView
+	pending     []func()
 }
 
 type prepareAttempt struct {
@@ -101,6 +102,17 @@ type demand struct {
 	count int
 	order uint64
 	err   error
+}
+
+// unlockRetired parks nothing further, then retires the bytes end() set aside so
+// no unlink ever runs while m.mu is held.
+func (m *Manager) unlockRetired() {
+	parked := m.pending
+	m.pending = nil
+	m.mu.Unlock()
+	for _, cleanup := range parked {
+		cleanup()
+	}
 }
 
 func New(ctx context.Context, cfg Config) (*Manager, error) {
@@ -228,20 +240,13 @@ func (m *Manager) Create(identity Identity, source Source, plan Plan, start int6
 	if source.Open == nil || identity.Owner == "" || plan.AudioCodec != "copy" && !m.decoders[plan.Audio.Codec] {
 		return "", ErrUnsupported
 	}
-	var cleanups []func()
 	m.mu.Lock()
+	defer m.unlockRetired()
 	if m.closed {
-		m.mu.Unlock()
 		return "", ErrNotFound
 	}
 	now := m.now()
-	cleanups = append(cleanups, m.reapExpiredLocked(now)...)
-	defer func() {
-		m.mu.Unlock()
-		for _, cleanup := range cleanups {
-			cleanup()
-		}
-	}()
+	m.reapExpiredLocked(now)
 	ownerCap := m.deps.maxJobsPerOwner
 	if ownerCap <= 0 {
 		ownerCap = defaultMaxJobsPerOwner(m.cfg.MaxJobs)
@@ -253,8 +258,7 @@ func (m *Manager) Create(identity Identity, source Source, plan Plan, start int6
 		}
 	}
 	if ownerCount >= ownerCap || len(m.jobs) >= m.cfg.MaxJobs {
-		if cleanup, ok := m.evictOldestIdleOwnerJobLocked(identity.Owner); ok {
-			cleanups = append(cleanups, cleanup)
+		if m.evictOldestIdleOwnerJobLocked(identity.Owner) {
 			ownerCount--
 		}
 	}
@@ -288,18 +292,16 @@ func (m *Manager) jobExpiredLocked(j *job, now time.Time) bool {
 	return now.Sub(j.lastUse) > ttl
 }
 
-// reapExpiredLocked detaches expired jobs and returns their cache cleanups.
-func (m *Manager) reapExpiredLocked(now time.Time) []func() {
-	var cleanups []func()
+// reapExpiredLocked detaches expired jobs, parking their cache cleanups.
+func (m *Manager) reapExpiredLocked(now time.Time) {
 	for _, j := range sortedJobs(m.jobs) {
 		if m.jobExpiredLocked(j, now) {
-			cleanups = append(cleanups, m.end(j))
+			m.end(j)
 		}
 	}
-	return cleanups
 }
 
-func (m *Manager) evictOldestIdleOwnerJobLocked(owner string) (func(), bool) {
+func (m *Manager) evictOldestIdleOwnerJobLocked(owner string) bool {
 	var oldest *job
 	for _, j := range m.jobs {
 		if j.identity.Owner != owner || !m.isIdleLocked(j) {
@@ -311,9 +313,10 @@ func (m *Manager) evictOldestIdleOwnerJobLocked(owner string) (func(), bool) {
 		}
 	}
 	if oldest == nil {
-		return nil, false
+		return false
 	}
-	return m.end(oldest), true
+	m.end(oldest)
+	return true
 }
 
 func (m *Manager) get(owner, id string) (*job, error) {
@@ -583,23 +586,13 @@ func (*memoryFile) Close() error { return nil }
 
 func (m *Manager) StopEncoding(owner, id string) bool {
 	m.mu.Lock()
-	var cleanup func()
-	defer func() {
-		m.mu.Unlock()
-		if cleanup != nil {
-			cleanup()
-		}
-	}()
+	defer m.unlockRetired()
 	j, err := m.get(owner, id)
 	if err != nil {
 		return false
 	}
-	if j.retireOnStop {
-		cleanup = m.end(j)
-		return true
-	}
-	if replacement, err := m.get(owner, j.replacement); err == nil && replacement.identity.ItemID == j.identity.ItemID {
-		cleanup = m.end(j)
+	if replacement, err := m.get(owner, j.replacement); j.retireOnStop || err == nil && replacement.identity.ItemID == j.identity.ItemID {
+		m.end(j)
 		return true
 	}
 	j.generation++
@@ -629,13 +622,7 @@ func (m *Manager) StopEncoding(owner, id string) bool {
 // The old plan remains usable until the client explicitly stops its encoding.
 func (m *Manager) LinkReplacement(owner, previousID, nextID string) {
 	m.mu.Lock()
-	var cleanup func()
-	defer func() {
-		m.mu.Unlock()
-		if cleanup != nil {
-			cleanup()
-		}
-	}()
+	defer m.unlockRetired()
 	previous, e1 := m.get(owner, previousID)
 	next, e2 := m.get(owner, nextID)
 	if e1 != nil || e2 != nil || previous == next || previous.identity.ItemID != next.identity.ItemID {
@@ -644,7 +631,7 @@ func (m *Manager) LinkReplacement(owner, previousID, nextID string) {
 	previous.replacement = nextID
 	next.playbackID = previous.playbackID
 	if previous.stopRequested {
-		cleanup = m.end(previous)
+		m.end(previous)
 	}
 }
 
@@ -653,20 +640,14 @@ func (m *Manager) LinkReplacement(owner, previousID, nextID string) {
 // upstream fallback). If stop-encoding already arrived, the old plan ends now.
 func (m *Manager) RetireOnStop(owner, id, itemID string) {
 	m.mu.Lock()
-	var cleanup func()
-	defer func() {
-		m.mu.Unlock()
-		if cleanup != nil {
-			cleanup()
-		}
-	}()
+	defer m.unlockRetired()
 	j, err := m.get(owner, id)
 	if err != nil || j.identity.ItemID != itemID {
 		return
 	}
 	j.retireOnStop = true
 	if j.stopRequested {
-		cleanup = m.end(j)
+		m.end(j)
 	}
 }
 
@@ -679,13 +660,7 @@ func (m *Manager) RetireSuperseded(owner, itemID, activeID string, directPlaySta
 		return
 	}
 	m.mu.Lock()
-	var cleanups []func()
-	defer func() {
-		m.mu.Unlock()
-		for _, cleanup := range cleanups {
-			cleanup()
-		}
-	}()
+	defer m.unlockRetired()
 	if strings.HasPrefix(activeID, "eag-") {
 		active, err := m.get(owner, activeID)
 		if err != nil || active.identity.ItemID != itemID {
@@ -697,28 +672,25 @@ func (m *Manager) RetireSuperseded(owner, itemID, activeID string, directPlaySta
 			continue
 		}
 		if j.retireOnStop || (directPlayStart && m.isIdleLocked(j)) {
-			cleanups = append(cleanups, m.end(j))
+			m.end(j)
 		}
 	}
 }
 
 func (m *Manager) End(owner, id string) bool {
 	m.mu.Lock()
+	defer m.unlockRetired()
 	j, err := m.get(owner, id)
 	if err != nil {
-		m.mu.Unlock()
 		return false
 	}
-	cleanup := m.end(j)
-	m.mu.Unlock()
-	cleanup()
+	m.end(j)
 	return true
 }
 
-// end detaches j from the manager. It returns the cleanup that retires the job's
-// cached segments; callers run it after releasing m.mu because retiring bytes
-// has to stay off the manager lock.
-func (m *Manager) end(j *job) func() {
+// end detaches j and parks its segment retirement, which unlockRetired runs once
+// m.mu is released.
+func (m *Manager) end(j *job) {
 	j.closed = true
 	j.state = "stopped"
 	if j.terminalFailure != "" {
@@ -735,20 +707,16 @@ func (m *Manager) end(j *job) func() {
 	if len(m.recent) > 100 {
 		m.recent = append([]JobView(nil), m.recent[len(m.recent)-100:]...)
 	}
-	return m.cache.RetirePrefix(j.id + "/")
+	m.pending = append(m.pending, m.cache.RetirePrefix(j.id+"/"))
 }
 
 func (m *Manager) EndOwner(owner string) {
 	m.mu.Lock()
-	var cleanups []func()
+	defer m.unlockRetired()
 	for _, j := range m.jobs {
 		if j.identity.Owner == owner {
-			cleanups = append(cleanups, m.end(j))
+			m.end(j)
 		}
-	}
-	m.mu.Unlock()
-	for _, cleanup := range cleanups {
-		cleanup()
 	}
 }
 
@@ -779,14 +747,10 @@ func (m *Manager) sweepOnce() {
 			cancel()
 		}
 		m.mu.Lock()
-		var cleanup func()
 		if !j.closed && (!valid[j.identity.Owner] || m.jobExpiredLocked(j, now)) {
-			cleanup = m.end(j)
+			m.end(j)
 		}
-		m.mu.Unlock()
-		if cleanup != nil {
-			cleanup()
-		}
+		m.unlockRetired()
 	}
 }
 
@@ -834,17 +798,20 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
-	var cleanups []func()
 	for _, j := range m.jobs {
-		cleanups = append(cleanups, m.end(j))
+		m.end(j)
 	}
+	parked := m.pending
+	m.pending = nil
 	m.cancel()
 	m.mu.Unlock()
 	if m.server != nil {
 		_ = m.server.Close()
 	}
+	// Runs still winding down may be writing segments, so nothing is retired
+	// until every goroutine has joined.
 	m.wg.Wait()
-	for _, cleanup := range cleanups {
+	for _, cleanup := range parked {
 		cleanup()
 	}
 	return m.cache.Close()
