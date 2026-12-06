@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -108,6 +107,7 @@ type pageChildCounts struct {
 	remaining int
 	cached    map[string]int
 	observed  map[string]int
+	inventory map[string]int
 }
 
 func newPageChildCounts() *pageChildCounts {
@@ -175,7 +175,7 @@ func (c *pageChildCounts) apply(ctx context.Context, ex *proxyExchange, items []
 func (c *pageChildCounts) lookup(ctx context.Context, ex *proxyExchange, kind, id string) int {
 	key := episodeCountKey(kind, id)
 	count := c.known(key)
-	if _, tried := c.observed[key]; count <= 0 && ex.r != nil && c.remaining > 0 && !tried {
+	if _, tried := c.observed[key]; count <= 0 && c.inventory == nil && ex.r != nil && c.remaining > 0 && !tried {
 		c.remaining--
 		count = ex.server.fetchItemChildCount(ctx, ex, id)
 		c.observed[key] = count
@@ -190,33 +190,81 @@ func (c *pageChildCounts) resolveMembership(ctx context.Context, ex *proxyExchan
 		id, _ := stringField(item, "Id")
 		kind, _ := stringField(item, "Type")
 		aggregate := aggregateForItem(item, id, aggregates)
-		if aggregate == nil || aggregate.PlayedCount == 0 {
+		if id == "" || aggregate == nil || aggregate.PlayedCount == 0 {
 			continue
 		}
 		key := episodeCountKey(kind, id)
 		observed, resolved := c.observed[key]
 		if itemChildCount(item) == 0 && (!resolved || observed < 0) && c.cached[key] == 0 {
-			missing[key] = id
+			missing[id] = kind
 		}
 	}
-	for batch := range slices.Chunk(slices.Sorted(maps.Keys(missing)), aggregateChildCountLookups) {
-		var group sync.WaitGroup
-		var totals [aggregateChildCountLookups]int
-		for index, key := range batch {
-			group.Go(func() {
-				probe := *ex
-				totals[index] = ex.server.fetchItemChildCount(ctx, &probe, missing[key])
-			})
+	if len(missing) == 0 {
+		return nil
+	}
+	if c.inventory == nil {
+		upstream := ex.upstream
+		query := url.Values{"Fields": {"RecursiveItemCount,ChildCount"}, "EnableImages": {"false"}, "EnableUserData": {"true"}}
+		for ids := range slices.Chunk(slices.Sorted(maps.Keys(missing)), personalIDBatchLimit) {
+			batch, err := ex.server.fetchIDResolutionBatch(ctx, ex, upstream, query, ids)
+			if err != nil {
+				return err
+			}
+			upstream = batch.upstream
+			for _, item := range batch.items {
+				id, _ := stringField(item, "Id")
+				kind, _ := stringField(item, "Type")
+				if count := itemChildCount(item); count > 0 && strings.EqualFold(kind, missing[id]) {
+					c.observed[episodeCountKey(kind, id)] = count
+					delete(missing, id)
+				}
+			}
 		}
-		group.Wait()
-		for index, key := range batch {
-			count := totals[index]
-			if count < 0 {
+		if len(missing) != 0 {
+			if err := c.loadEpisodeInventory(ctx, ex.forUpstream(upstream)); err != nil {
+				return err
+			}
+		}
+	}
+	for id, kind := range missing {
+		key := episodeCountKey(kind, id)
+		c.observed[key] = c.inventory[key]
+	}
+	return nil
+}
+
+func (c *pageChildCounts) loadEpisodeInventory(ctx context.Context, ex *proxyExchange) error {
+	query := url.Values{"Recursive": {"true"}, "IncludeItemTypes": {"Episode"}, "Fields": {"SeriesId,SeasonId"},
+		"EnableImages": {"false"}, "EnableUserData": {"false"}, "SortBy": {"Id"}}
+	totals, seen := map[string]int{}, map[string]bool{}
+	total, upstream := -1, ex.upstream
+	path := userItemsPath(ex.session.SyntheticUserID)
+	for start := 0; start != total; {
+		value, status, snapshot, err := ex.server.fetchEpisodePage(ctx, ex, path, query, upstream, start)
+		result, _ := value.(map[string]any)
+		rows, listed := result["Items"].([]any)
+		count, known := totalRecordCount(value)
+		if err != nil || status < 200 || status >= 300 || !listed || !known || len(rows) > personalScanBatchLimit || count < start+len(rows) ||
+			(start > 0 && (count != total || upstream != snapshot)) || (len(rows) == 0 && start < count) {
+			return errPersonalUpstream
+		}
+		total, upstream = count, snapshot
+		for _, row := range rows {
+			item, _ := row.(map[string]any)
+			id, _ := stringField(item, "Id")
+			kind, _ := stringField(item, "Type")
+			series, _ := stringField(item, "SeriesId")
+			season, _ := stringField(item, "SeasonId")
+			if id == "" || seen[id] || !strings.EqualFold(kind, "Episode") || series == "" || season == "" {
 				return errPersonalUpstream
 			}
-			c.observed[key] = count
+			seen[id] = true
+			totals[episodeCountKey("Series", series)]++
+			totals[episodeCountKey("Season", season)]++
 		}
+		start += len(rows)
 	}
+	c.inventory = totals
 	return nil
 }
 
@@ -227,7 +275,7 @@ func (c *pageChildCounts) episodeTotal(item map[string]any) int {
 }
 
 func (c *pageChildCounts) known(key string) int {
-	return cmp.Or(max(c.observed[key], 0), c.cached[key])
+	return cmp.Or(max(c.observed[key], 0), c.cached[key], c.inventory[key])
 }
 
 func (c *pageChildCounts) save(ctx context.Context, store Store) {
@@ -268,11 +316,11 @@ func (s *Server) writeCandidatePage(ex *proxyExchange, page localPage, entries [
 		s.noteOverlayFailure(ctx, ex)
 	}
 	counts.save(ctx, s.store)
-	stripCandidateIdentityFields(entries, ex.r.URL.Query())
 	for index, entry := range entries {
 		entries[index].item = entry.projection
 	}
 	items := s.rewritePersonalPage(ctx, ex, entries, aggregates)
+	stripCandidateEvidenceFields(entries, ex.r.URL.Query())
 	writeJSON(ex.w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
 }
 

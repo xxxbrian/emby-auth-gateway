@@ -181,15 +181,16 @@ func (s *Server) refreshCandidatePage(ex *proxyExchange, page []resolvedItem, ve
 	return stale, nil
 }
 
-func stripCandidateIdentityFields(page []resolvedItem, query url.Values) {
+func stripCandidateEvidenceFields(page []resolvedItem, query url.Values) {
 	if !hasExplicitItemFields(query) {
 		return
 	}
 	requested := lowerSet(splitFilterValues(queryValuesFold(query, "Fields")))
+	evidence := lowerSet(strings.Split(itemResolutionEvidence, ","))
 	for _, entry := range page {
 		maps.DeleteFunc(entry.projection, func(field string, _ any) bool {
 			field = strings.ToLower(field)
-			return (field == "path" || field == "providerids") && !requested[field]
+			return field != "type" && evidence[field] && !requested[field]
 		})
 	}
 }

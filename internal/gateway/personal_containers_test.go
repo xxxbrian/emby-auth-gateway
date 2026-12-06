@@ -598,9 +598,19 @@ func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
 	}
 	for _, filter := range []string{"IsFavorite=false", "IsPlayed=false"} {
 		t.Run(filter, func(t *testing.T) {
-			var countLookups atomic.Int32
+			var countLookups, bulkLookups atomic.Int32
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Get("ParentId") != "" {
+				query := r.URL.Query()
+				if query.Has("Ids") {
+					bulkLookups.Add(1)
+					rows := []map[string]any{}
+					for id := range strings.SplitSeq(query.Get("Ids"), ",") {
+						rows = append(rows, map[string]any{"Id": id, "Type": "Series", "RecursiveItemCount": 2})
+					}
+					writeTestJSON(w, map[string]any{"TotalRecordCount": len(rows), "Items": rows})
+					return
+				}
+				if query.Get("ParentId") != "" {
 					countLookups.Add(1)
 					writeTestJSON(w, map[string]any{"TotalRecordCount": 2, "Items": []any{}})
 					return
@@ -642,8 +652,12 @@ func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
 				!slices.Equal(itemIDsFromResponse(body["Items"].([]any)), []string{"2", "3", "4"}) {
 				t.Fatalf("filter %q status = %d, body = %#v, want requested page and full total", filter, resp.StatusCode, body)
 			}
-			if got := countLookups.Load(); got != 3 {
-				t.Fatalf("episode count lookups = %d, want one per visible container", got)
+			wantBulk, wantIndividual := int32(0), int32(3)
+			if filter == "IsPlayed=false" {
+				wantBulk, wantIndividual = 1, 0
+			}
+			if bulkLookups.Load() != wantBulk || countLookups.Load() != wantIndividual {
+				t.Fatalf("bulk lookups = %d, individual lookups = %d, want %d, %d", bulkLookups.Load(), countLookups.Load(), wantBulk, wantIndividual)
 			}
 		})
 	}

@@ -16,6 +16,8 @@ import (
 
 var errPersonalUpstream = errors.New("personal upstream unavailable")
 
+const itemResolutionEvidence = "Type,MediaType,SeriesId,SeasonId,RecursiveItemCount,ChildCount,SortName,Path,ProviderIds"
+
 func writePersonalError(w http.ResponseWriter, storeMessage string, err error) {
 	if errors.Is(err, ErrStoreUnavailable) {
 		http.Error(w, storeMessage, http.StatusInternalServerError)
@@ -89,11 +91,10 @@ func (s *Server) fetchIDResolutionBatch(ctx context.Context, ex *proxyExchange, 
 func (req itemResolutionRequest) projections() (projection, verification url.Values) {
 	projection = queryForIDResolution(req.query, true)
 	verification = queryForBackendMembership(projection)
-	const evidence = "Type,MediaType,SeriesId,SeasonId,RecursiveItemCount,ChildCount,SortName,Path,ProviderIds"
-	verification.Set("Fields", evidence)
+	verification.Set("Fields", itemResolutionEvidence)
 	appendResolutionFields(verification, req.sortBy)
 	if hasExplicitItemFields(projection) {
-		projection.Add("Fields", evidence)
+		projection.Add("Fields", itemResolutionEvidence)
 		appendResolutionFields(projection, req.sortBy)
 	}
 	return projection, verification
@@ -323,6 +324,14 @@ func idResolutionResponseComplete(value any, requested map[string]bool, items []
 	return true
 }
 
+func (s *Server) fetchEpisodePage(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values, upstream upstreamRequestSnapshot, start int) (any, int, upstreamRequestSnapshot, error) {
+	q := cloneQuery(baseQuery)
+	q.Set("StartIndex", strconv.Itoa(start))
+	q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
+	q.Set("EnableTotalRecordCount", "true")
+	return s.fetchBackendJSONFrom(ctx, ex, upstream, path, q.Encode())
+}
+
 func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values) ([]map[string]any, bool, upstreamRequestSnapshot) {
 	upstream := ex.upstream
 	if upstream.baseURL == "" {
@@ -339,11 +348,7 @@ func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, p
 		start = 0
 	)
 	for start < personalScanItemLimit && ctx.Err() == nil {
-		q := cloneQuery(baseQuery)
-		q.Set("StartIndex", strconv.Itoa(start))
-		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
-		q.Set("EnableTotalRecordCount", "true")
-		value, status, snap, err := s.fetchBackendJSONFrom(ctx, ex, upstream, path, q.Encode())
+		value, status, snap, err := s.fetchEpisodePage(ctx, ex, path, baseQuery, upstream, start)
 		if start > 0 && snap != upstream {
 			return nil, false, snap
 		}
