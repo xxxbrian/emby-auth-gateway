@@ -3208,7 +3208,7 @@ func itemIDsFromResponse(items []any) []string {
 }
 
 func TestNextUpUsesGatewaySeriesState(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
 			t.Fatalf("unexpected backend request %s", r.URL.String())
 		}
@@ -3251,7 +3251,7 @@ func TestNextUpContinuesFromLatestWatchedNotFirstUnplayed(t *testing.T) {
 			"UserData":          map[string]any{},
 		})
 	}
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
 			t.Fatalf("unexpected backend request %s", r.URL.String())
 		}
@@ -3360,7 +3360,7 @@ func TestStoppedPlaybackEnrichesIncompleteEpisodeMetadataForNextUp(t *testing.T)
 		})
 	}
 	var itemLookups int
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/emby/Users/backend-user/Items/ep-9":
 			itemLookups++

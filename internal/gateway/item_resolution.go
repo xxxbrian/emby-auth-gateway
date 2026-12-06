@@ -45,10 +45,37 @@ type itemResolutionRequest struct {
 	sortBy           []string
 	match            func(map[string]any) bool
 	learnChildCounts bool
-	// preloaded, when non-nil, reconciles caller-owned states by ID instead of
-	// loading each state from the store.
-	preloaded     map[string]*PlaybackState
-	failSoftStore bool
+}
+
+type itemResolutionBatch struct {
+	items         []map[string]any
+	upstream      upstreamRequestSnapshot
+	orphanMissing bool
+}
+
+func (s *Server) fetchIDResolutionBatch(ctx context.Context, ex *proxyExchange, upstream upstreamRequestSnapshot, query url.Values, ids []string) (itemResolutionBatch, error) {
+	requested := setIDResolutionBatch(query, ids)
+	if upstream.baseURL == "" {
+		var err error
+		upstream, err = s.personalUpstreamSnapshot(ctx, ex.session)
+		if err != nil {
+			return itemResolutionBatch{}, fmt.Errorf("%w: %w", errPersonalUpstream, err)
+		}
+	}
+	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, upstream, userItemsPath(ex.session.SyntheticUserID), query.Encode())
+	batch := itemResolutionBatch{upstream: upstream}
+	if err != nil {
+		return batch, fmt.Errorf("%w: %w", errPersonalUpstream, err)
+	}
+	if status < 200 || status >= 300 {
+		return batch, fmt.Errorf("%w: backend status %d", errPersonalUpstream, status)
+	}
+	batch.items = extractItems(value)
+	if batch.items == nil {
+		return batch, fmt.Errorf("%w: invalid item list", errPersonalUpstream)
+	}
+	batch.orphanMissing = !hasLibraryScope(query) && idResolutionResponseComplete(value, requested, batch.items)
+	return batch, nil
 }
 
 // resolveItemsByID batch-fetches requested item IDs from upstream, enforces
@@ -70,54 +97,33 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("%w: %w", errPersonalUpstream, err)
 		}
-		requested := setIDResolutionBatch(q, batchIDs)
-		value, status, upstream, err := s.fetchBackendJSON(ctx, ex, userItemsPath(session.SyntheticUserID), q.Encode())
+		batch, err := s.fetchIDResolutionBatch(ctx, ex, upstreamRequestSnapshot{}, q, batchIDs)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errPersonalUpstream, err)
-		}
-		if status < 200 || status >= 300 {
-			return nil, fmt.Errorf("%w: backend status %d", errPersonalUpstream, status)
-		}
-		items := extractItems(value)
-		if items == nil {
-			return nil, fmt.Errorf("%w: invalid item list", errPersonalUpstream)
+			return nil, err
 		}
 		if req.learnChildCounts {
-			learnChildCountsFromItems(ctx, s.store, session, items)
+			learnChildCountsFromItems(ctx, s.store, session, batch.items)
 		}
-		byID := resolvedItemsByID(items)
-		orphanMissing := !hasLibraryScope(q) && idResolutionResponseComplete(value, requested, items)
+		byID := resolvedItemsByID(batch.items)
 		for _, id := range batchIDs {
 			item, ok := byID[id]
-			if !ok && !orphanMissing {
+			if !ok && !batch.orphanMissing {
 				continue
 			}
 			if ok && req.match != nil && !req.match(item) {
 				continue
 			}
-			var state *PlaybackState
-			if req.preloaded != nil {
-				state = req.preloaded[id]
-				if state == nil {
-					continue
-				}
-				state.SyntheticUserID = session.SyntheticUserID
-			} else {
-				found, err := s.store.FindPlaybackState(ctx, session.GatewayUserID, id)
-				if err != nil && !errors.Is(err, ErrNotFound) {
-					return nil, fmt.Errorf("%w: load playback state: %w", ErrStoreUnavailable, err)
-				}
-				if err == nil && found == nil {
-					return nil, fmt.Errorf("%w: find playback state returned nil", ErrStoreUnavailable)
-				}
-				if found != nil {
-					found.SyntheticUserID = session.SyntheticUserID
-					state = found
-				}
+			state, err := s.store.FindPlaybackState(ctx, session.GatewayUserID, id)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return nil, fmt.Errorf("%w: load playback state: %w", ErrStoreUnavailable, err)
+			}
+			if err == nil && state == nil {
+				return nil, fmt.Errorf("%w: find playback state returned nil", ErrStoreUnavailable)
 			}
 			if state != nil {
+				state.SyntheticUserID = session.SyntheticUserID
 				outcome, err := s.reconcileReadState(ctx, state, item, ok, now)
-				if err != nil && !req.failSoftStore {
+				if err != nil {
 					return nil, fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
 				}
 				if outcome != resolutionKeep {
@@ -129,7 +135,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 			if !ok {
 				continue
 			}
-			out = append(out, resolvedItem{item: item, state: *state, upstream: upstream})
+			out = append(out, resolvedItem{item: item, state: *state, upstream: batch.upstream})
 		}
 	}
 	return out, nil
@@ -220,29 +226,34 @@ func idResolutionResponseComplete(value any, requested map[string]bool, items []
 	return true
 }
 
-func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values) ([]map[string]any, bool, upstreamRequestSnapshot, bool) {
+func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, path string, baseQuery url.Values) ([]map[string]any, bool, upstreamRequestSnapshot) {
+	upstream := ex.upstream
+	if upstream.baseURL == "" {
+		var err error
+		upstream, err = s.personalUpstreamSnapshot(ctx, ex.session)
+		if err != nil {
+			return nil, false, upstream
+		}
+	}
 	var (
-		all      []map[string]any
-		seen     = map[string]bool{}
-		upstream upstreamRequestSnapshot
-		total    = -1
-		start    = 0
+		all   []map[string]any
+		seen  = map[string]bool{}
+		total = -1
+		start = 0
 	)
-	for start < personalScanItemLimit {
+	for start < personalScanItemLimit && ctx.Err() == nil {
 		q := cloneQuery(baseQuery)
 		q.Set("StartIndex", strconv.Itoa(start))
 		q.Set("Limit", strconv.Itoa(personalScanBatchLimit))
 		q.Set("EnableTotalRecordCount", "true")
-		value, status, snap, err := s.fetchBackendJSON(ctx, ex, path, q.Encode())
+		value, status, snap, err := s.fetchBackendJSONFrom(ctx, ex, upstream, path, q.Encode())
+		if start > 0 && snap != upstream {
+			return nil, false, snap
+		}
 		if err != nil || status < 200 || status >= 300 {
-			if start == 0 {
-				return nil, false, snap, false
-			}
-			return all, false, upstream, true
+			return all, false, snap
 		}
-		if start == 0 {
-			upstream = snap
-		}
+		upstream = snap
 		if n, ok := totalRecordCount(value); ok {
 			if n < 0 || n > personalScanItemLimit || (total >= 0 && n != total) {
 				break
@@ -260,20 +271,20 @@ func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, p
 			item, _ := row.(map[string]any)
 			id, _ := stringField(item, "Id")
 			if id == "" || seen[id] {
-				return all, false, upstream, true
+				return all, false, upstream
 			}
 			seen[id] = true
 			all = append(all, item)
 		}
 		if total >= 0 && len(all) == total {
-			return all, true, upstream, true
+			return all, true, upstream
 		}
 		if len(batch) == 0 || (total < 0 && len(batch) < personalScanBatchLimit) {
 			break
 		}
 		start += len(batch)
 	}
-	return all, false, upstream, true
+	return all, false, upstream
 }
 
 func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {
