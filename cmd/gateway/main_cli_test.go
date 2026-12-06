@@ -510,6 +510,21 @@ func gatewayCLIOutput(t *testing.T, args ...string) ([]byte, error) {
 	return output, err
 }
 
+func TestDirectCommandsIgnoreInvalidServiceEnvironment(t *testing.T) {
+	// Service settings parse when serve starts, never for direct commands:
+	// an environment that would fail startup must not affect setup, version,
+	// or superuser argument validation, and still must not bootstrap.
+	t.Setenv("GATEWAY_MEDIA_BUFFER_ENABLED", "not-a-boolean")
+	t.Setenv("GATEWAY_AUDIO_TRANSCODING_ENABLED", "not-a-boolean")
+	dataDir := filepath.Join(t.TempDir(), "data")
+	assertGatewayCLIExitCode(t, 0, "version")
+	assertGatewayCLIExitCode(t, 1, "setup", "unknown")
+	assertGatewayCLIExitCode(t, 1, "--dir", dataDir, "retired-command")
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("invalid service environment caused a bootstrap: %v", err)
+	}
+}
+
 func assertGatewayUserInDataDir(t *testing.T, dataDir, username string, want bool) {
 	t.Helper()
 	app := pocketbase.NewWithConfig(pocketbase.Config{DefaultDataDir: dataDir})
