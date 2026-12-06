@@ -199,6 +199,11 @@ func TestAudioStopRecognizesPlaySessionIdCaseInsensitively(t *testing.T) {
 		{name: "mixed spelling", query: "PlaySessionID=eag-one", want: http.StatusNoContent},
 		{name: "upstream spelling", query: "PlaySessionId=upstream-play", want: 418},
 		{name: "exact spelling wins over variant", query: "playsessionid=eag-one&PlaySessionId=upstream-play", want: 418},
+		// The canonical key's presence wins even when its value is empty, and
+		// competing aliases resolve in sorted key order; either way one request
+		// must dispatch identically every time.
+		{name: "empty canonical presence beats a variant", query: "PlaySessionId=&playsessionid=eag-one", want: 418},
+		{name: "competing aliases use the sorted first key", query: "playsessionid=upstream-play&PlaySessionID=eag-one", want: http.StatusNoContent},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for _, method := range []string{http.MethodDelete, http.MethodPost} {
@@ -206,10 +211,12 @@ func TestAudioStopRecognizesPlaySessionIdCaseInsensitively(t *testing.T) {
 				if method == http.MethodPost {
 					url = gateway.URL + "/emby/Videos/ActiveEncodings/Delete?" + test.query + "&api_key=gateway-token"
 				}
-				response := do(t, mustRequest(t, method, url, nil))
-				_ = response.Body.Close()
-				if response.StatusCode != test.want {
-					t.Fatalf("%s %s: status = %d, want %d", method, test.query, response.StatusCode, test.want)
+				for repeat := 0; repeat < 4; repeat++ {
+					response := do(t, mustRequest(t, method, url, nil))
+					_ = response.Body.Close()
+					if response.StatusCode != test.want {
+						t.Fatalf("%s %s: status = %d, want %d", method, test.query, response.StatusCode, test.want)
+					}
 				}
 			}
 		})

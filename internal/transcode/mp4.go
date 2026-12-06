@@ -84,16 +84,6 @@ func clockScale(b []byte) (uint32, error) {
 	return v, nil
 }
 
-func mp4VideoCodec(fourCC string) string {
-	switch fourCC {
-	case "avc1", "avc3":
-		return "h264"
-	case "hvc1", "hev1":
-		return "hevc"
-	}
-	return ""
-}
-
 func mp4Timeline(r *indexReader, planned Stream) (Timeline, error) {
 	var moov []byte
 	for offset, n := int64(0), 0; offset < r.source.Media.Size && n < 256; n++ {
@@ -137,8 +127,10 @@ func mp4Timeline(r *indexReader, planned Stream) (Timeline, error) {
 	}
 	// Traks are numbered in stream order so the planned stream index can pick
 	// its video track. A second video track (often an attached picture) must
-	// not invalidate the whole file, and only copyable codecs are candidates.
-	var videos []candidateTrack
+	// not invalidate the whole file, and every video track is a candidate
+	// regardless of sample-entry codec tag: the worker copies whatever stream
+	// the plan names, so the index must not be pickier than the conversion.
+	var ordinals []int
 	var traks [][]byte
 	traksSeen := 0
 	err = walkBoxes(moov, func(box mp4Box) error {
@@ -153,20 +145,14 @@ func mp4Timeline(r *indexReader, planned Stream) (Timeline, error) {
 		if string(handler[8:12]) != "vide" {
 			return nil
 		}
-		codec := ""
-		if stsd, err := descendants(box.data, "mdia", "minf", "stbl", "stsd"); err == nil && len(stsd) >= 16 {
-			codec = mp4VideoCodec(string(stsd[12:16]))
-		}
-		if codec != "" {
-			videos = append(videos, candidateTrack{ordinal: traksSeen - 1, codec: codec})
-			traks = append(traks, box.data)
-		}
+		ordinals = append(ordinals, traksSeen-1)
+		traks = append(traks, box.data)
 		return nil
 	})
 	if err != nil {
 		return Timeline{}, ErrIndex
 	}
-	selected := selectCandidate(videos, planned)
+	selected := selectCandidate(ordinals, planned)
 	if selected < 0 {
 		return Timeline{}, ErrIndex
 	}

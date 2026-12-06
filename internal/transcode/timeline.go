@@ -27,21 +27,6 @@ func (t Timeline) Segment(ticks int64) int {
 	return max(0, min(t.Len()-1, sort.Search(len(t.Cuts), func(i int) bool { return t.Cuts[i] > ticks })-1))
 }
 
-// key returns the index of the keyframe nearest to ticks. Fragments carry one
-// moof per keyframe, so key indices identify fragments across regenerated
-// windows where the enclosing segment number would collapse several fragments
-// into one value.
-func (t Timeline) key(ticks int64) int {
-	if len(t.Keys) == 0 {
-		return 0
-	}
-	i := sort.Search(len(t.Keys), func(i int) bool { return t.Keys[i] >= ticks })
-	if i > 0 && (i == len(t.Keys) || ticks-t.Keys[i-1] <= t.Keys[i]-ticks) {
-		return i - 1
-	}
-	return min(i, len(t.Keys)-1)
-}
-
 func makeTimeline(keys []int64, duration int64) (Timeline, error) {
 	if len(keys) == 0 || len(keys) > maxKeyframes || duration <= 0 || duration > maxDurationTicks {
 		return Timeline{}, ErrIndex
@@ -219,43 +204,24 @@ func unsigned(b []byte) (uint64, error) {
 	return v, nil
 }
 
-// candidateTrack is one video track's position among all of the container's
-// stream entries and its codec, canonicalized the way the negotiation plan
-// spells it.
-type candidateTrack struct {
-	ordinal int
-	codec   string
-}
-
-// selectCandidate picks the video track a conversion copies: the planned
-// stream index first, then the planned codec, and a lone video track stays
-// valid when sparse metadata never knew another track. Anything else is
-// ambiguous and rejected rather than silently keyed on the wrong track.
-func selectCandidate(videos []candidateTrack, planned Stream) int {
-	for i, candidate := range videos {
-		if candidate.ordinal == planned.Index {
+// selectCandidate picks the video track a conversion copies: the exact
+// stream position the worker passes to ffmpeg, or the lone video track when
+// sparse metadata never knew another track. Anything else cannot be bound to
+// the converted stream and is rejected rather than silently keyed on the
+// wrong track. Codecs play no part: the plan already names one stream index.
+func selectCandidate(ordinals []int, planned Stream) int {
+	if planned.Type != "Video" {
+		return -1
+	}
+	for i, ordinal := range ordinals {
+		if ordinal == planned.Index {
 			return i
 		}
 	}
-	for i, candidate := range videos {
-		if strings.EqualFold(candidate.codec, planned.Codec) {
-			return i
-		}
-	}
-	if len(videos) == 1 {
+	if len(ordinals) == 1 {
 		return 0
 	}
 	return -1
-}
-
-func matroskaVideoCodec(codecID string) string {
-	switch codecID {
-	case "V_MPEG4/ISO/AVC":
-		return "h264"
-	case "V_MPEGH/ISO/HEVC":
-		return "hevc"
-	}
-	return ""
 }
 
 func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
@@ -364,8 +330,8 @@ func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
 	}
 	// Entries are numbered in stream order so the planned stream index can pick
 	// its video track. A second video track (often an attached picture) must
-	// not invalidate the whole file, and only copyable codecs are candidates.
-	var videos []candidateTrack
+	// not invalidate the whole file.
+	var ordinals []int
 	var numbers []uint64
 	entries := 0
 	if err = elements(tracks, func(id uint64, b []byte) error {
@@ -374,7 +340,6 @@ func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
 		}
 		entries++
 		var number, kind uint64
-		var codec string
 		err := elements(b, func(id uint64, b []byte) error {
 			switch id {
 			case 0xd7:
@@ -385,8 +350,6 @@ func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
 				var e error
 				kind, e = unsigned(b)
 				return e
-			case 0x86:
-				codec = string(b)
 			}
 			return nil
 		})
@@ -394,16 +357,14 @@ func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
 			return err
 		}
 		if kind == 1 && number != 0 {
-			if codec = matroskaVideoCodec(codec); codec != "" {
-				videos = append(videos, candidateTrack{ordinal: entries - 1, codec: codec})
-				numbers = append(numbers, number)
-			}
+			ordinals = append(ordinals, entries-1)
+			numbers = append(numbers, number)
 		}
 		return nil
 	}); err != nil {
 		return Timeline{}, ErrIndex
 	}
-	selected := selectCandidate(videos, planned)
+	selected := selectCandidate(ordinals, planned)
 	if selected < 0 {
 		return Timeline{}, ErrIndex
 	}

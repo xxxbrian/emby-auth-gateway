@@ -204,12 +204,14 @@ func splitFragments(r io.Reader, spec runSpec) error {
 				}
 			}
 			moof = append(header, b...)
-			// Fragment sequence numbers are stable across regenerated intervals:
-			// the keyframe index increases for every fragment, while the enclosing
-			// segment number repeats within multi-fragment segments.
+			// Fragment sequence numbers identify one physical fragment by its
+			// presentation time, so they increase in emission order and stay
+			// stable across regenerated windows even when the fragment's
+			// keyframe is absent from the retained timeline. The 72-hour
+			// duration cap keeps millisecond timestamps inside uint32.
 			_ = walkBoxes(b, func(box mp4Box) error {
 				if box.kind == "mfhd" && len(box.data) >= 8 {
-					binary.BigEndian.PutUint32(box.data[4:], uint32(spec.Timeline.key(pts+TicksPerSecond/1000)+1))
+					binary.BigEndian.PutUint32(box.data[4:], uint32(pts/(TicksPerSecond/1000))+1)
 				}
 				return nil
 			})
