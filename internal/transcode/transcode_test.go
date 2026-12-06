@@ -275,17 +275,15 @@ func TestLongSegmentCommitsEveryFragment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The dense copy inflates past the small budget other tests use, so this one
-	// reserves headroom and serves the committed segment through a real lease.
+	// The dense copy inflates past the small catalog budget other tests use, so this one reserves headroom and then
+	// serves the committed segment back through the real catalog lease.
 	cache, err := openAudioCache(t.TempDir(), 1<<40)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireError(t, err, nil)
 	var tracks []movieTrack
 	err = runFFmpeg(context.Background(), "ffmpeg", runSpec{Input: server.URL, Plan: *plan, Timeline: timeline, Start: 0, End: 1,
 		Init:   func(_ []byte, found []movieTrack) error { tracks = found; return nil },
 		Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
-		Commit: func(index int, w *cacheWriter) error { return w.commit(func() bool { return true }) },
+		Commit: func(index int, w *cacheWriter) error { return w.commit(nil) },
 	})
 	if err != nil {
 		t.Fatalf("conversion of the long segment: %v", err)

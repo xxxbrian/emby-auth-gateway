@@ -394,7 +394,6 @@ func TestSRTTimingLinesAreNormalizedOnEveryCue(t *testing.T) {
 	}
 }
 
-
 func TestProbeBatchPrioritizesSelectedAndExternalTracks(t *testing.T) {
 	var mu sync.Mutex
 	var calls []int
@@ -427,9 +426,8 @@ func TestProbeBatchPrioritizesSelectedAndExternalTracks(t *testing.T) {
 	// the normal selection boundary is what orders worker priority.
 	m = newManager(t, Config{})
 	in := wide()
-	projection := in
+	projection, index := in, 20
 	projection.PlaybackID = "listing"
-	index := 20
 	_ = m.Prepare(context.Background(), projection, Selection{Index: &index})
 	_ = m.Prepare(context.Background(), in, selected(10))
 	mu.Lock()

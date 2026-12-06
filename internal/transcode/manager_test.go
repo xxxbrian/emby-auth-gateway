@@ -307,17 +307,11 @@ func TestServeInputRejectsMalformedRanges(t *testing.T) {
 	}
 }
 
-// TestCanceledGenerationCannotPublish covers the gap between the run's validity
-// check and catalog publication.
 func TestCanceledGenerationCannotPublish(t *testing.T) {
 	c := newTestCache(t, 1<<20)
 	w, err := c.begin("job/0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = w.Write([]byte("segment")); err != nil {
-		t.Fatal(err)
-	}
+	requireError(t, err, nil)
+	requireError(t, func() error { _, e := w.Write([]byte("segment")); return e }(), nil)
 	if err = w.commit(func() bool { return false }); err == nil || c.has("job/0") {
 		t.Fatal("canceled generation published a visible segment")
 	}
