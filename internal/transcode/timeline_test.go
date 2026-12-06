@@ -34,6 +34,8 @@ func mp4TimelineFixture(table []byte) []byte {
 	binary.BigEndian.PutUint32(stts[4:], 1)      // one run
 	binary.BigEndian.PutUint32(stts[8:], 1)      // one sample
 	binary.BigEndian.PutUint32(stts[12:], 512)   // 512 ticks of media time
+	var stsd [16]byte
+	copy(stsd[12:], "avc1") // one H.264 sample entry
 	return box("moov",
 		box("mvhd", mvhd[:]),
 		box("trak",
@@ -42,6 +44,7 @@ func mp4TimelineFixture(table []byte) []byte {
 				box("mdhd", mdhd[:]),
 				box("minf",
 					box("stbl",
+						box("stsd", stsd[:]),
 						box("stts", stts[:]),
 						box("ctts", table),
 					),
@@ -93,22 +96,65 @@ func TestReadTimelineShortCompositionTable(t *testing.T) {
 			if test.open != nil {
 				source.Open = test.open
 			}
-			timeline, err := ReadTimeline(context.Background(), source)
+			timeline, err := ReadTimeline(context.Background(), source, Stream{Index: 0, Type: "Video", Codec: "h264"})
 			if !errors.Is(err, ErrIndex) || len(timeline.Cuts) != 0 {
 				t.Fatalf("ReadTimeline = %+v, %v, want %v", timeline, err, ErrIndex)
 			}
 			// The bound belongs to the parser, not just to ReadTimeline's
 			// recovery: a short table must be rejected before ctts is indexed.
 			reader := &indexReader{ctx: context.Background(), source: mp4TimelineSource(data), blocks: map[int64][]byte{}}
-			if _, err := mp4Timeline(reader); !errors.Is(err, ErrIndex) {
+			if _, err := mp4Timeline(reader, Stream{Index: 0, Type: "Video", Codec: "h264"}); !errors.Is(err, ErrIndex) {
 				t.Fatalf("mp4Timeline = %v, want %v", err, ErrIndex)
 			}
 		})
 	}
 	t.Run("complete table", func(t *testing.T) {
-		timeline, err := ReadTimeline(context.Background(), mp4TimelineSource(mp4TimelineFixture(entry)))
+		timeline, err := ReadTimeline(context.Background(), mp4TimelineSource(mp4TimelineFixture(entry)), Stream{Index: 0, Type: "Video", Codec: "h264"})
 		if err != nil || timeline.Len() != 1 {
 			t.Fatalf("ReadTimeline = %+v, %v, want one segment", timeline, err)
 		}
 	})
+}
+
+// twoVideoFixture builds one file whose two video tracks carry visibly different keyframe cadences: stream 0 keys
+// every 2 seconds, stream 1 keys every 10 seconds. The track a timeline reader chooses is observable in its key density.
+func twoVideoFixture(t *testing.T, container string) string {
+	t.Helper()
+	audio := "eac3"
+	if container != "mkv" {
+		audio = "aac"
+	}
+	return ffmpegMake(t, container, "-t", "24",
+		"-map", "0:v:0", "-map", "0:v:0", "-map", "1:a:0",
+		"-c:v:0", "libx264", "-preset", "ultrafast", "-threads:v:0", "1", "-g:v:0", "48", "-keyint_min:v:0", "48", "-sc_threshold:v:0", "0",
+		"-c:v:1", "libx264", "-preset", "ultrafast", "-threads:v:1", "1", "-g:v:1", "240", "-keyint_min:v:1", "240", "-sc_threshold:v:1", "0",
+		"-c:a", audio, "-ac", "2", "-b:a", "192k")
+}
+
+func TestReadTimelineSelectsThePlannedVideoTrack(t *testing.T) {
+	for _, container := range []string{"mkv", "mp4"} {
+		t.Run(container, func(t *testing.T) {
+			source := fileSource(t, twoVideoFixture(t, container), container, 24*TicksPerSecond)
+			for index, bounds := range [][2]int{{8, 16}, {2, 5}} { // 2-second and 10-second keys over 24 seconds
+				timeline, err := ReadTimeline(context.Background(), source, Stream{Index: index, Type: "Video", Codec: "h264"})
+				if err != nil {
+					t.Fatalf("video track %d: %v", index, err)
+				}
+				if len(timeline.Keys) < bounds[0] || len(timeline.Keys) > bounds[1] {
+					t.Fatalf("video track %d: %d keys %v, want the %d-%d keys of its own cadence", index, len(timeline.Keys), timeline.Keys, bounds[0], bounds[1])
+				}
+			}
+			// With two video tracks the index is the only binding: an audio position and an unbound sparse index must refuse
+			// rather than silently key on either video track.
+			for _, planned := range []Stream{
+				{Index: 2, Type: "Video", Codec: "h264"},
+				{Index: 2, Type: "Audio", Codec: "eac3"},
+				{Index: 5, Type: "Video", Codec: "h264"},
+			} {
+				if _, err := ReadTimeline(context.Background(), source, planned); !errors.Is(err, ErrIndex) {
+					t.Fatalf("stream %+v: got %v, want %v", planned, err, ErrIndex)
+				}
+			}
+		})
+	}
 }

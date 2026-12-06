@@ -244,3 +244,41 @@ func TestManagerCanceledWaiterAndCacheRecovery(t *testing.T) {
 		t.Fatal("worker shutdown did not join")
 	}
 }
+
+func TestServeInputRejectsMalformedRanges(t *testing.T) {
+	t.Parallel()
+	const media = "0123456789abcdefghijklmnopqrstuvwxyz"
+	failOpen := func(context.Context, int64, int64) (io.ReadCloser, context.Context, error) {
+		return nil, nil, errors.New("ranges that cannot parse must not open the source")
+	}
+	serve := func(manager *Manager, header string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/input/key", nil)
+		req.Header.Set("Range", header)
+		recorder := httptest.NewRecorder()
+		manager.serveInput(recorder, req)
+		return recorder
+	}
+	// Malformed ranges are rejected without opening the media source at all.
+	claim := func(open func(context.Context, int64, int64) (io.ReadCloser, context.Context, error)) *Manager {
+		return &Manager{inputs: map[string]*runClaim{"key": {job: &job{source: Source{Media: MediaSource{Size: int64(len(media))}, Open: open}}, ctx: t.Context()}}}
+	}
+	for _, header := range []string{"bytes=abc-50", "bytes=10-xyz", "bytes=10-20-30", "bytes=30-10"} {
+		if recorder := serve(claim(failOpen), header); recorder.Code != http.StatusRequestedRangeNotSatisfiable {
+			t.Fatalf("Range %q: status = %d, want %d", header, recorder.Code, http.StatusRequestedRangeNotSatisfiable)
+		}
+	}
+	// Open-ended and suffix ranges serve exactly their bytes.
+	open := func(ctx context.Context, offset, length int64) (io.ReadCloser, context.Context, error) {
+		return io.NopCloser(strings.NewReader(media[offset : offset+length])), ctx, nil
+	}
+	manager := claim(open)
+	for _, test := range []struct{ header, body, contentRange string }{
+		{"bytes=0-9", media[:10], "bytes 0-9/36"},
+		{"bytes=-5", media[len(media)-5:], "bytes 31-35/36"},
+	} {
+		recorder := serve(manager, test.header)
+		if recorder.Code != http.StatusPartialContent || recorder.Body.String() != test.body || recorder.Header().Get("Content-Range") != test.contentRange {
+			t.Fatalf("Range %q: status %d body %q range %q", test.header, recorder.Code, recorder.Body.String(), recorder.Header().Get("Content-Range"))
+		}
+	}
+}

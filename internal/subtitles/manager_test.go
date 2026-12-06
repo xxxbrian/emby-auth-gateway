@@ -453,6 +453,30 @@ func TestTextValidation(t *testing.T) {
 	}
 }
 
+func TestSRTTimingLinesAreNormalizedOnEveryCue(t *testing.T) {
+	// An empty cue still emits its timing line; WebVTT rejects comma decimals.
+	// Trailing cue settings are not timestamps and must survive untouched.
+	input := "1\n00:00:01,000 --> 00:00:03,000\nText\n\n2\n00:00:04,000 --> 00:00:05,000 position:0,0\n\n3\n00:00:06,000 --> 00:00:08,000\nMore\n"
+	data, format, _, err := normalizeText([]byte(input), "srt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if format != "vtt" {
+		t.Fatalf("format = %q", format)
+	}
+	output := string(data)
+	for _, want := range []string{"00:00:01.000 --> 00:00:03.000", "00:00:04.000 --> 00:00:05.000 position:0,0", "00:00:06.000 --> 00:00:08.000"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("normalized output missing %q:\n%s", want, output)
+		}
+	}
+	for _, comma := range []string{"00:00:01,000", "00:00:03,000", "00:00:04,000", "00:00:05,000"} {
+		if strings.Contains(output, comma) {
+			t.Fatalf("comma decimal %q survived conversion:\n%s", comma, output)
+		}
+	}
+}
+
 func TestRecoverPreviewRequiresExplicitAdmissionAndRespectsOff(t *testing.T) {
 	for _, index := range []int{0, -1} {
 		m := newManager(t, Config{})

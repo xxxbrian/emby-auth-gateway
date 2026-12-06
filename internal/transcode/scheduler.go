@@ -27,7 +27,7 @@ var errTrackMismatch = fmt.Errorf("%w: output tracks changed", ErrSource)
 
 type runtimeDeps struct {
 	run             func(context.Context, runSpec) error
-	probe           func(context.Context, Source) (Timeline, error)
+	probe           func(context.Context, Source, Stream) (Timeline, error)
 	now             func() time.Time
 	preemptDelay    time.Duration
 	parkDelay       time.Duration

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -115,7 +116,31 @@ func (s *Server) handleAudioStop(ex *proxyExchange) bool {
 	if s.cfg.Transcoder == nil {
 		return false
 	}
-	id := ex.r.URL.Query().Get("PlaySessionId")
+	// Clients spell PlaySessionId in different cases, like every other playback
+	// parameter. The canonical spelling wins whenever it is present, even with
+	// an empty value; competing aliases resolve in sorted key order so one
+	// request can never change dispatch from one try to the next.
+	query := ex.r.URL.Query()
+	id := ""
+	if values, ok := query["PlaySessionId"]; ok {
+		if len(values) > 0 {
+			id = values[0]
+		}
+	} else {
+		var aliases []string
+		for key := range query {
+			if strings.EqualFold(key, "PlaySessionId") {
+				aliases = append(aliases, key)
+			}
+		}
+		slices.Sort(aliases)
+		for _, key := range aliases {
+			if len(query[key]) > 0 {
+				id = query[key][0]
+				break
+			}
+		}
+	}
 	if !strings.HasPrefix(id, "eag-") {
 		return false
 	}
