@@ -749,3 +749,21 @@ func TestReadyTrackAuthorizationRunsOutsideLockAndAppliesToCachedGrants(t *testi
 		t.Fatal("revoked track grant remained readable")
 	}
 }
+
+// The indexed extractor used to assert that SRT emphasis survives conversion.
+// On the surviving document path the normalizer passes text payload through
+// unchanged, so emphasis reaches the client as delivered by Emby; it does not
+// HTML-escape or rewrite markup. Pin that contract.
+func TestSRTFormattingSurvivesDocumentNormalization(t *testing.T) {
+	data, format, cues, err := normalizeText([]byte("1\n00:00:01,000 --> 00:00:03,000\n<i>Italic</i> <b>bold</b> 1 < 2 & 3 > 2\n"), "srt")
+	if err != nil || format != "vtt" || cues != 1 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	if !strings.Contains(body, "<i>Italic</i> <b>bold</b> 1 < 2 & 3 > 2") {
+		t.Fatalf("payload was rewritten: %q", body)
+	}
+	if !strings.HasPrefix(body, "WEBVTT\n\n") || !strings.Contains(body, "00:00:01.000 --> 00:00:03.000") {
+		t.Fatalf("cue framing wrong: %q", body)
+	}
+}

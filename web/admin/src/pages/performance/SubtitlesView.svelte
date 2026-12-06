@@ -6,6 +6,7 @@
   import Button from '../../lib/components/ui/Button.svelte';
   import Sheet from '../../lib/components/ui/Sheet.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
+  import Notice from '../../lib/components/ui/Notice.svelte';
   import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
@@ -27,8 +28,11 @@
   function readyCount(j: SubtitleJob) {
     return j.tracks.filter((tr) => tr.state === 'ready').length;
   }
+  function jobTone(state: string): Tone {
+    return state === 'preparing' || state === 'queued' ? 'warning' : 'neutral';
+  }
   function trackTone(tr: SubtitleTrack): Tone {
-    return tr.state === 'ready' ? 'good' : tr.state === 'unavailable' ? 'neutral' : ['probing', 'extracting', 'preparing', 'queued'].includes(tr.state) ? 'warning' : 'neutral';
+    return tr.state === 'ready' ? 'good' : ['probing', 'preparing', 'queued'].includes(tr.state) ? 'warning' : 'neutral';
   }
   function trackReason(tr: SubtitleTrack): string {
     if (tr.reason) return tx(`subtitles.reason.${tr.reason}`, humanize(tr.reason));
@@ -53,6 +57,9 @@
     <Stat label={t('subtitles.grants')} value={s ? num(s.grants) : '—'} loading={!s} />
     <Stat label={t('subtitles.sources')} value={s ? num(s.jobs.length) : '—'} sub={t('subtitles.sources_total', { n: s?.total_jobs ?? 0 })} loading={!s} />
   </div>
+  {#if s && s.pending_tracks}
+    <Notice>{t('subtitles.pending_summary', { pending: num(s.pending_tracks), ready: num(s.ready_tracks) })}</Notice>
+  {/if}
 
   <Card title={t('subtitles.sources')} padded={false}>
     {#if !s?.jobs.length}
@@ -66,7 +73,7 @@
               <p class="text-xs text-ink-3">{bytes(j.source_size)} · {relative(j.updated_at)}</p>
             </div>
             <div class="flex items-center gap-2">
-              <Badge tone={j.state === 'preparing' ? 'warning' : 'neutral'}>{tx(`subtitles.state.${j.state}`, humanize(j.state))}</Badge>
+              <Badge tone={jobTone(j.state)}>{tx(`subtitles.state.${j.state}`, humanize(j.state))}</Badge>
               <span class="num text-xs text-ink-2">{t('subtitles.ready_n', { ready: readyCount(j), total: j.tracks.length })}</span>
               <span class="num text-xs text-ink-3">{t('subtitles.viewers_n', { n: j.viewers })}</span>
               <Button size="sm" variant="ghost" onclick={() => setQuery({ source: j.id }, { replace: false })} aria-label={t('subtitles.details_for', { name: j.source_name || j.item_id })}>{t('common.details')}</Button>

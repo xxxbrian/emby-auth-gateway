@@ -26,13 +26,36 @@ const (
 	retryDelay      = 30 * time.Second
 )
 
+// trackPhase is the persisted-state machine of one track. Reason codes remain
+// strings because they are the admin vocabulary.
+type trackPhase string
+
+const (
+	phaseUnknown     trackPhase = "unknown"
+	phaseProbing     trackPhase = "probing"
+	phaseReady       trackPhase = "ready"
+	phaseUnavailable trackPhase = "unavailable"
+)
+
+// Reason codes for a track that cannot be offered.
+const (
+	reasonUpstreamDown    = "upstream_unavailable"
+	reasonUnsupported     = "unsupported"
+	reasonInvalidSubtitle = "invalid_subtitle"
+	reasonCacheUnusable   = "cache_capacity_or_storage"
+	reasonViewerLeft      = "no_web_viewers"
+	reasonSourceChanged   = "source_changed"
+	reasonStopped         = "canceled_or_timeout"
+)
+
 type trackState struct {
-	track                   Track
-	state, reason, artifact string
-	format                  string
-	cues                    int
-	bytes                   int64
-	checked                 time.Time
+	track            Track
+	state            trackPhase
+	reason, artifact string
+	format           string
+	cues             int
+	bytes            int64
+	checked          time.Time
 }
 
 type viewer struct {
@@ -40,9 +63,13 @@ type viewer struct {
 	touched  time.Time
 	selected *int
 	playback bool
+	recover  bool
 	// probe records that this admission asked the manager to work, so a
 	// ready-only projection does not become a priority source.
 	probe bool
+	// passive marks a ready-only projection: it may read finished artifacts but
+	// never supplies worker input or keeps preparation alive.
+	passive bool
 }
 
 type job struct {
@@ -53,7 +80,10 @@ type job struct {
 	viewers                         map[string]*viewer
 	cancel                          context.CancelFunc
 	running                         bool
-	changed                         chan struct{}
+	// dirty marks work a run has not observed: a new track, or a track a viewer
+	// selected after the run projected its priority list.
+	dirty   bool
+	changed chan struct{}
 }
 
 type grant struct {
@@ -77,6 +107,9 @@ type Manager struct {
 	grants    map[string]*grant
 	store     *blobstore.Store
 	active    int
+	// queue holds jobs that want a worker, in admission order. A released
+	// worker starts the head without waiting for another Prepare.
+	queue []*job
 }
 
 func New(cfg Config) (*Manager, error) {
@@ -123,6 +156,11 @@ func randomID() (string, error) {
 
 func viewerKey(owner, playback string) string { return hash(owner, playback) }
 
+// validShape checks the request's structure without asking for authorization.
+func validShape(ctx context.Context, in Input) bool {
+	return ctx.Err() == nil && in.Owner != "" && in.PlaybackID != "" && in.ItemID != "" && in.SourceID != "" && in.SourceKey != "" && len(in.SourceKey) <= 2048 && len(in.Tracks) <= maxTracks
+}
+
 func validInput(ctx context.Context, in Input) bool {
 	return ctx.Err() == nil && in.Owner != "" && in.PlaybackID != "" && in.ItemID != "" && in.SourceID != "" && in.SourceKey != "" && len(in.SourceKey) <= 2048 && len(in.Tracks) <= maxTracks && in.Valid != nil && in.Valid(ctx)
 }
@@ -131,7 +169,17 @@ func validInput(ctx context.Context, in Input) bool {
 // may continue for actual Web subscribers; catalog calls with Probe=false do
 // no upstream work. An unavailable subtitle never fails a playback response.
 func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []Ready {
-	if m == nil || !validInput(ctx, in) {
+	if m == nil {
+		return nil
+	}
+	// Validate structure once, then take one admission decision: the
+	// projection's own authority when supplied, otherwise the input's checks.
+	// The same decision admits work and projects it.
+	valid := in.Valid
+	if authority := selection.Authority; authority != nil && authority.Valid != nil {
+		valid = authority.Valid
+	}
+	if !validShape(ctx, in) || valid == nil || !valid(ctx) {
 		return nil
 	}
 	in.Tracks = append([]Track(nil), in.Tracks...)
@@ -157,10 +205,17 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		m.jobs[key] = j
 	}
 	now := time.Now()
+	// A ready-only projection must not create work: an unseen track stays
+	// unknown until a probing request asks for it.
 	for _, t := range in.Tracks {
-		if t.Index >= 0 && t.Index <= 1024 && j.tracks[t.Index] == nil && len(j.tracks) < maxTracks {
-			j.tracks[t.Index] = &trackState{track: t, state: "unknown"}
+		if t.Index < 0 || t.Index > 1024 || j.tracks[t.Index] != nil {
+			continue
 		}
+		if !selection.Probe || len(j.tracks) >= maxTracks {
+			continue
+		}
+		j.tracks[t.Index] = &trackState{track: t, state: phaseUnknown}
+		j.dirty = true
 	}
 	vk := viewerKey(in.Owner, in.PlaybackID)
 	if len(j.viewers) >= maxGrants && j.viewers[vk] == nil {
@@ -174,7 +229,10 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 	}
 	existing := j.viewers[vk]
 	created := existing == nil
-	admission := &viewer{input: in, touched: now, selected: selected, playback: selection.Playback, probe: selection.Probe}
+	admission := &viewer{input: in, touched: now, selected: selected, playback: selection.Playback, recover: selection.Recover, probe: selection.Probe}
+	// Only a probing request owns preparation; a ready-only projection keeps
+	// its grant without keeping a run alive.
+	admission.passive = !selection.Probe && !admission.playback && !admission.recover
 	if existing != nil && existing.playback && !selection.Playback {
 		// Browsing the same item must not demote an active Web playback lease.
 		admission.playback, admission.probe, admission.selected = true, existing.probe || selection.Probe, existing.selected
@@ -185,8 +243,20 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 	if selection.Playback {
 		m.adoptPreviewsLocked(j, vk, in, existing != nil && !existing.playback)
 	}
-	if selection.Probe && !j.running {
-		m.startLocked(j)
+	if selected != nil && *selected >= 0 && selection.Probe {
+		// A different selection is fresh demand and retries now; repeating it
+		// is a poll and keeps the retry delay.
+		previous := -1
+		if existing != nil && existing.selected != nil {
+			previous = *existing.selected
+		}
+		if t := j.tracks[*selected]; previous != *selected && t != nil && t.state != phaseReady {
+			j.dirty = true
+			t.checked = time.Time{}
+		}
+	}
+	if selection.Probe {
+		m.enqueueLocked(j)
 	}
 	wait := j.changed
 	shouldWait := selection.Probe && j.running
@@ -208,7 +278,7 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 			// until the bounded job or prepare deadline completes.
 			done := !j.running
 			if selected != nil {
-				if t := j.tracks[*selected]; t != nil && t.state == "ready" {
+				if t := j.tracks[*selected]; t != nil && t.state == phaseReady {
 					done = true
 				}
 			}
@@ -220,16 +290,46 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		}
 	}
 ready:
-	if !validInput(ctx, in) {
+	// The wait spent time, so the same authority is asked once more before the
+	// projection; workers and delivery keep their own independent checks.
+	if !validShape(ctx, in) || !valid(ctx) {
 		m.cancelPrepare(ctx.Err(), j, vk, admission, created)
 		return nil
 	}
-	allowed := make(map[int]bool, len(in.Tracks))
-	for _, track := range in.Tracks {
-		allowed[track.Index] = in.ValidTrack == nil || in.ValidTrack(ctx, track)
-	}
 	if err := ctx.Err(); err != nil {
 		m.cancelPrepare(err, j, vk, admission, created)
+		return nil
+	}
+	return m.project(ctx, j, vk, in, selection.Authority)
+}
+
+// project authorizes only the tracks ready enough to appear. Prepare already
+// took this call's admission decision; each ready track still gets its own
+// delivery-path decision.
+func (m *Manager) project(ctx context.Context, j *job, vk string, in Input, authority *Authority) []Ready {
+	m.mu.Lock()
+	if m.closed || j.viewers[vk] == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	ready := make([]int, 0, len(in.Tracks))
+	for _, track := range in.Tracks {
+		if t := j.tracks[track.Index]; t != nil && t.state == phaseReady {
+			ready = append(ready, track.Index)
+		}
+	}
+	m.mu.Unlock()
+	check := in.ValidTrack
+	if authority != nil {
+		check = authority.ValidTrack
+	}
+	allowed := make(map[int]bool, len(ready))
+	for _, index := range ready {
+		if check == nil || check(ctx, in.Tracks[indexPosition(in.Tracks, index)]) {
+			allowed[index] = true
+		}
+	}
+	if ctx.Err() != nil {
 		return nil
 	}
 	m.mu.Lock()
@@ -238,6 +338,15 @@ ready:
 		return nil
 	}
 	return m.readyLocked(j, in, allowed)
+}
+
+func indexPosition(tracks []Track, index int) int {
+	for i, track := range tracks {
+		if track.Index == index {
+			return i
+		}
+	}
+	return 0
 }
 
 // Once actual playback owns this source, its earlier detail/negotiation
@@ -303,7 +412,7 @@ func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
 			continue
 		}
 		t := j.tracks[track.Index]
-		if t == nil || t.state != "ready" {
+		if t == nil || t.state != phaseReady {
 			continue
 		}
 		var g *grant
@@ -322,14 +431,14 @@ func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
 				continue
 			}
 			if !m.store.Pin(t.artifact) {
-				t.state = "unknown"
+				t.state = phaseUnknown
 				continue
 			}
 			g = &grant{id: id, owner: in.Owner, playback: in.PlaybackID, item: in.ItemID, jobKey: j.key, index: track.Index, artifact: t.artifact, format: t.format, input: in, last: time.Now()}
 			m.grants[id] = g
 		} else {
 			if !m.store.Has(t.artifact) {
-				t.state = "unknown"
+				t.state = phaseUnknown
 				continue
 			}
 			g.input = in
@@ -346,27 +455,87 @@ func (m *Manager) signalLocked(j *job) {
 	j.updated = time.Now()
 }
 
-func (m *Manager) startLocked(j *job) {
-	if m.active >= m.cfg.Workers {
+// enqueueLocked records that j wants a worker and starts one if capacity is
+// free. A job stays queued only while every worker is busy, so releasing one
+// run always admits the oldest waiting job.
+func (m *Manager) enqueueLocked(j *job) {
+	if j.running || !m.wantsWorkLocked(j) {
 		return
 	}
-	// Do not re-probe known failures on every Web poll.
-	wanted := false
-	for _, t := range j.tracks {
-		if t.state == "unknown" || t.state != "ready" && time.Since(t.checked) >= retryDelay || t.state == "ready" && time.Since(t.checked) >= probeLifetime {
-			wanted = true
-			break
+	for _, queued := range m.queue {
+		if queued == j {
+			return
 		}
 	}
-	if !wanted {
-		return
+	m.queue = append(m.queue, j)
+	m.dispatchLocked()
+}
+
+func (m *Manager) dispatchLocked() {
+	m.pruneLocked()
+	for m.active < m.cfg.Workers && len(m.queue) > 0 {
+		j := m.queue[0]
+		m.queue = m.queue[1:]
+		// A job with no admission left, or one the manager has closed, must
+		// not hold a worker or stay in the queue.
+		if m.closed || j.running || !hasAdmissionLocked(j) || !m.wantsWorkLocked(j) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(m.ctx, m.cfg.WorkTimeout)
+		j.cancel = cancel
+		j.running = true
+		j.dirty = false
+		m.active++
+		m.wg.Add(1)
+		go m.run(ctx, j)
 	}
-	ctx, cancel := context.WithTimeout(m.ctx, m.cfg.WorkTimeout)
-	j.cancel = cancel
-	j.running = true
-	m.active++
-	m.wg.Add(1)
-	go m.run(ctx, j)
+}
+
+// wantsWorkLocked reports whether any track still needs a bounded attempt.
+func (m *Manager) wantsWorkLocked(j *job) bool {
+	for _, t := range j.tracks {
+		if t.phaseWantsProbe() {
+			return true
+		}
+	}
+	return false
+}
+
+// phaseWantsProbe is the shared retry policy: unknown always wants work, a
+// failure waits out the retry delay, and a ready result re-probes after its
+// lifetime.
+func (t *trackState) phaseWantsProbe() bool {
+	if t.state == phaseUnknown {
+		return true
+	}
+	if t.state != phaseReady {
+		return time.Since(t.checked) >= retryDelay
+	}
+	return time.Since(t.checked) >= probeLifetime
+}
+
+// hasAdmissionLocked reports whether any viewer owns preparation. A ready-only
+// projection is not an admission, so it never keeps a run alive.
+func hasAdmissionLocked(j *job) bool {
+	for _, v := range j.viewers {
+		if !v.passive {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneLocked drops queued jobs with no admission.
+func (m *Manager) pruneLocked() {
+	kept := m.queue[:0]
+	for _, j := range m.queue {
+		if hasAdmissionLocked(j) {
+			kept = append(kept, j)
+			continue
+		}
+		j.dirty = false
+	}
+	m.queue = kept
 }
 
 func (m *Manager) run(ctx context.Context, j *job) {
@@ -377,7 +546,14 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		j.cancel()
 		j.cancel = nil
 		m.active--
+		// A new track or a later selection arrived while this pass held the
+		// worker; the job re-enters behind jobs that have already waited.
+		if j.dirty && hasAdmissionLocked(j) && m.wantsWorkLocked(j) {
+			j.dirty = false
+			m.queue = append(m.queue, j)
+		}
 		m.signalLocked(j)
+		m.dispatchLocked()
 		m.mu.Unlock()
 	}()
 	m.mu.Lock()
@@ -414,9 +590,9 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		m.mu.Lock()
 		t := j.tracks[index]
 		in, ok := m.inputLocked(j, index, false)
-		probe := t.state == "unknown" || t.state != "ready" && time.Since(t.checked) >= retryDelay || t.state == "ready" && time.Since(t.checked) >= probeLifetime
+		probe := t.state == phaseUnknown || t.state != phaseReady && time.Since(t.checked) >= retryDelay || t.state == phaseReady && time.Since(t.checked) >= probeLifetime
 		if probe {
-			t.state = "probing"
+			t.state = phaseProbing
 			t.reason = ""
 			m.signalLocked(j)
 		}
@@ -429,7 +605,7 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		}
 		if probes >= 4 {
 			m.mu.Lock()
-			t.state = "unknown"
+			t.state = phaseUnknown
 			m.mu.Unlock()
 			continue
 		}
@@ -493,7 +669,7 @@ func (m *Manager) inputLocked(j *job, index int, selectedOnly bool) (Input, bool
 func (m *Manager) failed(j *job, t *trackState, reason string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	t.state = "unavailable"
+	t.state = phaseUnavailable
 	t.reason = reason
 	t.checked = time.Now()
 	m.signalLocked(j)
@@ -512,17 +688,17 @@ func (m *Manager) publish(ctx context.Context, j *job, t *trackState, key string
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if canceled || m.closed || ctx.Err() != nil || len(j.viewers) == 0 {
-		t.state = "unavailable"
-		t.reason = "canceled_or_timeout"
+		t.state = phaseUnavailable
+		t.reason = reasonStopped
 		t.checked = time.Now()
 		m.signalLocked(j)
 		return
 	}
 	if putErr != nil {
-		t.state = "unavailable"
-		t.reason = "cache_capacity_or_storage"
+		t.state = phaseUnavailable
+		t.reason = reasonCacheUnusable
 	} else {
-		t.state = "ready"
+		t.state = phaseReady
 		t.reason = ""
 		t.artifact = key
 		t.format = format
@@ -587,11 +763,30 @@ func (m *Manager) End(owner, playbackID string) {
 }
 func (m *Manager) endLocked(owner, playbackID string) {
 	for _, j := range m.jobs {
-		delete(j.viewers, viewerKey(owner, playbackID))
-		if len(j.viewers) == 0 && j.cancel != nil {
+		key := viewerKey(owner, playbackID)
+		if j.viewers[key] == nil {
+			continue
+		}
+		delete(j.viewers, key)
+		// The last viewer leaving stops the run; a ready-only projection left in
+		// the map does not keep the work alive, so it is released here.
+		if len(j.viewers) != 0 && hasAdmissionLocked(j) {
+			continue
+		}
+		clear(j.viewers)
+		// A track that never reached a result must not keep advertising work.
+		for _, t := range j.tracks {
+			if t.state == phaseReady {
+				continue
+			}
+			t.state, t.reason, t.checked = phaseUnavailable, reasonViewerLeft, time.Now()
+		}
+		m.signalLocked(j)
+		if j.cancel != nil {
 			j.cancel()
 		}
 	}
+	m.pruneLocked()
 	for id, g := range m.grants {
 		if g.owner == owner && g.playback == playbackID {
 			m.store.Protect(g.artifact, -1)
@@ -714,7 +909,7 @@ func (m *Manager) Snapshot() Snapshot {
 			if t.artifact != "" && m.store.Has(t.artifact) {
 				size = t.bytes
 			}
-			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: t.state, Format: t.format, Bytes: size, Cues: t.cues, Reason: t.reason})
+			v.Tracks = append(v.Tracks, TrackView{Index: t.track.Index, Language: safeLabel(t.track.Language), Name: safeLabel(t.track.Name), State: string(t.state), Format: t.format, Bytes: size, Cues: t.cues, Reason: t.reason})
 		}
 		sort.Slice(v.Tracks, func(i, k int) bool { return v.Tracks[i].Index < v.Tracks[k].Index })
 		s.Jobs = append(s.Jobs, v)

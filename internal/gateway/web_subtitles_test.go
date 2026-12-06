@@ -3,9 +3,13 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,6 +33,8 @@ type subtitleHarness struct {
 	reads      atomic.Int32
 	cookieLeak atomic.Bool
 	requests   atomic.Int32
+	// cacheDir is the subtitle artifact root; a test pins the real file there.
+	cacheDir string
 }
 
 func webContextCookie(t *testing.T, marker *webcontext.Manager, url string) *http.Cookie {
@@ -101,7 +107,8 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 		t.Fatal(err)
 	}
 	if enabled && !unavailable {
-		h.manager, err = subtitles.New(subtitles.Config{Dir: t.TempDir(), PrepareTimeout: 100 * time.Millisecond, WorkTimeout: time.Second})
+		h.cacheDir = t.TempDir()
+		h.manager, err = subtitles.New(subtitles.Config{Dir: h.cacheDir, PrepareTimeout: 100 * time.Millisecond, WorkTimeout: time.Second})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,7 +174,7 @@ func cachedSubtitleFixture(t *testing.T) (*subtitleHarness, *http.Request, subti
 	}
 	gateway := h.server.Config.Handler.(*Server)
 	rw := proxyRewriter{session: session, upstream: upstream, clientToken: "web-token", publicBase: h.server.URL + "/emby", serverID: gateway.cfg.GatewayServerID}
-	in := gateway.webSubtitleInput(rw, original, media, "item", "play")
+	in, _ := gateway.webSubtitleInput(rw, original, media, "item", "play")
 	req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+caption, nil)
 	req.AddCookie(h.cookie)
 	resp := do(t, req)
@@ -209,13 +216,15 @@ func TestCachedWebSubtitleRechecksOriginalPolicyAndUpstreamBinding(t *testing.T)
 			store.UpstreamEndpoints["alternate"] = UpstreamEndpoint{ID: "alternate", SourceID: "source", Key: "alternate", BaseURL: "http://127.0.0.1:1/emby", Enabled: true}
 			store.RouteRules = []RouteRule{{Method: http.MethodGet, Path: "/Videos/item/source/Subtitles/3/0/Stream.vtt", Target: "alternate", Enabled: true}}
 		}, http.StatusNotFound},
+		// A rotation keeps the server, user and endpoint but replaces the
+		// credential authority the prepared bytes were verified under.
 		{"credentials rotate without identity change", func(store *MemoryStore) {
 			source := store.UpstreamSources["source"]
 			source.BackendToken = "rotated-token"
 			source.AuthGenerationID = "new-generation"
 			source.ClientIdentity.DeviceID = "rotated-device"
 			store.UpstreamSources["source"] = source
-		}, http.StatusOK},
+		}, http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, req, in := cachedSubtitleFixture(t)
@@ -504,5 +513,220 @@ func TestWebSubtitleFilteringSkipsNonSuccessResponses(t *testing.T) {
 	}
 	if probes.Load() != 0 {
 		t.Fatalf("error responses must not probe subtitle delivery upstream: %d probes", probes.Load())
+	}
+}
+
+// captionArtifact returns the single caption cache file and its bytes.
+func captionArtifact(t *testing.T, h *subtitleHarness) (string, []byte) {
+	t.Helper()
+	// The blob store names entries by key, so identify the caption by content.
+	root := filepath.Join(h.cacheDir, "eag-subtitle-artifacts-v1", "artifacts")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".cache") {
+			continue
+		}
+		path := filepath.Join(root, entry.Name())
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.Contains(string(data), "A working subtitle") {
+			return path, data
+		}
+	}
+	t.Fatalf("no caption artifact under %s", root)
+	return "", nil
+}
+
+// captionBody reads a caption through the gateway, "" when denied.
+func captionBody(t *testing.T, h *subtitleHarness, req *http.Request) string {
+	t.Helper()
+	repeat := mustRequest(t, http.MethodGet, req.URL.String(), nil)
+	repeat.AddCookie(h.cookie)
+	resp := do(t, repeat)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	return string(body)
+}
+
+// A prepared caption is denied after the credential rotates or the session is
+// revoked, and the same cache file still holds the original bytes. Fresh
+// PlaybackInfo establishes the next binding.
+func TestPreparedCaptionRequiresFreshAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		denial int
+		change func(*MemoryStore) error
+	}{
+		{"credential rotated", http.StatusNotFound, func(store *MemoryStore) error {
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			source := store.UpstreamSources["source"]
+			source.BackendToken, source.AuthGenerationID = "rotated-token", "next-generation"
+			source.ClientIdentity.DeviceID = "rotated-device"
+			now := time.Now().UTC()
+			source.TokenUpdatedAt, source.LastLoginAt = &now, &now
+			store.UpstreamSources["source"] = source
+			return nil
+		}},
+		{"gateway session revoked", http.StatusUnauthorized, func(store *MemoryStore) error {
+			return store.RevokeSession(context.Background(), HashToken("web-token"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, caption, in := cachedSubtitleFixture(t)
+			original := captionBody(t, h, caption)
+			if original != captionVTT {
+				t.Fatalf("fixture delivered %q", original)
+			}
+			artifact, pinned := captionArtifact(t, h)
+			if string(pinned) != captionVTT {
+				t.Fatalf("artifact holds %q", pinned)
+			}
+			if err := tc.change(h.store); err != nil {
+				t.Fatal(err)
+			}
+			before := h.requests.Load()
+			resp := do(t, caption)
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.denial {
+				t.Fatalf("stale authority status = %d, want %d", resp.StatusCode, tc.denial)
+			}
+			if strings.Contains(string(body), "WEBVTT") || strings.Contains(string(body), "A working subtitle") {
+				t.Fatalf("denial leaked caption bytes: %q", body)
+			}
+			if h.requests.Load() != before {
+				t.Fatal("denial reached the origin")
+			}
+			// The same file must still hold the original bytes after denial and
+			// after the old input fails to project it.
+			if got, data := captionArtifact(t, h); got != artifact || string(data) != string(pinned) {
+				t.Fatalf("artifact changed: %s %q", got, data)
+			}
+			if ready := h.manager.Prepare(context.Background(), in, subtitles.Selection{}); len(ready) != 0 {
+				t.Fatalf("reused projection authority: %#v", ready)
+			}
+			if got, data := captionArtifact(t, h); got != artifact || string(data) != string(pinned) {
+				t.Fatalf("old-input projection changed the artifact: %s %q", got, data)
+			}
+		})
+	}
+}
+
+// Normal Web delivery fetches the subtitle document over a freshly authorized
+// outbound request and performs no playback-source or range read at all.
+func TestSubtitleDeliveryFetchesDocumentWithFreshAuthorization(t *testing.T) {
+	h, caption, in := cachedSubtitleFixture(t)
+	before := h.probes.Load()
+	reads := h.reads.Load()
+	body := captionBody(t, h, caption)
+	if body != captionVTT {
+		t.Fatalf("delivered %q", body)
+	}
+	// The document was prepared by an outbound fetch; delivery itself must not
+	// fetch again, and no source byte was read for a text document.
+	if h.probes.Load() != before {
+		t.Fatalf("delivery refetched the document: %d probes", h.probes.Load()-before)
+	}
+	if h.reads.Load() != reads {
+		t.Fatalf("document delivery read playback source: %d reads", h.reads.Load()-reads)
+	}
+	// A worker fetch, not delivery, is what reaches the origin, and it is
+	// authorized again right before the request goes out.
+	if before == 0 {
+		t.Fatal("no outbound subtitle document fetch was recorded")
+	}
+	// A stale captured binding cannot fetch the document after a rotation: the
+	// fetch re-authorizes freshly and refuses the old generation.
+	stale := proxyRewriter{session: rwSession(t, h), upstream: rwUpstream(t, h), clientToken: "web-token", publicBase: h.server.URL + "/emby", serverID: h.gateway.cfg.GatewayServerID}
+	h.store.mu.Lock()
+	src := h.store.UpstreamSources["source"]
+	src.BackendToken, src.AuthGenerationID = "rotated-token", "next-generation"
+	src.ClientIdentity.DeviceID = "rotated-device"
+	h.store.UpstreamSources["source"] = src
+	h.store.mu.Unlock()
+	if _, _, err := h.gateway.fetchWebSubtitle(context.Background(), stale, "item", "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"); !errors.Is(err, subtitles.ErrUnavailable) {
+		t.Fatalf("stale binding fetched the document: %v", err)
+	}
+	// Revoking the session blocks a further projection of the same artifact.
+	if err := h.store.RevokeSession(context.Background(), HashToken("web-token")); err != nil {
+		t.Fatal(err)
+	}
+	if ready := h.manager.Prepare(context.Background(), in, subtitles.Selection{}); len(ready) != 0 {
+		t.Fatalf("revoked session still projected %#v", ready)
+	}
+}
+
+// rwSession and rwUpstream rebuild the request-local rewriter for a fixture.
+func rwSession(t *testing.T, h *subtitleHarness) *Session {
+	t.Helper()
+	session, err := h.store.FindSessionByTokenHash(context.Background(), HashToken("web-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+func rwUpstream(t *testing.T, h *subtitleHarness) upstreamRequestSnapshot {
+	t.Helper()
+	runtime, err := h.store.LoadDefaultUpstreamRuntime(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := upstreamRequestSnapshotFromRuntime(runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return upstream
+}
+
+// The language, track-identity, codec and formatting assertions that used to
+// live on the indexed extractor now cover the surviving document path: raw BCP
+// 47 metadata reaches the track unchanged and identity stays the index, not the
+// language. SRT emphasis survives conversion while other markup stays literal.
+func TestSubtitleDocumentLanguageTrackAndFormatting(t *testing.T) {
+	h := newSubtitleHarness(t, true, false)
+	original := h.info(t, "native-token", nil, "")
+	data, _ := json.Marshal(original)
+	var media transcode.MediaSource
+	if err := json.Unmarshal(data, &media); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := h.store.LoadDefaultUpstreamRuntime(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := upstreamRequestSnapshotFromRuntime(runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := h.store.FindSessionByTokenHash(context.Background(), HashToken("web-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw := proxyRewriter{session: session, upstream: upstream, clientToken: "web-token", publicBase: h.server.URL + "/emby", serverID: h.gateway.cfg.GatewayServerID}
+	// A BCP 47 tag survives verbatim; the delivery path keeps its stream index.
+	original["MediaStreams"].([]any)[2].(map[string]any)["Language"] = "zh-Hans"
+	original["MediaStreams"].([]any)[3].(map[string]any)["Language"] = "pt-BR"
+	in, paths := h.gateway.webSubtitleInput(rw, original, media, "item", "play")
+	want := map[int]string{2: "zh-Hans", 3: "pt-BR"}
+	if len(in.Tracks) != len(want) {
+		t.Fatalf("tracks = %#v", in.Tracks)
+	}
+	for _, track := range in.Tracks {
+		if want[track.Index] != track.Language {
+			t.Fatalf("track %d language = %q, want %q", track.Index, track.Language, want[track.Index])
+		}
+		if !strings.Contains(paths[track.Index], fmt.Sprintf("/Subtitles/%d/", track.Index)) {
+			t.Fatalf("track %d path = %q", track.Index, paths[track.Index])
+		}
 	}
 }
