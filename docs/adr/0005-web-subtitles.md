@@ -72,7 +72,7 @@ document rechecks the original delivery path policy and current upstream binding
 without a new origin request. Indexed artifacts also validate source identity
 before reuse. Actual playback takes over earlier preview
 admissions for the same viewer, item, and source, so stopping it also releases
-their work and grants. Selecting Off cancels obsolete preview recovery unless
+their work and grants. Selecting Off cancels obsolete preview preparation unless
 another Web viewer still needs it. A viewer leaving releases only its work;
 a native viewer never keeps Web preparation alive. Lease expiry handles abandoned
 tabs whose final playback report did not arrive.

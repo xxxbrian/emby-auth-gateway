@@ -80,13 +80,16 @@ func (r *indexReader) read(offset, n int64) ([]byte, error) {
 		return r.fetch(offset, n)
 	}
 	first, last := offset/4096*4096, (offset+n-1)/4096*4096
-	for page := first; page <= last; page += 4096 {
+	for page := first; ; page += 4096 {
 		if r.blocks[page] == nil {
 			b, err := r.fetch(page, min(4096, r.source.Media.Size-page))
 			if err != nil {
 				return nil, err
 			}
 			r.blocks[page] = b
+		}
+		if page == last {
+			break
 		}
 	}
 	if first == last {
@@ -254,8 +257,18 @@ func matroskaTimeline(r *indexReader) (Timeline, error) {
 		return Timeline{}, ErrIndex
 	}
 	positions, seenSeekHeads, secondarySeekHead := map[uint64]int64{}, map[int64]bool{}, int64(-1)
+	// Only the singleton elements the timeline consumes must agree on one
+	// offset. RFC 9559 lets a SeekHead reference distinct Clusters, so repeated
+	// Cluster targets are legal and are ignored here.
+	singleton := func(id uint64) bool {
+		switch id {
+		case 0x1549a966, 0x1654ae6b, 0x1c53bb6b, 0x114d9b74:
+			return true
+		}
+		return false
+	}
 	record := func(id uint64, p int64) error {
-		if id == 0xec || id == 0xbf {
+		if !singleton(id) {
 			return nil
 		}
 		if prev, ok := positions[id]; ok && prev != p {

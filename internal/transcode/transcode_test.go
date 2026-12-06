@@ -201,7 +201,7 @@ func TestRealFFmpegWindows(t *testing.T) {
 				return nil
 			},
 			Writer: func(index int) (*cacheWriter, error) { return cache.begin(fmt.Sprint(index)) },
-			Commit: func(index int, w *cacheWriter) error { return w.commit() },
+			Commit: func(index int, w *cacheWriter) error { return w.commit(nil) },
 		})
 		if err != nil {
 			t.Fatalf("window %d: %v", start, err)

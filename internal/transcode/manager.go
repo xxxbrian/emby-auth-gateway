@@ -393,18 +393,18 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 		if index >= 0 {
 			key := j.id + "/" + strconv.Itoa(index)
 			m.mu.Unlock()
-			if f, e := m.cache.open(key); e == nil {
+			f, e := m.cache.open(key)
+			m.mu.Lock()
+			if e == nil {
+				m.mu.Unlock()
 				return f, f.Size, nil
 			}
-			m.mu.Lock()
 			if j.closed {
 				m.mu.Unlock()
 				return nil, 0, ErrNotFound
 			}
-			if m.cache.has(key) {
-				m.mu.Unlock()
-				continue
-			}
+			// The store retired an unusable entry, so this is a real miss and a
+			// new run regenerates it instead of retrying the stale key.
 		}
 		if j.failure != "" {
 			code := j.failure
@@ -524,20 +524,22 @@ func (m *Manager) work(j *job) {
 			if !ok {
 				return context.Canceled
 			}
-			if err := w.commit(); err != nil {
-				return err
-			}
-			key := j.id + "/" + strconv.Itoa(index)
-			m.mu.Lock()
-			if !valid() {
-				m.mu.Unlock()
-				m.cache.Delete(key)
+			// The catalog insert is gated by the generation check, so a canceled
+			// run never becomes visible. File finalization stays outside m.mu.
+			err := w.commit(func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				if !valid() {
+					return false
+				}
+				j.produced = j.timeline.Cuts[index+1]
+				changed(j)
+				return true
+			})
+			if m.cache.commitCanceled(err) && !valid() {
 				return context.Canceled
 			}
-			j.produced = j.timeline.Cuts[index+1]
-			changed(j)
-			m.mu.Unlock()
-			return nil
+			return err
 		},
 	})
 	cancel()

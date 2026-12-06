@@ -246,6 +246,14 @@ func TestPinnedArtifactSurvivesFullCache(t *testing.T) {
 	if m.Snapshot().CacheBytes > int64(len(vtt)) {
 		t.Fatal("cache exceeded hard budget")
 	}
+	// Ending the leases must release both the document and any failed-lookup
+	// protection, so the next prepare can use the whole budget.
+	m.End(in.Owner, in.PlaybackID)
+	third := other
+	third.Owner, third.ItemID, third.SourceID, third.SourceKey = "third", "third-item", "third-source", "third-key"
+	if got := m.Prepare(context.Background(), third, selected(0)); len(got) != 1 {
+		t.Fatalf("released budget could not be reused: %#v", m.Snapshot())
+	}
 }
 
 func TestWorkerCapacityAndLastViewerCancellation(t *testing.T) {
@@ -363,27 +371,46 @@ func TestTextValidation(t *testing.T) {
 }
 
 func TestProbeBatchPrioritizesSelectedAndExternalTracks(t *testing.T) {
-	m := newManager(t, Config{})
-	in := input()
-	in.Tracks = nil
-	for i := 0; i < 32; i++ {
-		in.Tracks = append(in.Tracks, Track{Index: i, Codec: "subrip"})
-	}
-	in.Tracks[31].External = true
-	in.Tracks[31].Codec = "ass"
 	var mu sync.Mutex
 	var calls []int
-	in.Fetch = func(_ context.Context, t Track) ([]byte, string, error) {
+	fetch := func(_ context.Context, t Track) ([]byte, string, error) {
 		mu.Lock()
 		calls = append(calls, t.Index)
 		mu.Unlock()
 		return nil, "vtt", nil
 	}
+	wide := func() Input {
+		in := input()
+		in.Tracks = nil
+		for i := 0; i < 32; i++ {
+			in.Tracks = append(in.Tracks, Track{Index: i, Codec: "subrip"})
+		}
+		in.Tracks[31].External, in.Tracks[31].Codec = true, "ass"
+		in.Fetch = fetch
+		return in
+	}
+	m := newManager(t, Config{})
+	_ = m.Prepare(context.Background(), wide(), selected(10))
+	mu.Lock()
+	if len(calls) != 4 || calls[0] != 10 || calls[1] != 31 {
+		mu.Unlock()
+		t.Fatalf("probe order/budget: %v", calls)
+	}
+	calls = nil
+	mu.Unlock()
+	// A listing projection (no probe, no playback) must not promote its index:
+	// the normal selection boundary is what orders worker priority.
+	m = newManager(t, Config{})
+	in := wide()
+	projection := in
+	projection.PlaybackID = "listing"
+	index := 20
+	_ = m.Prepare(context.Background(), projection, Selection{Index: &index})
 	_ = m.Prepare(context.Background(), in, selected(10))
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 4 || calls[0] != 10 || calls[1] != 31 {
-		t.Fatalf("probe order/budget: %v", calls)
+	if len(calls) == 0 || calls[0] != 10 {
+		t.Fatalf("listing projection changed priority: %v", calls)
 	}
 }
 
