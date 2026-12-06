@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"net/url"
@@ -40,36 +39,68 @@ func pageSlice[T any](items []T, page localPage) ([]T, int) {
 	return items[start : start+page.limit], total
 }
 
-func (s *Server) resolveCandidatePage(ctx context.Context, ex *proxyExchange, page localPage, req itemResolutionRequest, selectItems func([]resolvedItem) ([]resolvedItem, error)) ([]resolvedItem, []string, error) {
-	var kept []resolvedItem
-	remaining := req.ids
-	for len(remaining) != 0 {
-		size := len(remaining)
-		if page.limit > 0 {
-			toSkip := min(max(page.start-len(kept), 0), size)
-			toTake := min(max(page.limit-max(len(kept)-page.start, 0), 0), size-toSkip)
-			size = min(toSkip+toTake, personalIDBatchLimit)
-			if size == 0 {
-				break
-			}
-			if req.aggregateMembership && slices.ContainsFunc(remaining[:size], func(id string) bool {
-				state := req.preloaded[id]
-				return state == nil || state.ItemType == "" || isPlaybackContainer(state.ItemType)
-			}) {
-				size = min(len(remaining), personalIDBatchLimit)
-			}
-		}
-		req.ids, remaining = remaining[:size], remaining[size:]
-		resolved, err := s.resolveItemsByID(ctx, ex, req)
-		if err == nil {
-			resolved, err = selectItems(resolved)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		kept = append(kept, resolved...)
+// resolveCandidatePage verifies IDs in fixed-size batches before projecting a paginated result.
+func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req itemResolutionRequest, selectItems func([]resolvedItem) ([]resolvedItem, error)) ([]resolvedItem, int, error) {
+	ctx := ex.r.Context()
+	req.verifyOnly = page.start > 0 || page.limit > 0
+	verified, err := s.resolveItemsByID(ctx, ex, req)
+	if err != nil {
+		return nil, 0, err
 	}
-	return kept, remaining, nil
+	kept, err := selectItems(verified)
+	if err != nil {
+		return nil, 0, err
+	}
+	paged, total := pageSlice(kept, page)
+	if !req.verifyOnly || len(paged) == 0 {
+		return paged, total, nil
+	}
+	req.ids = make([]string, 0, len(paged))
+	for _, entry := range paged {
+		req.ids = append(req.ids, entry.state.ItemID)
+	}
+	req.verifyOnly = false
+	if req.repairEpisodeMembership {
+		req.verified = verified
+	}
+	projected, err := s.resolveItemsByID(ctx, ex, req)
+	return projected, total - len(paged) + len(projected), err
+}
+
+func candidateVerificationQuery(projection url.Values, sortBy []string) url.Values {
+	q := queryForBackendMembership(projection)
+	membershipFields := []string{"Type", "MediaType", "SeriesId", "SeasonId", "Path", "ProviderIds", "RecursiveItemCount", "ChildCount", "SortName"}
+	needed := lowerSet(slices.Concat(sortBy, membershipFields))
+	fields := slices.DeleteFunc(splitFilterValues(queryValuesFold(projection, "Fields")), func(field string) bool {
+		return !needed[strings.ToLower(field)]
+	})
+	if len(fields) != 0 {
+		q.Set("Fields", strings.Join(fields, ","))
+	}
+	return q
+}
+
+func appendPageEpisodeRepairs(page []resolvedItem, req itemResolutionRequest) []resolvedItem {
+	if len(req.verified) == 0 {
+		return page
+	}
+	seriesIDs, seasonIDs := aggregateItemIDs(resolvedItemMaps(page))
+	if len(seriesIDs)+len(seasonIDs) == 0 {
+		return page
+	}
+	paged := make(map[string]bool, len(req.ids))
+	for _, id := range req.ids {
+		paged[id] = true
+	}
+	for _, entry := range req.verified {
+		after := entry.state
+		before := req.preloaded[after.ItemID]
+		if before != nil && !paged[after.ItemID] && episodeContainerMembership(*before, seriesIDs, seasonIDs) != episodeContainerMembership(*after, seriesIDs, seasonIDs) {
+			entry.state = before
+			page = append(page, entry)
+		}
+	}
+	return page
 }
 
 func playbackStatesByID(states []PlaybackState) map[string]*PlaybackState {

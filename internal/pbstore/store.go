@@ -431,24 +431,14 @@ func (s *Store) FindPlaybackState(ctx context.Context, gatewayUserID, itemID str
 func (s *Store) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*gateway.PlaybackState, error) {
 	states := map[string]*gateway.PlaybackState{}
 	for ids := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
-		batchStates, err := s.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, ids)
+		query := s.playbackStatesQuery(ctx, gatewayUserID).AndWhere(stringIDsIn("item_id", ids))
+		rows, err := readPlaybackStates(query)
 		if err != nil {
 			return nil, err
 		}
-		maps.Copy(states, batchStates)
-	}
-	return states, nil
-}
-
-func (s *Store) listPlaybackStatesByItemIDBatch(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*gateway.PlaybackState, error) {
-	query := s.playbackStatesQuery(ctx, gatewayUserID).AndWhere(stringIDsIn("item_id", itemIDs))
-	rows, err := readPlaybackStates(query)
-	if err != nil {
-		return nil, err
-	}
-	states := make(map[string]*gateway.PlaybackState, len(rows))
-	for index := range rows {
-		states[rows[index].ItemID] = &rows[index]
+		for index := range rows {
+			states[rows[index].ItemID] = &rows[index]
+		}
 	}
 	return states, nil
 }
@@ -459,23 +449,20 @@ func (s *Store) UpdatePlaybackResolutions(ctx context.Context, gatewayUserID str
 	}
 	return s.app.RunInTransaction(func(tx core.App) error {
 		store := New(tx)
-		for batch := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
-			states, err := store.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, batch)
-			if err != nil {
-				return err
-			}
-			for _, id := range batch {
-				state := states[id]
-				if state == nil {
-					continue
-				}
+		states, err := store.ListPlaybackStatesByItemIDs(ctx, gatewayUserID, itemIDs)
+		if err != nil {
+			return err
+		}
+		for _, id := range itemIDs {
+			if state := states[id]; state != nil {
 				before := *state
 				resolve(state)
-				if state.ItemResolutionChangedFrom(before) {
-					state.BoundDisplayNames(before)
-					if err := store.updatePlaybackResolution(ctx, playbackResolutionParams(*state)); err != nil {
-						return err
-					}
+				if !state.ItemResolutionChangedFrom(before) {
+					continue
+				}
+				state.BoundDisplayNames(before)
+				if err := store.updatePlaybackResolution(ctx, playbackResolutionParams(*state)); err != nil {
+					return err
 				}
 			}
 		}
@@ -490,7 +477,7 @@ func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, ite
 		}
 		if err := s.app.RunInTransaction(func(tx core.App) error {
 			store := New(tx)
-			states, err := store.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, batch)
+			states, err := store.ListPlaybackStatesByItemIDs(ctx, gatewayUserID, batch)
 			if err != nil {
 				return err
 			}

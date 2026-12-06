@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"net/http"
+	"slices"
 	"sort"
 )
 
@@ -22,46 +23,31 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 	})
 	requestQuery := resolutionQueryKeys(r.URL.Query())
 	page := localPageFromQuery(r.URL.Query())
-	byID := playbackStatesByID(states)
-	seenSeries := map[string]bool{}
-	resolved, remaining, err := s.resolveCandidatePage(r.Context(), ex, page, itemResolutionRequest{
+	paged, total, err := s.resolveCandidatePage(ex, page, itemResolutionRequest{
 		ids:          playbackStateIDs(states),
 		query:        requestQuery,
 		includeScope: true,
-		preloaded:    byID,
+		preloaded:    playbackStatesByID(states),
 		match: func(item map[string]any) bool {
 			return itemMatchesResolutionQuery(item, requestQuery)
 		},
 	}, func(entries []resolvedItem) ([]resolvedItem, error) {
-		grouped := entries[:0]
-		for _, entry := range entries {
+		seenSeries := map[string]bool{}
+		return slices.DeleteFunc(entries, func(entry resolvedItem) bool {
+			if entry.outcome != resolutionKeep || !entry.state.IsResumable() {
+				return true
+			}
 			seriesID, _ := stringField(entry.item, "SeriesId")
-			if !entry.state.IsResumable() || (seriesID != "" && seenSeries[seriesID]) {
-				continue
+			if seriesID != "" && seenSeries[seriesID] {
+				return true
 			}
 			seenSeries[seriesID] = true
-			grouped = append(grouped, entry)
-		}
-		return grouped, nil
+			return false
+		}), nil
 	})
 	if err != nil {
 		writePersonalError(w, "resume unavailable", err)
 		return
 	}
-	paged, total := pageSlice(resolved, page)
-	for _, id := range remaining {
-		seriesID := byID[id].SeriesID
-		if seriesID == "" || !seenSeries[seriesID] {
-			total++
-			seenSeries[seriesID] = true
-		}
-	}
-	counts := newPageChildCounts()
-	aggregates, err := s.personalPageAggregates(r.Context(), ex, paged, counts, true)
-	if err != nil {
-		s.noteOverlayFailure(r.Context(), ex)
-	}
-	counts.save(r.Context(), s.store)
-	items := s.rewritePersonalPage(r.Context(), ex, paged, aggregates)
-	writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
+	s.writeCandidatePage(ex, page, paged, total, newPageChildCounts())
 }

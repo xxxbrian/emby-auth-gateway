@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -32,15 +33,13 @@ func (s *Server) rewriteAndOverlayJSON(ctx context.Context, ex *proxyExchange, v
 	if overlayErr != nil {
 		s.noteOverlayFailure(ctx, ex)
 	}
-	aggregates, err := s.loadPlaybackAggregates(ctx, session, items)
+	counts := newPageChildCounts()
+	aggregates, err := s.personalPageAggregates(ctx, ex, entries, counts, false)
 	if err != nil {
-		aggregates = PlaybackAggregates{}
 		overlayErr = err
 		s.noteOverlayFailure(ctx, ex)
 	}
-	counts := newPageChildCounts()
-	counts.apply(ctx, ex, items, &aggregates, false)
-	counts.save(ctx, s.store)
+	counts.save(ctx, s.store, nil)
 	v = ex.responseRewriter().rewriteJSONValue(v)
 	for _, entry := range entries {
 		overlayItemUserData(entry.item, entry.state, aggregates)
@@ -91,20 +90,17 @@ func resolvedItemMaps(entries []resolvedItem) []map[string]any {
 
 func (s *Server) personalPageAggregates(ctx context.Context, ex *proxyExchange, entries []resolvedItem, counts *pageChildCounts, learnExplicit bool) (PlaybackAggregates, error) {
 	items := resolvedItemMaps(entries)
-	aggregates, err := s.loadPlaybackAggregates(ctx, ex.session, items)
-	if err != nil {
-		return PlaybackAggregates{}, fmt.Errorf("%w: load playback aggregates: %w", ErrStoreUnavailable, err)
-	}
-	counts.apply(ctx, ex, items, &aggregates, learnExplicit)
-	return aggregates, nil
-}
-
-func (s *Server) loadPlaybackAggregates(ctx context.Context, session *Session, items []map[string]any) (PlaybackAggregates, error) {
 	seriesIDs, seasonIDs := aggregateItemIDs(items)
 	if len(seriesIDs)+len(seasonIDs) == 0 {
 		return PlaybackAggregates{}, nil
 	}
-	return s.store.ListPlaybackAggregates(ctx, session.GatewayUserID, seriesIDs, seasonIDs)
+	aggregates, err := s.store.ListPlaybackAggregates(ctx, ex.session.GatewayUserID, seriesIDs, seasonIDs)
+	if err != nil {
+		aggregates = PlaybackAggregates{}
+		err = fmt.Errorf("%w: load playback aggregates: %w", ErrStoreUnavailable, err)
+	}
+	counts.apply(ctx, ex, items, &aggregates, learnExplicit)
+	return aggregates, err
 }
 
 type pageChildCounts struct {
@@ -151,19 +147,27 @@ func (c *pageChildCounts) apply(ctx context.Context, ex *proxyExchange, items []
 		if id == "" || !isPlaybackContainer(kind) {
 			continue
 		}
-		aggregate := aggregates.forType(kind)[id]
+		byID := &aggregates.Series
+		if strings.EqualFold(kind, "Season") {
+			byID = &aggregates.Seasons
+		}
+		aggregate := (*byID)[id]
+		key := episodeCountKey(kind, id)
 		if explicit := itemChildCount(item); explicit > 0 {
 			aggregate.TotalItemCount = explicit
 			if learnExplicit {
-				c.remember(episodeCountKey(kind, id), explicit)
+				c.remember(key, explicit)
 			}
 		} else if aggregate.KnownItemCount > 0 {
 			aggregate.TotalItemCount = c.lookup(ctx, ex, kind, id)
 		} else {
-			aggregate.TotalItemCount = c.known(episodeCountKey(kind, id))
+			aggregate.TotalItemCount = c.known(key)
 		}
 		if aggregate.TotalItemCount > 0 || aggregate.KnownItemCount > 0 {
-			aggregates.set(kind, id, aggregate)
+			if *byID == nil {
+				*byID = map[string]PlaybackAggregate{}
+			}
+			(*byID)[id] = aggregate
 		}
 	}
 }
@@ -193,9 +197,22 @@ func (c *pageChildCounts) remember(key string, count int) {
 	}
 }
 
-func (c *pageChildCounts) save(ctx context.Context, store Store) {
-	if len(c.changed) != 0 {
-		_ = store.SaveItemChildCounts(ctx, slices.Collect(maps.Values(c.changed)))
+func (c *pageChildCounts) save(ctx context.Context, store Store, page []resolvedItem) {
+	if len(c.changed) == 0 {
+		return
+	}
+	counts := slices.Collect(maps.Values(c.changed))
+	if page != nil {
+		counts = counts[:0]
+		for _, entry := range page {
+			kind, _ := stringField(entry.item, "Type")
+			if count, changed := c.changed[episodeCountKey(kind, entry.state.ItemID)]; changed {
+				counts = append(counts, count)
+			}
+		}
+	}
+	if len(counts) != 0 {
+		_ = store.SaveItemChildCounts(ctx, counts)
 	}
 }
 
@@ -217,26 +234,15 @@ func (s *Server) fetchItemChildCount(ctx context.Context, ex *proxyExchange, ite
 	return 0
 }
 
-func (a PlaybackAggregates) forType(kind string) map[string]PlaybackAggregate {
-	switch {
-	case strings.EqualFold(kind, "Series"):
-		return a.Series
-	case strings.EqualFold(kind, "Season"):
-		return a.Seasons
-	default:
-		return nil
+func (s *Server) writeCandidatePage(ex *proxyExchange, page localPage, entries []resolvedItem, total int, counts *pageChildCounts) {
+	ctx := ex.r.Context()
+	aggregates, err := s.personalPageAggregates(ctx, ex, entries, counts, true)
+	if err != nil {
+		s.noteOverlayFailure(ctx, ex)
 	}
-}
-
-func (a *PlaybackAggregates) set(kind, id string, aggregate PlaybackAggregate) {
-	byID := &a.Seasons
-	if strings.EqualFold(kind, "Series") {
-		byID = &a.Series
-	}
-	if *byID == nil {
-		*byID = map[string]PlaybackAggregate{}
-	}
-	(*byID)[id] = aggregate
+	counts.save(ctx, s.store, entries)
+	items := s.rewritePersonalPage(ctx, ex, entries, aggregates)
+	writeJSON(ex.w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
 }
 
 func (s *Server) rewritePersonalPage(ctx context.Context, ex *proxyExchange, entries []resolvedItem, aggregates PlaybackAggregates) []any {
@@ -428,8 +434,15 @@ func applyPlaybackStateToUserData(userData map[string]any, state *PlaybackState,
 
 func aggregateForItem(item map[string]any, itemID string, aggregates PlaybackAggregates) *PlaybackAggregate {
 	itemType, _ := stringField(item, "Type")
-	if aggregate, ok := aggregates.forType(itemType)[itemID]; ok {
-		return &aggregate
+	if strings.EqualFold(itemType, "Series") {
+		if aggregate, ok := aggregates.Series[itemID]; ok {
+			return &aggregate
+		}
+	}
+	if strings.EqualFold(itemType, "Season") {
+		if aggregate, ok := aggregates.Seasons[itemID]; ok {
+			return &aggregate
+		}
 	}
 	return nil
 }

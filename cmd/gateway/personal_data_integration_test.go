@@ -419,13 +419,18 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != test.upstream || r.URL.Query().Get("Ids") != test.ids || r.URL.Query().Has("ParentId") {
-					t.Errorf("upstream request = %q, want %s with Ids=%q", r.URL, test.upstream, test.ids)
+				query := r.URL.Query()
+				ids, response := test.ids, test.response
+				if test.name == "played container first page" && query.Get("EnableImages") != "false" {
+					ids, response = "show", `{"Items":[`+show+`],"TotalRecordCount":1}`
+				}
+				if r.URL.Path != test.upstream || query.Get("Ids") != ids || query.Has("ParentId") {
+					t.Errorf("upstream request = %q, want %s with Ids=%q", r.URL, test.upstream, ids)
 					http.NotFound(w, r)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(test.response))
+				_, _ = w.Write([]byte(response))
 			}))
 			user := h.loginUser(t, "alice", "syn-alice")
 			store := pbstore.New(h.app)

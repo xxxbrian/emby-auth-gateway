@@ -77,7 +77,7 @@ func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, 
 func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T) {
 	t.Parallel()
 
-	var projectionCalls, membershipCalls atomic.Int32
+	var projectionCalls, membershipCalls, projectedIDs atomic.Int32
 	createdDates := map[string]string{
 		"alpha":   "2023-01-01T00:00:00Z",
 		"bravo":   "2024-01-01T00:00:00Z",
@@ -97,8 +97,9 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 			if q.Get("Fields") != "" || q.Get("EnableImages") != "false" || q.Get("EnableUserData") != "false" {
 				t.Errorf("membership query not minimized: %s", r.URL.RawQuery)
 			}
-		} else {
+		} else if q.Get("EnableImages") != "false" {
 			projectionCalls.Add(1)
+			projectedIDs.Add(int32(len(ids)))
 		}
 		fields := lowerSet(splitFilterValues(q["Fields"]))
 		items := make([]any, 0, len(ids))
@@ -118,8 +119,8 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
 	}, states...)
 
-	items, total, _ := getPersonalPage(t, server,
-		"/Users/gateway-user/Items?Filters=IsFavorite&IncludeItemTypes=Movie&fields=Overview&SearchTerm=match&SortBy=DateCreated&SortOrder=Descending")
+	const path = "/Users/gateway-user/Items?Filters=IsFavorite&IncludeItemTypes=Movie&fields=Overview&SearchTerm=match&SortBy=DateCreated&SortOrder=Descending"
+	items, total, _ := getPersonalPage(t, server, path)
 	if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{"bravo", "alpha", "charlie"}) || total != 3 {
 		t.Fatalf("items = %v, total = %d, want [bravo alpha charlie] and 3", ids, total)
 	}
@@ -131,6 +132,10 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 	}
 	if projectionCalls.Load() != 1 || membershipCalls.Load() != 1 {
 		t.Fatalf("projectionCalls=%d membershipCalls=%d, want 1 and 1", projectionCalls.Load(), membershipCalls.Load())
+	}
+	items, total, _ = getPersonalPage(t, server, path+"&StartIndex=1&Limit=1")
+	if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{"alpha"}) || total != 3 || projectedIDs.Load() != 5 {
+		t.Errorf("page = %v, total = %d, projected IDs = %d, want [alpha], 3, 5", ids, total, projectedIDs.Load())
 	}
 }
 
@@ -155,7 +160,9 @@ func TestPersonalLocalPageBackfillsWithinResolutionWindow(t *testing.T) {
 				}
 				var matched []map[string]any
 				for id := range strings.SplitSeq(query.Get("Ids"), ",") {
-					requested.Add(1)
+					if query.Get("EnableImages") != "false" || query.Get("EnableUserData") != "false" {
+						requested.Add(1)
+					}
 					switch id {
 					case "0":
 					case "2":
@@ -172,14 +179,61 @@ func TestPersonalLocalPageBackfillsWithinResolutionWindow(t *testing.T) {
 			if ids := itemIDsFromResponse(page); !slices.Equal(ids, []string{"3", "4"}) || total != len(states)-2 || start != 1 {
 				t.Errorf("page = %v, total = %d, start = %d, want [3 4], %d, 1", ids, total, start, len(states)-2)
 			}
-			if count := requested.Load(); count < 5 || count > 8 {
-				t.Errorf("resolved %d ids, want the window and backfill for two exclusions", count)
+			if count := requested.Load(); count < 2 || count > 8 {
+				t.Errorf("fully projected %d IDs, want the page and bounded backfill", count)
 			}
 			for _, original := range []PlaybackState{states[0], states[len(states)-1]} {
 				after, err := store.FindPlaybackState(t.Context(), "u1", original.ItemID)
 				if err != nil || after.OrphanedAt != nil || after.ItemName != original.ItemName || !after.LastSeenAt.Equal(seenAt) {
 					t.Errorf("out-of-scope row %s was modified: %+v, err = %v", original.ItemID, after, err)
 				}
+			}
+		})
+	}
+}
+
+func TestResumePageBatchesSparseCandidates(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		live bool
+	}{{"wholly stale", false}, {"sparse", true}} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			const candidates = 2000
+			var calls, projected atomic.Int32
+			states := make([]PlaybackState, candidates)
+			for index := range states {
+				states[index] = PlaybackState{
+					ItemID: strconv.Itoa(index), ItemType: "Movie", PlaybackPositionTicks: 100,
+					UpdatedAt: time.Unix(int64(candidates-index), 0),
+				}
+			}
+			lastID := states[len(states)-1].ItemID
+			server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				query := r.URL.Query()
+				ids := strings.Split(query.Get("Ids"), ",")
+				if query.Get("EnableImages") != "false" || query.Get("EnableUserData") != "false" {
+					projected.Add(int32(len(ids)))
+				}
+				items := []map[string]any{}
+				if test.live && slices.Contains(ids, lastID) {
+					items = append(items, map[string]any{"Id": lastID, "Type": "Movie"})
+				}
+				writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
+			}, states...)
+			items, total, _ := getPersonalPage(t, server, "/Users/gateway-user/Items/Resume?Limit=1")
+			var wantIDs []string
+			if test.live {
+				wantIDs = []string{lastID}
+			}
+			if ids := itemIDsFromResponse(items); !slices.Equal(ids, wantIDs) || total != len(wantIDs) {
+				t.Errorf("page = %v, total = %d, want %v", ids, total, wantIDs)
+			}
+			wantCalls := candidates/personalIDBatchLimit + len(wantIDs)
+			if got := int(calls.Load()); got != wantCalls || int(projected.Load()) != len(wantIDs) {
+				t.Errorf("calls = %d, fully projected = %d, want %d and %d", got, projected.Load(), wantCalls, len(wantIDs))
 			}
 		})
 	}

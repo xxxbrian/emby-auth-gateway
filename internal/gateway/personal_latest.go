@@ -79,7 +79,7 @@ func (s *Server) writeLatestItems(ex *proxyExchange) {
 			})
 		}
 		if len(entries) >= limit || len(extracted) < requestLimit || requestLimit == latestBackfillLimit {
-			counts.save(ctx, s.store)
+			counts.save(ctx, s.store, nil)
 			writeJSON(w, backendStatus, s.rewritePersonalPage(ctx, ex, entries[:min(limit, len(entries))], aggregates))
 			return
 		}
