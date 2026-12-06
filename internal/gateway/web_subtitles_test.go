@@ -33,6 +33,21 @@ type subtitleHarness struct {
 	requests   atomic.Int32
 }
 
+func webContextCookie(t *testing.T, marker *webcontext.Manager, url string) *http.Cookie {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	marker.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "<html></html>")
+	})).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, url, nil))
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == webcontext.CookieName {
+			return cookie
+		}
+	}
+	t.Fatal("missing Web context")
+	return nil
+}
+
 func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarness {
 	t.Helper()
 	h := &subtitleHarness{}
@@ -468,5 +483,69 @@ func TestExplicitSubtitleOffWithoutDeviceProfileDoesNotExtract(t *testing.T) {
 		if h.reads.Load() != 0 {
 			t.Fatal("explicit Off caused original-media reads without a DeviceProfile")
 		}
+	}
+}
+
+func TestWebSubtitleFilteringSkipsNonSuccessResponses(t *testing.T) {
+	// A playback error body carries no playable media. Filtering it would strip
+	// the subtitle tracks it happens to mention and probe upstream for nothing.
+	probes := atomic.Int32{}
+	errorBody := `{"ErrorCode":"ffmpeg_error","PlaySessionId":"play","MediaSources":[{"Id":"source","Container":"mkv","Size":16,"RunTimeTicks":600000000,"DefaultSubtitleStreamIndex":2,"MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264"},{"Type":"Audio","Index":1,"Codec":"aac","Channels":2},{"Type":"Subtitle","Index":2,"Codec":"subrip","DeliveryMethod":"External","DeliveryUrl":"/Videos/item/source/Subtitles/2/0/Stream.vtt?api_key=backend-token"}]}]}`
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/Subtitles/"):
+			probes.Add(1)
+			w.Header().Set("Content-Type", "text/vtt")
+			_, _ = io.WriteString(w, captionVTT)
+		case strings.HasSuffix(r.URL.Path, "/PlaybackInfo"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, errorBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+	store := testStoreWithSession(backend)
+	store.Sessions[HashToken("gateway-token")].Client = "Emby Web"
+	store.Sessions[HashToken("gateway-token")].DeviceID = "device"
+	marker, err := webcontext.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := NewServer(Config{GatewayBasePath: "/emby", WebContext: marker, WebSubtitlesEnabled: true}, store)
+	server := httptest.NewServer(gateway)
+	defer server.Close()
+	cookie := webContextCookie(t, marker, server.URL+"/emby/web/")
+	req := mustRequest(t, http.MethodGet, server.URL+"/emby/Items/item/PlaybackInfo?api_key=gateway-token", nil)
+	req.AddCookie(cookie)
+	response := do(t, req)
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d: %s", response.StatusCode, body)
+	}
+	// Proxied playback JSON is re-marshaled canonically and delivery URLs are
+	// rescoped to the gateway token, so compare semantic content modulo that
+	// one required substitution: filtering must contribute nothing.
+	canonical := func(s string) string {
+		var value any
+		if err := json.Unmarshal([]byte(s), &value); err != nil {
+			t.Fatalf("non-JSON response: %v %s", err, s)
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+	if got, want := canonical(string(body)), canonical(strings.ReplaceAll(errorBody, "backend-token", "gateway-token")); got != want {
+		t.Fatalf("non-success response content changed beyond token scoping:\ngot  %s\nwant %s", got, want)
+	}
+	if probes.Load() != 0 {
+		t.Fatalf("error responses must not probe subtitle delivery upstream: %d probes", probes.Load())
 	}
 }

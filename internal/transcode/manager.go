@@ -313,7 +313,7 @@ func (m *Manager) prepare(ctx context.Context, owner, id string) (*job, error) {
 			var err error
 			select {
 			case m.probes <- struct{}{}:
-				timeline, err = ReadTimeline(ctx, j.source)
+				timeline, err = ReadTimeline(ctx, j.source, j.plan.Video)
 				<-m.probes
 			case <-ctx.Done():
 				err = ctx.Err()
@@ -773,14 +773,19 @@ func (m *Manager) serveInput(w http.ResponseWriter, r *http.Request) {
 		if first == "" {
 			n, e := strconv.ParseInt(last, 10, 64)
 			err = e
-			if n <= 0 {
+			if err == nil && n <= 0 {
 				err = ErrSource
 			}
 			start = max(0, source.Media.Size-n)
 		} else {
+			// Keep both parse results: a valid end must not clear a bad start.
+			var endErr error
 			start, err = strconv.ParseInt(first, 10, 64)
 			if last != "" {
-				end, err = strconv.ParseInt(last, 10, 64)
+				end, endErr = strconv.ParseInt(last, 10, 64)
+			}
+			if err == nil {
+				err = endErr
 			}
 		}
 		if err != nil || start < 0 || end < start || start >= source.Media.Size {

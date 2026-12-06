@@ -100,7 +100,7 @@ func (r *indexReader) fetch(offset int64, n int) ([]byte, error) {
 	return b, nil
 }
 
-func ReadTimeline(ctx context.Context, source Source) (timeline Timeline, err error) {
+func ReadTimeline(ctx context.Context, source Source, video Stream) (timeline Timeline, err error) {
 	defer func() {
 		if recover() != nil {
 			timeline, err = Timeline{}, ErrIndex
@@ -112,9 +112,9 @@ func ReadTimeline(ctx context.Context, source Source) (timeline Timeline, err er
 	r := &indexReader{ctx: ctx, source: source, blocks: make(map[int64][]byte)}
 	switch strings.ToLower(source.Media.Container) {
 	case "mkv":
-		return matroskaTimeline(r)
+		return matroskaTimeline(r, video)
 	case "mp4", "mov":
-		return mp4Timeline(r)
+		return mp4Timeline(r, video)
 	default:
 		return Timeline{}, ErrIndex
 	}
@@ -204,7 +204,27 @@ func unsigned(b []byte) (uint64, error) {
 	return v, nil
 }
 
-func matroskaTimeline(r *indexReader) (Timeline, error) {
+// selectCandidate picks the video track a conversion copies: the exact
+// stream position the worker passes to ffmpeg, or the lone video track when
+// sparse metadata never knew another track. Anything else cannot be bound to
+// the converted stream and is rejected rather than silently keyed on the
+// wrong track. Codecs play no part: the plan already names one stream index.
+func selectCandidate(ordinals []int, planned Stream) int {
+	if planned.Type != "Video" {
+		return -1
+	}
+	for i, ordinal := range ordinals {
+		if ordinal == planned.Index {
+			return i
+		}
+	}
+	if len(ordinals) == 1 {
+		return 0
+	}
+	return -1
+}
+
+func matroskaTimeline(r *indexReader, planned Stream) (Timeline, error) {
 	var segment element
 	for offset, n := int64(0), 0; n < 4; n++ {
 		e, err := r.ebml(offset)
@@ -308,13 +328,18 @@ func matroskaTimeline(r *indexReader) (Timeline, error) {
 	if err != nil {
 		return Timeline{}, err
 	}
-	videoTrack := uint64(0)
+	// Entries are numbered in stream order so the planned stream index can pick
+	// its video track. A second video track (often an attached picture) must
+	// not invalidate the whole file.
+	var ordinals []int
+	var numbers []uint64
+	entries := 0
 	if err = elements(tracks, func(id uint64, b []byte) error {
 		if id != 0xae {
 			return nil
 		}
+		entries++
 		var number, kind uint64
-		var codec string
 		err := elements(b, func(id uint64, b []byte) error {
 			switch id {
 			case 0xd7:
@@ -325,21 +350,25 @@ func matroskaTimeline(r *indexReader) (Timeline, error) {
 				var e error
 				kind, e = unsigned(b)
 				return e
-			case 0x86:
-				codec = string(b)
 			}
 			return nil
 		})
-		if kind == 1 {
-			if videoTrack != 0 || codec != "V_MPEG4/ISO/AVC" && codec != "V_MPEGH/ISO/HEVC" {
-				return ErrIndex
-			}
-			videoTrack = number
+		if err != nil {
+			return err
 		}
-		return err
-	}); err != nil || videoTrack == 0 {
+		if kind == 1 && number != 0 {
+			ordinals = append(ordinals, entries-1)
+			numbers = append(numbers, number)
+		}
+		return nil
+	}); err != nil {
 		return Timeline{}, ErrIndex
 	}
+	selected := selectCandidate(ordinals, planned)
+	if selected < 0 {
+		return Timeline{}, ErrIndex
+	}
+	videoTrack := numbers[selected]
 	cues, err := load(0x1c53bb6b)
 	if err != nil {
 		return Timeline{}, err
