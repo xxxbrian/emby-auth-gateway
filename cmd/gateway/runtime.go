@@ -1,0 +1,253 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/hook"
+	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
+	"github.com/xxxbrian/emby-auth-gateway/internal/embyweb"
+	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/history"
+	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
+	"github.com/xxxbrian/emby-auth-gateway/internal/subtitles"
+	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
+	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
+)
+
+const (
+	gatewaySessionCleanup = "gatewaySessionCleanup"
+	gatewayAuditCleanup   = "gatewayAuditLogCleanup"
+	workerShutdownLimit   = 6 * time.Second
+	historyShutdownLimit  = 11 * time.Second
+)
+
+// gatewayRuntime owns the mounted server. mu gates admissions during shutdown.
+type gatewayRuntime struct {
+	app     core.App
+	ctx     context.Context
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	startup chan struct{}
+	work    sync.WaitGroup
+
+	closeOnce sync.Once
+	closeErr  error
+
+	server        *http.Server
+	gateway       *gateway.Server
+	web           *embyweb.Server
+	store         *pbstore.Store
+	adminMedia    *adminmedia.Service
+	audio         *transcode.Manager
+	captions      *subtitles.Manager
+	emitter       *observe.Emitter
+	telemetryStop context.CancelFunc
+	telemetryDone chan struct{}
+	historyStop   context.CancelFunc
+	historyDone   chan struct{}
+}
+
+// bindGatewayRuntime brackets PocketBase v0.40's HTTP shutdown hook (-9999). The second
+// hook releases resources before Next can clear the bootstrap state.
+func bindGatewayRuntime(app core.App) *gatewayRuntime {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &gatewayRuntime{app: app, ctx: ctx, cancel: cancel}
+	app.OnTerminate().Bind(&hook.Handler[*core.TerminateEvent]{Priority: -10000, Func: func(event *core.TerminateEvent) error {
+		r.stopAdmission()
+		return event.Next()
+	}})
+	app.OnTerminate().Bind(&hook.Handler[*core.TerminateEvent]{Priority: -9998, Func: func(event *core.TerminateEvent) error {
+		return errors.Join(r.close(), event.Next())
+	}})
+	return r
+}
+
+func (r *gatewayRuntime) beginStartup() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if r.startup != nil {
+		return errors.New("gateway startup already attempted")
+	}
+	r.startup = make(chan struct{})
+	return nil
+}
+
+func (r *gatewayRuntime) enter() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ctx.Err() != nil {
+		return false
+	}
+	r.work.Add(1)
+	return true
+}
+
+func (r *gatewayRuntime) stopAdmission() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cancel()
+	return r.startup
+}
+
+func (r *gatewayRuntime) wrapHTTP() {
+	if r.server == nil {
+		return
+	}
+	wrapServerHandler(r.server)
+	next := r.server.Handler
+	r.server.BaseContext = func(net.Listener) context.Context { return r.ctx }
+	r.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if !r.enter() {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer r.work.Done()
+		next.ServeHTTP(w, request)
+	})
+}
+
+func (r *gatewayRuntime) registerMaintenance(retentionDays int) error {
+	if err := r.app.Cron().Add(gatewaySessionCleanup, "@hourly", func() {
+		if !r.enter() {
+			return
+		}
+		defer r.work.Done()
+		if err := cleanupGatewaySessions(r.ctx, r.app, time.Now().UTC()); err != nil && r.ctx.Err() == nil {
+			r.app.Logger().Warn("Failed to cleanup gateway sessions", "error", err)
+		}
+		r.refreshUpstream()
+	}); err != nil {
+		return err
+	}
+	return r.app.Cron().Add(gatewayAuditCleanup, "@daily", func() {
+		if !r.enter() {
+			return
+		}
+		defer r.work.Done()
+		if err := cleanupAuditLogs(r.ctx, r.app, time.Now().UTC(), retentionDays); err != nil && r.ctx.Err() == nil {
+			r.app.Logger().Warn("Failed to cleanup audit logs", "error", err)
+		}
+	})
+}
+
+func (r *gatewayRuntime) startGatewayBackground() {
+	if !r.enter() {
+		return
+	}
+	go func() {
+		defer r.work.Done()
+		if err := r.gateway.ValidateAnonymousImageNamespace(r.ctx); err != nil && r.ctx.Err() == nil {
+			r.app.Logger().Warn("Anonymous image namespace unavailable", "error", err)
+		}
+		r.refreshUpstream()
+	}()
+}
+
+func (r *gatewayRuntime) refreshUpstream() {
+	if err := r.gateway.RefreshUpstreamServerInfo(r.ctx); err != nil && r.ctx.Err() == nil {
+		r.app.Logger().Warn("Failed to refresh backend server info", "error", err)
+	}
+}
+
+func (r *gatewayRuntime) startObservability(registry *telemetry.Registry, recorder *history.Recorder) {
+	telemetryCtx, telemetryStop := context.WithCancel(context.Background())
+	r.telemetryStop, r.telemetryDone = telemetryStop, make(chan struct{})
+	go func() {
+		defer close(r.telemetryDone)
+		registry.Start(telemetryCtx)
+	}()
+	historyCtx, historyStop := context.WithCancel(context.Background())
+	r.historyStop, r.historyDone = historyStop, make(chan struct{})
+	go func() {
+		defer close(r.historyDone)
+		recorder.Run(historyCtx)
+	}()
+}
+
+func (r *gatewayRuntime) close() error {
+	startup := r.stopAdmission()
+	if startup == nil {
+		return nil
+	}
+	if err := awaitShutdown(startup, workerShutdownLimit); err != nil {
+		return fmt.Errorf("wait for gateway startup: %w", err)
+	}
+	r.closeOnce.Do(func() {
+		r.app.Cron().Remove(gatewaySessionCleanup)
+		r.app.Cron().Remove(gatewayAuditCleanup)
+		if r.server != nil {
+			r.closeErr = r.server.Close()
+		}
+		r.closeErr = errors.Join(r.closeErr, r.stopWorkers())
+		if r.store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			r.store.CloseAudits(ctx)
+			cancel()
+		}
+		r.emitter.Close()
+		if r.telemetryStop != nil {
+			if err := awaitShutdown(r.telemetryDone, 2*time.Second); err != nil {
+				r.closeErr = errors.Join(r.closeErr, fmt.Errorf("drain telemetry: %w", err))
+			}
+			r.telemetryStop()
+		}
+		if r.historyStop != nil {
+			r.historyStop()
+			if err := awaitShutdown(r.historyDone, historyShutdownLimit); err != nil {
+				r.closeErr = errors.Join(r.closeErr, fmt.Errorf("finish history: %w", err))
+			}
+		}
+	})
+	return r.closeErr
+}
+
+func (r *gatewayRuntime) stopWorkers() error {
+	closers := []func() error{r.web.Close, func() error { r.work.Wait(); return nil }}
+	if r.gateway != nil {
+		closers = append(closers, r.gateway.Close)
+	}
+	if r.adminMedia != nil {
+		closers = append(closers, func() error { r.adminMedia.Close(); return nil })
+	}
+	if r.audio != nil {
+		closers = append(closers, r.audio.Close)
+	}
+	if r.captions != nil {
+		closers = append(closers, r.captions.Close)
+	}
+	results := make(chan error, len(closers))
+	for _, closeWorker := range closers {
+		go func() { results <- closeWorker() }()
+	}
+	deadline := time.After(workerShutdownLimit)
+	var err error
+	for range closers {
+		select {
+		case closeErr := <-results:
+			err = errors.Join(err, closeErr)
+		case <-deadline:
+			return errors.Join(err, fmt.Errorf("stop gateway workers: %w", context.DeadlineExceeded))
+		}
+	}
+	return err
+}
+
+func awaitShutdown(done <-chan struct{}, limit time.Duration) error {
+	select {
+	case <-done:
+		return nil
+	case <-time.After(limit):
+		return context.DeadlineExceeded
+	}
+}

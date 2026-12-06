@@ -24,7 +24,7 @@ of migration files had become error-prone to maintain.
 
 | Collection | Row | Default retention |
 |---|---|---|
-| `metric_rollups` | one closed minute (`1m`) or hour (`1h`): request/error/byte counters, peak 1 s bandwidth, upstream latency, playback/session/transfer/transcode peaks, media-buffer peaks | `1m` 30 days, `1h` forever |
+| `metric_rollups` | one minute (`1m`) or closed hour (`1h`): request/error/byte counters, peak 1 s bandwidth, upstream latency, playback/session/transfer/transcode peaks, media-buffer peaks | `1m` 30 days, `1h` forever |
 | `playback_sessions` | one observed playback, first to last report, with play method, position, runtime and attributed bytes | forever |
 | `media_streams` | one completed buffered media stream that is a problem (the ADR 0003 completion DTO; see below) | 90 days |
 
@@ -34,9 +34,18 @@ Retention is configurable with `GATEWAY_ADMIN_HISTORY_{MINUTE,HOUR,PLAYBACK,STRE
 The `Recorder` runs on its own goroutine, composed only in `cmd/gateway`. Every
 10 s it reads telemetry snapshots (`MinuteSample`, active playbacks/transfers,
 `MediaBufferCompletionsAfter`) and writes that cycle's minute, playback and
-stream rows in one transaction. Observation stays one-way: the recorder never
-feeds telemetry, buffering or proxying; write failures are logged, counted in
-`/history/status`, and dropped. Hour rollups and retention run every 10 minutes.
+stream rows in a context-bound transaction on PocketBase's writer. The
+recorder reads telemetry one-way. A rollback leaves minutes and playbacks
+pending and the completion cursor at its last commit. Bounded queues and
+retained samples limit retries. `/history/status` counts write errors and gaps.
+Hour rollups and retention run in that same transaction when due every 10
+minutes. A late minute written for a retained hour refolds that hour.
+
+On shutdown the gateway ends work admission, joins its producers and drains
+the telemetry queue before the recorder runs one final bounded transaction.
+That cycle includes the final handoffs, dirty playbacks and the current partial
+minute. If the next boot writes that minute, counters add, peaks take the
+maximum and the bucket counts as one covered minute.
 
 ### Revisions in 0.13.0
 
@@ -72,7 +81,9 @@ that carried them.
 `history.Reader` serves bounded queries: `/history/metrics` returns columnar
 series with an automatic step (≤ 360 points; minute rows inside minute
 retention, hour rows beyond it), `null` for minutes with no row so restarts and
-downtime appear as gaps, plus boot markers.
+downtime appear as gaps, plus boot markers. Markers use retained minute rows
+and fall back to the boot ID stored on older hour rows. An archived hour
+exposes its last recorded boot ID at the hour boundary.
 
 ### Live feed
 
@@ -82,8 +93,9 @@ before sending data and re-validates the superuser token every minute from
 admission. The API builds one serialized frame per interval while authenticated
 subscribers are connected. A new subscriber receives the latest frame
 immediately, and a subscriber that falls behind resumes at the latest frame.
-Each SSE event has a rolling four-second write deadline. Charts read
-`/history/metrics`. The API rate limit is 600/min/session.
+Each SSE event renews the four-second write deadline, including session
+expiry. Request cancellation ends the stream when the gateway stops.
+Charts read `/history/metrics`. The API rate limit is 600/min/session.
 
 ### Schema transition (0.12.6 → 0.13.0)
 

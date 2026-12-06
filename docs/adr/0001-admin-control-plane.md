@@ -72,6 +72,11 @@ everything else, whose details stay in the server log.
 - No global ResponseWriter wrapper for metrics.
 - Admin reads use bounded SQL via `adminquery`, not `gateway.Store` expansion.
 - Dependency direction: `observe` ← `gateway`/`telemetry`; composition only in `cmd/gateway`.
+- The gateway stops request and background admission and cancels their work
+  before PocketBase's HTTP shutdown hook. It joins its request, admin and media
+  workers, drains telemetry and flushes history before PocketBase closes the DB.
+  The same owner releases the Emby Web directory and any other resources
+  acquired during failed startup. Shutdown waits have deadlines.
 
 ### Metrics
 

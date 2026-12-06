@@ -531,30 +531,19 @@ func TestInjectMediaBufferStartupStopsBeforeServingAndInjectsController(t *testi
 
 func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 	originalDeps := mediaBufferStartupDepsForServe
-	originalStartTelemetry := startTelemetryForServe
 	originalNewGateway := newGatewayServerForServe
 	originalMountGateway := mountGatewayRoutesForServe
 	originalMountAdmin := mountAdminForServe
-	originalBackground := startGatewayBackgroundForServe
 	t.Cleanup(func() {
 		mediaBufferStartupDepsForServe = originalDeps
-		startTelemetryForServe = originalStartTelemetry
 		newGatewayServerForServe = originalNewGateway
 		mountGatewayRoutesForServe = originalMountGateway
 		mountAdminForServe = originalMountAdmin
-		startGatewayBackgroundForServe = originalBackground
 	})
 
 	var stages []string
 	installServeOrderingSeams := func(fake *mediaBufferStartupFake, wantProvider bool) {
 		mediaBufferStartupDepsForServe = func() mediaBufferStartupDeps { return fake.deps() }
-		startTelemetryForServe = func(registry *telemetry.Registry) {
-			stages = append(stages, "telemetry-start")
-			status := registry.MediaBufferAggregateSnapshot()
-			if status.Enabled != wantProvider {
-				t.Fatalf("telemetry started before provider wiring: %+v", status)
-			}
-		}
 		newGatewayServerForServe = func(cfg gateway.Config, store gateway.Store) *gateway.Server {
 			stages = append(stages, "gateway-construction")
 			if (cfg.MediaBuffer != nil) != wantProvider || cfg.MediaBufferLive == nil {
@@ -565,8 +554,11 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 		mountGatewayRoutesForServe = func(*router.Router[*core.RequestEvent], http.Handler, http.Handler, bool) {
 			stages = append(stages, "gateway-routes")
 		}
-		mountAdminForServe = func(_ *router.Router[*core.RequestEvent], _ core.App, cfg adminConfig, _ *telemetry.Registry, acquireReconfigure func(context.Context, bool) (func(bool), error), _ bool, _ time.Time, _ string) error {
+		mountAdminForServe = func(_ *router.Router[*core.RequestEvent], _ core.App, cfg adminConfig, registry *telemetry.Registry, acquireReconfigure func(context.Context, bool) (func(bool), error), _ bool, _ time.Time, _ string) error {
 			stages = append(stages, "admin-routes")
+			if status := registry.MediaBufferAggregateSnapshot(); status.Enabled != wantProvider {
+				t.Fatalf("telemetry provider at admin mount = %+v", status)
+			}
 			if acquireReconfigure == nil {
 				t.Fatal("admin mounted without a reconfigure gate")
 			}
@@ -575,7 +567,6 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 			}
 			return nil
 		}
-		startGatewayBackgroundForServe = func(*core.ServeEvent, *gateway.Server) {}
 	}
 
 	invalid := newMediaBufferStartupFake(map[string]string{mediaBufferEnabledEnv: "invalid"})
@@ -598,6 +589,7 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 	valid := newMediaBufferStartupFake(map[string]string{mediaBufferEnabledEnv: "true", mediaBufferBudgetEnv: "32KiB"})
 	installServeOrderingSeams(valid, true)
 	validApp := newGatewayApp()
+	t.Cleanup(func() { _ = terminate(validApp) })
 	validRouter, err := apis.NewRouter(validApp)
 	if err != nil {
 		t.Fatal(err)
@@ -606,7 +598,7 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 		stages = append(stages, "next")
 		return nil
 	})
-	wantStages := []string{"gateway-construction", "telemetry-start", "gateway-routes", "admin-routes", "next"}
+	wantStages := []string{"gateway-construction", "gateway-routes", "admin-routes", "next"}
 	if err != nil || !reflect.DeepEqual(stages, wantStages) {
 		t.Fatalf("valid startup error=%v stages=%v want=%v", err, stages, wantStages)
 	}
@@ -615,6 +607,7 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 	disabled := newMediaBufferStartupFake(nil)
 	installServeOrderingSeams(disabled, false)
 	disabledApp := newGatewayApp()
+	t.Cleanup(func() { _ = terminate(disabledApp) })
 	disabledRouter, err := apis.NewRouter(disabledApp)
 	if err != nil {
 		t.Fatal(err)

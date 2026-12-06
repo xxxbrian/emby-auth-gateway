@@ -90,6 +90,16 @@ func NewServer(cfg Config, store Store) *Server {
 	return &Server{cfg: cfg, store: store, client: client, proxyClient: proxyClient, anonymousImageClient: newAnonymousImageClient(proxyClient), emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageConcurrency), anonymousImageQueue: make(chan struct{}, 2*anonymousImageConcurrency)}
 }
 
+// Close cancels detached upstream authentication and joins its cleanup work.
+func (s *Server) Close() error {
+	s.upstreamAuth.close()
+	if s.cfg.HTTPClient == nil {
+		s.client.CloseIdleConnections()
+		s.proxyClient.CloseIdleConnections()
+	}
+	return nil
+}
+
 // Emitter returns the optional non-blocking observe emitter (nil if unset).
 func (s *Server) Emitter() *observe.Emitter {
 	if s == nil {

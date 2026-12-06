@@ -380,7 +380,7 @@ func TestCleanupAuditLogs(t *testing.T) {
 	if err := pbschema.Ensure(app); err != nil {
 		t.Fatal(err)
 	}
-	if err := cleanupAuditLogs(app, time.Now().UTC(), 30); err != nil {
+	if err := cleanupAuditLogs(t.Context(), app, time.Now().UTC(), 30); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -391,12 +391,12 @@ func TestCleanupKeepsRowsAtTheMillisecondCutoff(t *testing.T) {
 	for _, test := range []struct {
 		table, field string
 		retention    time.Duration
-		cleanup      func(core.App, time.Time) error
+		cleanup      func(context.Context, core.App, time.Time) error
 	}{
 		{"gateway_sessions", "expires_at", 7 * 24 * time.Hour, cleanupGatewaySessions},
 		{"gateway_sessions", "revoked_at", 7 * 24 * time.Hour, cleanupGatewaySessions},
-		{"audit_logs", "created", 30 * 24 * time.Hour, func(app core.App, at time.Time) error {
-			return cleanupAuditLogs(app, at, 30)
+		{"audit_logs", "created", 30 * 24 * time.Hour, func(ctx context.Context, app core.App, at time.Time) error {
+			return cleanupAuditLogs(ctx, app, at, 30)
 		}},
 	} {
 		t.Run(test.field, func(t *testing.T) {
@@ -417,14 +417,14 @@ func TestCleanupKeepsRowsAtTheMillisecondCutoff(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := test.cleanup(app, now); err != nil {
+			if err := test.cleanup(t.Context(), app, now); err != nil {
 				t.Fatal(err)
 			}
 			rows, err := app.FindRecordsByFilter(test.table, "", "id", 0, 0)
 			if err != nil || len(rows) != 1 || rows[0].Id != "equal" {
 				t.Fatalf("cleanup %s retained %v, %v, want only the cutoff row", test.field, rows, err)
 			}
-			if err := test.cleanup(app, now.Add(time.Nanosecond)); err != nil {
+			if err := test.cleanup(t.Context(), app, now.Add(time.Nanosecond)); err != nil {
 				t.Fatal(err)
 			}
 			if count, err := app.CountRecords(test.table); err != nil || count != 0 {

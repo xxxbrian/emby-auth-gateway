@@ -47,12 +47,21 @@ type MinuteBufferSample struct {
 // start. ok is false when the minute is still open, predates this boot, or has
 // left the in-memory minute ring.
 func (r *Registry) MinuteSample(start time.Time) (MinuteSample, bool) {
+	return r.minuteSample(start, false)
+}
+
+// FinalMinuteSample also exposes the current partial minute for shutdown.
+func (r *Registry) FinalMinuteSample(start time.Time) (MinuteSample, bool) {
+	return r.minuteSample(start, true)
+}
+
+func (r *Registry) minuteSample(start time.Time, final bool) (MinuteSample, bool) {
 	if r == nil {
 		return MinuteSample{}, false
 	}
 	start = start.UTC().Truncate(time.Minute)
 	now := r.now()
-	if !now.After(start.Add(time.Minute)) || start.Add(time.Minute).Before(r.started) {
+	if start.After(now) || (!final && !now.After(start.Add(time.Minute))) || !start.Add(time.Minute).After(r.started) {
 		return MinuteSample{}, false
 	}
 	sample := MinuteSample{Start: start, BootID: r.bootID}

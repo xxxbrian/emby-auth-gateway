@@ -284,10 +284,19 @@ func TestMediaBufferSamplerLifecycleStops(t *testing.T) {
 		return MediaBufferControllerSnapshot{Available: true, Enabled: true}
 	})
 	ctx, cancel := context.WithCancel(context.Background())
-	r.Start(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.Start(ctx)
+	}()
 	cancel()
 	select {
-	case <-stopped:
+	case <-done:
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("registry returned before sampler stopped")
+		}
 	case <-time.After(time.Second):
 		t.Fatal("sampler did not stop")
 	}

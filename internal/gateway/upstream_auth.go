@@ -38,6 +38,8 @@ type upstreamAuthenticator struct {
 	authTimeout    time.Duration
 	cleanupTimeout time.Duration
 	mu             sync.Mutex
+	closed         bool
+	work           sync.WaitGroup
 	flight         *upstreamAuthFlight
 	failure        upstreamAuthFailure
 	retiring       sync.Mutex
@@ -45,6 +47,7 @@ type upstreamAuthenticator struct {
 
 type upstreamAuthFlight struct {
 	done      chan struct{}
+	cancel    context.CancelFunc
 	attempted *UpstreamRuntime
 	runtime   *UpstreamRuntime
 	err       error
@@ -96,6 +99,9 @@ func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, ref
 			return runtime, nil
 		}
 		flight := a.startFlight(ctx, failedToken, refresh)
+		if flight == nil {
+			return nil, context.Canceled
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -119,12 +125,17 @@ func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, ref
 func (a *upstreamAuthenticator) startFlight(ctx context.Context, failedToken string, refresh bool) *upstreamAuthFlight {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
 	if a.flight != nil {
 		return a.flight
 	}
-	flight := &upstreamAuthFlight{done: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.authTimeout)
+	flight := &upstreamAuthFlight{done: make(chan struct{}), cancel: cancel}
 	a.flight = flight
-	go func() {
+	a.work.Go(func() {
+		defer cancel()
 		flight.runtime, flight.err = a.lead(ctx, flight, failedToken, refresh)
 		a.mu.Lock()
 		if flight.runtime != nil && !flight.runtime.MatchesAuthConfiguration(flight.attempted) {
@@ -133,8 +144,18 @@ func (a *upstreamAuthenticator) startFlight(ctx context.Context, failedToken str
 		a.flight = nil
 		close(flight.done)
 		a.mu.Unlock()
-	}()
+	})
 	return flight
+}
+
+func (a *upstreamAuthenticator) close() {
+	a.mu.Lock()
+	a.closed = true
+	if a.flight != nil {
+		a.flight.cancel()
+	}
+	a.mu.Unlock()
+	a.work.Wait()
 }
 
 func upstreamAuthSatisfied(runtime *UpstreamRuntime, failedToken string, refresh bool) bool {
@@ -148,8 +169,6 @@ func upstreamAuthSatisfied(runtime *UpstreamRuntime, failedToken string, refresh
 }
 
 func (a *upstreamAuthenticator) lead(ctx context.Context, flight *upstreamAuthFlight, failedToken string, refresh bool) (*UpstreamRuntime, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.authTimeout)
-	defer cancel()
 	runtime, err := a.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return nil, a.leaderError(ctx, err)
@@ -205,10 +224,10 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, flight *upstreamAuthFl
 	}
 	if upstreamAuthOwnershipMatches(authoritative, update) {
 		if a.retiring.TryLock() {
-			go func() {
+			a.work.Go(func() {
 				defer a.retiring.Unlock()
 				a.retireOld(runtime)
-			}()
+			})
 		} else {
 			a.retireOld(runtime)
 		}
