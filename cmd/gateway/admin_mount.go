@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/hook"
 	"github.com/pocketbase/pocketbase/tools/router"
 )
 
@@ -123,6 +125,11 @@ func mountAdmin(
 		return err
 	}
 	api.Mount(r)
+	app.OnTerminate().Bind(&hook.Handler[*core.TerminateEvent]{Priority: -9999, Func: func(event *core.TerminateEvent) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return errors.Join(api.CloseLive(ctx), event.Next())
+	}})
 
 	// SPA under /admin (exact + wildcard). Use Any (not GET-only) so the pattern
 	// does not conflict with methodless registration routes under

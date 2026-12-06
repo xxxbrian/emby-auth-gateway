@@ -66,7 +66,8 @@ type Config struct {
 
 // Server is the admin API handler set.
 type Server struct {
-	cfg Config
+	cfg  Config
+	live liveHub
 }
 
 // New creates an admin API server.
