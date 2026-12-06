@@ -192,48 +192,59 @@ func TestPersonalLocalPageBackfillsWithinResolutionWindow(t *testing.T) {
 	}
 }
 
-func TestResumePageBatchesSparseCandidates(t *testing.T) {
+func TestPersonalPageResolutionWork(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		name string
-		live bool
-	}{{"wholly stale", false}, {"sparse", true}} {
-		t.Run(test.name, func(t *testing.T) {
+		endpoint         string
+		candidates, live int
+		limit            int
+	}{
+		{"Items?Filters=IsFavorite&", 60, 60, 20}, {"Items/Resume?", 60, 60, 20},
+		{"Items?Filters=IsFavorite&", 2000, 2000, 20}, {"Items/Resume?", 2000, 2000, 20},
+		{"Items/Resume?", 2000, 0, 1}, {"Items/Resume?", 2000, 1, 1},
+	} {
+		t.Run(test.endpoint+strconv.Itoa(test.candidates)+"/live="+strconv.Itoa(test.live), func(t *testing.T) {
 			t.Parallel()
-			const candidates = 2000
-			var calls, projected atomic.Int32
-			states := make([]PlaybackState, candidates)
+			var calls, requested, projected atomic.Int32
+			states := make([]PlaybackState, test.candidates)
 			for index := range states {
 				states[index] = PlaybackState{
-					ItemID: strconv.Itoa(index), ItemType: "Movie", PlaybackPositionTicks: 100,
-					UpdatedAt: time.Unix(int64(candidates-index), 0),
+					ItemID: strconv.Itoa(index), ItemType: "Movie", PlaybackPositionTicks: 100, IsFavorite: true,
+					UpdatedAt: time.Unix(int64(test.candidates-index), 0),
 				}
 			}
-			lastID := states[len(states)-1].ItemID
+			first := test.candidates - test.live
 			server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				query := r.URL.Query()
 				ids := strings.Split(query.Get("Ids"), ",")
+				requested.Add(int32(len(ids)))
 				if query.Get("EnableImages") != "false" || query.Get("EnableUserData") != "false" {
 					projected.Add(int32(len(ids)))
 				}
 				items := []map[string]any{}
-				if test.live && slices.Contains(ids, lastID) {
-					items = append(items, map[string]any{"Id": lastID, "Type": "Movie"})
+				for _, id := range ids {
+					if index, err := strconv.Atoi(id); err == nil && index >= first {
+						items = append(items, map[string]any{"Id": id, "Type": "Movie"})
+					}
 				}
 				writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
 			}, states...)
-			items, total, _ := getPersonalPage(t, server, "/Users/gateway-user/Items/Resume?Limit=1")
-			var wantIDs []string
-			if test.live {
-				wantIDs = []string{lastID}
+			items, total, _ := getPersonalPage(t, server, "/Users/gateway-user/"+test.endpoint+"Limit="+strconv.Itoa(test.limit))
+			wantIDs := playbackStateIDs(states[first : first+min(test.live, test.limit)])
+			if ids := itemIDsFromResponse(items); !slices.Equal(ids, wantIDs) || total != test.live {
+				t.Errorf("page = %v, total = %d, want %v, %d", ids, total, wantIDs, test.live)
 			}
-			if ids := itemIDsFromResponse(items); !slices.Equal(ids, wantIDs) || total != len(wantIDs) {
-				t.Errorf("page = %v, total = %d, want %v", ids, total, wantIDs)
+			maxCalls := (test.candidates + personalIDBatchLimit - 1) / personalIDBatchLimit
+			maxIDs, maxProjected := test.candidates, min(test.candidates, personalIDBatchLimit)
+			if first > 0 && test.live > 0 {
+				maxCalls++
+				maxIDs += test.limit
+				maxProjected += test.limit
 			}
-			wantCalls := candidates/personalIDBatchLimit + len(wantIDs)
-			if got := int(calls.Load()); got != wantCalls || int(projected.Load()) != len(wantIDs) {
-				t.Errorf("calls = %d, fully projected = %d, want %d and %d", got, projected.Load(), wantCalls, len(wantIDs))
+			t.Logf("upstream calls = %d, requested IDs = %d, fully projected IDs = %d", calls.Load(), requested.Load(), projected.Load())
+			if int(calls.Load()) > maxCalls || int(requested.Load()) > maxIDs || int(projected.Load()) > maxProjected {
+				t.Errorf("work exceeded bounds of %d calls, %d requested IDs, %d fully projected IDs", maxCalls, maxIDs, maxProjected)
 			}
 		})
 	}

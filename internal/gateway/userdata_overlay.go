@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -48,12 +47,10 @@ func (s *Server) rewriteAndOverlayJSON(ctx context.Context, ex *proxyExchange, v
 }
 
 func (s *Server) reconcilePageItems(ctx context.Context, ex *proxyExchange, items []map[string]any, states map[string]*PlaybackState) ([]resolvedItem, error) {
-	var missing []string
-	for _, id := range itemIDsFromBaseItems(items) {
-		if _, loaded := states[id]; !loaded {
-			missing = append(missing, id)
-		}
-	}
+	missing := slices.DeleteFunc(itemIDsFromBaseItems(items), func(id string) bool {
+		_, loaded := states[id]
+		return loaded
+	})
 	var readErr error
 	if len(missing) != 0 {
 		var loaded map[string]*PlaybackState
@@ -106,12 +103,11 @@ func (s *Server) personalPageAggregates(ctx context.Context, ex *proxyExchange, 
 type pageChildCounts struct {
 	remaining int
 	cached    map[string]int
-	attempted map[string]bool
-	changed   map[string]ItemChildCount
+	observed  map[string]int
 }
 
 func newPageChildCounts() *pageChildCounts {
-	return &pageChildCounts{remaining: aggregateChildCountLookups, cached: map[string]int{}, attempted: map[string]bool{}, changed: map[string]ItemChildCount{}}
+	return &pageChildCounts{remaining: aggregateChildCountLookups, cached: map[string]int{}, observed: map[string]int{}}
 }
 
 func (c *pageChildCounts) load(ctx context.Context, store Store, items []map[string]any, learnExplicit bool) {
@@ -156,7 +152,7 @@ func (c *pageChildCounts) apply(ctx context.Context, ex *proxyExchange, items []
 		if explicit := itemChildCount(item); explicit > 0 {
 			aggregate.TotalItemCount = explicit
 			if learnExplicit {
-				c.remember(key, explicit)
+				c.observed[key] = explicit
 			}
 		} else if aggregate.KnownItemCount > 0 {
 			aggregate.TotalItemCount = c.lookup(ctx, ex, kind, id)
@@ -175,40 +171,31 @@ func (c *pageChildCounts) apply(ctx context.Context, ex *proxyExchange, items []
 func (c *pageChildCounts) lookup(ctx context.Context, ex *proxyExchange, kind, id string) int {
 	key := episodeCountKey(kind, id)
 	count := c.known(key)
-	if count <= 0 && ex.r != nil && c.remaining > 0 && !c.attempted[key] {
+	if _, tried := c.observed[key]; count <= 0 && ex.r != nil && c.remaining > 0 && !tried {
 		c.remaining--
-		c.attempted[key] = true
-		if count = ex.server.fetchItemChildCount(ctx, ex, id); count > 0 {
-			c.remember(key, count)
-		}
+		count = ex.server.fetchItemChildCount(ctx, ex, id)
+		c.observed[key] = count
 	}
 	return count
 }
 
 func (c *pageChildCounts) known(key string) int {
-	return cmp.Or(c.changed[key].ChildCount, c.cached[key])
-}
-
-func (c *pageChildCounts) remember(key string, count int) {
-	if count == c.cached[key] {
-		delete(c.changed, key)
-	} else {
-		c.changed[key] = ItemChildCount{ItemID: key, ChildCount: count}
-	}
+	return cmp.Or(c.observed[key], c.cached[key])
 }
 
 func (c *pageChildCounts) save(ctx context.Context, store Store, page []resolvedItem) {
-	if len(c.changed) == 0 {
+	if len(c.observed) == 0 {
 		return
 	}
-	counts := slices.Collect(maps.Values(c.changed))
-	if page != nil {
-		counts = counts[:0]
-		for _, entry := range page {
-			kind, _ := stringField(entry.item, "Type")
-			if count, changed := c.changed[episodeCountKey(kind, entry.state.ItemID)]; changed {
-				counts = append(counts, count)
-			}
+	visible := make(map[string]bool, len(page))
+	for _, entry := range page {
+		kind, _ := stringField(entry.item, "Type")
+		visible[episodeCountKey(kind, entry.state.ItemID)] = true
+	}
+	var counts []ItemChildCount
+	for key, count := range c.observed {
+		if count > 0 && count != c.cached[key] && (page == nil || visible[key]) {
+			counts = append(counts, ItemChildCount{ItemID: key, ChildCount: count})
 		}
 	}
 	if len(counts) != 0 {

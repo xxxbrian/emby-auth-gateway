@@ -407,12 +407,13 @@ type PlaybackState struct {
 }
 
 type PlaybackStateFilter struct {
-	Played                     *bool
-	Favorite                   *bool
-	Resumable                  *bool
-	SeriesID                   string
-	SeasonID                   string
-	IncludeOrphaned            bool
+	Played          *bool
+	Favorite        *bool
+	Resumable       *bool
+	SeriesID        string
+	SeasonID        string
+	IncludeOrphaned bool
+
 	IncludeUnscoped            bool
 	IncludeContainerCandidates bool
 }

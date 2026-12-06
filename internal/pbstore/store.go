@@ -1,6 +1,7 @@
 package pbstore
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -573,18 +574,18 @@ func (s *Store) addPlaybackAggregatesBy(ctx context.Context, gatewayUserID, fiel
 
 func (s *Store) ListItemChildCounts(ctx context.Context, itemIDs []string) (map[string]gateway.ItemChildCount, error) {
 	counts := map[string]gateway.ItemChildCount{}
-	for batch := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
-		var rows []struct {
-			ItemID     string
-			ChildCount int
-			Updated    types.DateTime
+	for start := 0; start < len(itemIDs); start += playbackStateItemIDBatchLimit {
+		end := start + playbackStateItemIDBatchLimit
+		if end > len(itemIDs) {
+			end = len(itemIDs)
 		}
-		if err := s.app.ConcurrentDB().Select("item_id", "child_count", "updated").From("item_child_counts").
-			Where(stringIDsIn("item_id", batch)).WithContext(ctx).All(&rows); err != nil {
+		var records []*core.Record
+		if err := s.app.RecordQuery("item_child_counts").Where(stringIDsIn("item_id", itemIDs[start:end])).WithContext(ctx).All(&records); err != nil {
 			return nil, err
 		}
-		for _, row := range rows {
-			counts[row.ItemID] = gateway.ItemChildCount{ItemID: row.ItemID, ChildCount: row.ChildCount, UpdatedAt: row.Updated.Time()}
+		for _, record := range records {
+			count := itemChildCountFromRecord(record)
+			counts[count.ItemID] = count
 		}
 	}
 	return counts, nil
@@ -615,7 +616,7 @@ func (s *Store) SaveItemChildCounts(ctx context.Context, counts []gateway.ItemCh
 	// Best-effort per entry: one failure must not prevent later valid counts
 	// from being written (matches pre-batch independent SaveItemChildCount calls).
 	var firstErr error
-	if err := s.app.RunInTransaction(func(tx core.App) error {
+	transactionErr := s.app.RunInTransaction(func(tx core.App) error {
 		now := time.Now().UTC().Format(types.DefaultDateLayout)
 		query := tx.DB().NewQuery(`INSERT INTO item_child_counts (id, item_id, child_count, created, updated)
 			VALUES ({:id}, {:itemID}, {:count}, {:now}, {:now})
@@ -636,10 +637,8 @@ func (s *Store) SaveItemChildCounts(ctx context.Context, counts []gateway.ItemCh
 			}
 		}
 		return ctx.Err()
-	}); err != nil {
-		return err
-	}
-	return firstErr
+	})
+	return cmp.Or(transactionErr, firstErr)
 }
 
 func stringIDsIn(field string, ids []string) dbx.Expression {
@@ -730,8 +729,7 @@ func optionalDate(date types.DateTime) *time.Time {
 	if date.IsZero() {
 		return nil
 	}
-	value := date.Time()
-	return &value
+	return new(date.Time())
 }
 
 func (s *Store) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*gateway.PlaybackState)) (*gateway.PlaybackState, error) {
@@ -1144,6 +1142,14 @@ func displayPreferenceFromRecord(record *core.Record) *gateway.DisplayPreference
 		Client:          record.GetString("client"),
 		PayloadJSON:     record.GetString("payload_json"),
 		UpdatedAt:       record.GetDateTime("updated").Time(),
+	}
+}
+
+func itemChildCountFromRecord(record *core.Record) gateway.ItemChildCount {
+	return gateway.ItemChildCount{
+		ItemID:     record.GetString("item_id"),
+		ChildCount: record.GetInt("child_count"),
+		UpdatedAt:  record.GetDateTime("updated").Time(),
 	}
 }
 

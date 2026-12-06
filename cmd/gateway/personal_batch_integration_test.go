@@ -244,7 +244,9 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 
 func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 	t.Parallel()
-	series := map[string]string{"0": "show-a", "17": "show-a", "42": "show-b"}
+	const webFields = "PrimaryImageAspectRatio,CanDelete,MediaSourceCount"
+	projection := map[string]any{"Overview": "Requested projection", "PrimaryImageAspectRatio": 1.5, "CanDelete": true, "MediaSourceCount": float64(1)}
+	series := map[string]string{"0": "show-a", "5": "", "17": "show-a", "42": "show-b"}
 	h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		if query.Get("ParentId") != "library" || query.Get("Recursive") != "true" {
@@ -253,12 +255,21 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 		items := []map[string]any{}
 		for _, id := range strings.Split(query.Get("Ids"), ",") {
 			if seriesID, exists := series[id]; exists {
-				item := map[string]any{"Id": id, "Type": "Episode"}
-				if strings.Contains(query.Get("Fields"), "SeriesId") {
+				item := map[string]any{"Id": id}
+				fields := query.Get("Fields")
+				if fields == "" || slices.Contains(strings.Split(fields, ","), "Type") {
+					item["Type"] = "Episode"
+					if seriesID == "" {
+						item["Type"] = "Movie"
+					}
+				}
+				if (fields == "" || strings.Contains(fields, "SeriesId")) && seriesID != "" {
 					item["SeriesId"] = seriesID
 				}
-				if strings.Contains(query.Get("Fields"), "Overview") {
-					item["Overview"] = "Requested projection"
+				for field, value := range projection {
+					if strings.Contains(fields, field) {
+						item[field] = value
+					}
 				}
 				items = append(items, item)
 			}
@@ -270,24 +281,26 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 	store := pbstore.New(h.app)
 	for index := range 60 {
 		if _, err := store.UpdatePlaybackState(t.Context(), user.id, strconv.Itoa(index), func(state *gateway.PlaybackState) {
-			state.ItemType, state.IsFavorite, state.PlaybackPositionTicks = "Episode", true, 100
+			state.IsFavorite, state.PlaybackPositionTicks = true, 100
 			state.UpdatedAt = time.Unix(int64(60-index), 0)
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, test := range []struct {
-		endpoint string
-		want     []string
+		endpoint, fields string
+		want             []string
 	}{
-		{"Items/Resume?", []string{"0", "42"}},
-		{"Items?IsFavorite=true&", []string{"0", "17", "42"}},
+		{"Items/Resume?", "Overview", []string{"0", "42"}},
+		{"Items/Resume?", webFields, []string{"0", "42"}},
+		{"Items?IsFavorite=true&", "Overview", []string{"0", "17", "42"}},
+		{"Items?IsFavorite=true&", webFields, []string{"0", "17", "42"}},
 	} {
 		for _, page := range [][2]int{{1, 0}, {1, 1}, {1, 2}, {2, 0}, {2, 2}, {5, 0}, {20, 0}, {100, 0}} {
 			limit, start := page[0], page[1]
-			path := fmt.Sprintf("/emby/Users/syn-alice/%sParentId=library&Recursive=true&Fields=Overview,SeriesId&Limit=%d&StartIndex=%d", test.endpoint, limit, start)
+			path := fmt.Sprintf("/emby/Users/syn-alice/%sParentId=library&Recursive=true&IncludeItemTypes=Episode&Fields=%s&Limit=%d&StartIndex=%d", test.endpoint, test.fields, limit, start)
 			var result struct {
-				Items            []struct{ ID, Overview string }
+				Items            []map[string]any
 				TotalRecordCount int
 			}
 			if err := json.Unmarshal(h.do(t, user, http.MethodGet, path, "", http.StatusOK), &result); err != nil {
@@ -295,9 +308,10 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 			}
 			var ids []string
 			for _, item := range result.Items {
-				ids = append(ids, item.ID)
-				if item.Overview != "Requested projection" {
-					t.Errorf("%s item %s lost Overview", path, item.ID)
+				id, _ := item["Id"].(string)
+				ids = append(ids, id)
+				if slices.ContainsFunc(strings.Split(test.fields, ","), func(field string) bool { return item[field] != projection[field] }) {
+					t.Errorf("%s item %s lost its projection: %v", path, id, item)
 				}
 			}
 			want := test.want[min(start, len(test.want)):min(start+limit, len(test.want))]

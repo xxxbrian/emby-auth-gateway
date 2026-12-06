@@ -37,20 +37,19 @@ type resolvedItem struct {
 	state    *PlaybackState
 	upstream upstreamRequestSnapshot
 	outcome  resolutionOutcome
+	full     bool
 }
 
 type itemResolutionRequest struct {
-	ids          []string
-	query        url.Values
-	includeScope bool
-	sortBy       []string
-	match        func(map[string]any) bool
+	ids              []string
+	query            url.Values
+	includeScope     bool
+	sortBy           []string
+	match            func(map[string]any) bool
+	projectionWindow *localPage
 	// preloaded, when non-nil, reconciles caller-owned states by ID instead of
 	// loading each state from the store.
 	preloaded               map[string]*PlaybackState
-	failSoftStore           bool
-	verifyOnly              bool
-	verified                []resolvedItem
 	repairEpisodeMembership bool
 }
 
@@ -95,34 +94,49 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 	}
 	requestQuery := resolutionQueryKeys(req.query)
 	q := queryForIDResolution(requestQuery, req.includeScope)
-	if len(req.sortBy) > 0 {
+	const evidence = "Type,MediaType,SeriesId,SeasonId,RecursiveItemCount,ChildCount,SortName"
+	if req.match != nil {
+		q.Add("Fields", evidence)
 		appendResolutionFields(q, req.sortBy)
 	}
-	if req.verifyOnly {
-		q = candidateVerificationQuery(q, req.sortBy)
+	var verification url.Values
+	window := req.projectionWindow
+	if window != nil {
+		verification = queryForBackendMembership(q)
+		needed := lowerSet(append(strings.Split(evidence+",Path,ProviderIds", ","), req.sortBy...))
+		fields := slices.DeleteFunc(splitFilterValues(q["Fields"]), func(name string) bool { return !needed[strings.ToLower(name)] })
+		verification.Set("Fields", strings.Join(fields, ","))
 	}
 	entries := make([]resolvedItem, 0, len(req.ids))
 	now := time.Now().UTC()
+	start := 0
 	for batchIDs := range slices.Chunk(req.ids, personalIDBatchLimit) {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("%w: %w", errPersonalUpstream, err)
+		}
+		full := window == nil || (window.limit > 0 && start < window.start+window.limit && start+len(batchIDs) > window.start)
+		start += len(batchIDs)
+		q := q
+		if !full {
+			q = verification
 		}
 		batch, err := s.fetchIDResolutionBatch(ctx, ex, upstreamRequestSnapshot{}, q, batchIDs)
 		if err != nil {
 			return nil, err
 		}
 		byID := resolvedItemsByID(batch.items)
+		orphanMissing := (window == nil || req.repairEpisodeMembership) && batch.orphanMissing
 		for _, id := range batchIDs {
 			state := req.preloaded[id]
 			item, ok := byID[id]
-			if !ok && (!batch.orphanMissing || state == nil) {
+			if !ok && (!orphanMissing || state == nil) {
 				continue
 			}
 			if ok && req.match != nil && !req.match(item) {
 				continue
 			}
-			entry := resolvedItem{item: item, state: state, upstream: batch.upstream}
-			if req.verifyOnly && state != nil {
+			entry := resolvedItem{item: item, state: state, upstream: batch.upstream, full: full}
+			if window != nil && state != nil {
 				preview := *state
 				entry.outcome = reconcileResolvedItem(&preview, item, ok, now)
 				entry.state = &preview
@@ -130,16 +144,11 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 			entries = append(entries, entry)
 		}
 	}
-	if !req.verifyOnly {
-		projected := len(entries)
-		entries = appendPageEpisodeRepairs(entries, req)
+	if window == nil {
 		if err := s.reconcileReadStates(ctx, session, entries, now, PlaybackState.ItemResolutionChangedFrom); err != nil {
-			if !req.failSoftStore {
-				return nil, err
-			}
-			previewUncommittedResolutions(entries, now)
+			return nil, err
 		}
-		entries = slices.DeleteFunc(entries[:projected], func(entry resolvedItem) bool { return entry.outcome != resolutionKeep })
+		entries = slices.DeleteFunc(entries, func(entry resolvedItem) bool { return entry.outcome != resolutionKeep })
 	}
 	for index := range entries {
 		if entries[index].state == nil {
@@ -233,15 +242,6 @@ func applyReadResolution(current *PlaybackState, item map[string]any, now time.T
 		*current = next
 	}
 	return outcome
-}
-
-func previewUncommittedResolutions(entries []resolvedItem, now time.Time) {
-	for index := range entries {
-		entry := &entries[index]
-		if entry.state != nil && entry.outcome == resolutionUnconfirmed {
-			entry.outcome = reconcileResolvedItem(entry.state, entry.item, entry.item != nil, now)
-		}
-	}
 }
 
 func uniqueRequestedItemIDs(items []map[string]any, requested map[string]bool) map[string]bool {

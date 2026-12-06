@@ -39,10 +39,15 @@ func pageSlice[T any](items []T, page localPage) ([]T, int) {
 	return items[start : start+page.limit], total
 }
 
-// resolveCandidatePage verifies IDs in fixed-size batches before projecting a paginated result.
 func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req itemResolutionRequest, selectItems func([]resolvedItem) ([]resolvedItem, error)) ([]resolvedItem, int, error) {
 	ctx := ex.r.Context()
-	req.verifyOnly = page.start > 0 || page.limit > 0
+	if page.start > 0 || page.limit > 0 {
+		req.projectionWindow = &localPage{}
+		if len(req.sortBy) == 0 && !hasRestrictiveScope(req.query) && !req.repairEpisodeMembership {
+			window, _ := pageSlice(req.ids, page)
+			req.projectionWindow = &localPage{start: page.start, limit: len(window)}
+		}
+	}
 	verified, err := s.resolveItemsByID(ctx, ex, req)
 	if err != nil {
 		return nil, 0, err
@@ -52,49 +57,58 @@ func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req ite
 		return nil, 0, err
 	}
 	paged, total := pageSlice(kept, page)
-	if !req.verifyOnly || len(paged) == 0 {
+	if req.projectionWindow == nil || len(paged) == 0 {
 		return paged, total, nil
 	}
-	req.ids = make([]string, 0, len(paged))
-	for _, entry := range paged {
-		req.ids = append(req.ids, entry.state.ItemID)
+	hydrate := req
+	hydrate.ids, hydrate.preloaded, hydrate.projectionWindow = nil, nil, nil
+	var missing []*resolvedItem
+	for index := range paged {
+		entry := &paged[index]
+		if original := req.preloaded[entry.state.ItemID]; original != nil {
+			entry.state = original
+		}
+		if !entry.full {
+			hydrate.ids = append(hydrate.ids, entry.state.ItemID)
+			missing = append(missing, entry)
+		}
 	}
-	req.verifyOnly = false
+	projected, err := s.resolveItemsByID(ctx, ex, hydrate)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(projected) != len(missing) {
+		return nil, 0, errPersonalUpstream
+	}
+	for index, item := range projected {
+		entry := missing[index]
+		if itemFingerprint(item.item) != itemFingerprint(entry.item) {
+			return nil, 0, errPersonalUpstream
+		}
+		entry.item, entry.upstream = item.item, item.upstream
+	}
+	writes := paged
 	if req.repairEpisodeMembership {
-		req.verified = verified
+		writes = appendPageEpisodeRepairs(writes, verified, req.preloaded)
 	}
-	projected, err := s.resolveItemsByID(ctx, ex, req)
-	return projected, total - len(paged) + len(projected), err
+	if err := s.reconcileReadStates(ctx, ex.session, writes, time.Now().UTC(), PlaybackState.ItemResolutionChangedFrom); err != nil {
+		return nil, 0, err
+	}
+	if slices.ContainsFunc(paged, func(entry resolvedItem) bool { return entry.outcome != resolutionKeep }) {
+		return nil, 0, errPersonalUpstream
+	}
+	return paged, total, nil
 }
 
-func candidateVerificationQuery(projection url.Values, sortBy []string) url.Values {
-	q := queryForBackendMembership(projection)
-	membershipFields := []string{"Type", "MediaType", "SeriesId", "SeasonId", "Path", "ProviderIds", "RecursiveItemCount", "ChildCount", "SortName"}
-	needed := lowerSet(slices.Concat(sortBy, membershipFields))
-	fields := slices.DeleteFunc(splitFilterValues(queryValuesFold(projection, "Fields")), func(field string) bool {
-		return !needed[strings.ToLower(field)]
-	})
-	if len(fields) != 0 {
-		q.Set("Fields", strings.Join(fields, ","))
-	}
-	return q
-}
-
-func appendPageEpisodeRepairs(page []resolvedItem, req itemResolutionRequest) []resolvedItem {
-	if len(req.verified) == 0 {
-		return page
-	}
+func appendPageEpisodeRepairs(page, verified []resolvedItem, originals map[string]*PlaybackState) []resolvedItem {
 	seriesIDs, seasonIDs := aggregateItemIDs(resolvedItemMaps(page))
 	if len(seriesIDs)+len(seasonIDs) == 0 {
 		return page
 	}
-	paged := make(map[string]bool, len(req.ids))
-	for _, id := range req.ids {
-		paged[id] = true
-	}
-	for _, entry := range req.verified {
+	paged := uniqueRequestedItemIDs(resolvedItemMaps(page), nil)
+	for _, entry := range verified {
 		after := entry.state
-		before := req.preloaded[after.ItemID]
+		before := originals[after.ItemID]
 		if before != nil && !paged[after.ItemID] && episodeContainerMembership(*before, seriesIDs, seasonIDs) != episodeContainerMembership(*after, seriesIDs, seasonIDs) {
 			entry.state = before
 			page = append(page, entry)
