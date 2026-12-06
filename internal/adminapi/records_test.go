@@ -251,6 +251,13 @@ func (deadlineMediaReader) AdminMediaImage(ctx context.Context, _, _, _, _ strin
 func mountUserMedia(t *testing.T, reader adminmedia.Reader) (http.Handler, *http.Cookie, string) {
 	t.Helper()
 	app := newTestApp(t)
+	h, cookie := mountUserMediaServer(t, app, reader)
+	userID, _ := seedUserMediaState(t, app, "media")
+	return h, cookie, userID
+}
+
+func mountUserMediaServer(t *testing.T, app core.App, reader adminmedia.Reader) (http.Handler, *http.Cookie) {
+	t.Helper()
 	srv, err := New(Config{App: app, AcquireReconfigure: noMediaGate, Media: adminmedia.New(reader), MatchMediaIdentity: gateway.MediaFingerprintMatches})
 	must(t, err)
 	router, err := apis.NewRouter(app)
@@ -258,14 +265,20 @@ func mountUserMedia(t *testing.T, reader adminmedia.Reader) (http.Handler, *http
 	srv.Mount(router)
 	h, err := router.BuildMux()
 	must(t, err)
-	cookie := recordSession(t, app, h)
+	return h, recordSession(t, app, h)
+}
+
+// seedUserMediaState creates one enabled user with one saved playback row
+// that is visible in both the resume and recent views.
+func seedUserMediaState(t *testing.T, app core.App, name string) (string, *core.Record) {
+	t.Helper()
 	col, err := app.FindCollectionByNameOrId("users")
 	must(t, err)
 	u := core.NewRecord(col)
-	u.SetEmail("media@example.test")
+	u.SetEmail(name + "@example.test")
 	u.SetPassword("Password1234!")
-	u.Set("username", "media")
-	u.Set("synthetic_user_id", "media-synthetic")
+	u.Set("username", name)
+	u.Set("synthetic_user_id", name+"-synthetic")
 	u.Set("enabled", true)
 	must(t, app.Save(u))
 	col, err = app.FindCollectionByNameOrId("user_item_data")
@@ -275,13 +288,14 @@ func mountUserMedia(t *testing.T, reader adminmedia.Reader) (http.Handler, *http
 	r.Set("item_id", "a")
 	r.Set("item_name", "Saved episode")
 	r.Set("playback_position_ticks", 10000000)
+	r.Set("last_played_date", time.Now().Add(-time.Minute))
 	must(t, app.Save(r))
-	return h, cookie, u.Id
+	return u.Id, r
 }
 
-func readUserMediaRow(t *testing.T, h http.Handler, cookie *http.Cookie, userID string) adminquery.UserMediaItem {
+func readUserMediaRow(t *testing.T, h http.Handler, cookie *http.Cookie, userID, view string) adminquery.UserMediaItem {
 	t.Helper()
-	rr := phase2Get(t, h, cookie, "/admin/api/v1/users/"+userID+"/media?view=resume")
+	rr := phase2Get(t, h, cookie, "/admin/api/v1/users/"+userID+"/media?view="+view)
 	if rr.Code != 200 {
 		t.Fatalf("user media: %d %s", rr.Code, rr.Body.String())
 	}
@@ -298,7 +312,7 @@ func TestUserMediaDeadlineDoesNotMarkRowsSourceChanged(t *testing.T) {
 	// unknown: re-proving source identity under an expired context is what
 	// mislabeled timed-out rows as source_changed.
 	h, cookie, userID := mountUserMedia(t, deadlineMediaReader{})
-	if row := readUserMediaRow(t, h, cookie, userID); row.MetadataStatus != "unavailable" {
+	if row := readUserMediaRow(t, h, cookie, userID, "resume"); row.MetadataStatus != "unavailable" {
 		t.Fatalf("caller deadline mislabeled the row: metadata_status = %q, want unavailable: %+v", row.MetadataStatus, row)
 	}
 }
@@ -308,8 +322,23 @@ func TestUserMediaGenuineSourceChangeClearsReferences(t *testing.T) {
 	// change path: a proven different source strips references and the
 	// rows read as source_changed.
 	h, cookie, userID := mountUserMedia(t, &flipMediaReader{})
-	if row := readUserMediaRow(t, h, cookie, userID); row.SourceRef != "" || row.MetadataStatus != "source_changed" {
+	if row := readUserMediaRow(t, h, cookie, userID, "resume"); row.SourceRef != "" || row.MetadataStatus != "source_changed" {
 		t.Fatalf("genuine source change not surfaced: %+v", row)
+	}
+}
+
+func TestUserMediaOrphanedRowSurvivesSourceChange(t *testing.T) {
+	// Orphaned rows keep their own state when the source changes: the
+	// rewrite loop must skip them instead of reclassifying them.
+	app := newTestApp(t)
+	h, cookie := mountUserMediaServer(t, app, &flipMediaReader{})
+	userID, row := seedUserMediaState(t, app, "media")
+	row.Set("orphaned_at", time.Now())
+	must(t, app.Save(row))
+
+	item := readUserMediaRow(t, h, cookie, userID, "recent")
+	if !item.Orphaned || item.SourceRef != "" || item.MetadataStatus != "" {
+		t.Fatalf("orphaned row rewritten by the source change: %+v", item)
 	}
 }
 

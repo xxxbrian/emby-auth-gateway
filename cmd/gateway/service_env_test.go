@@ -101,6 +101,14 @@ func TestServiceEnvTable(t *testing.T) {
 					t.Fatalf("invalid tuning did not keep requested mode: %+v", cfg.Subtitles)
 				}
 			}},
+		{name: "empty optional subtitle enablement warns and disables only the module",
+			env:      map[string]string{"GATEWAY_WEB_SUBTITLES_ENABLED": ""},
+			warnKeys: []string{"GATEWAY_WEB_SUBTITLES_ENABLED"},
+			check: func(t *testing.T, cfg serviceEnv) {
+				if cfg.Subtitles.Enabled || !cfg.Subtitles.Invalid {
+					t.Fatalf("empty enablement: %+v", cfg.Subtitles)
+				}
+			}},
 		{name: "non-boolean subtitle enablement disables only the module",
 			env:      map[string]string{"GATEWAY_WEB_SUBTITLES_ENABLED": " true"},
 			warnKeys: []string{"GATEWAY_WEB_SUBTITLES_ENABLED"},
