@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +22,14 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 )
+
+func seedPersonalState(t *testing.T, store *pbstore.Store, user personalDataUser, state gateway.PlaybackState) {
+	t.Helper()
+	state.GatewayUserID, state.SyntheticUserID = user.id, user.syntheticID
+	if _, err := store.UpdatePlaybackState(t.Context(), user.id, state.ItemID, func(current *gateway.PlaybackState) { *current = state }); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestGatewayPersonalPageBatchesOverlayWithPBStore(t *testing.T) {
 	t.Parallel()
@@ -61,20 +73,11 @@ func TestGatewayPersonalPageBatchesOverlayWithPBStore(t *testing.T) {
 		{ItemID: "stable", ItemName: "Stable", ItemType: "Series", Fingerprint: "v1:type=series", LastSeenAt: &seenAt, IsFavorite: true},
 		{ItemID: "changed", ItemName: "Old title", ItemType: "Series", Fingerprint: "v1:type=series", LastSeenAt: &seenAt, IsFavorite: true},
 	} {
-		if _, err := store.UpdatePlaybackState(t.Context(), user.id, state.ItemID, func(current *gateway.PlaybackState) {
-			state.GatewayUserID, state.SyntheticUserID = user.id, user.syntheticID
-			*current = state
-		}); err != nil {
-			t.Fatal(err)
-		}
+		seedPersonalState(t, store, user, state)
 	}
 	for index := range 6 {
 		id := "show-" + strconv.Itoa(index)
-		if _, err := store.UpdatePlaybackState(t.Context(), user.id, id+"-episode", func(state *gateway.PlaybackState) {
-			state.ItemType, state.SeriesID, state.Played = "Episode", id, true
-		}); err != nil {
-			t.Fatal(err)
-		}
+		seedPersonalState(t, store, user, gateway.PlaybackState{ItemID: id + "-episode", ItemType: "Episode", SeriesID: id, Played: true})
 	}
 	for _, statement := range []string{
 		`CREATE TABLE page_writes (entry TEXT NOT NULL)`,
@@ -110,10 +113,7 @@ func TestGatewayPersonalPageBatchesOverlayWithPBStore(t *testing.T) {
 	if lookups.Load() != 5 {
 		t.Errorf("upstream count lookups = %d, want page budget of 5", lookups.Load())
 	}
-	var page []struct {
-		ID       string
-		UserData map[string]any
-	}
+	var page []struct{ UserData map[string]any }
 	if err := json.Unmarshal(payload, &page); err != nil || len(page) != len(items) {
 		t.Fatalf("latest page = %s, err = %v, want %d items", payload, err, len(items))
 	}
@@ -166,13 +166,10 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 			user := h.loginUser(t, "alice", "syn-alice")
 			store := pbstore.New(h.app)
 			for index, id := range []string{"first", "second"} {
-				if _, err := store.UpdatePlaybackState(t.Context(), user.id, id, func(state *gateway.PlaybackState) {
-					state.ItemName, state.ItemType, state.PlaybackPositionTicks = "Old", "Movie", 100
-					state.SyntheticUserID = user.syntheticID
-					state.UpdatedAt = time.Date(2024, 1, 2-index, 0, 0, 0, 0, time.UTC)
-				}); err != nil {
-					t.Fatal(err)
-				}
+				seedPersonalState(t, store, user, gateway.PlaybackState{
+					ItemID: id, ItemName: "Old", ItemType: "Movie", PlaybackPositionTicks: 100,
+					UpdatedAt: time.Date(2024, 1, 2-index, 0, 0, 0, 0, time.UTC),
+				})
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -245,34 +242,32 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 	t.Parallel()
 	const webFields = "PrimaryImageAspectRatio,CanDelete,MediaSourceCount"
-	projection := map[string]any{"Overview": "Requested projection", "PrimaryImageAspectRatio": 1.5, "CanDelete": true, "MediaSourceCount": float64(1)}
-	series := map[string]string{"0": "show-a", "5": "", "17": "show-a", "42": "show-b"}
+	projection := map[string]any{
+		"Overview": "Episode overview", "PrimaryImageAspectRatio": 1.5, "CanDelete": true, "MediaSourceCount": float64(1),
+		"Path": "/library/current.mkv", "PremiereDate": "2024-01-01T00:00:00Z", "RunTimeTicks": float64(500),
+		"ImageTags": map[string]any{"Primary": "poster"}, "ProviderIds": map[string]any{"Imdb": "tt-synthetic"},
+	}
+	series := map[string]string{"0": "show-a", "5": "", "17": "show-a", "19": "show-drifted", "42": "show-b"}
+	oldPath := sha256.Sum256([]byte("/library/replaced.mkv"))
+	fingerprints := map[string]string{"19": "v1:path=" + base64.RawURLEncoding.EncodeToString(oldPath[:16])}
 	h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		if query.Get("ParentId") != "library" || query.Get("Recursive") != "true" {
-			t.Errorf("upstream missing library scope: %s", r.URL)
-		}
+		fields := strings.Split(query.Get("Fields"), ",")
 		items := []map[string]any{}
-		for _, id := range strings.Split(query.Get("Ids"), ",") {
-			if seriesID, exists := series[id]; exists {
-				item := map[string]any{"Id": id}
-				fields := query.Get("Fields")
-				if fields == "" || slices.Contains(strings.Split(fields, ","), "Type") {
-					item["Type"] = "Episode"
-					if seriesID == "" {
-						item["Type"] = "Movie"
-					}
-				}
-				if (fields == "" || strings.Contains(fields, "SeriesId")) && seriesID != "" {
-					item["SeriesId"] = seriesID
-				}
-				for field, value := range projection {
-					if strings.Contains(fields, field) {
-						item[field] = value
-					}
-				}
-				items = append(items, item)
+		for id := range strings.SplitSeq(query.Get("Ids"), ",") {
+			seriesID, exists := series[id]
+			if !exists {
+				continue
 			}
+			item := maps.Clone(projection)
+			item["Id"], item["Type"], item["SeriesId"] = id, "Episode", seriesID
+			if seriesID == "" {
+				item["Type"] = "Movie"
+			}
+			if query.Get("Fields") != "" && query.Get("Fields") != "*" {
+				maps.DeleteFunc(item, func(field string, _ any) bool { return field != "Id" && !slices.Contains(fields, field) })
+			}
+			items = append(items, item)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": len(items)})
@@ -280,49 +275,49 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 	user := h.loginUser(t, "alice", "syn-alice")
 	store := pbstore.New(h.app)
 	for index := range 60 {
-		if _, err := store.UpdatePlaybackState(t.Context(), user.id, strconv.Itoa(index), func(state *gateway.PlaybackState) {
-			state.IsFavorite, state.PlaybackPositionTicks = true, 100
-			state.UpdatedAt = time.Unix(int64(60-index), 0)
-		}); err != nil {
-			t.Fatal(err)
-		}
+		id := strconv.Itoa(index)
+		seedPersonalState(t, store, user, gateway.PlaybackState{
+			ItemID: id, IsFavorite: true, PlaybackPositionTicks: 100, UpdatedAt: time.Unix(int64(60-index), 0), Fingerprint: fingerprints[id],
+		})
 	}
 	for _, test := range []struct {
-		endpoint, fields string
-		want             []string
+		endpoint string
+		want     []string
 	}{
-		{"Items/Resume?", "Overview", []string{"0", "42"}},
-		{"Items/Resume?", webFields, []string{"0", "42"}},
-		{"Items?IsFavorite=true&", "Overview", []string{"0", "17", "42"}},
-		{"Items?IsFavorite=true&", webFields, []string{"0", "17", "42"}},
+		{"Items/Resume?", []string{"0", "42"}},
+		{"Items?IsFavorite=true&", []string{"0", "17", "42"}},
 	} {
-		for _, page := range [][2]int{{1, 0}, {1, 1}, {1, 2}, {2, 0}, {2, 2}, {5, 0}, {20, 0}, {100, 0}} {
-			limit, start := page[0], page[1]
-			path := fmt.Sprintf("/emby/Users/syn-alice/%sParentId=library&Recursive=true&IncludeItemTypes=Episode&Fields=%s&Limit=%d&StartIndex=%d", test.endpoint, test.fields, limit, start)
-			var result struct {
-				Items            []map[string]any
-				TotalRecordCount int
-			}
-			if err := json.Unmarshal(h.do(t, user, http.MethodGet, path, "", http.StatusOK), &result); err != nil {
-				t.Fatal(err)
-			}
-			var ids []string
-			for _, item := range result.Items {
-				id, _ := item["Id"].(string)
-				ids = append(ids, id)
-				if slices.ContainsFunc(strings.Split(test.fields, ","), func(field string) bool { return item[field] != projection[field] }) {
-					t.Errorf("%s item %s lost its projection: %v", path, id, item)
+		for _, params := range []string{"", "&Fields=", "&Fields=*", "&Fields=Overview", "&ParentId=library&Recursive=true&Fields=" + webFields} {
+			_, fields, _ := strings.Cut(params, "Fields=")
+			for _, page := range [][2]int{{1, 0}, {1, 1}, {1, 3}, {2, 0}, {3, 0}, {3, 1}, {20, 0}, {20, 1}} {
+				limit, start := page[0], page[1]
+				path := fmt.Sprintf("/emby/Users/syn-alice/%sIncludeItemTypes=Episode%s&Limit=%d&StartIndex=%d", test.endpoint, params, limit, start)
+				var result struct {
+					Items            []map[string]any
+					TotalRecordCount int
+				}
+				if err := json.Unmarshal(h.do(t, user, http.MethodGet, path, "", http.StatusOK), &result); err != nil {
+					t.Fatal(err)
+				}
+				var ids []string
+				for _, item := range result.Items {
+					ids = append(ids, item["Id"].(string))
+					for field, expected := range projection {
+						if (fields == "" || fields == "*" || strings.Contains(fields, field)) && !reflect.DeepEqual(item[field], expected) {
+							t.Errorf("%s item %v: %s = %v, want %v", path, item["Id"], field, item[field], expected)
+						}
+					}
+				}
+				want := test.want[min(start, len(test.want)):min(start+limit, len(test.want))]
+				if !slices.Equal(ids, want) || result.TotalRecordCount != len(test.want) {
+					t.Errorf("%s: page = %v, total = %d, want %v, %d", path, ids, result.TotalRecordCount, want, len(test.want))
 				}
 			}
-			want := test.want[min(start, len(test.want)):min(start+limit, len(test.want))]
-			if !slices.Equal(ids, want) || result.TotalRecordCount != len(test.want) {
-				t.Errorf("%s: page = %v, total = %d, want %v, %d", path, ids, result.TotalRecordCount, want, len(test.want))
-			}
-			if test.endpoint == "Items/Resume?" && page == [2]int{1, 0} {
-				offPage, err := store.FindPlaybackState(t.Context(), user.id, "17")
-				if err != nil || offPage.SeriesID != "" || offPage.LastSeenAt != nil {
-					t.Errorf("verification repaired off-page episode: %+v, err = %v", offPage, err)
-				}
+		}
+		if test.endpoint == "Items/Resume?" {
+			offPage, err := store.FindPlaybackState(t.Context(), user.id, "17")
+			if err != nil || offPage.SeriesID != "" || offPage.LastSeenAt != nil {
+				t.Errorf("verification repaired off-page episode: %+v, err = %v", offPage, err)
 			}
 		}
 	}

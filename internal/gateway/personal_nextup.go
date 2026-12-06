@@ -28,7 +28,7 @@ type nextUpScan struct {
 	now     time.Time
 	states  map[string]*PlaybackState
 	changes map[string][]map[string]any
-	counts  []ItemChildCount
+	counts  []map[string]any
 }
 
 func (s *Server) writeNextUpItems(ex *proxyExchange) {
@@ -92,12 +92,32 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			upstream = snapshot
 			continue
 		}
-		s.flushNextUpResolutions(ctx, ex, &scan)
-		if ctx.Err() != nil {
-			return empty, 0
+		var persisted map[string]*PlaybackState
+		if len(scan.changes) != 0 {
+			ids := slices.Sorted(maps.Keys(scan.changes))
+			persisted = make(map[string]*PlaybackState, len(ids))
+			if err := s.store.UpdatePlaybackResolutions(ctx, ex.session.GatewayUserID, ids, func(current *PlaybackState) {
+				for _, item := range scan.changes[current.ItemID] {
+					applyReadResolution(current, item, scan.now, ex.session.SyntheticUserID, PlaybackState.ItemResolutionChangedFrom)
+				}
+				persisted[current.ItemID] = current
+			}); err != nil {
+				persisted = nil
+			}
 		}
-		if len(scan.counts) != 0 {
-			_ = s.store.SaveItemChildCounts(ctx, scan.counts)
+		for id := range scan.changes {
+			if ctx.Err() != nil {
+				return empty, 0
+			}
+			if persisted == nil {
+				s.noteOverlayFailure(ctx, ex)
+				delete(scan.states, id)
+			} else {
+				scan.states[id] = persisted[id]
+			}
+		}
+		if len(scan.counts) != 0 && ctx.Err() == nil {
+			learnChildCountsFromItems(ctx, s.store, ex.session, scan.counts)
 		}
 		rewrite := ex.responseRewriter()
 		filterSubtitles := !ex.subtitlesFiltered && s.isSubtitleWebRequest(ex.r, ex.session)
@@ -169,28 +189,6 @@ func (scan *nextUpScan) observe(state *PlaybackState, item map[string]any) {
 	}
 }
 
-func (s *Server) flushNextUpResolutions(ctx context.Context, ex *proxyExchange, scan *nextUpScan) {
-	ids := slices.Sorted(maps.Keys(scan.changes))
-	if len(ids) == 0 {
-		return
-	}
-	persisted := make(map[string]*PlaybackState, len(ids))
-	err := s.store.UpdatePlaybackResolutions(ctx, ex.session.GatewayUserID, ids, func(current *PlaybackState) {
-		for _, item := range scan.changes[current.ItemID] {
-			applyReadResolution(current, item, scan.now, ex.session.SyntheticUserID, PlaybackState.ItemResolutionChangedFrom)
-		}
-		persisted[current.ItemID] = current
-	})
-	for _, id := range ids {
-		if err != nil {
-			s.noteOverlayFailure(ctx, ex)
-			delete(scan.states, id)
-		} else {
-			scan.states[id] = persisted[id]
-		}
-	}
-}
-
 func activeNextUpSeries(states []PlaybackState) []string {
 	series := make(map[string]struct{})
 	for index := range states {
@@ -240,7 +238,7 @@ func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url
 				return nil, list.upstream
 			}
 			if unscoped && list.learnChildCount && len(list.items) > 0 {
-				scan.counts = append(scan.counts, ItemChildCount{ItemID: episodeCountKey("Series", seriesID), ChildCount: len(list.items)})
+				scan.counts = append(scan.counts, map[string]any{"Id": seriesID, "Type": "Series", "RecursiveItemCount": len(list.items)})
 			}
 			if item, recency := scan.chooseEpisode(seriesID, list, explicit); item != nil {
 				results = append(results, nextUpResult{item: item, seriesID: seriesID, recency: recency})

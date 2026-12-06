@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
 	"net/url"
@@ -41,7 +42,7 @@ func pageSlice[T any](items []T, page localPage) ([]T, int) {
 
 func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req itemResolutionRequest, selectItems func([]resolvedItem) ([]resolvedItem, error)) ([]resolvedItem, int, error) {
 	ctx := ex.r.Context()
-	if page.start > 0 || page.limit > 0 {
+	if page != (localPage{}) || (len(req.sortBy) > 0 && !hasExplicitItemFields(req.query)) {
 		req.projectionWindow = &localPage{}
 		if len(req.sortBy) == 0 && !hasRestrictiveScope(req.query) && !req.repairEpisodeMembership {
 			window, _ := pageSlice(req.ids, page)
@@ -60,25 +61,19 @@ func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req ite
 	if req.projectionWindow == nil || len(paged) == 0 {
 		return paged, total, nil
 	}
-	hydrate := req
-	hydrate.ids, hydrate.preloaded, hydrate.projectionWindow = nil, nil, nil
+	hydrate := itemResolutionRequest{query: req.query, includeScope: req.includeScope, match: req.match}
 	var missing []*resolvedItem
 	for index := range paged {
 		entry := &paged[index]
-		if original := req.preloaded[entry.state.ItemID]; original != nil {
-			entry.state = original
-		}
+		entry.state = cmp.Or(req.preloaded[entry.state.ItemID], entry.state)
 		if !entry.full {
 			hydrate.ids = append(hydrate.ids, entry.state.ItemID)
 			missing = append(missing, entry)
 		}
 	}
 	projected, err := s.resolveItemsByID(ctx, ex, hydrate)
-	if err != nil {
-		return nil, 0, err
-	}
-	if len(projected) != len(missing) {
-		return nil, 0, errPersonalUpstream
+	if err != nil || len(projected) != len(missing) {
+		return nil, 0, cmp.Or(err, errPersonalUpstream)
 	}
 	for index, item := range projected {
 		entry := missing[index]

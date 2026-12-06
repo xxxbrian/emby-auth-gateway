@@ -111,7 +111,7 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 			if fields["datecreated"] {
 				row["DateCreated"] = createdDates[id]
 			}
-			if fields["overview"] {
+			if len(fields) == 0 || fields["overview"] {
 				row["Overview"] = id + " overview"
 			}
 			items = append(items, row)
@@ -119,7 +119,7 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
 	}, states...)
 
-	const path = "/Users/gateway-user/Items?Filters=IsFavorite&IncludeItemTypes=Movie&fields=Overview&SearchTerm=match&SortBy=DateCreated&SortOrder=Descending"
+	const path = "/Users/gateway-user/Items?Filters=IsFavorite&IncludeItemTypes=Movie&SearchTerm=match&SortBy=DateCreated&SortOrder=Descending"
 	items, total, _ := getPersonalPage(t, server, path)
 	if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{"bravo", "alpha", "charlie"}) || total != 3 {
 		t.Fatalf("items = %v, total = %d, want [bravo alpha charlie] and 3", ids, total)
@@ -133,9 +133,9 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 	if projectionCalls.Load() != 1 || membershipCalls.Load() != 1 {
 		t.Fatalf("projectionCalls=%d membershipCalls=%d, want 1 and 1", projectionCalls.Load(), membershipCalls.Load())
 	}
-	items, total, _ = getPersonalPage(t, server, path+"&StartIndex=1&Limit=1")
-	if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{"alpha"}) || total != 3 || projectedIDs.Load() != 5 {
-		t.Errorf("page = %v, total = %d, projected IDs = %d, want [alpha], 3, 5", ids, total, projectedIDs.Load())
+	items, total, _ = getPersonalPage(t, server, path+"&fields=Overview&StartIndex=1&Limit=1")
+	if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{"alpha"}) || total != 3 || projectedIDs.Load() != 4 {
+		t.Errorf("page = %v, total = %d, projected IDs = %d, want [alpha], 3, 4", ids, total, projectedIDs.Load())
 	}
 }
 
@@ -153,6 +153,7 @@ func TestPersonalLocalPageBackfillsWithinResolutionWindow(t *testing.T) {
 					PlaybackPositionTicks: 10, IsFavorite: true, LastSeenAt: &seenAt, UpdatedAt: seenAt.Add(-time.Duration(index) * time.Second),
 				}
 			}
+			states[2].Fingerprint += "&provider.imdb=" + identityDigest("tt-original")
 			store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 				query := r.URL.Query()
 				if query.Get("ParentId") != "library" || query.Get("Recursive") != "true" {
@@ -163,26 +164,29 @@ func TestPersonalLocalPageBackfillsWithinResolutionWindow(t *testing.T) {
 					if query.Get("EnableImages") != "false" || query.Get("EnableUserData") != "false" {
 						requested.Add(1)
 					}
-					switch id {
-					case "0":
-					case "2":
-						matched = append(matched, map[string]any{"Id": id, "Type": "Episode"})
-					default:
-						matched = append(matched, map[string]any{"Id": id, "Type": "Movie", "Name": "Current title"})
+					if id == "0" {
+						continue
 					}
+					item := map[string]any{"Id": id, "Type": "Movie", "Name": "Current title"}
+					if fields := query.Get("Fields"); id == "2" && (fields == "" || strings.Contains(fields, "ProviderIds")) {
+						item["ProviderIds"] = map[string]any{"Imdb": "tt-replacement"}
+					}
+					matched = append(matched, item)
 				}
 				writeTestJSON(w, map[string]any{"Items": matched, "TotalRecordCount": len(matched)})
 			}, states...)
 			server := NewServer(Config{GatewayBasePath: "/emby"}, store)
-			page, total, start := getPersonalPage(t, server,
-				"/Users/gateway-user"+endpoint+"ParentId=library&Recursive=true&StartIndex=1&Limit=2")
-			if ids := itemIDsFromResponse(page); !slices.Equal(ids, []string{"3", "4"}) || total != len(states)-2 || start != 1 {
-				t.Errorf("page = %v, total = %d, start = %d, want [3 4], %d, 1", ids, total, start, len(states)-2)
+			path := "/Users/gateway-user" + endpoint + "ParentId=library&Recursive=true&"
+			for start, want := range [][]string{{"1"}, {"3", "4"}} {
+				page, total, gotStart := getPersonalPage(t, server, path+"StartIndex="+strconv.Itoa(start)+"&Limit="+strconv.Itoa(len(want)))
+				if ids := itemIDsFromResponse(page); !slices.Equal(ids, want) || total != len(states)-2 || gotStart != start {
+					t.Errorf("StartIndex=%d: got start=%d, page=%v, total=%d, want %v, %d", start, gotStart, ids, total, want, len(states)-2)
+				}
 			}
-			if count := requested.Load(); count < 2 || count > 8 {
-				t.Errorf("fully projected %d IDs, want the page and bounded backfill", count)
+			if count := requested.Load(); count != 3 {
+				t.Errorf("fully projected %d IDs, want 3 across two pages", count)
 			}
-			for _, original := range []PlaybackState{states[0], states[len(states)-1]} {
+			for _, original := range []PlaybackState{states[0], states[2], states[len(states)-1]} {
 				after, err := store.FindPlaybackState(t.Context(), "u1", original.ItemID)
 				if err != nil || after.OrphanedAt != nil || after.ItemName != original.ItemName || !after.LastSeenAt.Equal(seenAt) {
 					t.Errorf("out-of-scope row %s was modified: %+v, err = %v", original.ItemID, after, err)

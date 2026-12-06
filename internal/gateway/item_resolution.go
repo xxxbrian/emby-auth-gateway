@@ -47,8 +47,7 @@ type itemResolutionRequest struct {
 	sortBy           []string
 	match            func(map[string]any) bool
 	projectionWindow *localPage
-	// preloaded, when non-nil, reconciles caller-owned states by ID instead of
-	// loading each state from the store.
+
 	preloaded               map[string]*PlaybackState
 	repairEpisodeMembership bool
 }
@@ -94,8 +93,8 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 	}
 	requestQuery := resolutionQueryKeys(req.query)
 	q := queryForIDResolution(requestQuery, req.includeScope)
-	const evidence = "Type,MediaType,SeriesId,SeasonId,RecursiveItemCount,ChildCount,SortName"
-	if req.match != nil {
+	const evidence = "Type,MediaType,SeriesId,SeasonId,RecursiveItemCount,ChildCount,SortName,Path,ProviderIds"
+	if req.match != nil && hasExplicitItemFields(q) {
 		q.Add("Fields", evidence)
 		appendResolutionFields(q, req.sortBy)
 	}
@@ -103,9 +102,10 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 	window := req.projectionWindow
 	if window != nil {
 		verification = queryForBackendMembership(q)
-		needed := lowerSet(append(strings.Split(evidence+",Path,ProviderIds", ","), req.sortBy...))
-		fields := slices.DeleteFunc(splitFilterValues(q["Fields"]), func(name string) bool { return !needed[strings.ToLower(name)] })
-		verification.Set("Fields", strings.Join(fields, ","))
+		sortFields := lowerSet(req.sortBy)
+		fields := slices.DeleteFunc(splitFilterValues(queryValuesFold(q, "Fields")), func(field string) bool { return !sortFields[strings.ToLower(field)] })
+		verification["Fields"] = append(fields, evidence)
+		appendResolutionFields(verification, req.sortBy)
 	}
 	entries := make([]resolvedItem, 0, len(req.ids))
 	now := time.Now().UTC()
@@ -135,7 +135,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 			if ok && req.match != nil && !req.match(item) {
 				continue
 			}
-			entry := resolvedItem{item: item, state: state, upstream: batch.upstream, full: full}
+			entry := resolvedItem{item: item, state: state, upstream: batch.upstream, outcome: resolutionKeep, full: full}
 			if window != nil && state != nil {
 				preview := *state
 				entry.outcome = reconcileResolvedItem(&preview, item, ok, now)
@@ -154,7 +154,6 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 		if entries[index].state == nil {
 			id, _ := stringField(entries[index].item, "Id")
 			entries[index].state = &PlaybackState{ItemID: id, SyntheticUserID: session.SyntheticUserID}
-			entries[index].outcome = resolutionKeep
 		}
 	}
 	return entries, nil
@@ -210,12 +209,10 @@ func (s *Server) reconcileReadStates(ctx context.Context, session *Session, entr
 	if len(ids) == 0 {
 		return nil
 	}
-	err := s.store.UpdatePlaybackResolutions(ctx, session.GatewayUserID, ids, func(current *PlaybackState) {
-		entry := pending[current.ItemID]
-		outcome := applyReadResolution(current, entry.item, now, session.SyntheticUserID, changed)
+	if err := s.store.UpdatePlaybackResolutions(ctx, session.GatewayUserID, ids, func(current *PlaybackState) {
+		outcome := applyReadResolution(current, pending[current.ItemID].item, now, session.SyntheticUserID, changed)
 		pending[current.ItemID] = resolvedItem{state: current, outcome: outcome}
-	})
-	if err != nil {
+	}); err != nil {
 		return fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
 	}
 	for index := range entries {
@@ -384,6 +381,11 @@ func queryForIDResolution(q url.Values, membership bool) url.Values {
 		}
 	}
 	return cloned
+}
+
+func hasExplicitItemFields(q url.Values) bool {
+	fields := splitFilterValues(queryValuesFold(q, "Fields"))
+	return len(fields) > 0 && !slices.Contains(fields, "*")
 }
 
 func isIDResolutionProjectionParam(name string) bool {
