@@ -150,18 +150,7 @@ func twoVideoFixture(t *testing.T, container string) string {
 func TestReadTimelineSelectsThePlannedVideoTrack(t *testing.T) {
 	for _, container := range []string{"mkv", "mp4"} {
 		t.Run(container, func(t *testing.T) {
-			path := twoVideoFixture(t, container)
-			st, err := os.Stat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			media := MediaSource{ID: "twovid", Container: container, Size: st.Size(), RunTimeTicks: 24 * TicksPerSecond, MediaStreams: []Stream{
-				{Index: 0, Type: "Video", Codec: "h264"},
-				{Index: 1, Type: "Video", Codec: "h264"},
-				{Index: 2, Type: "Audio", Codec: "eac3"},
-			}}
-			source := fileSource(t, path, container, 24*TicksPerSecond)
-			source.Media = media
+			source := fileSource(t, twoVideoFixture(t, container), container, 24*TicksPerSecond)
 			for _, test := range []struct {
 				index        int
 				lower, upper int
