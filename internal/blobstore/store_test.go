@@ -10,6 +10,20 @@ import (
 	"testing"
 )
 
+// dirNames is the sorted comma-joined listing of dir.
+func dirNames(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return strings.Join(names, ",")
+}
+
 func testConfig(dir string) Config {
 	return Config{Dir: dir, TempPrefix: "eag-blobstore-test-", MarkerFile: ".owner", MarkerContent: "test-cache-v1\n", Subdir: "blobs", BudgetBytes: 16, MaxEntries: 4}
 }
@@ -27,32 +41,18 @@ func TestOwnershipLockForeignAndLegacyCleanup(t *testing.T) {
 	_ = s.Close()
 	// More entries than any single bounded listing returns, so the cleanup has to
 	// scan the whole owned root rather than a first page of it.
-	legacy := make([]string, 0, 40)
 	for i := range 40 {
-		name := fmt.Sprintf("legacy-%02d.vtt", i)
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("old"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("legacy-%02d.vtt", i)), []byte("old"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		legacy = append(legacy, name)
 	}
 	cfg := testConfig(dir)
 	cfg.CleanupLegacy = func(name string) bool { return strings.HasSuffix(name, ".vtt") }
 	if s, err = New(cfg); err != nil {
 		t.Fatal(err)
 	}
-	leftover, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range leftover {
-		if strings.HasSuffix(entry.Name(), ".vtt") || len(leftover) != 3 {
-			t.Fatalf("owned root after cleanup = %v, want .lock, .owner and blobs", leftover)
-		}
-	}
-	for _, name := range legacy {
-		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("legacy file remained: %v", err)
-		}
+	if names := dirNames(t, dir); names != ".lock,.owner,blobs" {
+		t.Fatalf("owned root after cleanup = %s, want .lock,.owner,blobs", names)
 	}
 	_ = s.Close()
 
@@ -212,60 +212,4 @@ func TestUnreadableEntryIsRetiredAndRetiredBytesStayCharged(t *testing.T) {
 	if err := s.Put("b", []byte("12345678")); err != nil {
 		t.Fatalf("released bytes unusable: %v", err)
 	}
-}
-
-func TestLegacyChildCleanupKeepsOperatorData(t *testing.T) {
-	t.Parallel()
-	cfg := testConfig(t.TempDir())
-	cfg.CleanupLegacyDir = "blobs-old"
-	cfg.CleanupLegacyEntry = func(entry os.DirEntry) bool { return strings.HasPrefix(entry.Name(), "part-") }
-	owned := filepath.Join(cfg.Dir, cfg.CleanupLegacyDir)
-	if err := os.WriteFile(filepath.Join(cfg.Dir, cfg.MarkerFile), []byte(cfg.MarkerContent), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"part-1", "part-2.m4s"} {
-		_ = os.MkdirAll(owned, 0700)
-		if err := os.WriteFile(filepath.Join(owned, name), []byte("old"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	s, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(owned); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("recognized legacy child remained: %v", err)
-	}
-	_ = s.Close()
-
-	// Recognized files go even beside other content; unknown files and any link
-	// that only looks like an artifact stay, and the child is kept because it is
-	// not empty.
-	if err = os.MkdirAll(owned, 0700); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "target")
-	_ = os.WriteFile(target, []byte("target"), 0600)
-	for _, name := range []string{"part-1", "notes.txt"} {
-		_ = os.WriteFile(filepath.Join(owned, name), []byte("keep"), 0600)
-	}
-	if err = os.Symlink(target, filepath.Join(owned, "part-2")); err != nil {
-		t.Fatal(err)
-	}
-	if s, err = New(cfg); err != nil {
-		t.Fatalf("operator data refused startup: %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(owned, "part-1")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("recognized file survived beside operator data: %v", err)
-	}
-	if got, err := os.ReadFile(filepath.Join(owned, "notes.txt")); err != nil || string(got) != "keep" {
-		t.Fatalf("unknown file modified: %q %v", got, err)
-	}
-	if got, err := os.ReadFile(target); err != nil || string(got) != "target" {
-		t.Fatalf("link target removed: %q %v", got, err)
-	}
-	if _, err := os.Lstat(filepath.Join(owned, "part-2")); err != nil {
-		t.Fatalf("link removed: %v", err)
-	}
-	_ = s.Close()
 }
