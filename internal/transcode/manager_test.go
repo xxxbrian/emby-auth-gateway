@@ -235,8 +235,6 @@ func TestManagerCanceledWaiterAndCacheRecovery(t *testing.T) {
 			}
 		}
 	}
-	// A segment whose file vanished is retired, so the request ends at its own
-	// deadline instead of spinning, and a later demand regenerates it.
 	short, cancelShort := context.WithTimeout(context.Background(), 15*time.Millisecond)
 	_, _, err = m.Open(short, "owner", id, 0)
 	cancelShort()
@@ -325,18 +323,11 @@ func TestCanceledGenerationCannotPublish(t *testing.T) {
 	}
 }
 
-// TestOpenAudioCacheIgnoresLegacySegments covers upgrading a 0.13.x cache root
-// after an unclean shutdown: segments/ holds the writer's finalized part-*.m4s
-// and its unsuffixed staging file. Startup owns a marked sibling, so those files
-// are never read, served, counted or modified.
 func TestOpenAudioCacheIgnoresLegacySegments(t *testing.T) {
 	dir := t.TempDir()
-	requireError(t, os.Mkdir(filepath.Join(dir, "segments"), 0700), nil)
 	legacy := map[string]string{"part-1.m4s": "finalized", "part-2": "staging"}
-	for name, body := range legacy {
-		requireError(t, os.WriteFile(filepath.Join(dir, "segments", name), []byte(body), 0600), nil)
-	}
-	for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock"} {
+	for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock", "segments/part-1.m4s": "finalized", "segments/part-2": "staging"} {
+		requireError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0700), nil)
 		requireError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0600), nil)
 	}
 	lock, err := os.Stat(filepath.Join(dir, ".lock"))
@@ -344,21 +335,21 @@ func TestOpenAudioCacheIgnoresLegacySegments(t *testing.T) {
 	c, err := openAudioCache(dir, 1<<20)
 	requireError(t, err, nil)
 	defer func() { _ = c.Close() }()
-	// Legacy bytes are outside the active budget and unaddressable.
-	used, _, _, _, _, _ := c.stats()
-	if used != 0 || c.has("segments/part-1.m4s") || c.has("segments/part-2") {
+	if used, _, _, _, _, _ := c.stats(); used != 0 || c.has("segments/part-1.m4s") || c.has("segments/part-2") {
 		t.Fatalf("legacy entries counted or addressable: used=%d", used)
 	}
 	requireError(t, c.store("job/0", []byte("fresh")), nil)
 	lease, err := c.open("job/0")
 	requireError(t, err, nil)
 	body, _ := io.ReadAll(lease)
-	_ = lease.Close()
+	requireError(t, lease.Close(), nil)
 	if string(body) != "fresh" {
 		t.Fatalf("served %q", body)
 	}
-	if entries, err := os.ReadDir(filepath.Join(dir, "segments-v2")); err != nil || len(entries) < 2 {
-		t.Fatalf("new segment not in the marked sibling: %v %v", entries, err)
+	fresh, err := os.ReadDir(filepath.Join(dir, "segments-v2"))
+	requireError(t, err, nil)
+	if retired, err := os.ReadDir(filepath.Join(dir, "segments")); err != nil || len(fresh) < 2 || len(retired) != len(legacy) {
+		t.Fatalf("fresh=%v retired=%v, want 2/%d", len(fresh), len(retired), len(legacy))
 	}
 	for name, want := range legacy {
 		if got, err := os.ReadFile(filepath.Join(dir, "segments", name)); err != nil || string(got) != want {
@@ -366,6 +357,6 @@ func TestOpenAudioCacheIgnoresLegacySegments(t *testing.T) {
 		}
 	}
 	if after, err := os.Stat(filepath.Join(dir, ".lock")); err != nil || !os.SameFile(lock, after) {
-		t.Fatal("lock inode not preserved")
+		t.Fatalf("lock inode not preserved: %v", err)
 	}
 }
