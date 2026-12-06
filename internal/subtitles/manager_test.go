@@ -750,20 +750,45 @@ func TestReadyTrackAuthorizationRunsOutsideLockAndAppliesToCachedGrants(t *testi
 	}
 }
 
-// The indexed extractor used to assert that SRT emphasis survives conversion.
-// On the surviving document path the normalizer passes text payload through
-// unchanged, so emphasis reaches the client as delivered by Emby; it does not
-// HTML-escape or rewrite markup. Pin that contract.
-func TestSRTFormattingSurvivesDocumentNormalization(t *testing.T) {
-	data, format, cues, err := normalizeText([]byte("1\n00:00:01,000 --> 00:00:03,000\n<i>Italic</i> <b>bold</b> 1 < 2 & 3 > 2\n"), "srt")
-	if err != nil || format != "vtt" || cues != 1 {
+// SRT documents keep their emphasis tags and escape every other markup
+// character, across more than one cue, with timing and settings preserved.
+func TestSRTNormalizationEscapesLiteralMarkup(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000 position:50%\n<i>Italic</i> <b>bold</b> <u>under</u> 1 < 2 & 3 > 2 <script>x</script>\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\nA & B < C > D\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
 		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
 	}
 	body := string(data)
-	if !strings.Contains(body, "<i>Italic</i> <b>bold</b> 1 < 2 & 3 > 2") {
-		t.Fatalf("payload was rewritten: %q", body)
+	for _, want := range []string{
+		"<i>Italic</i>", "<b>bold</b>", "<u>under</u>",
+		"1 &lt; 2 &amp; 3 &gt; 2", "&lt;script&gt;x&lt;/script&gt;",
+		"A &amp; B &lt; C &gt; D",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
 	}
-	if !strings.HasPrefix(body, "WEBVTT\n\n") || !strings.Contains(body, "00:00:01.000 --> 00:00:03.000") {
-		t.Fatalf("cue framing wrong: %q", body)
+	if strings.Contains(body, "<script>") || strings.Contains(body, "1 < 2") {
+		t.Fatalf("literal markup not escaped: %q", body)
+	}
+	// Timing converts to WebVTT decimals and keeps the cue settings verbatim.
+	if !strings.Contains(body, "00:00:01.000 --> 00:00:03.000 position:50%") {
+		t.Fatalf("timing or settings changed: %q", body)
+	}
+	if !strings.Contains(body, "00:00:05.000 --> 00:00:07.000") {
+		t.Fatalf("second cue timing changed: %q", body)
+	}
+}
+
+// WebVTT and ASS/SSA payloads are delivered unchanged: only SRT needs escaping.
+func TestWebVTTAndASSAreNotRewritten(t *testing.T) {
+	vtt := "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<i>kept</i> 1 < 2 & 3\n"
+	if data, format, _, err := normalizeText([]byte(vtt), "vtt"); err != nil || format != "vtt" || !strings.Contains(string(data), "<i>kept</i> 1 < 2 & 3") {
+		t.Fatalf("vtt rewritten: %q err=%v", data, err)
+	}
+	ass := "[Script Info]\nTitle: T\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}x{\\i0}\n"
+	if data, format, _, err := normalizeText([]byte(ass), "ass"); err != nil || format != "ass" || !strings.Contains(string(data), "{\\i1}x{\\i0}") {
+		t.Fatalf("ass rewritten: %q err=%v", data, err)
 	}
 }

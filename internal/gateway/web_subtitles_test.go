@@ -54,17 +54,29 @@ func webContextCookie(t *testing.T, marker *webcontext.Manager, url string) *htt
 
 func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarness {
 	t.Helper()
+	return newSubtitleHarnessFull(t, enabled, unavailable, nil, false)
+}
+
+// newSubtitleHarnessFull replaces the advertised subtitle streams and can make
+// index 2 serve a document. Video and audio stay at indexes 0 and 1.
+func newSubtitleHarnessFull(t *testing.T, enabled, unavailable bool, subtitleStreams []any, documentEverywhere bool) *subtitleHarness {
+	t.Helper()
 	h := &subtitleHarness{}
+	if subtitleStreams == nil {
+		subtitleStreams = []any{
+			map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/2/0/Stream.vtt?api_key=backend-token"},
+			map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
+		}
+	}
 	media := func() map[string]any {
+		streams := append([]any{
+			map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
+			map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
+		}, subtitleStreams...)
 		return map[string]any{"Id": "source", "Container": "mkv", "Size": 16, "RunTimeTicks": 600000000,
 			"SupportsDirectPlay": true, "SupportsDirectStream": true, "SupportsTranscoding": false, "DefaultSubtitleStreamIndex": 2,
 			"DirectStreamUrl": "/Videos/item/original.mkv?api_key=backend-token", "HasSubtitles": true,
-			"MediaStreams": []any{
-				map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
-				map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
-				map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/2/0/Stream.vtt?api_key=backend-token"},
-				map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
-			}}
+			"MediaStreams": streams}
 	}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.requests.Add(1)
@@ -79,8 +91,10 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 				return
 			}
 			w.Header().Set("Content-Type", "text/vtt")
-			if strings.Contains(r.URL.Path, "/3/") {
-				_, _ = io.WriteString(w, captionVTT)
+			// Index 2 stays empty unless the test asks for a document there, so
+			// the default fixture keeps its unavailable-track case.
+			if documentEverywhere || !strings.Contains(r.URL.Path, "/2/") {
+				_, _ = io.WriteString(w, captionDocumentFor(r.URL.Path))
 			}
 		case strings.HasSuffix(r.URL.Path, "/original.mkv"):
 			h.reads.Add(1)
@@ -728,5 +742,159 @@ func TestSubtitleDocumentLanguageTrackAndFormatting(t *testing.T) {
 		if !strings.Contains(paths[track.Index], fmt.Sprintf("/Subtitles/%d/", track.Index)) {
 			t.Fatalf("track %d path = %q", track.Index, paths[track.Index])
 		}
+	}
+}
+
+// captionDocumentFor serves the fixture document in the format the delivery
+// path asks for, so an ASS track is validated as ASS.
+func captionDocumentFor(path string) string {
+	if strings.HasSuffix(path, ".ass") || strings.HasSuffix(path, ".ssa") {
+		return "[Script Info]\nTitle: Test\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,A working subtitle\n"
+	}
+	return captionVTT
+}
+
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return string(body)
+}
+
+// Emby reports subtitle codecs with inconsistent case. Text codecs qualify and
+// deliver through the normal path; image and unknown codecs are never offered
+// and cause no upstream subtitle document fetch.
+func TestSubtitleCodecSelection(t *testing.T) {
+	for _, tc := range []struct {
+		codec string
+		text  bool
+	}{
+		{"srt", true}, {"subrip", true}, {"SRT", true}, {"SubRip", true},
+		{"vtt", true}, {"webvtt", true}, {"WebVTT", true},
+		{"ass", true}, {"ssa", true}, {"ASS", true},
+		{"pgs", false}, {"PGSSUB", false}, {"dvdsub", false}, {"dvbsub", false}, {"", false}, {"hdmv_pgs_subtitle", false},
+	} {
+		t.Run(tc.codec, func(t *testing.T) {
+			// The delivery URL's extension selects the document format Emby
+			// serves, so an ASS track asks for an ASS document.
+			ext := ".vtt"
+			if strings.HasPrefix(strings.ToLower(tc.codec), "ass") || strings.HasPrefix(strings.ToLower(tc.codec), "ssa") {
+				ext = ".ass"
+			}
+			h := newSubtitleHarnessFull(t, true, false, []any{
+				map[string]any{"Type": "Subtitle", "Index": 2, "Codec": tc.codec, "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/2/0/Stream" + ext + "?api_key=backend-token"},
+			}, true)
+			media := h.info(t, "web-token", h.cookie, "")
+			var offered map[string]any
+			for _, raw := range media["MediaStreams"].([]any) {
+				if stream, ok := raw.(map[string]any); ok && stream["Type"] == "Subtitle" {
+					offered = stream
+				}
+			}
+			if !tc.text {
+				if h.probes.Load() != 0 {
+					t.Fatalf("non-text codec %q fetched %d documents", tc.codec, h.probes.Load())
+				}
+				if offered != nil || media["HasSubtitles"] != false {
+					t.Fatalf("non-text codec %q was offered: %#v", tc.codec, offered)
+				}
+				return
+			}
+			if h.probes.Load() == 0 || offered == nil {
+				t.Fatalf("text codec %q was not offered after a fetch", tc.codec)
+			}
+			if offered["Index"] != float64(2) {
+				t.Fatalf("stream index changed: %#v", offered)
+			}
+			path, _ := offered["DeliveryUrl"].(string)
+			if !strings.Contains(path, "/gateway-subtitles/") {
+				t.Fatalf("text codec %q not delivered locally: %q", tc.codec, path)
+			}
+			req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+path, nil)
+			req.AddCookie(h.cookie)
+			if body := readBody(t, do(t, req)); !strings.Contains(body, "A working subtitle") {
+				t.Fatalf("delivered %q", body)
+			}
+		})
+	}
+}
+
+// Emby language aliases normalize to one BCP 47 tag on the surviving document
+// path, while a script or region is retained. Missing metadata still lists and
+// serves under a neutral label.
+func TestSubtitleLanguageAliases(t *testing.T) {
+	for _, tc := range []struct{ emby, want string }{
+		{"chi", "zh"}, {"zho", "zh"}, {"zh", "zh"}, {"ZH", "zh"},
+		{"eng", "en"}, {"en", "en"},
+		{"zh-Hans", "zh-Hans"}, {"pt-BR", "pt-BR"},
+		{"", "und"}, {"und", "und"}, {"und-Latn", "und"},
+	} {
+		t.Run(tc.emby, func(t *testing.T) {
+			h := newSubtitleHarnessFull(t, true, false, []any{
+				map[string]any{"Type": "Subtitle", "Index": 5, "Codec": "subrip", "Language": tc.emby, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/5/0/Stream.vtt?api_key=backend-token"},
+			}, true)
+			media := h.info(t, "web-token", h.cookie, "")
+			var offered map[string]any
+			for _, raw := range media["MediaStreams"].([]any) {
+				if stream, ok := raw.(map[string]any); ok && stream["Type"] == "Subtitle" {
+					offered = stream
+				}
+			}
+			if offered == nil {
+				t.Fatalf("language %q track was not offered", tc.emby)
+			}
+			if offered["Language"] != tc.want {
+				t.Fatalf("language %q normalized to %v, want %q", tc.emby, offered["Language"], tc.want)
+			}
+			if offered["Index"] != float64(5) {
+				t.Fatalf("stream index changed: %#v", offered)
+			}
+			req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+offered["DeliveryUrl"].(string), nil)
+			req.AddCookie(h.cookie)
+			if body := readBody(t, do(t, req)); !strings.Contains(body, "A working subtitle") {
+				t.Fatalf("delivered %q", body)
+			}
+		})
+	}
+}
+
+// From a cold start, preparation and delivery reach the origin only through a
+// freshly authorized subtitle document fetch. No playback-source read and no
+// byte range request happens, and the recording begins before preparation.
+func TestColdStartSubtitleDeliveryOriginTraffic(t *testing.T) {
+	h := newSubtitleHarness(t, true, false)
+	// Recording starts here, before any preparation or projection.
+	if h.probes.Load() != 0 || h.reads.Load() != 0 {
+		t.Fatal("fixture warmed before the cold-start measurement")
+	}
+	caption := ""
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for _, raw := range h.info(t, "web-token", h.cookie, "")["MediaStreams"].([]any) {
+			if stream, ok := raw.(map[string]any); ok && stream["Type"] == "Subtitle" && stream["Index"] == float64(3) {
+				caption, _ = stream["DeliveryUrl"].(string)
+			}
+		}
+		if caption != "" && !h.manager.HasActiveWork() {
+			break
+		}
+	}
+	if caption == "" {
+		t.Fatal("cold start prepared no caption")
+	}
+	if h.probes.Load() == 0 {
+		t.Fatal("no subtitle document fetch reached the origin")
+	}
+	if h.reads.Load() != 0 {
+		t.Fatalf("preparation read playback source %d times", h.reads.Load())
+	}
+	// Delivery serves the prepared bytes without another origin request.
+	probes := h.probes.Load()
+	req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+caption, nil)
+	req.AddCookie(h.cookie)
+	if body := readBody(t, do(t, req)); body != captionVTT {
+		t.Fatalf("delivered %q", body)
+	}
+	if h.probes.Load() != probes || h.reads.Load() != 0 {
+		t.Fatalf("delivery added origin work: probes %d->%d reads=%d", probes, h.probes.Load(), h.reads.Load())
 	}
 }

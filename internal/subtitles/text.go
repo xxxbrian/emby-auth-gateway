@@ -59,6 +59,13 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 				// settings are not timestamps and keep their own characters.
 				parts := timingLine.FindStringSubmatch(line)
 				lines[i] = strings.Replace(parts[1], ",", ".", 1) + parts[2] + strings.Replace(parts[3], ",", ".", 1) + parts[4]
+				// The payload runs to the next blank line. SRT carries inline
+				// emphasis, which WebVTT understands, so those tags survive;
+				// every other markup character is escaped so a literal "<" or
+				// "&" cannot open a tag or entity.
+				for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
+					lines[j] = escapeSRTCueText(lines[j])
+				}
 			}
 		}
 		if count == 0 {
@@ -97,13 +104,38 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 	return []byte(s), format, count, nil
 }
 
-func textCodec(codec string) bool {
-	switch strings.ToLower(codec) {
+// srtEmphasis and srtMarkup drive cue-text escaping: SRT's u/i/b emphasis tags
+// survive because WebVTT shares them, and every other markup character is
+// escaped so literal text cannot open a tag or entity.
+var (
+	srtEmphasis = regexp.MustCompile(`(?i)</?[uib]>`)
+	srtMarkup   = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+)
+
+func escapeSRTCueText(line string) string {
+	var out strings.Builder
+	last := 0
+	for _, loc := range srtEmphasis.FindAllStringIndex(line, -1) {
+		out.WriteString(srtMarkup.Replace(line[last:loc[0]]))
+		out.WriteString(line[loc[0]:loc[1]])
+		last = loc[1]
+	}
+	out.WriteString(srtMarkup.Replace(line[last:]))
+	return out.String()
+}
+
+// TextCodec reports whether an Emby subtitle codec can be delivered as text.
+// Emby reports the name with inconsistent case, so compare case-insensitively.
+// Image and unknown codecs are refused before any origin request.
+func TextCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
 	case "srt", "subrip", "vtt", "webvtt", "ass", "ssa":
 		return true
 	}
 	return false
 }
+
+func textCodec(codec string) bool { return TextCodec(codec) }
 
 func safeLabel(s string) string {
 	if strings.Contains(s, "://") {
