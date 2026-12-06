@@ -54,5 +54,5 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 		writePersonalError(w, "resume unavailable", err)
 		return
 	}
-	s.writeCandidatePage(ex, page, paged, total, newPageChildCounts())
+	s.writeCandidatePage(ex, page, paged, total, newPageChildCounts(), PlaybackAggregates{})
 }

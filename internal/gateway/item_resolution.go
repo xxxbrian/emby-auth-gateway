@@ -36,13 +36,12 @@ const (
 )
 
 type resolvedItem struct {
-	item           map[string]any
-	projection     map[string]any
-	excludedFields map[string]bool
-	state          *PlaybackState
-	upstream       upstreamRequestSnapshot
-	outcome        resolutionOutcome
-	recency        time.Time
+	item       map[string]any
+	projection map[string]any
+	state      *PlaybackState
+	upstream   upstreamRequestSnapshot
+	outcome    resolutionOutcome
+	recency    time.Time
 }
 
 type itemResolutionRequest struct {
@@ -56,6 +55,7 @@ type itemResolutionRequest struct {
 
 	preloaded               map[string]*PlaybackState
 	repairEpisodeMembership bool
+	refreshMembership       func([]resolvedItem) (bool, error)
 }
 
 type itemResolutionBatch struct {
@@ -89,30 +89,21 @@ func (s *Server) fetchIDResolutionBatch(ctx context.Context, ex *proxyExchange, 
 	return batch, nil
 }
 
-func (req itemResolutionRequest) projections() (projection, verification url.Values, excluded map[string]bool) {
+func (req itemResolutionRequest) projections() (projection, verification url.Values) {
 	projection = queryForIDResolution(req.query, true)
 	verification = queryForBackendMembership(projection)
 	verification.Set("Fields", itemResolutionEvidence)
 	appendResolutionFields(verification, req.sortBy)
 	if hasExplicitItemFields(projection) {
 		fields := splitFilterValues(takeQueryValuesFold(projection, "Fields"))
-		requested := lowerSet(fields)
-		excluded = map[string]bool{}
-		for field := range strings.SplitSeq(verification.Get("Fields"), ",") {
-			key := strings.ToLower(field)
-			if !requested[key] {
-				fields = append(fields, field)
-				excluded[key] = true
-			}
-		}
-		delete(excluded, "type")
 		projection.Set("Fields", strings.Join(fields, ","))
 	}
-	return projection, verification, excluded
+	return projection, verification
 }
 
 func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req itemResolutionRequest) ([]resolvedItem, error) {
-	projection, verification, excluded := req.projections()
+	projection, verification := req.projections()
+	explicit := hasExplicitItemFields(projection)
 	window := req.projectionWindow
 	entries := make([]resolvedItem, 0, len(req.ids))
 	now := time.Now().UTC()
@@ -136,7 +127,9 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 		if full {
 			expected := make(map[string]string)
 			for _, id := range batchIDs {
-				if state := req.preloaded[id]; state != nil && state.Fingerprint != "" {
+				if explicit {
+					expected[id] = ""
+				} else if state := req.preloaded[id]; state != nil && state.Fingerprint != "" {
 					expected[id] = state.Fingerprint
 				}
 			}
@@ -161,7 +154,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 			}
 			entry := resolvedItem{item: evidence, state: state, upstream: batch.upstream, outcome: resolutionKeep, recency: req.orderTime[id]}
 			if full {
-				entry.projection, entry.excludedFields = item, excluded
+				entry.projection = item
 			}
 			if window != nil && state != nil {
 				preview := *state
@@ -186,11 +179,11 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 	return entries, nil
 }
 
-// completeProjectionEvidence checks identity fields omitted from an upstream default DTO.
+// completeProjectionEvidence checks a caller DTO against the required resolution evidence.
 func (b itemResolutionBatch) completeProjectionEvidence(ctx context.Context, ex *proxyExchange, query url.Values, projected map[string]map[string]any, expected map[string]string) (map[string]map[string]any, error) {
 	var missing []string
 	for _, id := range slices.Sorted(maps.Keys(expected)) {
-		if item := projected[id]; item != nil && missingIdentityEvidence(expected[id], itemFingerprint(item)) {
+		if item := projected[id]; item != nil && (expected[id] == "" || missingIdentityEvidence(expected[id], itemFingerprint(item))) {
 			missing = append(missing, id)
 		}
 	}
@@ -206,7 +199,8 @@ func (b itemResolutionBatch) completeProjectionEvidence(ctx context.Context, ex 
 		if evidence[id] == nil || !fingerprintsCompatible(itemFingerprint(projected[id]), itemFingerprint(evidence[id])) {
 			return nil, errPersonalUpstream
 		}
-		completed[id] = evidence[id]
+		completed[id] = maps.Clone(projected[id])
+		maps.Copy(completed[id], evidence[id])
 	}
 	return completed, nil
 }

@@ -353,36 +353,36 @@ func (s *Server) fetchItemChildCount(ctx context.Context, ex *proxyExchange, ite
 	return -1
 }
 
-func (s *Server) writeCandidatePage(ex *proxyExchange, page localPage, entries []resolvedItem, total int, counts *pageChildCounts) {
+func (s *Server) writeCandidatePage(ex *proxyExchange, page localPage, entries []resolvedItem, total int, counts *pageChildCounts, aggregates PlaybackAggregates) {
 	ctx := ex.r.Context()
-	aggregates, err := s.personalPageAggregates(ctx, ex, entries, counts, true)
-	if err != nil {
-		s.noteOverlayFailure(ctx, ex)
-	}
-	counts.save(ctx, s.store)
-	for index, entry := range entries {
-		entries[index].item = entry.projection
-	}
-	items := s.rewritePersonalPage(ctx, ex, entries, aggregates)
-	for _, entry := range entries {
-		if len(entry.excludedFields) != 0 {
-			maps.DeleteFunc(entry.projection, func(field string, _ any) bool { return entry.excludedFields[strings.ToLower(field)] })
+	items := resolvedItemMaps(entries)
+	if aggregates.Series == nil && aggregates.Seasons == nil {
+		var err error
+		aggregates, err = s.aggregatesForItems(ctx, ex, items)
+		if err != nil {
+			s.noteOverlayFailure(ctx, ex)
 		}
 	}
-	writeJSON(ex.w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
+	counts.apply(ctx, ex, items, &aggregates, true)
+	counts.save(ctx, s.store)
+	writeJSON(ex.w, http.StatusOK, map[string]any{"Items": s.rewritePersonalPage(ctx, ex, entries, aggregates), "TotalRecordCount": total, "StartIndex": page.start})
 }
 
 func (s *Server) rewritePersonalPage(ctx context.Context, ex *proxyExchange, entries []resolvedItem, aggregates PlaybackAggregates) []any {
 	items := make([]any, 0, len(entries))
 	for _, entry := range entries {
+		item := entry.projection
+		if item == nil {
+			item = entry.item
+		}
 		if !ex.subtitlesFiltered && s.isSubtitleWebRequest(ex.r, ex.session) {
-			s.filterWebSubtitles(ctx, ex.forUpstream(entry.upstream), entry.item, false)
+			s.filterWebSubtitles(ctx, ex.forUpstream(entry.upstream), item, false)
 		}
-		ex.responseRewriterFor(entry.upstream).rewriteJSONValue(entry.item)
-		if isBaseItemJSON(entry.item) {
-			overlayItemUserData(entry.item, entry.state, aggregates)
+		ex.responseRewriterFor(entry.upstream).rewriteJSONValue(item)
+		if isBaseItemJSON(item) || isBaseItemJSON(entry.item) {
+			overlayItemUserDataFrom(item, entry.item, entry.state, aggregates)
 		}
-		items = append(items, entry.item)
+		items = append(items, item)
 	}
 	return items
 }
@@ -485,6 +485,10 @@ func aggregateItemIDs(items []map[string]any) ([]string, []string) {
 }
 
 func overlayItemUserData(item map[string]any, state *PlaybackState, aggregates PlaybackAggregates) {
+	overlayItemUserDataFrom(item, item, state, aggregates)
+}
+
+func overlayItemUserDataFrom(item, evidence map[string]any, state *PlaybackState, aggregates PlaybackAggregates) {
 	itemID, _ := stringField(item, "Id")
 	userData, ok := mapField(item, "UserData")
 	if !ok {
@@ -494,7 +498,7 @@ func overlayItemUserData(item map[string]any, state *PlaybackState, aggregates P
 	if state == nil || state.OrphanedAt != nil {
 		state = &PlaybackState{ItemID: itemID}
 	}
-	applyPlaybackStateToUserData(userData, state, item, aggregateForItem(item, itemID, aggregates))
+	applyPlaybackStateToUserData(userData, state, item, aggregateForItem(evidence, itemID, aggregates))
 }
 
 func isBaseItemJSON(obj map[string]any) bool {
@@ -578,7 +582,7 @@ func applyAggregateUserData(userData map[string]any, item map[string]any, aggreg
 	if aggregate == nil || (aggregate.KnownItemCount == 0 && userData["Played"] == true) {
 		return
 	}
-	total := aggregateEpisodeTotal(item, aggregate)
+	total := cmp.Or(aggregate.TotalItemCount, itemChildCount(item))
 	if total <= 0 {
 		userData["Played"] = false
 		delete(userData, "PlayedPercentage")

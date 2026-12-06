@@ -46,7 +46,7 @@ func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req ite
 	ctx := ex.r.Context()
 	if page != (localPage{}) || (len(req.sortBy) > 0 && !hasExplicitItemFields(req.query)) {
 		req.projectionWindow = &localPage{}
-		if len(req.sortBy) == 0 && !hasRestrictiveScope(req.query) && !req.repairEpisodeMembership {
+		if len(req.sortBy) == 0 && !hasExplicitItemFields(req.query) && !hasRestrictiveScope(req.query) && !req.repairEpisodeMembership {
 			window, _ := pageSlice(req.ids, page)
 			req.projectionWindow = &localPage{start: page.start, limit: len(window)}
 		}
@@ -66,19 +66,28 @@ func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req ite
 			return nil, 0, err
 		}
 		paged, total := pageSlice(kept, page)
-		if req.projectionWindow == nil || len(paged) == 0 {
-			return paged, total, nil
+		if req.projectionWindow != nil && len(paged) != 0 {
+			if err := s.hydrateCandidates(ex, req, paged, byID); err != nil {
+				return nil, 0, err
+			}
+			stale, err := s.refreshCandidatePage(ex, paged, byID, req, now)
+			if err != nil {
+				return nil, 0, err
+			}
+			if stale {
+				continue
+			}
 		}
-		if err := s.hydrateCandidates(ex, req, paged, byID); err != nil {
-			return nil, 0, err
+		if req.refreshMembership != nil {
+			stale, err := req.refreshMembership(verified)
+			if err != nil {
+				return nil, 0, err
+			}
+			if stale {
+				continue
+			}
 		}
-		stale, err := s.refreshCandidatePage(ex, paged, byID, req, now)
-		if err != nil {
-			return nil, 0, err
-		}
-		if !stale {
-			return paged, total, nil
-		}
+		return paged, total, nil
 	}
 	return nil, 0, errPersonalUpstream
 }
@@ -93,7 +102,7 @@ func (s *Server) hydrateCandidates(ex *proxyExchange, req itemResolutionRequest,
 	if len(ids) == 0 {
 		return nil
 	}
-	projection, verification, excluded := req.projections()
+	projection, verification := req.projections()
 	ctx := ex.r.Context()
 	for batchIDs := range slices.Chunk(ids, personalIDBatchLimit) {
 		batch, err := s.fetchIDResolutionBatch(ctx, ex, upstreamRequestSnapshot{}, projection, batchIDs)
@@ -119,7 +128,6 @@ func (s *Server) hydrateCandidates(ex *proxyExchange, req itemResolutionRequest,
 				return errPersonalUpstream
 			}
 			verified[id].projection, verified[id].upstream = item, batch.upstream
-			verified[id].excludedFields = excluded
 		}
 	}
 	return nil

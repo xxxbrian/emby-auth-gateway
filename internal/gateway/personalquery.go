@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -231,6 +232,8 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 	}
 	counts := newPageChildCounts()
 	aggregateMembership := filterPlayed || slices.ContainsFunc(pq.filters, func(filter personalFilter) bool { return filter.name == "IsResumable" })
+	var containers []map[string]any
+	var membership PlaybackAggregates
 	paged, total, err := s.resolveCandidatePage(ex, pq.page, itemResolutionRequest{
 		ids:                     playbackStateIDs(candidates),
 		query:                   pq.raw,
@@ -242,22 +245,35 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 		match: func(item map[string]any) bool {
 			return itemMatchesResolutionQuery(item, pq.raw) && pq.matchesResolvedPath(item)
 		},
+		refreshMembership: func(entries []resolvedItem) (bool, error) {
+			fresh, err := s.candidateMembershipAggregates(ex, containers, entries, byID)
+			return !reflect.DeepEqual(membership, fresh), err
+		},
 	}, func(entries []resolvedItem) ([]resolvedItem, error) {
 		eligible := slices.DeleteFunc(slices.Clone(entries), func(entry resolvedItem) bool { return entry.outcome != resolutionKeep })
 		eligible, err := s.filterResolvedPersonalItemsWithBackend(ctx, ex, eligible, pq)
 		if err != nil {
 			return nil, err
 		}
-		var containers []map[string]any
+		containers = containers[:0]
+		var countCandidates []map[string]any
 		for _, entry := range eligible {
 			itemType, _ := stringField(entry.item, "Type")
+			if !aggregateMembership || !isPlaybackContainer(itemType) {
+				continue
+			}
+			containers = append(containers, entry.item)
 			state := *entry.state
 			state.Played = !state.Played
-			if isPlaybackContainer(itemType) && pq.matchesState(state) != pq.matchesState(*entry.state) {
-				containers = append(containers, entry.item)
+			if pq.matchesState(state) != pq.matchesState(*entry.state) {
+				countCandidates = append(countCandidates, entry.item)
 			}
 		}
-		membership, err := s.candidateMembershipAggregates(ex, containers, entries, byID, counts)
+		membership, err = s.candidateMembershipAggregates(ex, containers, entries, byID)
+		if err != nil {
+			return nil, err
+		}
+		err = counts.resolveMembership(ctx, ex, countCandidates, membership, false)
 		if err != nil {
 			return nil, err
 		}
@@ -276,10 +292,10 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 		writePersonalError(w, "items unavailable", err)
 		return
 	}
-	s.writeCandidatePage(ex, pq.page, paged, total, counts)
+	s.writeCandidatePage(ex, pq.page, paged, total, counts, membership)
 }
 
-func (s *Server) candidateMembershipAggregates(ex *proxyExchange, containers []map[string]any, entries []resolvedItem, originals map[string]*PlaybackState, counts *pageChildCounts) (PlaybackAggregates, error) {
+func (s *Server) candidateMembershipAggregates(ex *proxyExchange, containers []map[string]any, entries []resolvedItem, originals map[string]*PlaybackState) (PlaybackAggregates, error) {
 	seriesIDs, seasonIDs := aggregateItemIDs(containers)
 	if len(seriesIDs)+len(seasonIDs) == 0 {
 		return PlaybackAggregates{}, nil
@@ -295,7 +311,7 @@ func (s *Server) candidateMembershipAggregates(ex *proxyExchange, containers []m
 			aggregates.updateEpisodeMembership(*before, *after, seriesIDs, seasonIDs)
 		}
 	}
-	return aggregates, counts.resolveMembership(ctx, ex, containers, aggregates, false)
+	return aggregates, nil
 }
 
 func (pq personalQuery) candidateFilter(wantPlayed, filterPlayed bool) PlaybackStateFilter {
@@ -420,6 +436,10 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 		}
 
 		batchStart := backendStart
+		attempt := 1
+		priorSkipped, priorExcluded, priorEstimate, priorLeading := skipped, excluded, estimateFromStates, leadingRecorded
+		priorItems, priorPoints := len(items), len(points)
+	scanBatch:
 		nb := &negativeScanBatch{
 			ctx: ctx, ex: ex.forUpstream(upstream), counts: counts, pq: pq, batch: batch, byID: byID,
 			filterPlayed: filterPlayed, filterResumable: filterResumable, now: now,
@@ -491,9 +511,20 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 				break
 			}
 		}
-		if err := nb.flushResolutions(); err != nil {
-			http.Error(w, "items unavailable", http.StatusInternalServerError)
+		stale, err := nb.flushResolutions()
+		if err != nil {
+			writePersonalError(w, "items unavailable", err)
 			return
+		}
+		if stale {
+			if attempt == personalPageAttempts {
+				writePersonalError(w, "items unavailable", errPersonalUpstream)
+				return
+			}
+			attempt++
+			skipped, excluded, estimateFromStates, leadingRecorded = priorSkipped, priorExcluded, priorEstimate, priorLeading
+			items, points, knownExcluded = items[:priorItems], points[:priorPoints], 0
+			goto scanBatch
 		}
 
 		backendStart += len(batch)
@@ -624,16 +655,27 @@ func (b *negativeScanBatch) episodeMembershipChanged(next, previous PlaybackStat
 	return episodeContainerMembership(next, b.seriesIDs, b.seasonIDs) != episodeContainerMembership(previous, b.seriesIDs, b.seasonIDs)
 }
 
-func (b *negativeScanBatch) flushResolutions() error {
+func (b *negativeScanBatch) flushResolutions() (bool, error) {
 	for _, entry := range b.pending {
-		*entry.state = b.originals[entry.state.ItemID]
+		id := entry.state.ItemID
+		*entry.state, b.originals[id] = b.originals[id], *entry.state
 	}
-	return b.ex.server.reconcileReadStates(b.ctx, b.ex.session, b.pending, b.now, func(next, previous PlaybackState) bool {
+	err := b.ex.server.reconcileReadStates(b.ctx, b.ex.session, b.pending, b.now, func(next, previous PlaybackState) bool {
 		if b.membershipOnly[previous.ItemID] {
 			return b.episodeMembershipChanged(next, previous)
 		}
 		return next.ItemResolutionChangedFrom(previous)
 	})
+	stale := false
+	for _, entry := range b.pending {
+		if entry.outcome == resolutionMissing {
+			delete(b.byID, entry.state.ItemID)
+		}
+		before, after := b.originals[entry.state.ItemID], *entry.state
+		before.LastSeenAt, after.LastSeenAt = nil, nil
+		stale = stale || !reflect.DeepEqual(before, after)
+	}
+	return stale, err
 }
 
 func (a PlaybackAggregates) updateEpisodeMembership(before, after PlaybackState, seriesIDs, seasonIDs []string) {

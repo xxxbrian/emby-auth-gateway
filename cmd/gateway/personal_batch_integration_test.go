@@ -294,6 +294,13 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 	t.Parallel()
 	const webFields = "PrimaryImageAspectRatio,CanDelete,MediaSourceCount"
+	defaultField := func(id, field string) bool {
+		return id != "17" && slices.Contains([]string{"SeriesId", "SeasonId", "MediaType"}, field)
+	}
+	wantUserData := func(id string) map[string]any {
+		return map[string]any{"Played": false, "PlaybackPositionTicks": float64(100), "PlayedPercentage": float64(20),
+			"PlayCount": float64(0), "IsFavorite": true, "ItemId": id, "Key": id}
+	}
 	projection := map[string]any{
 		"Overview": "Episode overview", "PrimaryImageAspectRatio": 1.5, "CanDelete": true, "MediaSourceCount": float64(1),
 		"Path": "/library/current.mkv", "PremiereDate": "2024-01-01T00:00:00Z", "RunTimeTicks": float64(500),
@@ -324,7 +331,7 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 			}
 			if query.Get("Fields") != "" && query.Get("Fields") != "*" {
 				maps.DeleteFunc(item, func(field string, _ any) bool {
-					return field != "Id" && field != "Type" && !slices.Contains(fields, strings.ToLower(field))
+					return field != "Id" && field != "Type" && !defaultField(id, field) && !slices.Contains(fields, strings.ToLower(field))
 				})
 			} else if query.Get("Fields") != "*" && id != "42" {
 				delete(item, "Path")
@@ -360,7 +367,8 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 		{"Items?IsFavorite=true&", []string{"0", "17", "42"}},
 	} {
 		for _, params := range []string{"", "&Fields=", "&Fields=*", "&Fields=Overview", "&fields=path,providerIDs,childCount,mediaType,seasonID,seriesID,sortName,recursiveItemCount",
-			"&ParentId=library&Recursive=true", "&ParentId=library&Recursive=true&Fields=", "&ParentId=library&Recursive=true&Fields=" + webFields} {
+			"&ParentId=library&Recursive=true", "&ParentId=library&Recursive=true&Fields=", "&ParentId=library&Recursive=true&Fields=Overview",
+			"&ParentId=library&Recursive=true&Fields=" + webFields} {
 			_, fields, _ := strings.Cut(strings.Replace(params, "fields=", "Fields=", 1), "Fields=")
 			for _, page := range [][2]int{{1, 0}, {1, 1}, {1, 3}, {2, 0}, {3, 0}, {3, 1}, {20, 0}, {20, 1}} {
 				limit, start := page[0], page[1]
@@ -387,10 +395,16 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 					case "*":
 					default:
 						requested := strings.Split(strings.ToLower(fields), ",")
-						maps.DeleteFunc(want, func(field string, _ any) bool { return !slices.Contains(requested, strings.ToLower(field)) })
+						maps.DeleteFunc(want, func(field string, _ any) bool {
+							return !defaultField(id, field) && !slices.Contains(requested, strings.ToLower(field))
+						})
 					}
 					want["Id"], want["Type"] = id, "Episode"
-					delete(item, "UserData")
+					if fields == "Overview" && strings.Contains(params, "ParentId=") {
+						want["UserData"] = wantUserData(id)
+					} else {
+						delete(item, "UserData")
+					}
 					if !reflect.DeepEqual(item, want) {
 						t.Errorf("%s item %s: projection keys = %v, want %v", path, id, slices.Sorted(maps.Keys(item)), slices.Sorted(maps.Keys(want)))
 					}
@@ -410,7 +424,7 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 	}
 	const sorted = "/emby/Users/syn-alice/Items?IsFavorite=true&ParentId=library&IncludeItemTypes=Episode&SortBy=DateCreated&SortOrder=Descending&Limit=1"
 	for _, fields := range []string{"", "&Fields=Overview", "&Fields=Overview,DateCreated"} {
-		want := map[string]any{"Overview": projection["Overview"]}
+		want := map[string]any{"Overview": projection["Overview"], "SeriesId": "show-b", "SeasonId": "season", "MediaType": "Video"}
 		if fields == "" {
 			want = maps.Clone(projection)
 			want["SeriesId"] = "show-b"
@@ -418,8 +432,7 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 			want["DateCreated"] = "2024-01-24T00:00:00Z"
 		}
 		want["Id"], want["Type"] = "42", "Episode"
-		want["UserData"] = map[string]any{"Played": false, "PlaybackPositionTicks": float64(100), "PlayedPercentage": float64(20),
-			"PlayCount": float64(0), "IsFavorite": true, "ItemId": "42", "Key": "42"}
+		want["UserData"] = wantUserData("42")
 		var result struct {
 			Items            []map[string]any
 			TotalRecordCount int
@@ -430,9 +443,139 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 		}
 	}
 	swapOnHydration.Store(true)
-	h.do(t, user, http.MethodGet, sorted+"&StartIndex=1", "", http.StatusBadGateway)
-	if hydrations.Load() != 1 {
-		t.Errorf("identity changed across %d hydration requests, want 1", hydrations.Load())
+	for _, fields := range []string{"", "&Fields=Overview"} {
+		hydrations.Store(0)
+		h.do(t, user, http.MethodGet, sorted+"&StartIndex=1"+fields, "", http.StatusBadGateway)
+		if hydrations.Load() != 1 {
+			t.Errorf("identity changed across %d hydration requests with %q, want 1", hydrations.Load(), fields)
+		}
+	}
+}
+
+func TestGatewayPlayedPageRefreshWithPBStore(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, query, changedID string
+		played                 bool
+		total                  int
+	}{
+		{"negative repairs and resumes from refreshed checkpoint", "IsPlayed=false&IncludeItemTypes=Movie", "first", false, 2},
+		{"derived membership changes during count lookup", "IsPlayed=true&IncludeItemTypes=Series", "first-episode", true, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			requested, reply := make(chan struct{}), make(chan struct{})
+			var blocked atomic.Bool
+			var bulkCalls, scanCalls, lastStart atomic.Int32
+			h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				bulk := q.Get("Fields") == "RecursiveItemCount,ChildCount"
+				if bulk {
+					bulkCalls.Add(1)
+				}
+				if (!test.played || bulk) && blocked.CompareAndSwap(false, true) {
+					close(requested)
+					select {
+					case <-reply:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				var items []map[string]any
+				total := 3
+				if test.played {
+					for id := range strings.SplitSeq(q.Get("Ids"), ",") {
+						item := map[string]any{"Id": id, "Type": "Series", "Name": id}
+						if bulk {
+							item["RecursiveItemCount"] = 1
+						}
+						items = append(items, item)
+					}
+					total = len(items)
+				} else {
+					start, _ := strconv.Atoi(q.Get("StartIndex"))
+					scanCalls.Add(1)
+					lastStart.Store(int32(start))
+					for _, id := range []string{"first", "second", "third"}[min(start, total):] {
+						items = append(items, map[string]any{"Id": id, "Type": "Movie", "Name": id})
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": total})
+			}))
+			user := h.loginUser(t, "alice", "syn-alice")
+			store := pbstore.New(h.app)
+			if test.played {
+				for index, id := range []string{"first", "second"} {
+					seedPersonalState(t, store, user, gateway.PlaybackState{ItemID: id + "-episode", ItemType: "Episode", SeriesID: id,
+						Played: true, UpdatedAt: time.Unix(int64(200-index), 0)})
+				}
+			} else {
+				seedPersonalState(t, store, user, gateway.PlaybackState{ItemID: "first", ItemType: "Movie", ItemName: "Old", Fingerprint: "v1:type=movie"})
+			}
+			target := "/emby/Users/syn-alice/Items?Limit=1&" + test.query
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			request := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+			request.Header.Set("X-Emby-Token", user.token)
+			response, done := httptest.NewRecorder(), make(chan struct{})
+			go func() {
+				defer close(done)
+				h.handler.ServeHTTP(response, request)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			select {
+			case <-requested:
+			case <-done:
+				t.Fatalf("request completed before the origin paused: %d %s", response.Code, response.Body)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if _, err := store.UpdatePlaybackState(ctx, user.id, test.changedID, func(state *gateway.PlaybackState) { state.Played = !test.played }); err != nil {
+				t.Fatal(err)
+			}
+			close(reply)
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			assertPage := func(body []byte, wantID string, start int) {
+				t.Helper()
+				var page struct {
+					Items []struct {
+						ID       string
+						UserData struct{ Played bool }
+					}
+					TotalRecordCount, StartIndex int
+				}
+				if err := json.Unmarshal(body, &page); err != nil || len(page.Items) != 1 ||
+					page.Items[0].ID != wantID || page.Items[0].UserData.Played != test.played ||
+					page.TotalRecordCount != test.total || page.StartIndex != start {
+					t.Errorf("got %s, want item %s (Played=%t), total %d at %d, decode err = %v", body, wantID, test.played, test.total, start, err)
+				}
+			}
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", response.Code, response.Body)
+			}
+			assertPage(response.Body.Bytes(), "second", 0)
+			if test.played {
+				if bulkCalls.Load() != 1 {
+					t.Errorf("bulk count calls = %d, want 1", bulkCalls.Load())
+				}
+			} else {
+				state, err := store.FindPlaybackState(ctx, user.id, "first")
+				if err != nil || !state.Played || state.ItemName != "first" {
+					t.Errorf("repaired state = %+v, err = %v, want renamed and played", state, err)
+				}
+				assertPage(h.do(t, user, http.MethodGet, target+"&StartIndex=1", "", http.StatusOK), "third", 1)
+				if calls, start := scanCalls.Load(), lastStart.Load(); calls != 2 || start != 2 {
+					t.Errorf("origin scan made %d fetches and resumed at %d, want 2 fetches and offset 2", calls, start)
+				}
+			}
+		})
 	}
 }
 
