@@ -78,8 +78,11 @@ downtime appear as gaps, plus boot markers.
 
 `/live` (SSE, 2 s) carries the current snapshot without chart series plus
 active playbacks and transfers. It touches the admin session each frame and
-re-validates the superuser token every minute. Charts never poll in-memory
-series; they read `/history/metrics`. The API rate limit is 600/min/session.
+re-validates the superuser token every minute. The API builds one serialized
+frame per interval while authenticated subscribers are connected. A new
+subscriber receives the latest frame immediately, and a subscriber that falls
+behind resumes at the latest frame. Charts read `/history/metrics`. The API
+rate limit is 600/min/session.
 
 ### Schema transition (0.12.6 → 0.13.0)
 
