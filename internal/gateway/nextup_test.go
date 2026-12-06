@@ -80,11 +80,26 @@ func requireInternalEpisodePage(t *testing.T, r *http.Request, start int) {
 	}
 }
 
+func withoutNextUpPageDetails(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if r.URL.Path == "/emby/Users/backend-user/Items" && query.Has("Ids") && !query.Has("Fields") && query.Get("EnableUserData") == "false" {
+			http.NotFound(w, r)
+			return
+		}
+		handler(w, r)
+	}
+}
+
 func TestNextUpExplicitSeriesRepairsBlankPlayedEpisodeMetadata(t *testing.T) {
 	episodes := testSeriesEpisodes(10)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/emby/Users/backend-user/Items" {
-			t.Fatalf("explicit SeriesId next up should not batch-resolve items: %s", r.URL.String())
+			if ids := r.URL.Query().Get("Ids"); ids != "ep-10" || r.URL.Query().Has("Fields") {
+				t.Errorf("explicit SeriesId should only hydrate ep-10, got %s", r.URL.String())
+			}
+			writeTestJSON(w, map[string]any{"Items": episodes[9:], "TotalRecordCount": 1})
+			return
 		}
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
 			t.Fatalf("unexpected backend request %s", r.URL.String())
@@ -143,7 +158,12 @@ func TestNextUpUsesRepairedStateWhenResolutionSaveFails(t *testing.T) {
 	memory := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/emby/Users/backend-user/Items":
-			if ids := r.URL.Query().Get("Ids"); ids != "ep-9" {
+			ids := r.URL.Query().Get("Ids")
+			if ids == "ep-10" {
+				writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(10)[9:], "TotalRecordCount": 1})
+				return
+			}
+			if ids != "ep-9" {
 				t.Errorf("NextUp repair Ids = %q, want ep-9", ids)
 			}
 			writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(9)[8:], "TotalRecordCount": 1})
@@ -178,6 +198,10 @@ func TestNextUpGlobalResolvesIncompleteRecentState(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/emby/Users/backend-user/Items":
+			if r.URL.Query().Get("Ids") == "ep-10" {
+				writeTestJSON(w, map[string]any{"Items": testSeriesEpisodes(10)[9:], "TotalRecordCount": 1})
+				return
+			}
 			itemBatches = append(itemBatches, r.URL.Query().Get("Ids"))
 			if r.URL.Query().Get("Limit") != "1" {
 				t.Fatalf("global item resolution Limit = %q, want 1", r.URL.Query().Get("Limit"))
@@ -343,7 +367,7 @@ func TestNextUpFingerprintMismatchIsOrphanedAndDoesNotAdvance(t *testing.T) {
 		"IndexNumber":       9,
 		"UserData":          map[string]any{},
 	}
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
 			t.Fatalf("unexpected backend request %s", r.URL.String())
 		}
@@ -381,7 +405,7 @@ func TestNextUpExplicitZeroIndexIsValidOrdering(t *testing.T) {
 		map[string]any{"Id": "ep-1", "Name": "Episode 1", "Type": "Episode", "SeriesId": "show-1", "ParentIndexNumber": 1, "IndexNumber": 1, "UserData": map[string]any{}},
 		map[string]any{"Id": "ep-2", "Name": "Episode 2", "Type": "Episode", "SeriesId": "show-1", "ParentIndexNumber": 1, "IndexNumber": 2, "UserData": map[string]any{}},
 	}
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
 			t.Fatalf("unexpected backend request %s", r.URL.String())
 		}
@@ -573,7 +597,7 @@ func TestNextUpGlobalFingerprintMismatchDoesNotEmitFirstEpisode(t *testing.T) {
 }
 
 func TestNextUpSecondRequestDoesNotPersistCompatibleResolutions(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
 			t.Fatalf("unexpected backend request %s", r.URL.String())
 		}
@@ -609,7 +633,7 @@ func TestNextUpSecondRequestDoesNotPersistCompatibleResolutions(t *testing.T) {
 func TestNextUpPagesLongSeries(t *testing.T) {
 	const total = 250
 	var pages []int
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backend := httptest.NewServer(withoutNextUpPageDetails(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
 			t.Fatalf("unexpected backend request %s", r.URL.String())
 		}
@@ -794,7 +818,11 @@ func TestNextUpDoesNotLookupCompleteSpecialsEpisode(t *testing.T) {
 	}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/emby/Users/backend-user/Items" {
-			t.Fatalf("populated S00E00 should not trigger global item lookup: %s", r.URL.String())
+			if ids := r.URL.Query().Get("Ids"); ids != "ep-1" || r.URL.Query().Has("Fields") {
+				t.Errorf("populated S00E00 should only hydrate ep-1, got %s", r.URL.String())
+			}
+			writeTestJSON(w, map[string]any{"Items": episodes[1:2], "TotalRecordCount": 1})
+			return
 		}
 		if r.URL.Path != "/emby/Shows/show-1/Episodes" {
 			t.Fatalf("unexpected backend request %s", r.URL.String())

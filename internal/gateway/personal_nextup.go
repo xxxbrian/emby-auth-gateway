@@ -214,22 +214,22 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 			projection[name] = values
 		}
 	}
+	includePath := slices.ContainsFunc(splitFilterValues(projection["Fields"]), func(name string) bool {
+		return strings.EqualFold(name, "Path")
+	})
+	takeQueryValuesFold(projection, "EnableUserData")
+	takeQueryValuesFold(projection, "EnableUserDatas")
+	projection.Set("EnableUserData", "false")
+	ids := make([]string, 0, len(page))
+	for _, result := range page {
+		id, _ := stringField(result.item, "Id")
+		ids = append(ids, id)
+	}
+	setIDResolutionBatch(projection, ids)
+	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, userItemsPath(ex.session.SyntheticUserID), projection.Encode())
 	var hydrated map[string]map[string]any
-	var upstream upstreamRequestSnapshot
-	if !strings.EqualFold(strings.TrimSpace(projection.Get("EnableImages")), "false") || strings.TrimSpace(projection.Get("Fields")) != "" {
-		takeQueryValuesFold(projection, "EnableUserData")
-		takeQueryValuesFold(projection, "EnableUserDatas")
-		projection.Set("EnableUserData", "false")
-		ids := make([]string, 0, len(page))
-		for _, result := range page {
-			id, _ := stringField(result.item, "Id")
-			ids = append(ids, id)
-		}
-		setIDResolutionBatch(projection, ids)
-		value, status, snapshot, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, userItemsPath(ex.session.SyntheticUserID), projection.Encode())
-		if err == nil && status >= 200 && status < 300 {
-			hydrated, upstream = resolvedItemsByID(extractItems(value)), snapshot
-		}
+	if err == nil && status >= 200 && status < 300 {
+		hydrated = resolvedItemsByID(extractItems(value))
 	}
 	for _, result := range page {
 		item := maps.Clone(result.item)
@@ -239,9 +239,10 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 		if projected := hydrated[id]; projected != nil && upstream == result.upstream &&
 			nextUpEpisodeInSeries(projected, result.seriesID) && fingerprintsCompatible(itemFingerprint(result.item), itemFingerprint(projected)) {
 			for name, value := range projected {
-				if !strings.EqualFold(name, "UserData") {
-					item[name] = value
+				if strings.EqualFold(name, "UserData") || (!includePath && strings.EqualFold(name, "Path")) {
+					continue
 				}
+				item[name] = value
 			}
 		}
 		if rewritten, ok := s.rewriteProxyJSON(ctx, ex.forUpstream(result.upstream), item).(map[string]any); ok {
