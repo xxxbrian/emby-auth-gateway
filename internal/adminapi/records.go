@@ -18,8 +18,12 @@ func (s *Server) handleAuditDetail(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, item)
 }
 
+// userMediaTimeout bounds one media page read. It is a variable so tests
+// can shrink it while exercising the deadline path end to end.
+var userMediaTimeout = 5 * time.Second
+
 func (s *Server) handleUserMedia(e *core.RequestEvent) error {
-	ctx, cancel := context.WithTimeout(e.Request.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(e.Request.Context(), userMediaTimeout)
 	defer cancel()
 	q := e.Request.URL.Query()
 	limit := 50
@@ -86,11 +90,28 @@ func (s *Server) handleUserMedia(e *core.RequestEvent) error {
 				row.SourceRef = sourceRef
 			}
 		}
-		current, sourceErr := s.cfg.Media.SourceRef(ctx)
+		// Enrichment above can consume the caller's whole deadline while
+		// source identity never changed. The final comparison is a fresh
+		// bounded read that outlives the caller context: otherwise a timeout
+		// masquerades as a source change and strips verified references.
+		// Only a mismatch means the source changed; a failed recheck leaves
+		// the source unknown.
+		freshCtx, freshCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		current, sourceErr := s.cfg.Media.SourceRef(freshCtx)
+		freshCancel()
 		if sourceErr != nil || current != sourceRef {
+			status := "source_changed"
+			if sourceErr != nil {
+				status = "unavailable"
+			}
 			for i := range page.Items {
+				if page.Items[i].Orphaned {
+					continue
+				}
 				page.Items[i].SourceRef = ""
-				page.Items[i].MetadataStatus = "source_changed"
+				if page.Items[i].MetadataStatus != "missing" {
+					page.Items[i].MetadataStatus = status
+				}
 			}
 		}
 	}

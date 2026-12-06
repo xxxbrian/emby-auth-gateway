@@ -405,7 +405,7 @@ func (r *Recorder) track(boot string, p telemetry.Playback) *trackedPlayback {
 func (r *Recorder) applyPlayback(t *trackedPlayback, p telemetry.Playback) {
 	rec := t.record
 	pausedChanged := rec.GetBool("paused") != p.IsPaused
-	if rec.GetInt("position_ticks") != int(p.PositionTicks) || pausedChanged || !rec.GetDateTime("last_seen_at").Time().Equal(p.LastSeen.UTC().Truncate(time.Millisecond)) {
+	if rec.GetInt64("position_ticks") != p.PositionTicks || pausedChanged || !rec.GetDateTime("last_seen_at").Time().Equal(p.LastSeen.UTC().Truncate(time.Millisecond)) {
 		t.dirty = true
 	}
 	rec.Set("position_ticks", max(0, p.PositionTicks))
@@ -527,7 +527,7 @@ func (r *Recorder) addBytes(sessionID, userID, itemID string, delta int64) bool 
 	if match == nil {
 		return false
 	}
-	match.record.Set("bytes_out", match.record.GetInt("bytes_out")+int(delta))
+	match.record.Set("bytes_out", match.record.GetInt64("bytes_out")+delta)
 	match.dirty = true
 	if match.ended() {
 		match.urgent = true
