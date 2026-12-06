@@ -132,6 +132,7 @@ func splitFragments(r io.Reader, spec runSpec) error {
 	var current *cacheWriter
 	index := -1
 	var moof []byte
+	ordinal := 0
 	defer func() {
 		if current != nil {
 			current.abort()
@@ -215,6 +216,7 @@ func splitFragments(r io.Reader, spec runSpec) error {
 					}
 				}
 				index = next
+				ordinal = 0
 				if index >= spec.Start {
 					current, err = spec.Writer(index)
 					if err != nil {
@@ -223,10 +225,18 @@ func splitFragments(r io.Reader, spec runSpec) error {
 				}
 			}
 			moof = append(header, b...)
-			// Fragment sequence numbers are stable across regenerated intervals.
+			// Fragment sequence numbers count the segments the wrapper emits in
+			// one complete segment, in emission order. That count is free of
+			// indexed key positions, so rounding or a selective cue index cannot
+			// alias two fragments, and a complete segment emits the same fragment
+			// sequence from any preroll, which keeps the numbers stable when a
+			// window regenerates a segment it shares with another window. The
+			// mfhd field is fixed width; only the count inside one segment has to
+			// fit, which the duration cap leaves many orders of magnitude short.
+			ordinal++
 			_ = walkBoxes(b, func(box mp4Box) error {
 				if box.kind == "mfhd" && len(box.data) >= 8 {
-					binary.BigEndian.PutUint32(box.data[4:], uint32(spec.Timeline.Segment(pts)+1))
+					binary.BigEndian.PutUint32(box.data[4:], uint32(ordinal))
 				}
 				return nil
 			})
