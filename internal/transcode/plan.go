@@ -166,23 +166,33 @@ func copyableVideoProfile(profile Profile, profileCodecs, sourceCodec string) bo
 	return strings.EqualFold(sourceCodec, "hevc") && profileDecodesCodec(profile, "hevc")
 }
 
-// profileDecodesCodec reports whether the device declares the codec playable
-// anywhere it describes video support: a DirectPlay or transcoding codec list,
-// or a video CodecProfile. An empty codec list is unrestricted in Emby's
-// profile matching and so declares the codec too.
+// profileDecodesCodec reports whether the device names the codec in a
+// DirectPlay or transcoding codec list, or in a video CodecProfile. Unlike
+// constraint matching, which treats an empty list as unrestricted, decode
+// capability needs explicit membership: a profile that never mentions HEVC
+// says nothing about playing it.
 func profileDecodesCodec(profile Profile, codec string) bool {
 	for _, p := range profile.DirectPlayProfiles {
-		if p.Type == "Video" && matches(p.VideoCodec, codec) {
+		if p.Type == "Video" && listsCodec(p.VideoCodec, codec) {
 			return true
 		}
 	}
 	for _, p := range profile.TranscodingProfiles {
-		if p.Type == "Video" && matches(p.VideoCodec, codec) {
+		if p.Type == "Video" && listsCodec(p.VideoCodec, codec) {
 			return true
 		}
 	}
 	for _, p := range profile.CodecProfiles {
-		if p.Type == "Video" && matches(p.Codec, codec) {
+		if p.Type == "Video" && listsCodec(p.Codec, codec) {
+			return true
+		}
+	}
+	return false
+}
+
+func listsCodec(list, codec string) bool {
+	for c := range strings.SplitSeq(list, ",") {
+		if strings.EqualFold(strings.TrimSpace(c), codec) {
 			return true
 		}
 	}

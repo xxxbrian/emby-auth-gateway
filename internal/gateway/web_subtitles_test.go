@@ -33,6 +33,21 @@ type subtitleHarness struct {
 	requests   atomic.Int32
 }
 
+func webContextCookie(t *testing.T, marker *webcontext.Manager, url string) *http.Cookie {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	marker.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "<html></html>")
+	})).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, url, nil))
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == webcontext.CookieName {
+			return cookie
+		}
+	}
+	t.Fatal("missing Web context")
+	return nil
+}
+
 func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarness {
 	t.Helper()
 	h := &subtitleHarness{}
@@ -501,19 +516,7 @@ func TestWebSubtitleFilteringSkipsNonSuccessResponses(t *testing.T) {
 	gateway := NewServer(Config{GatewayBasePath: "/emby", WebContext: marker, WebSubtitlesEnabled: true}, store)
 	server := httptest.NewServer(gateway)
 	defer server.Close()
-	recorder := httptest.NewRecorder()
-	marker.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "<html></html>")
-	})).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, server.URL+"/emby/web/", nil))
-	var cookie *http.Cookie
-	for _, c := range recorder.Result().Cookies() {
-		if c.Name == webcontext.CookieName {
-			cookie = c
-		}
-	}
-	if cookie == nil {
-		t.Fatal("missing Web context")
-	}
+	cookie := webContextCookie(t, marker, server.URL+"/emby/web/")
 	req := mustRequest(t, http.MethodGet, server.URL+"/emby/Items/item/PlaybackInfo?api_key=gateway-token", nil)
 	req.AddCookie(cookie)
 	response := do(t, req)

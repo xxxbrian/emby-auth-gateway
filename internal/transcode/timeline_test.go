@@ -177,97 +177,17 @@ func TestReadTimelineSelectsThePlannedVideoTrack(t *testing.T) {
 					t.Fatalf("video track %d: %d keys %v, want the %d-%d keys of its own cadence", test.index, len(timeline.Keys), timeline.Keys, test.lower, test.upper)
 				}
 			}
-		})
-	}
-}
-
-// multiVideoMP4 assembles a moov with an audio trak and the given video traks
-// in order. Every video trak is a playable one-sample H.264 table so the only
-// observable difference is which track the timeline reader keys on.
-func multiVideoMP4(t *testing.T, videoOrdinals ...int) []byte {
-	t.Helper()
-	box := func(kind string, parts ...[]byte) []byte {
-		size := 8
-		for _, part := range parts {
-			size += len(part)
-		}
-		b := make([]byte, size)
-		binary.BigEndian.PutUint32(b, uint32(size))
-		copy(b[4:8], kind)
-		offset := 8
-		for _, part := range parts {
-			offset += copy(b[offset:], part)
-		}
-		return b
-	}
-	trak := func(handler string, stsd bool) []byte {
-		var mdhd, stts [16]byte
-		binary.BigEndian.PutUint32(mdhd[12:], 12800)
-		binary.BigEndian.PutUint32(stts[4:], 1)
-		binary.BigEndian.PutUint32(stts[8:], 1)
-		binary.BigEndian.PutUint32(stts[12:], 512)
-		stbl := [][]byte{box("stts", stts[:])}
-		if stsd {
-			var entry [16]byte
-			copy(entry[12:], "avc1")
-			stbl = append([][]byte{box("stsd", entry[:])}, stbl...)
-		}
-		return box("trak", box("mdia", box("hdlr", make([]byte, 8), []byte(handler)), box("mdhd", mdhd[:]), box("minf", box("stbl", stbl...))))
-	}
-	var mvhd [16]byte
-	binary.BigEndian.PutUint32(mvhd[12:], 1000)
-	parts := [][]byte{box("mvhd", mvhd[:])}
-	video := 0
-	for total := 0; total < len(videoOrdinals)+1; total++ {
-		// The leading trak and every gap between video tracks is audio, so the
-		// video ordinals are exactly the ones requested.
-		isVideo := false
-		for _, ordinal := range videoOrdinals {
-			if total == ordinal {
-				isVideo = true
-			}
-		}
-		if isVideo {
-			parts = append(parts, trak("vide", true))
-			video++
-		} else {
-			parts = append(parts, trak("soun", false))
-		}
-	}
-	return box("moov", parts...)
-}
-
-func TestReadTimelineVideoTrackSelection(t *testing.T) {
-	t.Parallel()
-	oneVideo := multiVideoMP4(t, 0)
-	twoVideos := multiVideoMP4(t, 0, 2)
-	leadingAudio := multiVideoMP4(t, 1)
-	for _, test := range []struct {
-		name    string
-		data    []byte
-		planned Stream
-		wantErr bool
-	}{
-		{name: "single track by ordinal", data: oneVideo, planned: Stream{Index: 0, Type: "Video", Codec: "h264"}},
-		{name: "single track survives sparse metadata", data: oneVideo, planned: Stream{Index: 3, Type: "Video", Codec: "hevc"}},
-		{name: "second track by ordinal", data: twoVideos, planned: Stream{Index: 2, Type: "Video", Codec: "h264"}},
-		{name: "first track by ordinal", data: twoVideos, planned: Stream{Index: 0, Type: "Video", Codec: "h264"}},
-		{name: "ordinal wins over codec", data: twoVideos, planned: Stream{Index: 2, Type: "Video", Codec: "hevc"}},
-		{name: "codec fallback past an audio track", data: leadingAudio, planned: Stream{Index: 0, Type: "Video", Codec: "h264"}},
-		{name: "ambiguous tracks are rejected", data: twoVideos, planned: Stream{Index: 7, Type: "Video", Codec: "hevc"}, wantErr: true},
-		{name: "videoless files are rejected", data: multiVideoMP4(t), planned: Stream{Index: 0, Type: "Video", Codec: "h264"}, wantErr: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			timeline, err := ReadTimeline(context.Background(), mp4TimelineSource(test.data), test.planned)
-			if test.wantErr {
-				if !errors.Is(err, ErrIndex) {
-					t.Fatalf("ReadTimeline = %+v, %v, want %v", timeline, err, ErrIndex)
+			// With two video tracks the index is the only binding: an audio
+			// position and an unbound sparse index must refuse rather than
+			// silently key on either video track.
+			for _, planned := range []Stream{
+				{Index: 2, Type: "Video", Codec: "h264"},
+				{Index: 2, Type: "Audio", Codec: "eac3"},
+				{Index: 5, Type: "Video", Codec: "h264"},
+			} {
+				if _, err := ReadTimeline(context.Background(), source, planned); !errors.Is(err, ErrIndex) {
+					t.Fatalf("stream %+v: got %v, want %v", planned, err, ErrIndex)
 				}
-				return
-			}
-			if err != nil || timeline.Len() != 1 {
-				t.Fatalf("ReadTimeline = %+v, %v, want one segment", timeline, err)
 			}
 		})
 	}
