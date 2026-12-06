@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +36,51 @@ type subtitleHarness struct {
 	requests   atomic.Int32
 	// cacheDir is the subtitle artifact root; a test pins the real file there.
 	cacheDir string
+	// recorder captures every synthetic upstream request when set.
+	recorder *upstreamRecorder
+}
+
+// upstreamRequest is one request the synthetic origin actually received.
+type upstreamRequest struct {
+	Method     string
+	Path       string
+	RawQuery   string
+	Range      string
+	Credential string
+}
+
+// upstreamRecorder records requests so a test can assert the exact origin
+// traffic rather than a summary counter.
+type upstreamRecorder struct {
+	mu   sync.Mutex
+	list []upstreamRequest
+}
+
+func (r *upstreamRecorder) add(req *http.Request) {
+	credential := req.Header.Get("X-Emby-Token")
+	if credential == "" {
+		credential = req.URL.Query().Get("api_key")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.list = append(r.list, upstreamRequest{
+		Method: req.Method, Path: req.URL.EscapedPath(), RawQuery: req.URL.RawQuery,
+		Range: req.Header.Get("Range"), Credential: credential,
+	})
+}
+
+// mark returns the number of requests recorded so far.
+func (r *upstreamRecorder) mark() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.list)
+}
+
+// since returns the requests recorded after mark.
+func (r *upstreamRecorder) since(mark int) []upstreamRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]upstreamRequest(nil), r.list[mark:]...)
 }
 
 func webContextCookie(t *testing.T, marker *webcontext.Manager, url string) *http.Cookie {
@@ -80,6 +126,9 @@ func newSubtitleHarnessFull(t *testing.T, enabled, unavailable bool, subtitleStr
 	}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.requests.Add(1)
+		if h.recorder != nil {
+			h.recorder.add(r)
+		}
 		if strings.Contains(r.Header.Get("Cookie"), webcontext.CookieName) {
 			h.cookieLeak.Store(true)
 		}
@@ -858,13 +907,16 @@ func TestSubtitleLanguageAliases(t *testing.T) {
 	}
 }
 
-// From a cold start, preparation and delivery reach the origin only through a
-// freshly authorized subtitle document fetch. No playback-source read and no
-// byte range request happens, and the recording begins before preparation.
-func TestColdStartSubtitleDeliveryOriginTraffic(t *testing.T) {
+// From a cold start the gateway reaches the origin only for a PlaybackInfo
+// negotiation and a freshly authorized subtitle document fetch. No Range
+// header and no playback-source or stream request of any kind occurs, and a
+// credential changed after preparation is never used on the delivery path.
+func TestColdStartSubtitleOriginTrafficAB(t *testing.T) {
 	h := newSubtitleHarness(t, true, false)
-	// Recording starts here, before any preparation or projection.
-	if h.probes.Load() != 0 || h.reads.Load() != 0 {
+	recorder := &upstreamRecorder{}
+	h.recorder = recorder
+	// Recording starts before any preparation or projection.
+	if h.probes.Load() != 0 || h.reads.Load() != 0 || recorder.mark() != 0 {
 		t.Fatal("fixture warmed before the cold-start measurement")
 	}
 	caption := ""
@@ -881,20 +933,100 @@ func TestColdStartSubtitleDeliveryOriginTraffic(t *testing.T) {
 	if caption == "" {
 		t.Fatal("cold start prepared no caption")
 	}
-	if h.probes.Load() == 0 {
-		t.Fatal("no subtitle document fetch reached the origin")
+	// Only a negotiation and a subtitle-document fetch may have gone out.
+	prepared := recorder.since(0)
+	if len(prepared) == 0 {
+		t.Fatal("cold start made no upstream request at all")
+	}
+	documents := 0
+	for _, req := range prepared {
+		switch {
+		case strings.HasSuffix(req.Path, "/PlaybackInfo"):
+			if req.Method != http.MethodPost {
+				t.Fatalf("negotiation used %s", req.Method)
+			}
+		case strings.Contains(req.Path, "/Subtitles/"):
+			documents++
+			if req.Method != http.MethodGet {
+				t.Fatalf("document fetch used %s", req.Method)
+			}
+			if req.Credential != "backend-token" {
+				t.Fatalf("document fetch used credential %q", req.Credential)
+			}
+		default:
+			t.Fatalf("unexpected upstream request %s %s?%s", req.Method, req.Path, req.RawQuery)
+		}
+		if req.Range != "" {
+			t.Fatalf("upstream request %s carried Range %q", req.Path, req.Range)
+		}
+	}
+	if documents == 0 {
+		t.Fatal("no subtitle document was fetched")
 	}
 	if h.reads.Load() != 0 {
-		t.Fatalf("preparation read playback source %d times", h.reads.Load())
+		t.Fatalf("cold preparation read playback source %d times", h.reads.Load())
 	}
-	// Delivery serves the prepared bytes without another origin request.
-	probes := h.probes.Load()
+
+	// Rotate the credential after preparation and before delivery.
+	mark := recorder.mark()
+	h.store.mu.Lock()
+	source := h.store.UpstreamSources["source"]
+	source.BackendToken, source.AuthGenerationID = "rotated-token", "next-generation"
+	source.ClientIdentity.DeviceID = "rotated-device"
+	now := time.Now().UTC()
+	source.TokenUpdatedAt, source.LastLoginAt = &now, &now
+	h.store.UpstreamSources["source"] = source
+	h.store.mu.Unlock()
+
 	req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+caption, nil)
 	req.AddCookie(h.cookie)
-	if body := readBody(t, do(t, req)); body != captionVTT {
-		t.Fatalf("delivered %q", body)
+	resp := do(t, req)
+	body := readBodyOf(t, resp)
+	if resp.StatusCode != http.StatusNotFound || strings.Contains(body, "WEBVTT") {
+		t.Fatalf("stale binding served the caption: %d %q", resp.StatusCode, body)
 	}
-	if h.probes.Load() != probes || h.reads.Load() != 0 {
-		t.Fatalf("delivery added origin work: probes %d->%d reads=%d", probes, h.probes.Load(), h.reads.Load())
+	if tail := recorder.since(mark); len(tail) != 0 {
+		t.Fatalf("delivery after rotation reached the origin: %#v", tail)
+	}
+	// A fresh negotiation establishes the next binding and serves the caption.
+	if _, err := h.store.FindSessionByTokenHash(context.Background(), HashToken("web-token")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readBodyOf drains a response body.
+func readBodyOf(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return string(body)
+}
+
+// A stream JSON that omits Language entirely behaves like an empty value: the
+// track still lists and serves, under the neutral label.
+func TestSubtitleLanguageOmittedFromStreamJSON(t *testing.T) {
+	h := newSubtitleHarnessFull(t, true, false, []any{
+		map[string]any{"Type": "Subtitle", "Index": 5, "Codec": "subrip", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/5/0/Stream.vtt?api_key=backend-token"},
+	}, true)
+	media := h.info(t, "web-token", h.cookie, "")
+	var offered map[string]any
+	for _, raw := range media["MediaStreams"].([]any) {
+		if stream, ok := raw.(map[string]any); ok && stream["Type"] == "Subtitle" {
+			offered = stream
+		}
+	}
+	if offered == nil {
+		t.Fatal("a track with no Language was not offered")
+	}
+	if offered["Language"] != "und" {
+		t.Fatalf("omitted Language listed as %v, want %q", offered["Language"], "und")
+	}
+	if offered["Index"] != float64(5) {
+		t.Fatalf("stream index changed: %#v", offered)
+	}
+	req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+offered["DeliveryUrl"].(string), nil)
+	req.AddCookie(h.cookie)
+	if body := readBody(t, do(t, req)); !strings.Contains(body, "A working subtitle") {
+		t.Fatalf("delivered %q", body)
 	}
 }

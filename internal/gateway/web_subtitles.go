@@ -431,10 +431,10 @@ func filterSubtitleStreams(streams []any, ready map[int]map[string]any) []any {
 		index, _ := int64Field(stream, "Index")
 		if visible := ready[int(index)]; visible != nil {
 			// The delivered metadata carries the normalized tag, so a client
-			// sees one spelling regardless of which alias Emby reported.
-			if raw, ok := visible["Language"].(string); ok {
-				visible["Language"] = subtitles.NormalizeLanguage(raw)
-			}
+			// sees one spelling regardless of which alias Emby reported. An
+			// omitted Language is the same as an empty one.
+			raw, _ := visible["Language"].(string)
+			visible["Language"] = subtitles.NormalizeLanguage(raw)
 			out = append(out, visible)
 		}
 	}

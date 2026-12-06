@@ -59,10 +59,7 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 				// settings are not timestamps and keep their own characters.
 				parts := timingLine.FindStringSubmatch(line)
 				lines[i] = strings.Replace(parts[1], ",", ".", 1) + parts[2] + strings.Replace(parts[3], ",", ".", 1) + parts[4]
-				// The payload runs to the next blank line. SRT carries inline
-				// emphasis, which WebVTT understands, so those tags survive;
-				// every other markup character is escaped so a literal "<" or
-				// "&" cannot open a tag or entity.
+				// Payload to the next blank line: emphasis survives, markup escapes.
 				for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
 					lines[j] = escapeSRTCueText(lines[j])
 				}
@@ -104,9 +101,7 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 	return []byte(s), format, count, nil
 }
 
-// srtEmphasis and srtMarkup drive cue-text escaping: SRT's u/i/b emphasis tags
-// survive because WebVTT shares them, and every other markup character is
-// escaped so literal text cannot open a tag or entity.
+// SRT emphasis tags survive because WebVTT shares them; other markup escapes.
 var (
 	srtEmphasis = regexp.MustCompile(`(?i)</?[uib]>`)
 	srtMarkup   = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
@@ -124,9 +119,8 @@ func escapeSRTCueText(line string) string {
 	return out.String()
 }
 
-// TextCodec reports whether an Emby subtitle codec can be delivered as text.
-// Emby reports the name with inconsistent case, so compare case-insensitively.
-// Image and unknown codecs are refused before any origin request.
+// TextCodec reports whether an Emby subtitle codec can be delivered as text,
+// compared case-insensitively. Image and unknown codecs are refused early.
 func TextCodec(codec string) bool {
 	switch strings.ToLower(strings.TrimSpace(codec)) {
 	case "srt", "subrip", "vtt", "webvtt", "ass", "ssa":
