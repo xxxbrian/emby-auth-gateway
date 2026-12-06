@@ -32,13 +32,9 @@ func newFakeManager(t *testing.T, cfg Config, deps runtimeDeps) *Manager {
 	deps.retryBackoff = defaults.retryBackoff
 	deps.maxJobsPerOwner, deps.unpreparedTTL = defaults.maxJobsPerOwner, defaults.unpreparedTTL
 	m, err := startManager(t.Context(), cfg, t.TempDir(), nil, "fake", nil, deps)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireError(t, err, nil)
 	t.Cleanup(func() { _ = m.Close() })
-	if err := m.server.Close(); err != nil {
-		t.Fatal(err)
-	}
+	requireError(t, m.server.Close(), nil)
 	return m
 }
 
@@ -356,30 +352,43 @@ func TestSchedulerPreemptsOnSeekAndLossOfDemand(t *testing.T) {
 }
 
 func TestSchedulerStopCancelsExistingDemandBeforeReplacement(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const owner, item = "owner", "item"
-		m, runs := newPausedManager(t, Config{}, runtimeDeps{})
-		initial, id := mustCreateJob(t, m, owner, item), mustCreateJob(t, m, owner, item)
-		m.LinkReplacement(owner, initial, id)
-		m.StopEncoding(owner, initial)
-		waiter := openAsync(t.Context(), m, owner, id, 0)
-		<-runs
-		if !m.StopEncoding(owner, id) || !m.OwnsItem(owner, id, item) {
-			t.Fatal("stop before replacement removed the current encoding")
-		}
-		synctest.Wait()
-		if previous := m.jobs[id]; previous == nil || previous.runs != 1 {
-			t.Fatal("pre-stop demand restarted the encoding")
-		}
-		next := mustCreateJob(t, m, owner, item)
-		m.LinkReplacement(owner, id, next)
-		requireError(t, <-waiter, context.Canceled)
-		_, err := m.Manifest(t.Context(), owner, id)
-		requireError(t, err, ErrNotFound)
-		if !m.OwnsItem(owner, next, item) || m.jobs[next].playbackID != initial {
-			t.Fatal("replacement lost the logical playback")
-		}
-	})
+	for name, index := range map[string]int{"cached": 0, "uncached": 1} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const owner, item = "owner", "item"
+				m, runs := newPausedManager(t, Config{}, runtimeDeps{})
+				initial, id := mustCreateJob(t, m, owner, item), mustCreateJob(t, m, owner, item)
+				m.LinkReplacement(owner, initial, id)
+				m.StopEncoding(owner, initial)
+				ready := openAsync(t.Context(), m, owner, id, 0)
+				requireError(t, (<-runs).emit(), nil)
+				requireError(t, <-ready, nil)
+				waiter := openAsync(t.Context(), m, owner, id, 1)
+				synctest.Wait()
+				if !m.StopEncoding(owner, id) || !m.OwnsItem(owner, id, item) {
+					t.Fatal("stop before replacement removed the current encoding")
+				}
+				requireError(t, <-waiter, context.Canceled)
+				synctest.Wait()
+				if previous := m.jobs[id]; previous == nil || previous.runs != 1 {
+					t.Fatal("pre-stop demand restarted the encoding")
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				_, canceledErr := openSegment(ctx, m, owner, id, index)
+				next := mustCreateJob(t, m, owner, item)
+				m.LinkReplacement(owner, id, next)
+				_, err := openSegment(t.Context(), m, owner, id, 0)
+				requireError(t, err, ErrNotFound)
+				requireError(t, canceledErr, context.Canceled)
+				_, err = m.Manifest(t.Context(), owner, id)
+				requireError(t, err, ErrNotFound)
+				if !m.OwnsItem(owner, next, item) || m.jobs[next].playbackID != initial {
+					t.Fatal("replacement lost the logical playback")
+				}
+			})
+		})
+	}
 }
 
 func TestSchedulerTransientRecoveryBoundsAndTerminalErrors(t *testing.T) {

@@ -374,9 +374,11 @@ func newPlaybackLifecycleServer() (*Server, *MemoryStore) {
 
 func playbackLifecycleRequest(t *testing.T, server *Server, method, path, body string, wantStatus int) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(method, "http://gateway/emby"+path, strings.NewReader(body))
+	req := httptest.NewRequestWithContext(t.Context(), method, "http://gateway/emby"+path, strings.NewReader(body))
 	query := req.URL.Query()
-	query.Set("api_key", "gateway-token")
+	if !query.Has("api_key") {
+		query.Set("api_key", "gateway-token")
+	}
 	req.URL.RawQuery = query.Encode()
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")

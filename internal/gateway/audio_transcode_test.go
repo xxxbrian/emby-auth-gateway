@@ -214,26 +214,16 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 
 	cfg := transcode.Config{Workers: 1, MaxJobs: 1, CacheBytes: 16 << 20}
 	manager, server := newAudioTestGateway(t, store, cfg)
-	post := func(path, body string, status int) []byte {
+	post := func(path, body string, status int) io.Reader {
 		t.Helper()
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/emby"+path, strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		recorder := httptest.NewRecorder()
-		server.ServeHTTP(recorder, req)
-		if recorder.Code != status {
-			t.Fatalf("POST %s = %d, want %d: %s", req.URL.Path, recorder.Code, status, recorder.Body)
-		}
-		return recorder.Body.Bytes()
+		return playbackLifecycleRequest(t, server, http.MethodPost, path, body, status).Body
 	}
 
 	profile := `{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mkv,mp4","VideoCodec":"h264","AudioCodec":"aac"}],"TranscodingProfiles":[{"Type":"Video","Container":"m4s,ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac","MaxAudioChannels":"2"}]}}`
 	postInfo := func(query string) (string, map[string]any) {
 		t.Helper()
-		data := post("/Items/item-1/PlaybackInfo?IsPlayback=true&MediaSourceId=source-1&"+query, profile, http.StatusOK)
 		var body map[string]any
-		if err := json.Unmarshal(data, &body); err != nil {
-			t.Fatal(err)
-		}
+		decodeJSON(t, post("/Items/item-1/PlaybackInfo?IsPlayback=true&MediaSourceId=source-1&"+query, profile, http.StatusOK), &body)
 		id, _ := body["PlaySessionId"].(string)
 		return id, body
 	}
@@ -269,17 +259,14 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 	jobA, _ = postInfo("AudioStreamIndex=1&api_key=gateway-token")
 	jobB, _ := postInfo("AudioStreamIndex=1&api_key=token-b")
 	postInfo(switchToDirectPlay + jobA)
-	report := func(suffix, body string) {
-		t.Helper()
-		post("/Sessions/Playing"+suffix+"?api_key=gateway-token", body, http.StatusNoContent)
-	}
-	report("/Progress", `{"ItemId":"item-1"}`)
-	report("", `{"ItemId":"item-1","PlayMethod":"DirectPlay"}`)
-	report("/Progress", `{"ItemId":"item-1","PlaySessionId":"`+jobB+`"}`)
+	const playing = "/Sessions/Playing"
+	post(playing+"/Progress", `{"ItemId":"item-1"}`, http.StatusNoContent)
+	post(playing, `{"ItemId":"item-1","PlayMethod":"DirectPlay"}`, http.StatusNoContent)
+	post(playing+"/Progress", `{"ItemId":"item-1","PlaySessionId":"`+jobB+`"}`, http.StatusNoContent)
 	if !owns(ownerA, jobA) {
 		t.Error("playback report without a valid transition retired the current encoding")
 	}
-	report("", `{"ItemId":"item-1","PlaySessionId":"upstream-play","PlayMethod":"DirectPlay"}`)
+	post(playing, `{"ItemId":"item-1","PlaySessionId":"upstream-play","PlayMethod":"DirectPlay"}`, http.StatusNoContent)
 	if owns(ownerA, jobA) || !owns(ownerB, jobB) {
 		t.Fatal("identified direct-play start did not retire only the caller's encoding")
 	}

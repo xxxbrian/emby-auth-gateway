@@ -517,6 +517,10 @@ func (m *Manager) Open(ctx context.Context, owner, id string, index int) (io.Rea
 		m.mu.Unlock()
 		return nil, 0, ErrNotFound
 	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return nil, 0, err
+	}
 	j.lastUse = m.now()
 	if reader, size, ok := m.tryServeCachedLocked(j, index); ok {
 		j.stopRequested = false
