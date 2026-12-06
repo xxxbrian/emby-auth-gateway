@@ -46,7 +46,7 @@ func TestMountAdminEmptyOriginOK(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No GATEWAY_ADMIN_ORIGIN / PUBLIC_URL required; empty config mounts.
-	if err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
+	if _, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
 		t.Fatalf("mount with empty origin must succeed: %v", err)
 	}
 }
@@ -64,7 +64,7 @@ func TestMountAdminForwardsMediaBufferEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return true }}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
+	if _, err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return true }}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
 		t.Fatal(err)
 	}
 	if captured.MediaBufferEnabled == nil || !captured.MediaBufferEnabled() {
@@ -78,13 +78,13 @@ func TestMountAdminForwardsMediaBufferEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
+	if _, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
 		t.Fatal(err)
 	}
 	if captured.MediaBufferEnabled != nil {
 		t.Fatal("nil media buffer enabled callback was not preserved")
 	}
-	if err := mountAdmin(r, app, adminConfig{}, nil, nil, false, time.Now(), "boot"); err == nil {
+	if _, err := mountAdmin(r, app, adminConfig{}, nil, nil, false, time.Now(), "boot"); err == nil {
 		t.Fatal("mount without a reconfigure gate must fail")
 	}
 }
@@ -119,7 +119,7 @@ func TestMountedMediaBufferDisabledVersusMissingProvider(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return tc.enabled }}, registry, noReconfigureGate, false, time.Now(), registry.BootID()); err != nil {
+			if _, err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return tc.enabled }}, registry, noReconfigureGate, false, time.Now(), registry.BootID()); err != nil {
 				t.Fatal(err)
 			}
 			h, err := r.BuildMux()
@@ -307,7 +307,7 @@ func TestRegistrationPathNotCapturedBySPAWhenAdminMountedWebDisabled(t *testing.
 	}), false)
 
 	reg := telemetry.New(nil)
-	err := mountAdmin(r, app, adminConfig{}, reg, noReconfigureGate, false /* web not ready */, time.Now().UTC(), "boot")
+	_, err := mountAdmin(r, app, adminConfig{}, reg, noReconfigureGate, false /* web not ready */, time.Now().UTC(), "boot")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +358,7 @@ func TestRegistrationHandlerWhenWebReadyStillWorksWithAdmin(t *testing.T) {
 	// Web ready: registration mounted by mountGatewayRoutes.
 	mountGatewayRoutes(r, http.NotFoundHandler(), http.NotFoundHandler(), true)
 
-	err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, true, time.Now().UTC(), "boot")
+	_, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, true, time.Now().UTC(), "boot")
 	if err != nil {
 		t.Fatal(err)
 	}

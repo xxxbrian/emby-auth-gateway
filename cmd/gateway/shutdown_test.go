@@ -14,8 +14,10 @@ import (
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/xxxbrian/emby-auth-gateway/internal/adminapi"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
+	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
 func TestGatewayShutdownKeepsResourcesOpenOnMissedJoin(t *testing.T) {
@@ -165,6 +167,55 @@ func TestGatewayFailedStartupClosesWebRoot(t *testing.T) {
 	if err := terminate(app); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestGatewayFailedStartupKeepsPocketBaseOpenOnMissedLiveJoin(t *testing.T) {
+	t.Setenv(mediaBufferEnabledEnv, "false")
+	t.Setenv("GATEWAY_AUDIO_TRANSCODING_ENABLED", "false")
+	t.Setenv("GATEWAY_WEB_SUBTITLES_ENABLED", "false")
+	t.Setenv("GATEWAY_WEB_ASSETS_DIR", "")
+	app := newProductionGatewayApp(t)
+	original := newAdminAPIForMount
+	t.Cleanup(func() { newAdminAPIForMount = original })
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(func() { _ = app.ClearBootstrap() })
+		building, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		newAdminAPIForMount = func(cfg adminapi.Config) (*adminapi.Server, error) {
+			cfg.Telemetry.SetTranscodingProvider(func() transcode.Observation {
+				close(building)
+				<-release
+				return transcode.Observation{}
+			})
+			return original(cfg)
+		}
+		startupErr := errors.New("listener setup failed")
+		err := app.OnServe().Trigger(newLifecycleServeEvent(t, app), func(event *core.ServeEvent) error {
+			handler, err := event.Router.BuildMux()
+			if err != nil {
+				return err
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/admin/api/v1/live", nil)
+			req.AddCookie(lifecycleAdminCookie(t, app, handler))
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				handler.ServeHTTP(httptest.NewRecorder(), req)
+			}()
+			select {
+			case <-building:
+				return startupErr
+			case <-done:
+				return errors.New("live request exited before building a frame")
+			}
+		})
+		if !errors.Is(err, startupErr) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("startup returned %v, want startup error and live join deadline", err)
+		}
+		if err := terminate(app); !errors.Is(err, errShutdownIncomplete) || !app.IsBootstrapped() {
+			t.Errorf("termination returned %v, PocketBase bootstrapped = %t", err, app.IsBootstrapped())
+		}
+	})
 }
 
 func newLifecycleServeEvent(t *testing.T, app core.App) *core.ServeEvent {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/adminapi"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 
@@ -554,7 +555,7 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 		mountGatewayRoutesForServe = func(*router.Router[*core.RequestEvent], http.Handler, http.Handler, bool) {
 			stages = append(stages, "gateway-routes")
 		}
-		mountAdminForServe = func(_ *router.Router[*core.RequestEvent], _ core.App, cfg adminConfig, registry *telemetry.Registry, acquireReconfigure func(context.Context, bool) (func(bool), error), _ bool, _ time.Time, _ string) error {
+		mountAdminForServe = func(_ *router.Router[*core.RequestEvent], _ core.App, cfg adminConfig, registry *telemetry.Registry, acquireReconfigure func(context.Context, bool) (func(bool), error), _ bool, _ time.Time, _ string) (*adminapi.Server, error) {
 			stages = append(stages, "admin-routes")
 			if status := registry.MediaBufferAggregateSnapshot(); status.Enabled != wantProvider {
 				t.Fatalf("telemetry provider at admin mount = %+v", status)
@@ -565,7 +566,7 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 			if cfg.MediaBufferEnabled == nil || cfg.MediaBufferEnabled() != wantProvider {
 				t.Fatalf("admin media buffer enabled=%v want=%v", cfg.MediaBufferEnabled != nil && cfg.MediaBufferEnabled(), wantProvider)
 			}
-			return nil
+			return nil, nil
 		}
 	}
 

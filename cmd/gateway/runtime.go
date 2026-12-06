@@ -11,6 +11,7 @@ import (
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/hook"
+	"github.com/xxxbrian/emby-auth-gateway/internal/adminapi"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
 	"github.com/xxxbrian/emby-auth-gateway/internal/embyweb"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
@@ -47,6 +48,7 @@ type gatewayRuntime struct {
 	gateway       *gateway.Server
 	web           *embyweb.Server
 	store         *pbstore.Store
+	adminAPI      *adminapi.Server
 	adminMedia    *adminmedia.Service
 	audio         *transcode.Manager
 	captions      *subtitles.Manager
@@ -234,6 +236,16 @@ func (r *gatewayRuntime) stopWorkers() error {
 	}}
 	if r.gateway != nil {
 		closers = append(closers, r.gateway.Close)
+	}
+	if r.adminAPI != nil {
+		closers = append(closers, func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := r.adminAPI.CloseLive(ctx); err != nil {
+				return fmt.Errorf("%w: %w", errShutdownIncomplete, err)
+			}
+			return nil
+		})
 	}
 	if r.adminMedia != nil {
 		closers = append(closers, func() error { r.adminMedia.Close(); return nil })

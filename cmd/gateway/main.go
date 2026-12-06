@@ -313,7 +313,8 @@ func newGatewayApp() *pocketbase.PocketBase {
 			}
 			return gw.TryAcquireReconfigure(ctx, force)
 		}
-		if err := mountAdminForServe(e.Router, e.App, adminCfg, registry, acquireReconfigure, webReady, startedAt, registry.BootID()); err != nil {
+		runtime.adminAPI, err = mountAdminForServe(e.Router, e.App, adminCfg, registry, acquireReconfigure, webReady, startedAt, registry.BootID())
+		if err != nil {
 			return err
 		}
 

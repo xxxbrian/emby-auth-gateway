@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -21,7 +20,6 @@ import (
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
-	"github.com/pocketbase/pocketbase/tools/hook"
 	"github.com/pocketbase/pocketbase/tools/router"
 )
 
@@ -74,7 +72,7 @@ func historyRetentionFromEnv(lookup func(string) (string, bool)) history.Retenti
 	return ret
 }
 
-// mountAdmin always mounts the admin API and SPA.
+// mountAdmin mounts the admin API and SPA and returns the mounted API.
 // Always reserves /admin/service/registration/{path} so the SPA cannot capture it:
 // registration handler when webReady, deliberate 404 otherwise.
 // acquireReconfigure is the reconfigure exclusion gate and is required.
@@ -88,9 +86,9 @@ func mountAdmin(
 	webReady bool,
 	startedAt time.Time,
 	bootID string,
-) error {
+) (*adminapi.Server, error) {
 	if r == nil {
-		return nil
+		return nil, nil
 	}
 
 	// Always reserve registration path (handler or deliberate 404).
@@ -122,14 +120,8 @@ func mountAdmin(
 		HistoryStatus:      cfg.HistoryStatus,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	api.Mount(r)
-	app.OnTerminate().Bind(&hook.Handler[*core.TerminateEvent]{Priority: -9999, Func: func(event *core.TerminateEvent) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		return errors.Join(api.CloseLive(ctx), event.Next())
-	}})
 
 	// SPA under /admin (exact + wildcard). Use Any (not GET-only) so the pattern
 	// does not conflict with methodless registration routes under
@@ -137,8 +129,9 @@ func mountAdmin(
 	// registration routes still win by path specificity.
 	dist, err := fs.Sub(adminui.Dist, "dist")
 	if err != nil {
-		return fmt.Errorf("adminui dist: %w", err)
+		return nil, fmt.Errorf("adminui dist: %w", err)
 	}
+	api.Mount(r)
 	spa := apis.Static(dist, true)
 	// Security headers for SPA HTML/assets.
 	spaAction := func(e *core.RequestEvent) error {
@@ -161,7 +154,7 @@ func mountAdmin(
 	r.Any("/admin", spaAction).Unbind(apis.DefaultCorsMiddlewareId)
 	r.Any("/admin/{path...}", spaAction).Unbind(apis.DefaultCorsMiddlewareId)
 
-	return nil
+	return api, nil
 }
 
 func cleanupAuditLogs(ctx context.Context, app core.App, now time.Time, retentionDays int) error {
