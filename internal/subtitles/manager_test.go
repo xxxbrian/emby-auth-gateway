@@ -394,6 +394,78 @@ func TestSRTTimingLinesAreNormalizedOnEveryCue(t *testing.T) {
 	}
 }
 
+// SRT documents keep their emphasis tags and escape every other markup
+// character, across more than one cue, with timing and settings preserved.
+// WebVTT tag names are lowercase, so mixed-case SRT tags are rewritten in that
+// spelling: the Emby Web overlay parser and VTTCue.getCueAsHTML only build
+// emphasis for lowercase tags.
+func TestSRTNormalizationEscapesLiteralMarkup(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000 position:50%\n<I>Italic</I> <B>bold</B> <U>under</U> 1 < 2 & 3 > 2 <script>x</script>\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n<i>Up</i> A & B < C > D\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		"<i>Italic</i>", "<b>bold</b>", "<u>under</u>",
+		"1 &lt; 2 &amp; 3 &gt; 2", "&lt;script&gt;x&lt;/script&gt;",
+		"A &amp; B &lt; C &gt; D",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	for _, absent := range []string{"<script>", "1 < 2", "<I>", "</I>", "<B>", "</B>", "<U>", "</U>"} {
+		if strings.Contains(body, absent) {
+			t.Fatalf("unexpected %q in %q", absent, body)
+		}
+	}
+	// Timing converts to WebVTT decimals and keeps the cue settings verbatim.
+	if !strings.Contains(body, "00:00:01.000 --> 00:00:03.000 position:50%") {
+		t.Fatalf("timing or settings changed: %q", body)
+	}
+	if !strings.Contains(body, "00:00:05.000 --> 00:00:07.000") {
+		t.Fatalf("second cue timing changed: %q", body)
+	}
+}
+
+// A source that omits the blank separator between cues still yields both cues:
+// a recognizable timing line ends the payload instead of being escaped as text.
+func TestSRTMissingBlankSeparatorKeepsBothCues(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\nFirst cue <i>one</i>\n" +
+		"2\n00:00:05,000 --> 00:00:07,000 align:start position:10%\nSecond cue \u00e9\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		"00:00:01.000 --> 00:00:03.000", "First cue <i>one</i>",
+		// The second timing line survives intact, with its trailing settings.
+		"00:00:05.000 --> 00:00:07.000 align:start position:10%", "Second cue \u00e9",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Count(body, "-->") != 2 {
+		t.Fatalf("a timing arrow was rewritten: %q", body)
+	}
+}
+
+// WebVTT and ASS/SSA payloads are delivered unchanged: only SRT needs escaping.
+func TestWebVTTAndASSAreNotRewritten(t *testing.T) {
+	vtt := "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<i>kept</i> 1 < 2 & 3\n"
+	if data, format, _, err := normalizeText([]byte(vtt), "vtt"); err != nil || format != "vtt" || !strings.Contains(string(data), "<i>kept</i> 1 < 2 & 3") {
+		t.Fatalf("vtt rewritten: %q err=%v", data, err)
+	}
+	ass := "[Script Info]\nTitle: T\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}x{\\i0}\n"
+	if data, format, _, err := normalizeText([]byte(ass), "ass"); err != nil || format != "ass" || !strings.Contains(string(data), "{\\i1}x{\\i0}") {
+		t.Fatalf("ass rewritten: %q err=%v", data, err)
+	}
+}
+
 func TestProbeBatchPrioritizesSelectedAndExternalTracks(t *testing.T) {
 	m := newManager(t, Config{})
 	in := input()
