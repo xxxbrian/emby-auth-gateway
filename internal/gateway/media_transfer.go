@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
@@ -196,7 +197,7 @@ func (s *Server) finishBufferedMediaResponse(r *http.Request, request *mediaBuff
 	}
 }
 
-func (s *Server) registerMediaBufferRequest(rel string, session *Session, mediaMode string, sourceRefs ...string) (registered *mediaBufferRequest, live *mediaBufferLiveState) {
+func (s *Server) registerMediaBufferRequest(rel string, session *domain.Session, mediaMode string, sourceRefs ...string) (registered *mediaBufferRequest, live *mediaBufferLiveState) {
 	if s.mediaBufferLive == nil {
 		return s.mediaBuffer.register(), nil
 	}

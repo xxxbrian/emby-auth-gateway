@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestProxyUserDataOverlaySelectsRecommendationsAndNowPlaying(t *testing.T) {
@@ -32,7 +34,7 @@ func TestProxyUserDataOverlaySelectsRecommendationsAndNowPlaying(t *testing.T) {
 			store := &countingPlaybackStore{MemoryStore: base}
 			session := testSession()
 			store.Sessions[session.GatewayTokenHash] = session
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID,
 				ItemID: "movie", IsFavorite: true, PlaybackPositionTicks: 250,
 			}); err != nil {
@@ -93,7 +95,7 @@ func TestFilteredSessionsOnlyOverlaySelectedDevice(t *testing.T) {
 	session := testSession()
 	store.Sessions[session.GatewayTokenHash] = session
 	for _, id := range []string{"selected-movie", "excluded-movie"} {
-		if err := store.SavePlaybackState(t.Context(), PlaybackState{
+		if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 			GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID,
 			ItemID: id, ItemType: "Movie", ItemName: "Stored title", IsFavorite: true,
 		}); err != nil {

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
@@ -54,7 +55,7 @@ func TestAudioTransferKeepsItemAttribution(t *testing.T) {
 	meter := telemetry.NewByteMeter()
 	server := NewServer(Config{GatewayBasePath: "/emby", Meter: meter}, NewMemoryStore())
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby"+rel, nil)
-	server.copyMediaReaderOrAbort(server.testExchange(httptest.NewRecorder(), req, rel, &Session{}), bytes.NewReader([]byte("music")), 5, http.StatusOK)
+	server.copyMediaReaderOrAbort(server.testExchange(httptest.NewRecorder(), req, rel, &domain.Session{}), bytes.NewReader([]byte("music")), 5, http.StatusOK)
 	if ended := meter.DrainEnded(10); len(ended) != 1 || ended[0].ItemID != "song-1" || ended[0].BytesOut != 5 {
 		t.Fatalf("ended transfers = %+v", ended)
 	}

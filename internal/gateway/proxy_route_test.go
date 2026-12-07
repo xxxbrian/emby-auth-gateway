@@ -5,6 +5,8 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
 
 func TestResolveRoutePrecedenceAndNearMatches(t *testing.T) {
@@ -63,7 +65,7 @@ func TestProxyRouteDispatchAndExchangeParity(t *testing.T) {
 
 	store := testStore(upstream.URL + "/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	store.PathPolicies = []PathPolicy{{ID: "deny-latest", Method: http.MethodGet, Path: "/Users/{id}/Items/Latest", Action: "deny", Reason: "blocked", Enabled: true}}
+	store.PathPolicies = []pathpolicy.Policy{{ID: "deny-latest", Method: http.MethodGet, Path: "/Users/{id}/Items/Latest", Action: "deny", Reason: "blocked", Enabled: true}}
 	server := NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server", HTTPClient: upstream.Client()}, store)
 	for _, tc := range []struct {
 		method, path string

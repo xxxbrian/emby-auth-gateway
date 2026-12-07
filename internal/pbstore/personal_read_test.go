@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/pocketbase/dbx"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestPersonalCandidateQueriesAndAggregates(t *testing.T) {
@@ -22,7 +22,7 @@ func TestPersonalCandidateQueriesAndAggregates(t *testing.T) {
 	bob := createGatewayUser(t, app, "bob", "syn-bob")
 	early := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	late := early.Add(24 * time.Hour)
-	for _, state := range []gateway.PlaybackState{
+	for _, state := range []domain.PlaybackState{
 		{ItemID: "legacy", SeriesID: "series", SeasonID: "season", Played: true, IsFavorite: true, PlaybackPositionTicks: 10, LastPlayedDate: &early},
 		{ItemID: "hidden", ItemType: "EPISODE", SeriesID: "series", SeasonID: "season", PlaybackPositionTicks: 20, HideFromResume: true, UpdatedAt: late},
 		{ItemID: "orphan", ItemType: "Episode", SeriesID: "series", SeasonID: "season", Played: true, IsFavorite: true, PlaybackPositionTicks: 30, OrphanedAt: &early, LastPlayedDate: &late},
@@ -35,7 +35,7 @@ func TestPersonalCandidateQueriesAndAggregates(t *testing.T) {
 		if state.UpdatedAt.IsZero() {
 			state.UpdatedAt = early
 		}
-		if _, err := store.UpdatePlaybackState(t.Context(), state.GatewayUserID, state.ItemID, func(current *gateway.PlaybackState) {
+		if _, err := store.UpdatePlaybackState(t.Context(), state.GatewayUserID, state.ItemID, func(current *domain.PlaybackState) {
 			*current = state
 		}); err != nil {
 			t.Fatal(err)
@@ -50,13 +50,13 @@ func TestPersonalCandidateQueriesAndAggregates(t *testing.T) {
 	yes, no := true, false
 	for _, test := range []struct {
 		name   string
-		filter gateway.PlaybackStateFilter
+		filter domain.PlaybackStateFilter
 		want   []string
 	}{
-		{"resumable", gateway.PlaybackStateFilter{Resumable: &yes, Played: &yes, Favorite: &yes, SeriesID: "series", SeasonID: "season"}, []string{"legacy"}},
-		{"orphan repair candidates", gateway.PlaybackStateFilter{Resumable: &yes, IncludeOrphaned: true}, []string{"legacy", "orphan"}},
-		{"non-resumable", gateway.PlaybackStateFilter{Resumable: &no, SeriesID: "series", SeasonID: "season"}, []string{"container", "hidden"}},
-		{"unplayed", gateway.PlaybackStateFilter{Played: &no, Favorite: &no, SeriesID: "series"}, []string{"hidden"}},
+		{"resumable", domain.PlaybackStateFilter{Resumable: &yes, Played: &yes, Favorite: &yes, SeriesID: "series", SeasonID: "season"}, []string{"legacy"}},
+		{"orphan repair candidates", domain.PlaybackStateFilter{Resumable: &yes, IncludeOrphaned: true}, []string{"legacy", "orphan"}},
+		{"non-resumable", domain.PlaybackStateFilter{Resumable: &no, SeriesID: "series", SeasonID: "season"}, []string{"container", "hidden"}},
+		{"unplayed", domain.PlaybackStateFilter{Played: &no, Favorite: &no, SeriesID: "series"}, []string{"hidden"}},
 	} {
 		states, err := store.ListPlaybackStates(t.Context(), alice, test.filter)
 		got := make([]string, 0, len(states))
@@ -91,7 +91,7 @@ func TestPersonalCandidateQueriesAndAggregates(t *testing.T) {
 		t.Errorf("aggregate scope = %+v", aggregates)
 	}
 	for _, want := range []struct {
-		got                  gateway.PlaybackAggregate
+		got                  domain.PlaybackAggregate
 		known, played        int
 		lastPlayed, activity time.Time
 	}{

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 const (
@@ -135,9 +137,9 @@ func (s *Server) hydrateCandidates(ex *proxyExchange, req itemResolutionRequest,
 
 func (s *Server) refreshCandidatePage(ex *proxyExchange, page []resolvedItem, verified map[string]*resolvedItem, req itemResolutionRequest, now time.Time) (bool, error) {
 	ctx := ex.r.Context()
-	states, err := s.store.ListPlaybackStates(ctx, ex.session.GatewayUserID, req.stateFilter)
+	states, err := s.personal.ListPlaybackStates(ctx, ex.session.GatewayUserID, req.stateFilter)
 	if err != nil {
-		return false, fmt.Errorf("%w: reload candidate playback states: %w", ErrStoreUnavailable, err)
+		return false, fmt.Errorf("%w: reload candidate playback states: %w", domain.ErrStoreUnavailable, err)
 	}
 	current, stale := playbackStatesByID(states), false
 	for id, entry := range verified {
@@ -170,7 +172,7 @@ func (s *Server) refreshCandidatePage(ex *proxyExchange, page []resolvedItem, ve
 	if req.repairEpisodeMembership {
 		writes = appendPageEpisodeRepairs(writes, page, verified, req.preloaded)
 	}
-	if err := s.reconcileReadStates(ctx, ex.session, writes, now, PlaybackState.ItemResolutionChangedFrom); err != nil {
+	if err := s.reconcileReadStates(ctx, ex.session, writes, now, domain.PlaybackState.ItemResolutionChangedFrom); err != nil {
 		return false, err
 	}
 	for _, result := range writes {
@@ -189,7 +191,7 @@ func (s *Server) refreshCandidatePage(ex *proxyExchange, page []resolvedItem, ve
 	return stale, nil
 }
 
-func appendPageEpisodeRepairs(writes, page []resolvedItem, verified map[string]*resolvedItem, originals map[string]*PlaybackState) []resolvedItem {
+func appendPageEpisodeRepairs(writes, page []resolvedItem, verified map[string]*resolvedItem, originals map[string]*domain.PlaybackState) []resolvedItem {
 	seriesIDs, seasonIDs := aggregateItemIDs(resolvedItemMaps(page))
 	if len(seriesIDs)+len(seasonIDs) == 0 {
 		return writes
@@ -205,8 +207,8 @@ func appendPageEpisodeRepairs(writes, page []resolvedItem, verified map[string]*
 	return writes
 }
 
-func playbackStatesByID(states []PlaybackState) map[string]*PlaybackState {
-	byID := make(map[string]*PlaybackState, len(states))
+func playbackStatesByID(states []domain.PlaybackState) map[string]*domain.PlaybackState {
+	byID := make(map[string]*domain.PlaybackState, len(states))
 	for index := range states {
 		byID[states[index].ItemID] = &states[index]
 	}
@@ -346,7 +348,7 @@ func mergeNegativeCheckpoints(existing, added []negativeScanCheckpoint) []negati
 	return append(trimmed, merged[last])
 }
 
-func negativeScanCursorKey(userID, escapedRel string, pq personalQuery, states []PlaybackState) string {
+func negativeScanCursorKey(userID, escapedRel string, pq personalQuery, states []domain.PlaybackState) string {
 	q := cloneQuery(pq.backend)
 	takeQueryValuesFold(q, "StartIndex")
 	takeQueryValuesFold(q, "Limit")
@@ -360,7 +362,7 @@ func negativeScanCursorKey(userID, escapedRel string, pq personalQuery, states [
 
 // negativeStatesDigest hashes membership-relevant fields order-independently
 // so any local state mutation invalidates cached scan offsets automatically.
-func negativeStatesDigest(states []PlaybackState) string {
+func negativeStatesDigest(states []domain.PlaybackState) string {
 	var acc [32]byte
 	for _, st := range states {
 		var flags byte

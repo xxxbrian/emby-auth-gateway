@@ -72,7 +72,7 @@ func TestProxyRedirectPathPolicyStopsDispatch(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			store := testStore(upstreamBase)
 			store.Sessions[HashToken("gateway-token")] = testSession()
-			store.PathPolicies = []PathPolicy{{
+			store.PathPolicies = []pathpolicy.Policy{{
 				ID: "fixture-policy", Method: test.redirectedMethod, Path: nextPath, Action: "deny", Enabled: true,
 			}}
 			redirectBody := newLifecycleCloseBody("redirect fixture", nil)
@@ -216,7 +216,7 @@ func TestProxyRedirectPathPolicyValidatesDestination(t *testing.T) {
 
 func TestProxyClientRedirectCrossOriginSanitizesHeadersAndTokens(t *testing.T) {
 	store := NewMemoryStore()
-	store.PathPolicies = []PathPolicy{{Path: "*", Action: "deny", Enabled: true}}
+	store.PathPolicies = []pathpolicy.Policy{{Path: "*", Action: "deny", Enabled: true}}
 	server := NewServer(Config{}, store)
 	initial := httptest.NewRequest(http.MethodGet, "https://origin.test/video", nil)
 	initial = initial.WithContext(server.withRedirectPathPolicy(initial.Context(), "https://origin.test"))

@@ -19,14 +19,14 @@ import (
 	"time"
 
 	"github.com/pocketbase/dbx"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 )
 
-func seedPersonalState(t *testing.T, store *pbstore.Store, user personalDataUser, state gateway.PlaybackState) {
+func seedPersonalState(t *testing.T, store *pbstore.Store, user personalDataUser, state domain.PlaybackState) {
 	t.Helper()
 	state.GatewayUserID, state.SyntheticUserID = user.id, user.syntheticID
-	if _, err := store.UpdatePlaybackState(t.Context(), user.id, state.ItemID, func(current *gateway.PlaybackState) { *current = state }); err != nil {
+	if _, err := store.UpdatePlaybackState(t.Context(), user.id, state.ItemID, func(current *domain.PlaybackState) { *current = state }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -69,7 +69,7 @@ func TestGatewayPersonalPageBatchesOverlayWithPBStore(t *testing.T) {
 	h.do(t, user, http.MethodGet, "/emby/Users/syn-alice/Items/Latest?IsPlayed=false&Limit=2&SeedCounts=1", "", http.StatusOK)
 	store := pbstore.New(h.app)
 	seenAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	for _, state := range []gateway.PlaybackState{
+	for _, state := range []domain.PlaybackState{
 		{ItemID: "stable", ItemName: "Stable", ItemType: "Series", Fingerprint: "v1:type=series", LastSeenAt: &seenAt, IsFavorite: true},
 		{ItemID: "changed", ItemName: "Old title", ItemType: "Series", Fingerprint: "v1:type=series", LastSeenAt: &seenAt, IsFavorite: true},
 	} {
@@ -77,7 +77,7 @@ func TestGatewayPersonalPageBatchesOverlayWithPBStore(t *testing.T) {
 	}
 	for index := range 6 {
 		id := "show-" + strconv.Itoa(index)
-		seedPersonalState(t, store, user, gateway.PlaybackState{ItemID: id + "-episode", ItemType: "Episode", SeriesID: id})
+		seedPersonalState(t, store, user, domain.PlaybackState{ItemID: id + "-episode", ItemType: "Episode", SeriesID: id})
 	}
 	for _, statement := range []string{
 		`CREATE TABLE page_writes (entry TEXT NOT NULL)`,
@@ -192,7 +192,7 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 				if test.paged && index == 0 {
 					name = "First"
 				}
-				seedPersonalState(t, store, user, gateway.PlaybackState{
+				seedPersonalState(t, store, user, domain.PlaybackState{
 					ItemID: id, ItemName: name, ItemType: "Movie", PlaybackPositionTicks: 100, IsFavorite: true, Fingerprint: "v1:type=movie",
 					UpdatedAt: time.Date(2024, 1, 2-index, 0, 0, 0, 0, time.UTC),
 				})
@@ -227,7 +227,7 @@ func TestGatewayPersonalResolutionBatchWithPBStore(t *testing.T) {
 			if !wantFavorite {
 				wantPosition = 0
 			}
-			_, err := store.UpdatePlaybackState(ctx, user.id, changedID, func(state *gateway.PlaybackState) {
+			_, err := store.UpdatePlaybackState(ctx, user.id, changedID, func(state *domain.PlaybackState) {
 				disliked := false
 				state.IsFavorite, state.Likes, state.PlayCount = wantFavorite, &disliked, 2
 				state.PlaybackPositionTicks, state.UpdatedAt = wantPosition, updated
@@ -355,7 +355,7 @@ func TestGatewayPersonalPageTotalsWithPBStore(t *testing.T) {
 	store := pbstore.New(h.app)
 	for index := range 60 {
 		id := strconv.Itoa(index)
-		seedPersonalState(t, store, user, gateway.PlaybackState{
+		seedPersonalState(t, store, user, domain.PlaybackState{
 			ItemID: id, IsFavorite: true, PlaybackPositionTicks: 100, UpdatedAt: time.Unix(int64(60-index), 0), Fingerprint: fingerprints[id],
 		})
 	}
@@ -507,11 +507,11 @@ func TestGatewayPlayedPageRefreshWithPBStore(t *testing.T) {
 			store := pbstore.New(h.app)
 			if test.played {
 				for index, id := range []string{"first", "second"} {
-					seedPersonalState(t, store, user, gateway.PlaybackState{ItemID: id + "-episode", ItemType: "Episode", SeriesID: id,
+					seedPersonalState(t, store, user, domain.PlaybackState{ItemID: id + "-episode", ItemType: "Episode", SeriesID: id,
 						Played: true, UpdatedAt: time.Unix(int64(200-index), 0)})
 				}
 			} else {
-				seedPersonalState(t, store, user, gateway.PlaybackState{ItemID: "first", ItemType: "Movie", ItemName: "Old", Fingerprint: "v1:type=movie"})
+				seedPersonalState(t, store, user, domain.PlaybackState{ItemID: "first", ItemType: "Movie", ItemName: "Old", Fingerprint: "v1:type=movie"})
 			}
 			target := "/emby/Users/syn-alice/Items?Limit=1&" + test.query
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -533,7 +533,7 @@ func TestGatewayPlayedPageRefreshWithPBStore(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			if _, err := store.UpdatePlaybackState(ctx, user.id, test.changedID, func(state *gateway.PlaybackState) { state.Played = !test.played }); err != nil {
+			if _, err := store.UpdatePlaybackState(ctx, user.id, test.changedID, func(state *domain.PlaybackState) { state.Played = !test.played }); err != nil {
 				t.Fatal(err)
 			}
 			close(reply)
@@ -678,7 +678,7 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 					if index >= withHistory {
 						continue
 					}
-					state := gateway.PlaybackState{ItemID: "episode-" + id + "-0", ItemType: "Episode", Played: true,
+					state := domain.PlaybackState{ItemID: "episode-" + id + "-0", ItemType: "Episode", Played: true,
 						UpdatedAt: time.Unix(int64(100-index), 0)}
 					if kind == "Series" {
 						state.SeriesID = id
@@ -781,7 +781,7 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 						})
 					}
 				}
-				states, err := store.ListPlaybackStates(t.Context(), user.id, gateway.PlaybackStateFilter{IncludeOrphaned: true})
+				states, err := store.ListPlaybackStates(t.Context(), user.id, domain.PlaybackStateFilter{IncludeOrphaned: true})
 				if err != nil || len(states) != withHistory {
 					t.Errorf("episode rows = %d, err = %v, want %d and no container rows", len(states), err, withHistory)
 				}

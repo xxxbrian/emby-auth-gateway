@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestPersonalFiltersUseLocalRatingsAndCaseFoldedQuery(t *testing.T) {
@@ -65,7 +67,7 @@ func TestPersonalFiltersUseLocalRatingsAndCaseFoldedQuery(t *testing.T) {
 			session := testSession()
 			store.Sessions[session.GatewayTokenHash] = session
 			liked, disliked := true, false
-			for _, state := range []PlaybackState{
+			for _, state := range []domain.PlaybackState{
 				{ItemID: "favorite", IsFavorite: true},
 				{ItemID: "liked", Likes: &liked},
 				{ItemID: "disliked", Likes: &disliked},
@@ -119,7 +121,7 @@ func TestPositivePersonalFilterIntersectsExplicitIDs(t *testing.T) {
 	store.Sessions[session.GatewayTokenHash] = session
 	liked := true
 	for _, id := range []string{"requested", "other"} {
-		if err := store.SavePlaybackState(t.Context(), PlaybackState{
+		if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 			GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID,
 			ItemID: id, ItemType: "Movie", Likes: &liked,
 		}); err != nil {
@@ -169,7 +171,7 @@ func TestPersonalItemsApplyLocalUnplayedFilter(t *testing.T) {
 	store := testStore(upstream.URL + "/emby")
 	session := testSession()
 	store.Sessions[session.GatewayTokenHash] = session
-	for _, state := range []PlaybackState{
+	for _, state := range []domain.PlaybackState{
 		{ItemID: "played", ItemType: "Movie", Played: true},
 		{ItemID: "unplayed", ItemType: "Movie", Played: false},
 	} {
@@ -232,7 +234,7 @@ func TestPersonalContainerFiltersUseCaseFoldedLibraryScope(t *testing.T) {
 	session := testSession()
 	store.Sessions[session.GatewayTokenHash] = session
 	disliked := false
-	for _, state := range []PlaybackState{
+	for _, state := range []domain.PlaybackState{
 		{ItemID: "watched", ItemType: "Series", Likes: &disliked},
 		{ItemID: "watched-episode", ItemType: "Episode", SeriesID: "watched", Played: true},
 		{ItemID: "unfinished", ItemType: "Season", Played: true},
@@ -296,7 +298,7 @@ func TestPersonalPlayedTotalDoesNotUseUnscannedContainerState(t *testing.T) {
 	store := testStore(upstream.URL + "/emby")
 	session := testSession()
 	store.Sessions[session.GatewayTokenHash] = session
-	for _, state := range []PlaybackState{
+	for _, state := range []domain.PlaybackState{
 		{ItemID: "off-page", ItemType: "Series", Played: true},
 		{ItemID: "unplayed-episode", ItemType: "Episode", SeriesID: "off-page"},
 	} {
@@ -425,7 +427,7 @@ func TestLatestItemsApplyLocalPlayedQueries(t *testing.T) {
 			store := testStore(upstream.URL + "/emby")
 			session := testSession()
 			store.Sessions[session.GatewayTokenHash] = session
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, ItemID: "played", Played: true,
 			}); err != nil {
 				t.Fatal(err)

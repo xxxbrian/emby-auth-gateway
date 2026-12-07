@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 var errPersonalUpstream = errors.New("personal upstream unavailable")
@@ -19,7 +21,7 @@ var errPersonalUpstream = errors.New("personal upstream unavailable")
 const itemResolutionEvidence = "Type,MediaType,SeriesId,SeasonId,RecursiveItemCount,ChildCount,SortName,Path,ProviderIds"
 
 func writePersonalError(w http.ResponseWriter, storeMessage string, err error) {
-	if errors.Is(err, ErrStoreUnavailable) {
+	if errors.Is(err, domain.ErrStoreUnavailable) {
 		http.Error(w, storeMessage, http.StatusInternalServerError)
 		return
 	}
@@ -38,7 +40,7 @@ const (
 type resolvedItem struct {
 	item       map[string]any
 	projection map[string]any
-	state      *PlaybackState
+	state      *domain.PlaybackState
 	upstream   upstreamRequestSnapshot
 	outcome    resolutionOutcome
 	recency    time.Time
@@ -50,10 +52,10 @@ type itemResolutionRequest struct {
 	sortBy           []string
 	match            func(map[string]any) bool
 	projectionWindow *localPage
-	stateFilter      PlaybackStateFilter
+	stateFilter      domain.PlaybackStateFilter
 	orderTime        map[string]time.Time
 
-	preloaded               map[string]*PlaybackState
+	preloaded               map[string]*domain.PlaybackState
 	repairEpisodeMembership bool
 	refreshMembership       func([]resolvedItem) (bool, error)
 }
@@ -165,7 +167,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 		}
 	}
 	if window == nil {
-		if err := s.reconcileReadStates(ctx, ex.session, entries, now, PlaybackState.ItemResolutionChangedFrom); err != nil {
+		if err := s.reconcileReadStates(ctx, ex.session, entries, now, domain.PlaybackState.ItemResolutionChangedFrom); err != nil {
 			return nil, err
 		}
 		entries = slices.DeleteFunc(entries, func(entry resolvedItem) bool { return entry.outcome != resolutionKeep })
@@ -173,7 +175,7 @@ func (s *Server) resolveItemsByID(ctx context.Context, ex *proxyExchange, req it
 	for index := range entries {
 		if entries[index].state == nil {
 			id, _ := stringField(entries[index].item, "Id")
-			entries[index].state = &PlaybackState{ItemID: id}
+			entries[index].state = &domain.PlaybackState{ItemID: id}
 		}
 	}
 	return entries, nil
@@ -215,7 +217,7 @@ func missingIdentityEvidence(expected, actual string) bool {
 	return false
 }
 
-func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bool, now time.Time) resolutionOutcome {
+func reconcileResolvedItem(state *domain.PlaybackState, item map[string]any, present bool, now time.Time) resolutionOutcome {
 	if state == nil {
 		return resolutionMissing
 	}
@@ -243,7 +245,7 @@ func reconcileResolvedItem(state *PlaybackState, item map[string]any, present bo
 	return resolutionKeep
 }
 
-func (s *Server) reconcileReadStates(ctx context.Context, session *Session, entries []resolvedItem, now time.Time, changed func(PlaybackState, PlaybackState) bool) error {
+func (s *Server) reconcileReadStates(ctx context.Context, session *domain.Session, entries []resolvedItem, now time.Time, changed func(domain.PlaybackState, domain.PlaybackState) bool) error {
 	var ids []string
 	pending := map[string]resolvedItem{}
 	for index := range entries {
@@ -265,11 +267,11 @@ func (s *Server) reconcileReadStates(ctx context.Context, session *Session, entr
 	if len(ids) == 0 {
 		return nil
 	}
-	if err := s.store.UpdatePlaybackResolutions(ctx, session.GatewayUserID, ids, func(current *PlaybackState) {
+	if err := s.personal.UpdatePlaybackResolutions(ctx, session.GatewayUserID, ids, func(current *domain.PlaybackState) {
 		outcome := applyReadResolution(current, pending[current.ItemID].item, now, session.SyntheticUserID, changed)
 		pending[current.ItemID] = resolvedItem{state: current, outcome: outcome}
 	}); err != nil {
-		return fmt.Errorf("%w: save playback resolution: %w", ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: save playback resolution: %w", domain.ErrStoreUnavailable, err)
 	}
 	for index := range entries {
 		entry := &entries[index]
@@ -278,7 +280,7 @@ func (s *Server) reconcileReadStates(ctx context.Context, session *Session, entr
 		}
 		if result, ok := pending[entry.state.ItemID]; ok {
 			if result.state == nil {
-				result.state = &PlaybackState{ItemID: entry.state.ItemID}
+				result.state = &domain.PlaybackState{ItemID: entry.state.ItemID}
 			}
 			*entry.state, entry.outcome = *result.state, result.outcome
 		}
@@ -286,7 +288,7 @@ func (s *Server) reconcileReadStates(ctx context.Context, session *Session, entr
 	return nil
 }
 
-func applyReadResolution(current *PlaybackState, item map[string]any, now time.Time, syntheticUserID string, changed func(PlaybackState, PlaybackState) bool) resolutionOutcome {
+func applyReadResolution(current *domain.PlaybackState, item map[string]any, now time.Time, syntheticUserID string, changed func(domain.PlaybackState, domain.PlaybackState) bool) resolutionOutcome {
 	next := *current
 	outcome := reconcileResolvedItem(&next, item, item != nil, now)
 	if changed(next, *current) {
@@ -392,35 +394,6 @@ func (s *Server) fetchCompleteEpisodes(ctx context.Context, ex *proxyExchange, p
 		start += len(batch)
 	}
 	return all, false, upstream
-}
-
-func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {
-	if before.OrphanedAt != after.OrphanedAt || before.SyntheticUserID != after.SyntheticUserID {
-		return true
-	}
-	after.BoundDisplayNames(before)
-	return before.ItemName != after.ItemName ||
-		before.ItemType != after.ItemType ||
-		before.SeriesID != after.SeriesID ||
-		before.SeriesName != after.SeriesName ||
-		before.SeasonID != after.SeasonID ||
-		before.IndexNumber != after.IndexNumber ||
-		before.ParentIndexNumber != after.ParentIndexNumber ||
-		before.RunTimeTicks != after.RunTimeTicks ||
-		before.Fingerprint != after.Fingerprint
-}
-
-// BoundDisplayNames limits changed names to the stored display length without rewriting existing values.
-func (state *PlaybackState) BoundDisplayNames(before PlaybackState) {
-	bound := func(name, previous string) string {
-		if len(name) > 255 && name != previous {
-			runes := []rune(name)
-			return string(runes[:min(255, len(runes))])
-		}
-		return name
-	}
-	state.ItemName = bound(state.ItemName, before.ItemName)
-	state.SeriesName = bound(state.SeriesName, before.SeriesName)
 }
 
 func resolvedItemsByID(items []map[string]any) map[string]map[string]any {

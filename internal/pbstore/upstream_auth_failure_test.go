@@ -15,6 +15,7 @@ import (
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/tools/types"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 )
 
@@ -53,7 +54,7 @@ func TestUpstreamLoginFailureAdvancesSourceVersion(t *testing.T) {
 	if want := at.UTC().Format(types.DefaultDateLayout); attemptedAt != want {
 		t.Errorf("attempt timestamp = %q, want %q", attemptedAt, want)
 	}
-	if err := store.RecordUpstreamAuthFailure(t.Context(), expected, at.Add(-time.Millisecond), "stale"); !errors.Is(err, gateway.ErrUpstreamAuthConflict) {
+	if err := store.RecordUpstreamAuthFailure(t.Context(), expected, at.Add(-time.Millisecond), "stale"); !errors.Is(err, domain.ErrUpstreamAuthConflict) {
 		t.Fatalf("stale failure error = %v", err)
 	}
 	if gotVersion, gotAt, gotStatus := read(); gotVersion != updated || gotAt != attemptedAt || gotStatus != status {
@@ -146,7 +147,7 @@ func TestUpstreamLoginIgnoresSupersededDefault(t *testing.T) {
 			releaseLogin()
 			select {
 			case err := <-store.result:
-				if !errors.Is(err, gateway.ErrUpstreamAuthConflict) {
+				if !errors.Is(err, domain.ErrUpstreamAuthConflict) {
 					t.Errorf("superseded login CAS error = %v, want conflict", err)
 				} else {
 					select {
@@ -180,7 +181,7 @@ type loginCASObserver struct {
 	result chan error
 }
 
-func (s *loginCASObserver) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.UpstreamAuthUpdate) error {
+func (s *loginCASObserver) CompareAndSwapUpstreamAuth(ctx context.Context, update domain.UpstreamAuthUpdate) error {
 	err := s.Store.CompareAndSwapUpstreamAuth(ctx, update)
 	s.result <- err
 	return err
@@ -280,7 +281,7 @@ func TestUpstreamLoginFailureStatusCAS(t *testing.T) {
 			want := before.Source
 			if name == "newer login" {
 				at := time.Now().UTC().Truncate(time.Millisecond)
-				if err := store.CompareAndSwapUpstreamAuth(t.Context(), gateway.UpstreamAuthUpdate{
+				if err := store.CompareAndSwapUpstreamAuth(t.Context(), domain.UpstreamAuthUpdate{
 					SourceID: source.Id, GenerationID: "winner", DeviceID: "winner-device",
 					BackendUserID: "user", BackendToken: "winner-fixture-token", AuthenticatedAt: at,
 				}); err != nil {

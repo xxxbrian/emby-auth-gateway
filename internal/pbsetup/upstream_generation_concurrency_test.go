@@ -12,7 +12,7 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
 
 	"github.com/pocketbase/pocketbase/core"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 type genConcurrentGate struct {
@@ -116,7 +116,7 @@ func genConcurrentRunPair(fn func() error) <-chan error {
 
 func genConcurrentSetupState(t *testing.T, app core.App, url string) upstreamOptions {
 	t.Helper()
-	identity := gateway.DefaultBackendClientIdentity()
+	identity := domain.DefaultBackendClientIdentity()
 	sources, err := app.FindCollectionByNameOrId(upstreamSources)
 	if err != nil {
 		t.Fatal(err)

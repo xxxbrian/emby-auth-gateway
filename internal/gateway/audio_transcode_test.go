@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
@@ -227,7 +228,7 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 		id, _ := body["PlaySessionId"].(string)
 		return id, body
 	}
-	owns := func(owner *Session, id string) bool {
+	owns := func(owner *domain.Session, id string) bool {
 		return manager.OwnsItem(owner.GatewayTokenHash, id, "item-1")
 	}
 

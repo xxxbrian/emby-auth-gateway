@@ -22,7 +22,7 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 type reauthFixture struct {
@@ -373,7 +373,7 @@ func TestInvalidProbeMetadataKeepsReauthTicket(t *testing.T) {
 				case "/Users/AuthenticateByName":
 					_, _ = fmt.Fprintf(w, `{"ServerId":"server","User":%s,%q:%q}`, test.user, test.key, token)
 				case "/Sessions/Logout":
-					got := gateway.ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization")).Token
+					got := domain.ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization")).Token
 					if got != token || got == storedToken {
 						t.Error("logout did not use a temporary probe credential")
 					}

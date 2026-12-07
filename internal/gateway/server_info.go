@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 const publicInfoProbeTimeout = 10 * time.Second
@@ -21,11 +23,11 @@ type publicInfoMetadata struct {
 
 // probeUpstreamPublic uses only the persisted client identity; it deliberately
 // never carries managed-auth credentials, a user identity, or cookies.
-func (s *Server) probeUpstreamPublic(ctx context.Context, runtime *UpstreamRuntime) (publicInfoMetadata, error) {
+func (s *Server) probeUpstreamPublic(ctx context.Context, runtime *domain.UpstreamRuntime) (publicInfoMetadata, error) {
 	if runtime == nil {
 		return publicInfoMetadata{}, errors.New("public upstream probe unavailable")
 	}
-	if err := ValidateUpstreamRuntime(*runtime); err != nil {
+	if err := domain.ValidateUpstreamRuntime(*runtime); err != nil {
 		return publicInfoMetadata{}, errors.New("public upstream probe unavailable")
 	}
 	endpoint, err := runtime.DefaultEndpoint()
@@ -66,7 +68,7 @@ func (s *Server) probeUpstreamPublic(ctx context.Context, runtime *UpstreamRunti
 		return publicInfoMetadata{}, errors.New("public upstream probe unavailable")
 	}
 	if body.ID != runtime.Source.ServerID {
-		return publicInfoMetadata{}, ErrUpstreamServerInfoConflict
+		return publicInfoMetadata{}, domain.ErrUpstreamServerInfoConflict
 	}
 	return publicInfoMetadata{ServerID: body.ID, Name: strings.TrimSpace(body.ServerName), Version: strings.TrimSpace(body.Version)}, nil
 }
@@ -92,7 +94,7 @@ func (s *Server) RefreshUpstreamServerInfo(ctx context.Context) error {
 // error separately from the namespace validation error. Callers must hold the
 // namespace validate lock.
 func (s *Server) refreshUpstreamServerInfoLocked(ctx context.Context) (writeErr, validationErr error) {
-	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+	runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return nil, s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology unavailable", err)
 	}
@@ -104,7 +106,7 @@ func (s *Server) refreshUpstreamServerInfoLocked(ctx context.Context) (writeErr,
 	if err != nil {
 		return nil, s.setAnonymousImageNamespaceFailure(anonymousImageNamespaceFailureKind(err), anonymousImageNamespaceProbeMessage(err), err)
 	}
-	writeErr = s.store.UpdateUpstreamServerInfo(ctx, UpstreamServerInfoUpdate{
+	writeErr = s.upstream.UpdateUpstreamServerInfo(ctx, domain.UpstreamServerInfoUpdate{
 		SourceID: runtime.Source.ID, ServerID: runtime.Source.ServerID, ServerName: metadata.Name, ServerVersion: metadata.Version, CheckedAt: time.Now().UTC(),
 	})
 	return writeErr, s.recordAnonymousImageNamespace(ctx, key)

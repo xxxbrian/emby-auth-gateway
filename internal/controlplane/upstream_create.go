@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
@@ -67,8 +67,8 @@ type UpstreamReconfigureResult struct {
 	CleanupWarning string // structured non-secret warning if old token cleanup failed
 }
 
-func (o UpstreamReconfigureInput) identity() gateway.BackendClientIdentity {
-	return gateway.BackendClientIdentity{
+func (o UpstreamReconfigureInput) identity() domain.BackendClientIdentity {
+	return domain.BackendClientIdentity{
 		UserAgent: o.BackendUserAgent,
 		Client:    o.BackendAuthorizationClient,
 		Device:    o.BackendAuthorizationDevice,
@@ -126,7 +126,7 @@ func ClassifyTokenOwnership(app core.App, token string) (TokenOwnership, error) 
 	return TokenOwnershipInvocation, nil
 }
 
-func cleanupInvocationToken(ctx context.Context, app core.App, baseURL string, identity gateway.BackendClientIdentity, deviceID, userID, token string) error {
+func cleanupInvocationToken(ctx context.Context, app core.App, baseURL string, identity domain.BackendClientIdentity, deviceID, userID, token string) error {
 	if token == "" {
 		return nil
 	}
@@ -271,7 +271,7 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 	var deviceID string
 	var defaultEP *core.Record
 	var oldToken, oldURL, oldUserID, oldDeviceID, oldGeneration string
-	var oldIdentity gateway.BackendClientIdentity
+	var oldIdentity domain.BackendClientIdentity
 	if state.Source != nil {
 		defaultEP, err = defaultEndpointRecord(state.Endpoints)
 		if err != nil {
@@ -282,7 +282,7 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 			return result, fmt.Errorf("refusing setup: stored source has no device ID")
 		}
 		oldToken, oldURL, oldUserID, oldDeviceID, oldGeneration = state.Source.GetString("backend_token"), defaultEP.GetString("base_url"), state.Source.GetString("backend_user_id"), state.Source.GetString("backend_authorization_device_id"), state.Source.GetString("auth_generation_id")
-		oldIdentity = gateway.BackendClientIdentity{UserAgent: state.Source.GetString("backend_user_agent"), Client: state.Source.GetString("backend_authorization_client"), Device: state.Source.GetString("backend_authorization_device"), Version: state.Source.GetString("backend_authorization_version")}.WithDefaults()
+		oldIdentity = domain.BackendClientIdentity{UserAgent: state.Source.GetString("backend_user_agent"), Client: state.Source.GetString("backend_authorization_client"), Device: state.Source.GetString("backend_authorization_device"), Version: state.Source.GetString("backend_authorization_version")}.WithDefaults()
 	}
 	exactNoop := state.Source != nil && completeNoop(state.Source, defaultEP, baseURL, opts, identity)
 	checkURL := func(candidate string) error { return rejectEndpointCollision(app, candidate, defaultEP) }
@@ -462,7 +462,7 @@ func ReconfigureUpstream(parent context.Context, app core.App, opts UpstreamReco
 	return result, nil
 }
 
-func completeNoop(source, endpoint *core.Record, baseURL string, opts UpstreamReconfigureInput, identity gateway.BackendClientIdentity) bool {
+func completeNoop(source, endpoint *core.Record, baseURL string, opts UpstreamReconfigureInput, identity domain.BackendClientIdentity) bool {
 	return endpoint.GetString("base_url") == baseURL && source.GetString("backend_username") == opts.BackendUsername && source.GetString("backend_password") == opts.BackendPassword && source.GetString("backend_token") != "" && source.GetString("backend_user_id") != "" && source.GetString("auth_generation_id") != "" && source.GetString("server_id") != "" && source.GetString("backend_user_agent") == identity.UserAgent && source.GetString("backend_authorization_client") == identity.Client && source.GetString("backend_authorization_device") == identity.Device && source.GetString("backend_authorization_version") == identity.Version
 }
 
@@ -479,7 +479,7 @@ func rejectEndpointCollision(app core.App, baseURL string, replacing *core.Recor
 	return nil
 }
 
-func logoutUpstream(ctx context.Context, baseURL string, identity gateway.BackendClientIdentity, deviceID, userID, token string) error {
+func logoutUpstream(ctx context.Context, baseURL string, identity domain.BackendClientIdentity, deviceID, userID, token string) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupGraceTimeout)
 	defer cancel()
 	return UpstreamRequest(cleanupCtx, NewUpstreamHTTPClient(), http.MethodPost, upstreamURL(baseURL, "/Sessions/Logout"), nil, identity, deviceID, userID, token, &struct{}{}, true)
