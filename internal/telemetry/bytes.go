@@ -59,7 +59,6 @@ const endedTransferCapacity = 4096
 type ByteMeter struct {
 	ingress atomic.Uint64
 	egress  atomic.Uint64
-	errors  atomic.Uint64 // media/proxy body errors for sampler
 
 	nextID atomic.Uint64
 
@@ -107,28 +106,12 @@ func (m *ByteMeter) AddIngress(n int64) {
 	m.ingress.Add(uint64(n))
 }
 
-// NoteError increments the live error counter (sampled into traffic error rings).
-func (m *ByteMeter) NoteError() {
-	if m == nil {
-		return
-	}
-	m.errors.Add(1)
-}
-
 // Totals returns monotonic cumulative ingress and egress byte counts.
 func (m *ByteMeter) Totals() (ingress, egress uint64) {
 	if m == nil {
 		return 0, 0
 	}
 	return m.ingress.Load(), m.egress.Load()
-}
-
-// ErrorTotal returns the live media/proxy body error count.
-func (m *ByteMeter) ErrorTotal() uint64 {
-	if m == nil {
-		return 0
-	}
-	return m.errors.Load()
 }
 
 // BeginTransfer registers an active transfer and returns a handle for atomics-only I/O.
@@ -190,16 +173,14 @@ func (h *TransferHandle) Bytes() (ingress, egress int64) {
 	return h.tr.ingress.Load(), h.tr.egress.Load()
 }
 
-// End removes the transfer from the active set. Idempotent.
+// End removes the transfer from the active set. Idempotent. The err argument
+// only marks a failed transfer; the caller already audits that failure.
 func (h *TransferHandle) End(err error) {
 	if h == nil || h.meter == nil || h.tr == nil {
 		return
 	}
 	if !h.ended.CompareAndSwap(false, true) {
 		return
-	}
-	if err != nil {
-		h.meter.errors.Add(1)
 	}
 	id := h.tr.id
 	h.meter.mu.Lock()

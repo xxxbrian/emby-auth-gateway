@@ -770,7 +770,6 @@ func newBlockingBeginTrafficMeter() *blockingBeginTrafficMeter {
 
 func (m *blockingBeginTrafficMeter) AddEgress(n int64)  { m.delegate.AddEgress(n) }
 func (m *blockingBeginTrafficMeter) AddIngress(n int64) { m.delegate.AddIngress(n) }
-func (m *blockingBeginTrafficMeter) NoteError()         { m.delegate.NoteError() }
 func (m *blockingBeginTrafficMeter) BeginTransfer(meta telemetry.TransferMeta) *telemetry.TransferHandle {
 	m.entered <- meta
 	<-m.release
@@ -1140,7 +1139,6 @@ func TestMediaBufferNilTransferHandleFallsBackAndDoesNotLeakObservation(t *testi
 type nilHandleTrafficMeter struct {
 	ingress atomic.Uint64
 	egress  atomic.Uint64
-	errors  atomic.Uint64
 	begins  atomic.Uint64
 }
 
@@ -1154,7 +1152,6 @@ func (m *nilHandleTrafficMeter) AddIngress(n int64) {
 		m.ingress.Add(uint64(n))
 	}
 }
-func (m *nilHandleTrafficMeter) NoteError() { m.errors.Add(1) }
 func (m *nilHandleTrafficMeter) BeginTransfer(telemetry.TransferMeta) *telemetry.TransferHandle {
 	m.begins.Add(1)
 	return nil

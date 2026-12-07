@@ -11,7 +11,7 @@ import (
 )
 
 // refreshProbeBackend serves the Emby public info probe and counts it. mode ""
-// answers with serverID, "mismatch" with another server, otherwise 503.
+// answers with serverID, "unavailable" is a 503, anything else is that ID.
 func refreshProbeBackend(t *testing.T, serverID, mode string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var probes atomic.Int32
@@ -24,9 +24,9 @@ func refreshProbeBackend(t *testing.T, serverID, mode string) (*httptest.Server,
 		probes.Add(1)
 		if mode == "unavailable" {
 			w.WriteHeader(http.StatusServiceUnavailable)
-		} else {
-			writeTestJSON(w, map[string]any{"Id": cmp.Or(mode, serverID), "ServerName": "Emby", "Version": "4.8.11.0"})
+			return
 		}
+		writeTestJSON(w, map[string]any{"Id": cmp.Or(mode, serverID), "ServerName": "Emby", "Version": "4.8.11.0"})
 	}))
 	t.Cleanup(backend.Close)
 	return backend, &probes
@@ -43,81 +43,76 @@ func (s *failingServerInfoStore) UpdateUpstreamServerInfo(context.Context, Upstr
 	return s.writeErr
 }
 
-// TestRefreshUpstreamServerInfoValidatesOnce keeps the startup probe count at
-// one: the same /System/Info/Public probe refreshes metadata and validates the
-// anonymous image namespace.
-func TestRefreshUpstreamServerInfoValidatesOnce(t *testing.T) {
-	backend, probes := refreshProbeBackend(t, "backend-server", "")
-	store := NewMemoryStore()
-	configureTestUpstream(store, backend.URL+"/emby")
-	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
-
-	if err := server.RefreshUpstreamServerInfo(context.Background()); err != nil {
-		t.Fatalf("refresh server info: %v", err)
-	}
-	if _, ok := server.ValidatedAnonymousImageOrigin(context.Background()); !ok || probes.Load() != 1 {
-		t.Fatalf("origin ok=%v probes=%d, want true/1", ok, probes.Load())
-	}
-}
-
-// TestRefreshUpstreamServerInfoKeepsOriginOnWriteError pins that a failed
-// metadata write after a successful identity probe still validates the
-// namespace with the runtime-key recheck, keeps the origin available, and
-// returns the write error with one probe.
-func TestRefreshUpstreamServerInfoKeepsOriginOnWriteError(t *testing.T) {
-	backend, probes := refreshProbeBackend(t, "backend-server", "")
-	store := &failingServerInfoStore{MemoryStore: NewMemoryStore(), writeErr: errors.New("metadata write failed")}
-	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
-	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
-
-	err := server.RefreshUpstreamServerInfo(context.Background())
-	var namespaceErr *AnonymousImageNamespaceError
-	if !errors.Is(err, store.writeErr) || errors.As(err, &namespaceErr) {
-		t.Fatalf("refresh err=%v, want the metadata write error only", err)
-	}
-	if _, ok := server.ValidatedAnonymousImageOrigin(context.Background()); !ok || probes.Load() != 1 {
-		t.Fatalf("origin ok=%v probes=%d, want true/1", ok, probes.Load())
-	}
-}
-
-// TestRefreshUpstreamServerInfoKeepsNamespaceFailureKinds pins the validator's
-// classification through refresh and its fail-closed clearing of the origin.
-func TestRefreshUpstreamServerInfoKeepsNamespaceFailureKinds(t *testing.T) {
+// TestRefreshUpstreamServerInfoOutcomes pins every refresh outcome through the
+// real entry point. One /System/Info/Public probe serves both results: a
+// successful probe records the origin even when the metadata write fails, and a
+// namespace failure keeps its classification, redacted message and original
+// cause while leaving the origin unavailable.
+func TestRefreshUpstreamServerInfoOutcomes(t *testing.T) {
 	const serverID = "backend-server"
+	const topologyUnavailable = "anonymous image singleton topology unavailable"
+	writeErr := errors.New("metadata write failed")
+	corrupt := func(store *MemoryStore) {
+		store.UpstreamSources["source-2"] = UpstreamSource{ID: "source-2", Key: "default", ServerID: serverID, BackendUsername: "backend", ClientIdentity: backendIdentityForTest("device")}
+	}
 	cases := []struct {
 		name, mode string
-		mutate     func(store *MemoryStore)
+		ctx        context.Context
+		mutate     func(*MemoryStore)
+		probes     int32
+		writeErr   error
+		cause      error
+		message    string
 		want       AnonymousImageNamespaceErrorKind
+		validated  bool
 	}{
+		{name: "write succeeds", probes: 1, validated: true},
+		{name: "write error keeps origin", probes: 1, writeErr: writeErr, validated: true},
 		{name: "unavailable topology", mutate: func(store *MemoryStore) {
 			store.UpstreamSources, store.UpstreamEndpoints = map[string]UpstreamSource{}, map[string]UpstreamEndpoint{}
-		}, want: AnonymousImageNamespaceStaticError},
-		{name: "invalid topology", mutate: func(store *MemoryStore) {
-			store.UpstreamSources["source-2"] = UpstreamSource{ID: "source-2", Key: "default", ServerID: serverID, BackendUsername: "backend", ClientIdentity: backendIdentityForTest("device")}
-		}, want: AnonymousImageNamespaceStaticError},
-		{name: "server id mismatch", mode: "other-server", want: AnonymousImageNamespaceMismatchError},
-		{name: "probe unavailable", mode: "unavailable", want: AnonymousImageNamespaceTransientError},
+		}, cause: ErrUpstreamNotFound, message: topologyUnavailable, want: AnonymousImageNamespaceStaticError},
+		{name: "invalid topology", mutate: corrupt, cause: ErrInvalidUpstreamTopology, message: topologyUnavailable, want: AnonymousImageNamespaceStaticError},
+		{name: "canceled runtime lookup", ctx: canceledContext(), cause: context.Canceled, message: topologyUnavailable, want: AnonymousImageNamespaceStaticError},
+		{name: "server id mismatch", mode: "other-server", probes: 1, cause: ErrUpstreamServerInfoConflict, message: "anonymous image backend server identity mismatch", want: AnonymousImageNamespaceMismatchError},
+		{name: "probe unavailable", mode: "unavailable", probes: 1, message: "anonymous image active endpoint probe unavailable", want: AnonymousImageNamespaceTransientError},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			backend, probes := refreshProbeBackend(t, serverID, testCase.mode)
-			store := NewMemoryStore()
-			configureTestUpstream(store, backend.URL+"/emby")
+			store := anonymousImageTestStore(backend.URL+"/emby", serverID)
 			if testCase.mutate != nil {
 				testCase.mutate(store)
 			}
-			server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+			var target Store = store
+			if testCase.writeErr != nil {
+				target = &failingServerInfoStore{MemoryStore: store, writeErr: testCase.writeErr}
+			}
+			server := NewServer(Config{GatewayBasePath: "/emby"}, target)
 
-			err := server.RefreshUpstreamServerInfo(context.Background())
+			err := server.RefreshUpstreamServerInfo(cmp.Or(testCase.ctx, context.Background()))
 			var namespaceErr *AnonymousImageNamespaceError
-			if !errors.As(err, &namespaceErr) || namespaceErr.Kind != testCase.want {
-				t.Fatalf("refresh err=%v, want namespace kind %d", err, testCase.want)
+			switch {
+			case testCase.validated:
+				// The probe proved the origin, so it stays usable and only a
+				// metadata write error may surface.
+				if !errors.Is(err, testCase.writeErr) || errors.As(err, &namespaceErr) {
+					t.Fatalf("refresh err=%v, want %v only", err, testCase.writeErr)
+				}
+			default:
+				if !errors.As(err, &namespaceErr) || namespaceErr.Kind != testCase.want {
+					t.Fatalf("refresh err=%v, want namespace kind %d", err, testCase.want)
+				}
+				// The redacted message is what startup logs; the original cause
+				// stays available to errors.Is without leaking store detail.
+				if err.Error() != testCase.message || testCase.cause != nil && !errors.Is(err, testCase.cause) {
+					t.Fatalf("refresh err=%v, want message %q and cause %v", err, testCase.message, testCase.cause)
+				}
 			}
-			if _, ok := server.ValidatedAnonymousImageOrigin(context.Background()); ok {
-				t.Fatal("failed refresh left an origin available")
+			if _, ok := server.ValidatedAnonymousImageOrigin(context.Background()); ok != testCase.validated {
+				t.Fatalf("origin available = %v, want %v", ok, testCase.validated)
 			}
-			if got := probes.Load(); got > 1 {
-				t.Fatalf("probes=%d, want at most 1", got)
+			if got := probes.Load(); got != testCase.probes {
+				t.Fatalf("probes=%d, want %d", got, testCase.probes)
 			}
 		})
 	}

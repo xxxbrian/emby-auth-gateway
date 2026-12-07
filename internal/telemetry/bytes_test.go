@@ -104,20 +104,22 @@ func TestSampleLiveBytesOnceWhileTransferOpen(t *testing.T) {
 		t.Fatalf("idle sample changed MbpsOut: %v -> %v", snap.Traffic.MbpsOut, snap2.Traffic.MbpsOut)
 	}
 
-	// Body errors are not request errors: the request that carried the
-	// body is counted once by its KindRequest event.
-	r.Meter().NoteError()
+	// A body failure ends the transfer but samples no error: request outcomes
+	// come from the final KindRequest event, not the meter.
+	h.End(io.ErrUnexpectedEOF)
 	r.SampleLiveBytesOnce(base.Add(2*time.Second), &prevIn, &prevOut)
 	if c := r.sec.sum(base.Add(2*time.Second), rpsWindowSec); c.Errors != 0 {
-		t.Fatalf("meter error sampled as request error: %+v", c)
+		t.Fatalf("body failure sampled as request error: %+v", c)
 	}
-
-	h.End(nil)
+	if r.Meter().ActiveTransferCount() != 0 {
+		t.Fatalf("transfer still open after failed end: %d", r.Meter().ActiveTransferCount())
+	}
 }
 
 // TestRetainedMeterAndOutcomeCountersAfterAPIRemoval pins what P41 kept when it
-// dropped the unused completion totals: cumulative forwarded bytes still come
-// from the meter, and request outcomes still come from one KindRequest event.
+// dropped the unused completion and body-error totals: cumulative forwarded
+// bytes still come from the meter, a failed End still retires the transfer, and
+// request outcomes still come from one KindRequest event.
 func TestRetainedMeterAndOutcomeCountersAfterAPIRemoval(t *testing.T) {
 	r := New(nil)
 	base := time.Date(2026, 7, 21, 9, 0, 0, 0, time.UTC)
@@ -141,6 +143,11 @@ func TestRetainedMeterAndOutcomeCountersAfterAPIRemoval(t *testing.T) {
 	}
 	if r.Meter().ActiveTransferCount() != 0 {
 		t.Fatalf("transfers still open: %d", r.Meter().ActiveTransferCount())
+	}
+	// The meter records forwarded bytes only; body failures reach history as
+	// request outcomes, never as a meter error total.
+	if _, ok := any(r.Meter()).(interface{ ErrorTotal() uint64 }); ok {
+		t.Fatal("meter still exposes a write-only error total")
 	}
 
 	r.handle(observe.Event{Kind: observe.KindRequest, At: base, StatusClass: observe.Status2xx, Outcome: observe.OutcomeOK})

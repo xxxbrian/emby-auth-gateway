@@ -12,7 +12,6 @@ import (
 type TrafficMeter interface {
 	AddEgress(n int64)
 	AddIngress(n int64)
-	NoteError()
 	BeginTransfer(meta telemetry.TransferMeta) *telemetry.TransferHandle
 }
 
@@ -109,10 +108,6 @@ func countEgressWrite(w http.ResponseWriter, meter TrafficMeter, handle *telemet
 	n, err := cw.Write(p)
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite
-	}
-	// Direct buffered writes have no transfer End hook to account for failure.
-	if err != nil && meter != nil && handle == nil {
-		meter.NoteError()
 	}
 	return n, err
 }

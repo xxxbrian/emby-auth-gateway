@@ -94,19 +94,15 @@ func (s *Server) RefreshUpstreamServerInfo(ctx context.Context) error {
 func (s *Server) refreshUpstreamServerInfoLocked(ctx context.Context) (writeErr, validationErr error) {
 	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
-		return nil, s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology unavailable")
+		return nil, s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology unavailable", err)
 	}
 	key, err := anonymousImageNamespaceKeyFor(runtime)
 	if err != nil {
-		return nil, s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology invalid")
+		return nil, s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology invalid", err)
 	}
 	metadata, err := s.probeUpstreamPublic(ctx, runtime)
 	if err != nil {
-		kind := AnonymousImageNamespaceTransientError
-		if errors.Is(err, ErrUpstreamServerInfoConflict) {
-			kind = AnonymousImageNamespaceMismatchError
-		}
-		return nil, s.setAnonymousImageNamespaceFailure(kind, "anonymous image active endpoint probe unavailable")
+		return nil, s.setAnonymousImageNamespaceFailure(anonymousImageNamespaceFailureKind(err), anonymousImageNamespaceProbeMessage(err), err)
 	}
 	writeErr = s.store.UpdateUpstreamServerInfo(ctx, UpstreamServerInfoUpdate{
 		SourceID: runtime.Source.ID, ServerID: runtime.Source.ServerID, ServerName: metadata.Name, ServerVersion: metadata.Version, CheckedAt: time.Now().UTC(),
