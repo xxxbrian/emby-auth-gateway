@@ -61,9 +61,6 @@ type Authority struct {
 
 type Selection struct {
 	Playback bool
-	// Recover allows small indexed preparation for an explicitly selected
-	// first-party Web detail preview. It never permits a source scan.
-	Recover bool
 	// Probe permits bounded upstream subtitle requests. False only projects
 	// already-ready artifacts, as required for catalog/list responses.
 	Probe bool
@@ -79,18 +76,14 @@ type Ready struct {
 }
 
 type TrackView struct {
-	Index      int    `json:"index"`
-	Language   string `json:"language"`
-	Name       string `json:"name"`
-	State      string `json:"state"`
-	Format     string `json:"format,omitempty"`
-	Mode       string `json:"mode,omitempty"`
-	Persistent bool   `json:"persistent"`
-	Bytes      int64  `json:"bytes"`
-	Cues       int    `json:"cues"`
-	ReadBytes  int64  `json:"read_bytes"`
-	Requests   int    `json:"requests"`
-	Reason     string `json:"reason,omitempty"`
+	Index    int    `json:"index"`
+	Language string `json:"language"`
+	Name     string `json:"name"`
+	State    string `json:"state"`
+	Format   string `json:"format,omitempty"`
+	Bytes    int64  `json:"bytes"`
+	Cues     int    `json:"cues"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 type JobView struct {

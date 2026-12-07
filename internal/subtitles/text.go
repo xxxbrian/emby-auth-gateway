@@ -119,17 +119,15 @@ func escapeSRTCueText(line string) string {
 	return out.String()
 }
 
-// TextCodec reports whether an Emby subtitle codec can be delivered as text,
+// textCodec reports whether an Emby subtitle codec can be delivered as text,
 // compared case-insensitively. Image and unknown codecs are refused early.
-func TextCodec(codec string) bool {
+func textCodec(codec string) bool {
 	switch strings.ToLower(strings.TrimSpace(codec)) {
 	case "srt", "subrip", "vtt", "webvtt", "ass", "ssa":
 		return true
 	}
 	return false
 }
-
-func textCodec(codec string) bool { return TextCodec(codec) }
 
 func safeLabel(s string) string {
 	if strings.Contains(s, "://") {

@@ -18,7 +18,11 @@ type webSubtitleScope struct {
 	session Session
 	mu      sync.Mutex
 	runtime *UpstreamRuntime
-	rules   []RouteRule
+	// runtimeErr remembers a failed runtime load for this projection so a
+	// denial cannot flip to an allowance later in the same response.
+	runtimeErr error
+	rules      []RouteRule
+	rulesErr   error
 	// checked and valid cache the session read for this projection only.
 	checked, valid bool
 }
@@ -59,7 +63,7 @@ func (sc *webSubtitleScope) allowsTrack(ctx context.Context, captured upstreamRe
 	if err != nil || !decision.Allowed {
 		return false
 	}
-	current, err := sc.route(ctx, captured.endpointKey, path)
+	current, err := sc.route(ctx, path)
 	return err == nil && sameSubtitleBinding(current, captured)
 }
 
@@ -76,14 +80,18 @@ func (sc *webSubtitleScope) sessionValid(ctx context.Context) bool {
 	return sc.valid
 }
 
+// loadRuntime loads the runtime once per projection. A failure is remembered
+// too: retrying it would let an early source be denied and a later one allowed
+// inside the same response.
 func (sc *webSubtitleScope) loadRuntime(ctx context.Context) (*UpstreamRuntime, error) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	if sc.runtime != nil {
-		return sc.runtime, nil
+	if sc.runtime != nil || sc.runtimeErr != nil {
+		return sc.runtime, sc.runtimeErr
 	}
 	runtime, err := sc.server.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
+		sc.runtimeErr = err
 		return nil, err
 	}
 	sc.runtime = runtime
@@ -91,24 +99,25 @@ func (sc *webSubtitleScope) loadRuntime(ctx context.Context) (*UpstreamRuntime, 
 }
 
 // route mirrors selectUpstreamSnapshot using the projection's cached rules.
-func (sc *webSubtitleScope) route(ctx context.Context, endpointKey, path string) (upstreamRequestSnapshot, error) {
+func (sc *webSubtitleScope) route(ctx context.Context, path string) (upstreamRequestSnapshot, error) {
 	runtime, err := sc.loadRuntime(ctx)
 	if err != nil {
 		return upstreamRequestSnapshot{}, err
 	}
 	sc.mu.Lock()
-	rules := sc.rules
-	sc.mu.Unlock()
-	if rules == nil {
-		if rules, err = sc.server.store.ListRouteRules(ctx); err != nil {
-			return upstreamRequestSnapshot{}, err
+	defer sc.mu.Unlock()
+	if sc.rules == nil && sc.rulesErr == nil {
+		rules, err := sc.server.store.ListRouteRules(ctx)
+		if err != nil {
+			sc.rulesErr = err
+		} else if rules == nil {
+			sc.rules = []RouteRule{}
+		} else {
+			sc.rules = rules
 		}
-		if rules == nil {
-			rules = []RouteRule{}
-		}
-		sc.mu.Lock()
-		sc.rules = rules
-		sc.mu.Unlock()
 	}
-	return upstreamRequestSnapshotForRoute(runtime, rules, http.MethodGet, path, routepolicy.TransportHTTP)
+	if sc.rulesErr != nil {
+		return upstreamRequestSnapshot{}, sc.rulesErr
+	}
+	return upstreamRequestSnapshotForRoute(runtime, sc.rules, http.MethodGet, path, routepolicy.TransportHTTP)
 }

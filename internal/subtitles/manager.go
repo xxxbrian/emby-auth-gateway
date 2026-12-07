@@ -56,6 +56,10 @@ type trackState struct {
 	cues             int
 	bytes            int64
 	checked          time.Time
+	// demand marks a fresh selection or a newly seen track. It outranks the
+	// retry backoff so a selection made during an in-flight fetch is retried by
+	// the follow-up instead of waiting out a failure it did not cause.
+	demand bool
 }
 
 type viewer struct {
@@ -63,7 +67,6 @@ type viewer struct {
 	touched  time.Time
 	selected *int
 	playback bool
-	recover  bool
 	// probe records that this admission asked the manager to work, so a
 	// ready-only projection does not become a priority source.
 	probe bool
@@ -162,7 +165,22 @@ func validShape(ctx context.Context, in Input) bool {
 }
 
 func validInput(ctx context.Context, in Input) bool {
-	return ctx.Err() == nil && in.Owner != "" && in.PlaybackID != "" && in.ItemID != "" && in.SourceID != "" && in.SourceKey != "" && len(in.SourceKey) <= 2048 && len(in.Tracks) <= maxTracks && in.Valid != nil && in.Valid(ctx)
+	return validShape(ctx, in) && in.Valid != nil && in.Valid(ctx)
+}
+
+// admission returns the single decisive check for one projection. A supplied
+// authority replaces the input's own scoped check; the input must still carry
+// a fresh callback because workers and delivery revalidate independently of
+// this decision.
+func admission(in Input, selection Selection) func(context.Context) bool {
+	switch {
+	case in.Valid == nil:
+		return nil
+	case selection.Authority != nil && selection.Authority.Valid != nil:
+		return selection.Authority.Valid
+	default:
+		return in.Valid
+	}
 }
 
 // Prepare projects only artifacts already ready at return. Bounded preparation
@@ -174,11 +192,9 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 	}
 	// Validate structure once, then take one admission decision: the
 	// projection's own authority when supplied, otherwise the input's checks.
-	// The same decision admits work and projects it.
-	valid := in.Valid
-	if authority := selection.Authority; authority != nil && authority.Valid != nil {
-		valid = authority.Valid
-	}
+	// The same decision admits work and projects it, and it is asked once more
+	// after any wait so a revocation during the wait is honored.
+	valid := admission(in, selection)
 	if !validShape(ctx, in) || valid == nil || !valid(ctx) {
 		return nil
 	}
@@ -229,17 +245,24 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 	}
 	existing := j.viewers[vk]
 	created := existing == nil
-	admission := &viewer{input: in, touched: now, selected: selected, playback: selection.Playback, recover: selection.Recover, probe: selection.Probe}
-	// Only a probing request owns preparation; a ready-only projection keeps
-	// its grant without keeping a run alive.
-	admission.passive = !selection.Probe && !admission.playback && !admission.recover
-	if existing != nil && existing.playback && !selection.Playback {
-		// Browsing the same item must not demote an active Web playback lease.
-		admission.playback, admission.probe, admission.selected = true, existing.probe || selection.Probe, existing.selected
+	var current *viewer
+	// A ready-only projection never owns preparation and never displaces an
+	// admission that does. It reuses the existing owner's input so a projection
+	// cannot downgrade the lease the worker is preparing under.
+	if !selection.Probe && !selection.Playback && existing != nil && !existing.passive {
+		current = existing
+	} else {
+		current = &viewer{input: in, touched: now, selected: selected, playback: selection.Playback, probe: selection.Probe}
+		current.passive = !selection.Probe && !current.playback
+		if existing != nil && existing.playback && !selection.Playback {
+			// Browsing the same item must not demote an active Web playback lease.
+			current.playback, current.probe, current.selected = true, existing.probe || selection.Probe, existing.selected
+		}
+		// Each call gets a distinct admission pointer, so cancellation of an
+		// older request cannot detach a newer request using this same
+		// viewer/source.
+		j.viewers[vk] = current
 	}
-	// Each call gets a distinct admission pointer, so cancellation of an older
-	// request cannot detach a newer request using this same viewer/source.
-	j.viewers[vk] = admission
 	if selection.Playback {
 		m.adoptPreviewsLocked(j, vk, in, existing != nil && !existing.playback)
 	}
@@ -252,6 +275,7 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		}
 		if t := j.tracks[*selected]; previous != *selected && t != nil && t.state != phaseReady {
 			j.dirty = true
+			t.demand = true
 			t.checked = time.Time{}
 		}
 	}
@@ -267,7 +291,7 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		for {
 			select {
 			case <-ctx.Done():
-				m.cancelPrepare(ctx.Err(), j, vk, admission, created)
+				m.cancelPrepare(ctx.Err(), j, vk, current, created)
 				return nil
 			case <-timer.C:
 				goto ready
@@ -290,14 +314,10 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		}
 	}
 ready:
-	// The wait spent time, so the same authority is asked once more before the
+	// The wait spent time, so the same decision is asked once more before the
 	// projection; workers and delivery keep their own independent checks.
-	if !validShape(ctx, in) || !valid(ctx) {
-		m.cancelPrepare(ctx.Err(), j, vk, admission, created)
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		m.cancelPrepare(err, j, vk, admission, created)
+	if ctx.Err() != nil || !valid(ctx) {
+		m.cancelPrepare(ctx.Err(), j, vk, current, created)
 		return nil
 	}
 	return m.project(ctx, j, vk, in, selection.Authority)
@@ -319,13 +339,22 @@ func (m *Manager) project(ctx context.Context, j *job, vk string, in Input, auth
 		}
 	}
 	m.mu.Unlock()
+	// A scoped callback stands in for the input's own delivery check only when
+	// the caller supplies one; otherwise the input's check remains decisive.
+	// Either way a denied decision is never replaced by a missing one, so an
+	// authority that carries no track callback cannot widen access.
 	check := in.ValidTrack
-	if authority != nil {
+	if authority != nil && authority.ValidTrack != nil {
 		check = authority.ValidTrack
 	}
 	allowed := make(map[int]bool, len(ready))
 	for _, index := range ready {
-		if check == nil || check(ctx, in.Tracks[indexPosition(in.Tracks, index)]) {
+		// A track the projection does not carry has no policy decision to make.
+		position := indexPosition(in.Tracks, index)
+		if position < 0 {
+			continue
+		}
+		if check == nil || check(ctx, in.Tracks[position]) {
 			allowed[index] = true
 		}
 	}
@@ -340,13 +369,15 @@ func (m *Manager) project(ctx context.Context, j *job, vk string, in Input, auth
 	return m.readyLocked(j, in, allowed)
 }
 
+// indexPosition locates a stream index in the input's track list; -1 means the
+// projection does not carry it, so no policy decision can be attributed to it.
 func indexPosition(tracks []Track, index int) int {
 	for i, track := range tracks {
 		if track.Index == index {
 			return i
 		}
 	}
-	return 0
+	return -1
 }
 
 // Once actual playback owns this source, its earlier detail/negotiation
@@ -369,15 +400,28 @@ func (m *Manager) adoptPreviewsLocked(j *job, actualKey string, in Input, retire
 	if !retired || j.cancel == nil {
 		return
 	}
-	// Explicit Off must not inherit preview-only work. Another viewer's active
-	// selection remains a valid reason to finish shared preparation, but a
-	// ready-only projection is not a work owner.
+	// Explicit Off must not inherit preview-only work. Another owner with an
+	// explicit track selection needs the run finished, and a peer already
+	// admitted with Probe=true keeps its ordinary document probes alive even
+	// without a selection. A ready-only projection is not an owner.
 	for _, v := range j.viewers {
-		if selectedInput(v) {
+		if selectedInput(v) || v.probe && !v.passive {
 			return
 		}
 	}
 	j.cancel()
+}
+
+// retirePassiveLocked releases the ready-only projection this stop belongs to,
+// so a passive entry cannot outlive its own playback. Other viewers keep their
+// own leases; abandoned ones expire through maintenance.
+func (m *Manager) retirePassiveLocked(j *job, owner, playbackID string) {
+	key := viewerKey(owner, playbackID)
+	v := j.viewers[key]
+	if v == nil || !v.passive {
+		return
+	}
+	delete(j.viewers, key)
 }
 
 // A shared PlaybackInfo deadline can expire while preparing one source after
@@ -385,17 +429,17 @@ func (m *Manager) adoptPreviewsLocked(j *job, actualKey string, in Input, retire
 // budget, not a playback stop. Only explicit End releases playback-wide leases.
 // A disconnected request may detach its own still-unclaimed, newly-created
 // source admission; existing admissions and newer requests remain untouched.
-func (m *Manager) cancelPrepare(err error, j *job, key string, admission *viewer, created bool) {
+func (m *Manager) cancelPrepare(err error, j *job, key string, current *viewer, created bool) {
 	if !errors.Is(err, context.Canceled) || !created {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j.viewers[key] != admission {
+	if j.viewers[key] != current {
 		return
 	}
 	for _, g := range m.grants {
-		if g.jobKey == j.key && g.owner == admission.input.Owner && g.playback == admission.input.PlaybackID {
+		if g.jobKey == j.key && g.owner == current.input.Owner && g.playback == current.input.PlaybackID {
 			return
 		}
 	}
@@ -431,14 +475,16 @@ func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
 				continue
 			}
 			if !m.store.Pin(t.artifact) {
-				t.state = phaseUnknown
+				t.state, t.reason, t.checked = phaseUnavailable, reasonCacheUnusable, time.Now()
+				m.signalLocked(j)
 				continue
 			}
 			g = &grant{id: id, owner: in.Owner, playback: in.PlaybackID, item: in.ItemID, jobKey: j.key, index: track.Index, artifact: t.artifact, format: t.format, input: in, last: time.Now()}
 			m.grants[id] = g
 		} else {
 			if !m.store.Has(t.artifact) {
-				t.state = phaseUnknown
+				t.state, t.reason, t.checked = phaseUnavailable, reasonCacheUnusable, time.Now()
+				m.signalLocked(j)
 				continue
 			}
 			g.input = in
@@ -505,7 +551,7 @@ func (m *Manager) wantsWorkLocked(j *job) bool {
 // failure waits out the retry delay, and a ready result re-probes after its
 // lifetime.
 func (t *trackState) phaseWantsProbe() bool {
-	if t.state == phaseUnknown {
+	if t.state == phaseUnknown || t.demand {
 		return true
 	}
 	if t.state != phaseReady {
@@ -590,7 +636,11 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		m.mu.Lock()
 		t := j.tracks[index]
 		in, ok := m.inputLocked(j, index, false)
-		probe := t.state == phaseUnknown || t.state != phaseReady && time.Since(t.checked) >= retryDelay || t.state == phaseReady && time.Since(t.checked) >= probeLifetime
+		probe := t.demand || t.state == phaseUnknown || t.state != phaseReady && time.Since(t.checked) >= retryDelay || t.state == phaseReady && time.Since(t.checked) >= probeLifetime
+		// A selection that arrived before this attempt is consumed by it; one
+		// that arrives during the fetch leaves demand set for the follow-up.
+		demanded := t.demand
+		t.demand = false
 		if probe {
 			t.state = phaseProbing
 			t.reason = ""
@@ -624,8 +674,18 @@ func (m *Manager) run(ctx context.Context, j *job) {
 			err = ErrUnavailable
 		}
 		cancel()
+		m.mu.Lock()
+		late := t.demand && demanded
+		m.mu.Unlock()
 		if err != nil {
-			m.failed(j, t, "upstream_unavailable")
+			// A selection that arrived during this fetch is still owed its own
+			// attempt, so the follow-up retries instead of waiting out the
+			// backoff this failure would otherwise start.
+			if late {
+				m.failedDemanded(j, t, "upstream_unavailable")
+			} else {
+				m.failed(j, t, "upstream_unavailable")
+			}
 			continue
 		}
 		if len(data) == 0 {
@@ -648,22 +708,52 @@ func (m *Manager) run(ctx context.Context, j *job) {
 
 // selectedInput reports the input of an admitted viewer that explicitly chose a
 // track. A ready-only projection (Probe:false, Playback:false) must not reorder
-// or widen worker priority: recovery used to supply that predicate, so keep the
-// active-playback and explicit-probe boundary now that it is gone.
+// or widen worker priority.
 func selectedInput(v *viewer) bool {
 	return (v.playback || v.probe) && v.selected != nil && *v.selected >= 0
 }
 
+// inputLocked resolves the input a worker may fetch one track with. Only a
+// viewer that owns preparation qualifies, and its input must actually advertise
+// the track; a ready-only projection never supplies worker input. A selected
+// track is preferred, then any owning admission that carries the index.
 func (m *Manager) inputLocked(j *job, index int, selectedOnly bool) (Input, bool) {
+	var fallback *Input
 	for _, v := range j.viewers {
-		if !selectedOnly {
-			return v.input, true
+		if v.passive || v.input.Valid == nil || !hasTrack(v.input, index) {
+			continue
 		}
 		if selectedInput(v) && *v.selected == index {
 			return v.input, true
 		}
+		if !selectedOnly && fallback == nil {
+			input := v.input
+			fallback = &input
+		}
 	}
-	return Input{}, false
+	if fallback == nil {
+		return Input{}, false
+	}
+	return *fallback, true
+}
+
+// hasTrack reports whether the input advertises a subtitle stream index.
+func hasTrack(in Input, index int) bool {
+	for _, track := range in.Tracks {
+		if track.Index == index {
+			return true
+		}
+	}
+	return false
+}
+
+// failedDemanded records a retryable failure for a track a viewer had just
+// selected, leaving it eligible for the immediate follow-up attempt.
+func (m *Manager) failedDemanded(j *job, t *trackState, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t.state, t.reason, t.checked, t.demand = phaseUnavailable, reason, time.Time{}, true
+	m.signalLocked(j)
 }
 
 func (m *Manager) failed(j *job, t *trackState, reason string) {
@@ -768,15 +858,16 @@ func (m *Manager) endLocked(owner, playbackID string) {
 			continue
 		}
 		delete(j.viewers, key)
-		// The last viewer leaving stops the run; a ready-only projection left in
-		// the map does not keep the work alive, so it is released here.
-		if len(j.viewers) != 0 && hasAdmissionLocked(j) {
+		// Other owners keep the run alive; only ready-only projections left in
+		// the map are released with the last owner.
+		if hasAdmissionLocked(j) {
 			continue
 		}
-		clear(j.viewers)
-		// A track that never reached a result must not keep advertising work.
+		m.retirePassiveLocked(j, owner, playbackID)
+		// A completed result stays; only work that never reached a result is
+		// cancelled, so an established failure keeps its own reason and backoff.
 		for _, t := range j.tracks {
-			if t.state == phaseReady {
+			if t.state == phaseReady || t.state != phaseUnknown && t.state != phaseProbing {
 				continue
 			}
 			t.state, t.reason, t.checked = phaseUnavailable, reasonViewerLeft, time.Now()

@@ -48,10 +48,11 @@ unbounded work or destabilize established playback.
 cache budgets. The gateway supplies an authenticated subtitle-document reader
 using its existing credential, redirect, route-policy, and media-source checks.
 
-Library listings project existing ready artifacts and do not probe the upstream.
-Explicit item detail or PlaybackInfo requests may probe subtitle delivery for a
-bounded number of sources. Healthy ASS, SRT, or WebVTT is validated and saved as
-a complete document. A nonempty invalid document does not become available.
+Only a PlaybackInfo negotiation admits preparation, and it bounds the sources it
+probes. Every other response, including library listings and an authenticated
+item detail, projects existing ready artifacts without starting or widening work.
+Healthy ASS, SRT, or WebVTT is validated and saved as a complete document. A
+nonempty invalid document does not become available.
 
 Each supported track is prepared from its own upstream document; an empty or
 invalid delivery stays hidden behind a preview budget.

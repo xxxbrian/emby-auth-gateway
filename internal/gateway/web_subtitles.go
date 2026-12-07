@@ -279,17 +279,11 @@ func applySubtitleStream(stream *transcode.Stream, key string, value any) (uint1
 	return streamExternalBit, ok
 }
 
-// Only deliberate detail/PlaybackInfo requests can probe upstream subtitle
-// delivery. Listing a library merely projects already-ready results.
+// Only a PlaybackInfo negotiation admits preparation. Every other response,
+// including an authenticated Web item detail, merely projects already-ready
+// artifacts so browsing cannot start or widen work.
 func subtitleDetailRequest(method string, route proxyRoute) bool {
-	if route.kind == routePlaybackInfo {
-		return true
-	}
-	if method != http.MethodGet {
-		return false
-	}
-	parts := route.segments
-	return len(parts) == 2 && strings.EqualFold(parts[0], "Items") || len(parts) == 4 && strings.EqualFold(parts[0], "Users") && strings.EqualFold(parts[2], "Items")
+	return route.kind == routePlaybackInfo && method == http.MethodPost
 }
 
 func (s *Server) filterWebSubtitles(ctx context.Context, ex *proxyExchange, value any, playbackResponse bool) {
