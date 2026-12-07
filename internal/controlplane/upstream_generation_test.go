@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 )
 
@@ -36,15 +37,29 @@ func TestGenerationOnlyDriftCleansOnlyInvocationToken(t *testing.T) {
 	app, upstream, opts := establishedUpstream(t)
 	opts.BackendUsername = "changed"
 	upstream.setToken("new-token")
-	source, _ := app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
-	opts.Gate = func(context.Context) (func(bool), error) {
-		source.Set("auth_generation_id", "concurrent-generation")
-		return nil, app.Save(source)
+	source, err := app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := source.GetDateTime("updated").String()
+	opts.Gate = func(ctx context.Context) (func(bool), error) {
+		_, err := app.DB().Update(
+			UpstreamSources,
+			dbx.Params{"auth_generation_id": "concurrent-generation"},
+			dbx.HashExp{"id": source.Id},
+		).WithContext(ctx).Execute()
+		return nil, err
 	}
 	if _, err := ReconfigureUpstream(t.Context(), app, opts); !errors.Is(err, ErrUpstreamConflict) {
 		t.Fatalf("generation-only drift: error = %v, want upstream conflict", err)
 	}
-	source, _ = app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
+	source, err = app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := source.GetDateTime("updated").String(); got != updated {
+		t.Fatalf("updated = %q, want unchanged %q", got, updated)
+	}
 	logouts := upstream.loggedOut()
 	if source.GetString("backend_token") != "old-token" || source.GetString("auth_generation_id") != "concurrent-generation" || strings.Join(logouts, ",") != "new-token" {
 		t.Fatalf("source token=%q generation=%q logouts=%q", source.GetString("backend_token"), source.GetString("auth_generation_id"), logouts)
