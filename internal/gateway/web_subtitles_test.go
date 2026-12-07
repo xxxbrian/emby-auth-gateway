@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -48,17 +49,29 @@ func webContextCookie(t *testing.T, marker *webcontext.Manager, url string) *htt
 
 func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarness {
 	t.Helper()
+	return newSubtitleHarnessFull(t, enabled, unavailable, nil, false)
+}
+
+// newSubtitleHarnessFull replaces the advertised subtitle streams and can make
+// every subtitle index serve a document. Video and audio stay at indexes 0 and 1.
+func newSubtitleHarnessFull(t *testing.T, enabled, unavailable bool, subtitleStreams []any, documentEverywhere bool) *subtitleHarness {
+	t.Helper()
 	h := &subtitleHarness{}
+	if subtitleStreams == nil {
+		subtitleStreams = []any{
+			map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/2/0/Stream.vtt?api_key=backend-token"},
+			map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
+		}
+	}
 	media := func() map[string]any {
+		streams := append([]any{
+			map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
+			map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
+		}, subtitleStreams...)
 		return map[string]any{"Id": "source", "Container": "mkv", "Size": 16, "RunTimeTicks": 600000000,
 			"SupportsDirectPlay": true, "SupportsDirectStream": true, "SupportsTranscoding": false, "DefaultSubtitleStreamIndex": 2,
 			"DirectStreamUrl": "/Videos/item/original.mkv?api_key=backend-token", "HasSubtitles": true,
-			"MediaStreams": []any{
-				map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
-				map[string]any{"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
-				map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/2/0/Stream.vtt?api_key=backend-token"},
-				map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
-			}}
+			"MediaStreams": streams}
 	}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.requests.Add(1)
@@ -73,7 +86,9 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 				return
 			}
 			w.Header().Set("Content-Type", "text/vtt")
-			if strings.Contains(r.URL.Path, "/3/") {
+			// Index 2 stays empty unless the test asks for a document there, so
+			// the default fixture keeps its unavailable-track case.
+			if documentEverywhere || !strings.Contains(r.URL.Path, "/2/") {
 				_, _ = io.WriteString(w, captionVTT)
 			}
 		case strings.HasSuffix(r.URL.Path, "/original.mkv"):
@@ -504,5 +519,82 @@ func TestWebSubtitleFilteringSkipsNonSuccessResponses(t *testing.T) {
 	}
 	if probes.Load() != 0 {
 		t.Fatalf("error responses must not probe subtitle delivery upstream: %d probes", probes.Load())
+	}
+}
+
+// Emby language metadata reaches the projected label as one BCP 47 tag on the
+// surviving document path: string aliases normalize, script and region survive,
+// and unknown strings stay neutral. Absent or non-string metadata carries no tag
+// to normalize and is passed through as it arrived. Identity is the stream index,
+// and the track is delivered either way. The manager keeps the normalized tag
+// too, so a chi/zho/zh alias set lists as one language rather than three.
+func TestSubtitleLanguageAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		raw    any
+		absent bool
+		want   any
+	}{
+		{"primary subtag", "zh", false, "zh"}, {"ISO 639-2B", "chi", false, "zh"}, {"ISO 639-2T", "zho", false, "zh"},
+		{"mixed case", "ZH", false, "zh"}, {"ISO 639-1 english", "en", false, "en"}, {"ISO 639-2B english", "eng", false, "en"},
+		{"script", "zh-Hans", false, "zh-Hans"}, {"region", "pt-BR", false, "pt-BR"},
+		{"empty", "", false, "und"}, {"unspecified", "und", false, "und"}, {"unspecified with subtag", "und-Latn", false, "und"},
+		{"unparseable", "x", false, "und"},
+		{"absent", nil, true, nil}, {"numeric", 46, false, 46},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := map[string]any{"Type": "Subtitle", "Index": 5, "Codec": "subrip", "DisplayTitle": "Chinese (SUBRIP)", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/5/0/Stream.vtt?api_key=backend-token"}
+			if !tc.absent {
+				stream["Language"] = tc.raw
+			}
+			h := newSubtitleHarnessFull(t, true, false, []any{stream}, true)
+			media := h.info(t, "web-token", h.cookie, "")
+			var offered map[string]any
+			for _, raw := range media["MediaStreams"].([]any) {
+				if stream, ok := raw.(map[string]any); ok && stream["Type"] == "Subtitle" {
+					offered = stream
+				}
+			}
+			if offered == nil {
+				t.Fatalf("track with %#v was not offered", tc.raw)
+			}
+			got, present := offered["Language"]
+			if present != !tc.absent {
+				t.Fatalf("Language present=%v want=%v", present, !tc.absent)
+			}
+			if want, isString := tc.want.(string); isString {
+				if got != want {
+					t.Fatalf("Language = %#v, want %q", got, want)
+				}
+			} else if present && fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("Language = %#v, want the upstream value %#v", got, tc.want)
+			}
+			if offered["Index"] != float64(5) {
+				t.Fatalf("stream index changed: %#v", offered)
+			}
+			req := mustRequest(t, http.MethodGet, h.server.URL+"/emby"+offered["DeliveryUrl"].(string), nil)
+			req.AddCookie(h.cookie)
+			resp := do(t, req)
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "A working subtitle") {
+				t.Fatalf("delivered: %d %q", resp.StatusCode, body)
+			}
+			if tc.want != "zh" {
+				return
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				snapshot := h.manager.Snapshot()
+				if len(snapshot.Jobs) == 1 && len(snapshot.Jobs[0].Tracks) == 1 && snapshot.Jobs[0].Tracks[0].State == "ready" {
+					if language := snapshot.Jobs[0].Tracks[0].Language; language != "zh" {
+						t.Fatalf("track language = %q, want zh", language)
+					}
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			t.Fatalf("track did not reach ready: %#v", h.manager.Snapshot())
+		})
 	}
 }

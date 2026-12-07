@@ -427,6 +427,12 @@ func filterSubtitleStreams(streams []any, ready map[int]map[string]any) []any {
 		}
 		index, _ := int64Field(stream, "Index")
 		if visible := ready[int(index)]; visible != nil {
+			// The delivered metadata carries the normalized tag, so a client
+			// sees one spelling regardless of which alias Emby reported. Non-string
+			// metadata carries no tag to normalize and is left as it arrived.
+			if raw, ok := visible["Language"].(string); ok {
+				visible["Language"] = subtitles.NormalizeLanguage(raw)
+			}
 			out = append(out, visible)
 		}
 	}
@@ -468,6 +474,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		}
 		codec, _ := stream["Codec"].(string)
 		language, _ := stream["Language"].(string)
+		language = subtitles.NormalizeLanguage(language)
 		name, _ := stream["DisplayTitle"].(string)
 		external, _ := stream["IsExternal"].(bool)
 		input.Tracks = append(input.Tracks, subtitles.Track{Index: int(index), Codec: codec, Language: language, Name: name, External: external})

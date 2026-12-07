@@ -57,11 +57,20 @@ Each supported track is prepared from its own upstream document; an empty or
 invalid delivery stays hidden behind a preview budget.
 
 Only ready, currently authorized artifacts appear in Web `MediaStreams` and
-subtitle-presence indicators. Track indexes are preserved. Missing defaults or
+subtitle-presence indicators. Track indexes are preserved, and the projected
+`Language` is the upstream metadata with string aliases normalized to one BCP 47
+tag and script or region retained; absent or non-string metadata is passed
+through unchanged because identity is the stream index, not the language.
+Missing defaults or
 requests resolve to subtitles Off so subtitle failure does not independently
 reject audio/video negotiation. Availability can reappear on later metadata
 refresh. The vendor Web code is unchanged: there is no promise of a live update
 to an already-open subtitle menu or of immediate subtitles on a first visit.
+
+SRT cue text keeps the `i`, `b` and `u` emphasis tags WebVTT shares and escapes
+every other markup character, so a literal `<` or `&` in the source cannot open a
+tag or entity. Cue timing converts to WebVTT decimals and trailing cue settings
+are untouched; WebVTT and ASS/SSA documents pass through unchanged.
 
 HTTP delivery authenticates both the gateway session and a bounded opaque grant
 scoped to its owner, playback, item, source, and track. Even a cached upstream
