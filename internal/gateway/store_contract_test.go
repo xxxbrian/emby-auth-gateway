@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +29,19 @@ type storeContractFixture struct {
 	seedUpstream   func(t *testing.T) string
 	disableUser    func(t *testing.T, id string)
 	addRouteRule   func(t *testing.T, r routepolicy.Rule)
+}
+
+type cancelOnContextCheck struct {
+	context.Context
+	cancel          context.CancelFunc
+	checksRemaining atomic.Int32
+}
+
+func (c *cancelOnContextCheck) Err() error {
+	if c.checksRemaining.Add(-1) == 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
 }
 
 func TestStoreContractParity(t *testing.T) {
@@ -197,7 +212,8 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "hidden", ItemType: "EPISODE", SeriesID: "s1", SeasonID: "se1", PlaybackPositionTicks: 20, HideFromResume: true, UpdatedAt: t2},
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "orphan", ItemType: "Episode", SeriesID: "s1", SeasonID: "se1", Played: true, IsFavorite: true, PlaybackPositionTicks: 30, OrphanedAt: &t1, LastPlayedDate: &t3, UpdatedAt: t1},
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "container", ItemType: "sErIeS", SeriesID: "s1", SeasonID: "se1", Played: true, IsFavorite: true, PlaybackPositionTicks: 40, LastPlayedDate: &t3, UpdatedAt: t3},
-			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "container-only", ItemType: "Series", SeriesID: "s-only", Played: true, UpdatedAt: t1},
+			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "container-only", ItemType: "sEaSoN", SeriesID: "s-only", Played: true, PlaybackPositionTicks: 45, UpdatedAt: t1},
+			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "long-s", ItemType: "ſeries", SeriesID: "s1", SeasonID: "se1", Played: true, IsFavorite: true, PlaybackPositionTicks: 50, UpdatedAt: t2.Add(30 * time.Second)},
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "unscoped", ItemType: "Episode", Played: true, UpdatedAt: t1.Add(-time.Minute)},
 			{GatewayUserID: f.bobID, SyntheticUserID: "syn-bob", ItemID: "bob-ep", ItemType: "Episode", SeriesID: "s1", SeasonID: "se1", Played: true, IsFavorite: true, PlaybackPositionTicks: 50, UpdatedAt: t3},
 		} {
@@ -211,18 +227,20 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		if ids["legacy"] < ids["orphan"] {
 			slices.Reverse(orphans)
 		}
+		orphans = append([]string{"long-s"}, orphans...)
 		yes, no := true, false
 		for _, tc := range []struct {
 			name   string
 			filter domain.PlaybackStateFilter
 			want   []string
 		}{
-			{"scoped", domain.PlaybackStateFilter{SeriesID: "s1", SeasonID: "se1"}, []string{"container", "hidden", "legacy"}},
-			{"resumable", domain.PlaybackStateFilter{Resumable: &yes, Played: &yes, Favorite: &yes, SeriesID: "s1", SeasonID: "se1"}, []string{"legacy"}},
+			{"scoped", domain.PlaybackStateFilter{SeriesID: "s1", SeasonID: "se1"}, []string{"container", "long-s", "hidden", "legacy"}},
+			{"resumable", domain.PlaybackStateFilter{Resumable: &yes, Played: &yes, Favorite: &yes, SeriesID: "s1", SeasonID: "se1"}, []string{"long-s", "legacy"}},
 			{"orphans", domain.PlaybackStateFilter{Resumable: &yes, IncludeOrphaned: true}, orphans},
 			{"non_resumable", domain.PlaybackStateFilter{Resumable: &no, SeriesID: "s1", SeasonID: "se1"}, []string{"container", "hidden"}},
 			{"containers", domain.PlaybackStateFilter{Played: &no, IncludeContainerCandidates: true, SeriesID: "s1"}, []string{"container", "hidden", "legacy"}},
-			{"unscoped", domain.PlaybackStateFilter{Played: &yes, SeriesID: "s1", SeasonID: "se1", IncludeUnscoped: true}, []string{"container", "legacy", "unscoped"}},
+			{"season_container", domain.PlaybackStateFilter{Played: &no, Resumable: &no, IncludeContainerCandidates: true, SeriesID: "s-only"}, []string{"container-only"}},
+			{"unscoped", domain.PlaybackStateFilter{Played: &yes, SeriesID: "s1", SeasonID: "se1", IncludeUnscoped: true}, []string{"container", "long-s", "legacy", "unscoped"}},
 		} {
 			rows, err := f.store.ListPlaybackStates(ctx, f.aliceID, tc.filter)
 			if err != nil {
@@ -259,15 +277,14 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		if _, err := f.store.FindPlaybackState(ctx, f.aliceID, "missing-row"); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("resolution created missing row: err=%v", err)
 		}
-		itemIDs := []string{"legacy", "hidden"}
 		for _, batch := range []struct {
 			name  string
-			write func(context.Context, func(*domain.PlaybackState)) error
+			write func(context.Context, []string, func(*domain.PlaybackState)) error
 		}{
-			{"resolve", func(ctx context.Context, resolve func(*domain.PlaybackState)) error {
+			{"resolve", func(ctx context.Context, itemIDs []string, resolve func(*domain.PlaybackState)) error {
 				return f.store.UpdatePlaybackResolutions(ctx, f.aliceID, itemIDs, resolve)
 			}},
-			{"mark_played", func(ctx context.Context, resolve func(*domain.PlaybackState)) error {
+			{"mark_played", func(ctx context.Context, itemIDs []string, resolve func(*domain.PlaybackState)) error {
 				return f.store.SetEpisodesPlayed(ctx, f.aliceID, itemIDs, true, func(state *domain.PlaybackState) error {
 					resolve(state)
 					return nil
@@ -277,7 +294,7 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 			t.Run(batch.name+"_rolls_back_on_cancel", func(t *testing.T) {
 				canceled, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				err := batch.write(canceled, func(state *domain.PlaybackState) {
+				err := batch.write(canceled, []string{"legacy", "hidden"}, func(state *domain.PlaybackState) {
 					state.ItemName = "canceled"
 					if state.ItemID == "hidden" {
 						cancel()
@@ -290,6 +307,33 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 					state, err := f.store.FindPlaybackState(t.Context(), f.aliceID, itemID)
 					if err != nil || state == nil || state.ItemName != wantName || state.Played != (itemID == "legacy") {
 						t.Fatalf("item %q after canceled batch = %+v, err=%v", itemID, state, err)
+					}
+				}
+			})
+			t.Run(batch.name+"_orphan_pointer_persistence", func(t *testing.T) {
+				itemID, ctx := "orphan-"+batch.name, t.Context()
+				if _, err := f.store.UpdatePlaybackState(ctx, f.aliceID, itemID, func(state *domain.PlaybackState) {
+					state.SyntheticUserID, state.Played, state.OrphanedAt = "syn-alice", true, &t1
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for _, replace := range []bool{false, true} {
+					orphanedAt, seenAt := t1, t2
+					if err := batch.write(ctx, []string{itemID}, func(state *domain.PlaybackState) {
+						state.LastSeenAt = &seenAt
+						if replace {
+							state.OrphanedAt = &orphanedAt
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+					orphanedAt, seenAt = t3, t3
+					state, err := f.store.FindPlaybackState(ctx, f.aliceID, itemID)
+					if err != nil || state.OrphanedAt == nil || !state.OrphanedAt.Equal(t1) {
+						t.Fatalf("replace orphan pointer %t: state = %+v, err=%v", replace, state, err)
+					}
+					if seen := state.LastSeenAt; (!replace && seen != nil) || (replace && (seen == nil || !seen.Equal(t2))) {
+						t.Errorf("replace orphan pointer %t: last_seen_at = %v", replace, seen)
 					}
 				}
 			})
@@ -310,15 +354,62 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		if h2, err := f.store.FindPlaybackState(ctx, f.aliceID, "hidden"); err != nil || h2.Played || h2.PlayedPercentage != nil || h2.LastPlayedDate == nil || !h2.LastPlayedDate.Equal(*h.LastPlayedDate) {
 			t.Fatalf("SetEpisodesPlayed(false) = %+v, err=%v", h2, err)
 		}
+		t.Run("mark_played_keeps_committed_chunk", func(t *testing.T) {
+			ctx := t.Context()
+			itemIDs := make([]string, 51)
+			for index := range itemIDs {
+				itemIDs[index] = "chunk-episode-" + strconv.Itoa(index+1)
+			}
+			rejectedID := itemIDs[50]
+			resolveErr := errors.New("resolver failed")
+			err := f.store.SetEpisodesPlayed(ctx, f.aliceID, itemIDs, true, func(state *domain.PlaybackState) error {
+				if state.ItemID == rejectedID {
+					return resolveErr
+				}
+				state.SyntheticUserID, state.ItemType = "syn-alice", "Episode"
+				return nil
+			})
+			if !errors.Is(err, resolveErr) {
+				t.Fatalf("batch error = %v, want %v", err, resolveErr)
+			}
+			states, err := f.store.ListPlaybackStatesByItemIDs(ctx, f.aliceID, itemIDs)
+			if err != nil || len(states) != 50 {
+				t.Fatalf("committed states = %d, err=%v, want 50 states", len(states), err)
+			}
+			for _, itemID := range itemIDs[:50] {
+				if state := states[itemID]; state == nil || !state.Played || state.PlayCount != 1 {
+					t.Fatalf("committed state for %q = %+v", itemID, state)
+				}
+			}
+		})
+		rejectedID := strings.Repeat("a", 81)
 		if err := f.store.SaveItemChildCounts(ctx, []domain.ItemChildCount{
-			{ItemID: strings.Repeat("a", 81), ChildCount: 1}, {ItemID: "show-1", ChildCount: 10},
+			{ItemID: rejectedID, ChildCount: 1}, {ItemID: "show-1", ChildCount: 10},
 			{ItemID: "", ChildCount: 1}, {ItemID: "bad", ChildCount: 0}, {ItemID: "show-1", ChildCount: 15},
 		}); err == nil {
 			t.Fatal("overlong item_id SaveItemChildCounts returned nil")
 		}
-		if counts, err := f.store.ListItemChildCounts(ctx, []string{"show-1", "bad"}); err != nil || len(counts) != 1 || counts["show-1"].ChildCount != 15 {
+		if counts, err := f.store.ListItemChildCounts(ctx, []string{rejectedID, "show-1", "bad"}); err != nil || len(counts) != 1 || counts["show-1"].ChildCount != 15 {
 			t.Fatalf("child counts = %+v, err=%v", counts, err)
 		}
+		t.Run("child_counts_roll_back_on_cancel", func(t *testing.T) {
+			ctx := t.Context()
+			canceled, cancel := context.WithCancel(ctx)
+			defer cancel()
+			batch := []domain.ItemChildCount{
+				{ItemID: rejectedID, ChildCount: 1},
+				{ItemID: "show-1", ChildCount: 20},
+				{ItemID: "show-2", ChildCount: 5},
+			}
+			cancelAtCommit := &cancelOnContextCheck{Context: canceled, cancel: cancel}
+			cancelAtCommit.checksRemaining.Store(int32(len(batch) + 2))
+			if err := f.store.SaveItemChildCounts(cancelAtCommit, batch); !errors.Is(err, context.Canceled) {
+				t.Errorf("child count batch error = %v, want context.Canceled", err)
+			}
+			if counts, err := f.store.ListItemChildCounts(ctx, []string{rejectedID, "show-1", "show-2"}); err != nil || len(counts) != 1 || counts["show-1"].ChildCount != 15 {
+				t.Fatalf("child counts after cancellation = %+v, err=%v", counts, err)
+			}
+		})
 	})
 
 	t.Run("upstream_auth_sessions_and_routes", func(t *testing.T) {
@@ -346,20 +437,31 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 			t.Fatalf("stale failure err = %v", err)
 		}
 		authenticatedAt := at.Add(time.Minute).In(time.FixedZone("offset", 3600))
+		start := make(chan struct{})
 		results := make(chan error, 2)
 		for _, gen := range []string{"gen-a", "gen-b"} {
 			go func() {
+				<-start
 				results <- f.store.CompareAndSwapUpstreamAuth(ctx, domain.UpstreamAuthUpdate{
 					SourceID: sourceID, GenerationID: gen, DeviceID: "dev-2", BackendUserID: "bu", BackendToken: "tok", AuthenticatedAt: authenticatedAt,
 				})
 			}()
 		}
+		close(start)
 		first, second := <-results, <-results
 		if first == nil {
 			first, second = second, first
 		}
 		if !errors.Is(first, domain.ErrUpstreamAuthConflict) || second != nil {
 			t.Fatalf("CAS results = (%v, %v), want one success and one conflict", first, second)
+		}
+		afterCAS, err := f.store.LoadDefaultUpstreamRuntime(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		primary, err := afterCAS.DefaultEndpoint()
+		if err != nil || primary.BaseURL != "https://emby.example" || afterCAS.Source.ServerID != "server" {
+			t.Fatalf("after CAS, primary = %+v, server ID = %q, err=%v", primary, afterCAS.Source.ServerID, err)
 		}
 		if err := f.store.UpdateUpstreamServerInfo(ctx, domain.UpstreamServerInfoUpdate{SourceID: sourceID, ServerID: "server", ServerName: "new name", CheckedAt: at}); err != nil {
 			t.Fatal(err)
@@ -389,10 +491,21 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 			t.Fatalf("bad password err = %v", err)
 		}
 		tokenHash := HashToken("contract-token")
-		if err := f.store.SaveSession(ctx, &domain.Session{
+		session := domain.Session{
 			GatewayTokenHash: tokenHash, GatewayUserID: f.aliceID, GatewayUsername: "alice",
 			SyntheticUserID: "syn-alice", ExpiresAt: time.Now().UTC().Add(time.Hour),
-		}, user.AuthFingerprint); err != nil {
+		}
+		t.Run("missing_user_session_save", func(t *testing.T) {
+			missing := session
+			missing.GatewayTokenHash, missing.GatewayUserID = HashToken("missing-user-token"), "missing-user"
+			if err := f.store.SaveSession(t.Context(), &missing, user.AuthFingerprint); !errors.Is(err, domain.ErrInvalidCredentials) {
+				t.Errorf("missing-user save error = %v, want ErrInvalidCredentials", err)
+			}
+			if exists, err := f.store.SessionTokenExists(t.Context(), missing.GatewayTokenHash); err != nil || exists {
+				t.Fatalf("missing-user token exists = %t, err=%v", exists, err)
+			}
+		})
+		if err := f.store.SaveSession(ctx, &session, user.AuthFingerprint); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.store.RevokeSession(ctx, tokenHash); err != nil {

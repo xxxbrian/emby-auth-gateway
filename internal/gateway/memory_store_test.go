@@ -349,7 +349,7 @@ func (m *MemoryStore) UpdatePlaybackResolutions(ctx context.Context, gatewayUser
 		key := playbackStateKey(gatewayUserID, id)
 		if saved := cmp.Or(staged[key], m.PlaybackStates[key]); saved != nil {
 			state := saved.Clone()
-			before := state.Clone()
+			before := state
 			resolve(&state)
 			if state.ItemResolutionChangedFrom(before) {
 				state.BoundDisplayNames(before)
@@ -369,6 +369,15 @@ func (m *MemoryStore) UpdatePlaybackResolutions(ctx context.Context, gatewayUser
 }
 
 func (m *MemoryStore) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*domain.PlaybackState) error) error {
+	for batch := range slices.Chunk(itemIDs, 50) {
+		if err := m.setEpisodesPlayedBatch(ctx, gatewayUserID, batch, played, resolve); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) setEpisodesPlayedBatch(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*domain.PlaybackState) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -391,7 +400,7 @@ func (m *MemoryStore) SetEpisodesPlayed(ctx context.Context, gatewayUserID strin
 		if existing != nil {
 			state = existing.Clone()
 		}
-		before := state.Clone()
+		before := state
 		if err := resolve(&state); err != nil {
 			return err
 		}
@@ -494,9 +503,7 @@ func (m *MemoryStore) SaveItemChildCounts(ctx context.Context, counts []domain.I
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.ItemChildCounts == nil {
-		m.ItemChildCounts = map[string]domain.ItemChildCount{}
-	}
+	staged := make(map[string]domain.ItemChildCount, len(deduped))
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	var firstErr error
 	for _, count := range deduped {
@@ -509,15 +516,25 @@ func (m *MemoryStore) SaveItemChildCounts(ctx context.Context, counts []domain.I
 			}
 			continue
 		}
-		if m.ItemChildCounts[itemChildCountKey(count.ItemID)].ChildCount == count.ChildCount {
+		key := itemChildCountKey(count.ItemID)
+		if m.ItemChildCounts[key].ChildCount == count.ChildCount {
 			continue
 		}
 		if count.UpdatedAt.IsZero() {
 			count.UpdatedAt = now
 		}
-		m.ItemChildCounts[itemChildCountKey(count.ItemID)] = count
+		staged[key] = count
 	}
-	return cmp.Or(ctx.Err(), firstErr)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.ItemChildCounts == nil {
+		m.ItemChildCounts = map[string]domain.ItemChildCount{}
+	}
+	for key, count := range staged {
+		m.ItemChildCounts[key] = count
+	}
+	return firstErr
 }
 
 func playbackIDSet(ids []string) map[string]bool {
@@ -628,10 +645,9 @@ func (m *MemoryStore) SaveSession(ctx context.Context, session *domain.Session, 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if user, ok := m.Users[session.GatewayUserID]; ok {
-		if !user.Enabled || (user.AuthFingerprint != "" && user.AuthFingerprint != authFingerprint) {
-			return domain.ErrInvalidCredentials
-		}
+	user, ok := m.Users[session.GatewayUserID]
+	if !ok || !user.Enabled || (user.AuthFingerprint != "" && user.AuthFingerprint != authFingerprint) {
+		return domain.ErrInvalidCredentials
 	}
 	copySession := cloneSession(*session)
 	m.Sessions[session.GatewayTokenHash] = &copySession

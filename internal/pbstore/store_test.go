@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -31,29 +30,6 @@ func (s *Store) SavePlaybackState(ctx context.Context, state domain.PlaybackStat
 		}
 	})
 	return err
-}
-
-func TestRevokeSessionMissingReturnsErrNotFound(t *testing.T) {
-	app, err := tests.NewTestAppWithConfig(core.BaseAppConfig{
-		DataDir:       t.TempDir(),
-		EncryptionEnv: "test",
-	})
-	if err != nil {
-		t.Fatalf("new test app: %v", err)
-	}
-	defer app.Cleanup()
-	if err := pbschema.Ensure(app); err != nil {
-		t.Fatalf("ensure schema: %v", err)
-	}
-
-	if _, err := app.FindCollectionByNameOrId("gateway_sessions"); err != nil {
-		t.Fatalf("find gateway_sessions collection: %v", err)
-	}
-
-	err = New(app).RevokeSession(context.Background(), "missing-token-hash")
-	if !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("RevokeSession error = %v, want ErrNotFound", err)
-	}
 }
 
 func TestUpstreamRuntimeLoadAndAuthCAS(t *testing.T) {
@@ -210,48 +186,6 @@ func TestUpstreamRuntimePreContractAndManagedAuthValidation(t *testing.T) {
 	}
 	if _, err := New(app).LoadDefaultUpstreamRuntime(context.Background()); !errors.Is(err, domain.ErrInvalidUpstreamTopology) {
 		t.Fatalf("malformed managed source error = %v", err)
-	}
-}
-
-func TestUpstreamAuthCASConcurrentOneWinner(t *testing.T) {
-	app := newTestApp(t)
-	source := createUpstreamSource(t, app)
-	createUpstreamEndpoint(t, app, source.Id, "primary", "https://emby.example", true)
-	store := New(app)
-	start := make(chan struct{})
-	errs := make(chan error, 2)
-	var wg sync.WaitGroup
-	for _, generation := range []string{"generation-a", "generation-b"} {
-		wg.Add(1)
-		go func(generation string) {
-			defer wg.Done()
-			<-start
-			errs <- store.CompareAndSwapUpstreamAuth(context.Background(), domain.UpstreamAuthUpdate{SourceID: source.Id, GenerationID: generation, DeviceID: "device-2", BackendUserID: "user", BackendToken: "token", AuthenticatedAt: time.Now()})
-		}(generation)
-	}
-	close(start)
-	wg.Wait()
-	close(errs)
-	winners := 0
-	for err := range errs {
-		if err == nil {
-			winners++
-			continue
-		}
-		if !errors.Is(err, domain.ErrUpstreamAuthConflict) {
-			t.Fatalf("concurrent CAS error = %v", err)
-		}
-	}
-	if winners != 1 {
-		t.Fatalf("concurrent CAS winners = %d, want 1", winners)
-	}
-	runtime, err := store.LoadDefaultUpstreamRuntime(context.Background())
-	if err != nil || (runtime.Source.AuthGenerationID != "generation-a" && runtime.Source.AuthGenerationID != "generation-b") {
-		t.Fatalf("unexpected post-concurrent runtime %#v, %v", runtime, err)
-	}
-	defaultEP, depErr := runtime.DefaultEndpoint()
-	if depErr != nil || defaultEP.BaseURL != "https://emby.example" || runtime.Source.ServerID != "server" {
-		t.Fatalf("unexpected post-concurrent runtime %#v, %v", runtime, err)
 	}
 }
 

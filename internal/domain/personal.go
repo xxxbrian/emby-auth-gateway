@@ -10,7 +10,8 @@ const ItemChildCountItemIDMaxLength = 80
 
 // IsPlaybackContainer reports whether itemType aggregates child episode state.
 func IsPlaybackContainer(itemType string) bool {
-	return strings.EqualFold(itemType, "Series") || strings.EqualFold(itemType, "Season")
+	itemType = strings.ToLower(itemType)
+	return itemType == "series" || itemType == "season"
 }
 
 type PlaybackState struct {
@@ -89,7 +90,7 @@ func ComparePlaybackStatesDesc(a, b PlaybackState) int {
 }
 
 func (after PlaybackState) ItemResolutionChangedFrom(before PlaybackState) bool {
-	if !equalOptionalTime(before.OrphanedAt, after.OrphanedAt) || before.SyntheticUserID != after.SyntheticUserID {
+	if before.OrphanedAt != after.OrphanedAt || before.SyntheticUserID != after.SyntheticUserID {
 		return true
 	}
 	after.BoundDisplayNames(before)
@@ -148,13 +149,6 @@ func cloneTimePtr(t *time.Time) *time.Time {
 	}
 	v := *t
 	return &v
-}
-
-func equalOptionalTime(a, b *time.Time) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.Equal(*b)
 }
 
 type PlaybackAggregate struct {
