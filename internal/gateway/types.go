@@ -55,12 +55,14 @@ type Store interface {
 	ListRouteRules(ctx context.Context) ([]RouteRule, error)
 	FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error)
 	ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*PlaybackState, error)
+	// UpdatePlaybackResolutions resolves existing rows against current state and writes only identity metadata.
+	UpdatePlaybackResolutions(ctx context.Context, gatewayUserID string, itemIDs []string, resolve func(*PlaybackState)) error
 	SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*PlaybackState) error) error
 	ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (PlaybackAggregates, error)
 	ListItemChildCounts(ctx context.Context, itemIDs []string) (map[string]ItemChildCount, error)
 	SaveItemChildCount(ctx context.Context, count ItemChildCount) error
 	// SaveItemChildCounts upserts many child-count rows. Invalid entries (empty id or count<=0) are skipped.
-	// Implementations should minimize store round-trips (batch load existing, then save).
+	// Unchanged counts retain their timestamps.
 	SaveItemChildCounts(ctx context.Context, counts []ItemChildCount) error
 	ListPlaybackStates(ctx context.Context, gatewayUserID string, filter PlaybackStateFilter) ([]PlaybackState, error)
 	// UpdatePlaybackState writes only the changes from an I/O-free mutation of current state.
@@ -411,6 +413,9 @@ type PlaybackStateFilter struct {
 	SeriesID        string
 	SeasonID        string
 	IncludeOrphaned bool
+
+	IncludeUnscoped            bool
+	IncludeContainerCandidates bool
 }
 
 func (s PlaybackState) IsResumable() bool {

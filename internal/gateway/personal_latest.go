@@ -36,9 +36,9 @@ func (s *Server) writeLatestItems(ex *proxyExchange) {
 		}
 		playedSet = playbackStateSet(states)
 	}
-	status := http.StatusOK
-	items := []any{}
-	for requestLimit := limit; requestLimit <= latestBackfillLimit; requestLimit *= 3 {
+	states := map[string]*PlaybackState{}
+	counts := newPageChildCounts()
+	for requestLimit := limit; ; requestLimit = min(requestLimit*3, latestBackfillLimit) {
 		q.Set("Limit", strconv.Itoa(requestLimit))
 		value, backendStatus, upstream, err := s.fetchBackendJSON(ctx, ex, ex.route.escapedRel, q.Encode())
 		if err != nil {
@@ -50,36 +50,45 @@ func (s *Server) writeLatestItems(ex *proxyExchange) {
 			writePersonalError(w, "latest unavailable", errPersonalUpstream)
 			return
 		}
-		status = backendStatus
-		learnChildCountsFromItems(ctx, s.store, session, extracted)
-		kept := make([]any, 0, limit)
-		for _, item := range extracted {
+		candidates := slices.DeleteFunc(extracted, func(item map[string]any) bool {
 			id, _ := stringField(item, "Id")
-			if id != "" && playedSet[id] {
-				continue
-			}
-			value, err := s.rewriteAndOverlayJSON(ctx, ex.forUpstream(upstream), item)
-			if err != nil {
-				writePersonalError(w, "latest unavailable", fmt.Errorf("%w: overlay latest item: %w", ErrStoreUnavailable, err))
+			return playedSet[id]
+		})
+		if len(pq.filters) == 0 {
+			candidates = candidates[:min(limit, len(candidates))]
+		}
+		entries, err := s.reconcilePageItems(ctx, ex.forUpstream(upstream), candidates, states)
+		if err != nil {
+			writePersonalError(w, "latest unavailable", fmt.Errorf("%w: load latest playback state: %w", ErrStoreUnavailable, err))
+			return
+		}
+		items := resolvedItemMaps(entries)
+		aggregates, err := s.aggregatesForItems(ctx, ex, items)
+		if err != nil {
+			writePersonalError(w, "latest unavailable", err)
+			return
+		}
+		if len(pq.filters) > 0 {
+			if err := counts.resolveMembership(ctx, ex.forUpstream(upstream), items, aggregates, true); err != nil {
+				writePersonalError(w, "latest unavailable", err)
 				return
 			}
-			rewritten := value.(map[string]any)
-			if len(pq.filters) > 0 {
-				data, _ := mapField(rewritten, "UserData")
-				played, _ := boolField(data, "Played")
-				if id == "" || !pq.matchesState(PlaybackState{Played: played}) {
-					continue
+			entries = slices.DeleteFunc(entries, func(entry resolvedItem) bool {
+				id, _ := stringField(entry.item, "Id")
+				played := entry.state != nil && entry.state.Played
+				if aggregate := aggregateForItem(entry.item, id, aggregates); aggregate != nil && aggregate.KnownItemCount > 0 {
+					total := counts.episodeTotal(entry.item)
+					played = total > 0 && aggregate.PlayedCount >= total
 				}
-			}
-			kept = append(kept, rewritten)
-			if len(kept) >= limit {
-				break
-			}
+				return id == "" || !pq.matchesState(PlaybackState{Played: played})
+			})
 		}
-		items = kept
-		if len(items) >= limit || len(extracted) < requestLimit {
-			break
+		if len(entries) >= limit || len(extracted) < requestLimit || requestLimit == latestBackfillLimit {
+			entries = entries[:min(limit, len(entries))]
+			counts.apply(ctx, ex, resolvedItemMaps(entries), &aggregates, true)
+			counts.save(ctx, s.store)
+			writeJSON(w, backendStatus, s.rewritePersonalPage(ctx, ex, entries, aggregates))
+			return
 		}
 	}
-	writeJSON(w, status, items)
 }

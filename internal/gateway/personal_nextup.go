@@ -24,15 +24,10 @@ type nextUpResult struct {
 	recency  time.Time
 }
 
-type nextUpIdentityChange struct {
-	before PlaybackState
-	item   map[string]any
-}
-
 type nextUpScan struct {
 	now     time.Time
 	states  map[string]*PlaybackState
-	changes []nextUpIdentityChange
+	changes map[string][]map[string]any
 	counts  []ItemChildCount
 }
 
@@ -74,10 +69,9 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			break
 		}
 		ex = ex.forUpstream(upstream)
-		scan := nextUpScan{now: time.Now().UTC(), states: make(map[string]*PlaybackState, len(states))}
 		working := slices.Clone(states)
-		for index := range working {
-			scan.states[working[index].ItemID] = &working[index]
+		scan := nextUpScan{
+			now: time.Now().UTC(), states: playbackStatesByID(working), changes: map[string][]map[string]any{},
 		}
 		series := []string{seriesID}
 		if seriesID == "" {
@@ -98,16 +92,28 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			upstream = snapshot
 			continue
 		}
-		for _, change := range scan.changes {
+		var persisted map[string]*PlaybackState
+		if len(scan.changes) != 0 {
+			ids := slices.Sorted(maps.Keys(scan.changes))
+			persisted = make(map[string]*PlaybackState, len(ids))
+			if err := s.store.UpdatePlaybackResolutions(ctx, ex.session.GatewayUserID, ids, func(current *PlaybackState) {
+				for _, item := range scan.changes[current.ItemID] {
+					applyReadResolution(current, item, scan.now, ex.session.SyntheticUserID, PlaybackState.ItemResolutionChangedFrom)
+				}
+				persisted[current.ItemID] = current
+			}); err != nil {
+				persisted = nil
+			}
+		}
+		for id := range scan.changes {
 			if ctx.Err() != nil {
 				return empty, 0
 			}
-			id := change.before.ItemID
-			if _, err := s.reconcileReadState(ctx, &change.before, change.item, change.item != nil, scan.now); err != nil {
+			if persisted == nil {
 				s.noteOverlayFailure(ctx, ex)
 				delete(scan.states, id)
 			} else {
-				scan.states[id] = &change.before
+				scan.states[id] = persisted[id]
 			}
 		}
 		if len(scan.counts) != 0 && ctx.Err() == nil {
@@ -121,7 +127,8 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			}
 			items[index] = rewrite.rewriteJSONValue(item).(map[string]any)
 			if isBaseItemJSON(item) {
-				s.overlayUserData(items[index:index+1], ex.session, scan.states, PlaybackAggregates{})
+				id, _ := stringField(items[index], "Id")
+				overlayItemUserData(items[index], scan.states[id], PlaybackAggregates{})
 			}
 		}
 		return items, total
@@ -178,7 +185,7 @@ func (scan *nextUpScan) observe(state *PlaybackState, item map[string]any) {
 	before := *state
 	reconcileResolvedItem(state, item, item != nil, scan.now)
 	if state.ItemResolutionChangedFrom(before) {
-		scan.changes = append(scan.changes, nextUpIdentityChange{before: before, item: item})
+		scan.changes[state.ItemID] = append(scan.changes[state.ItemID], item)
 	}
 }
 

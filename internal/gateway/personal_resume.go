@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"net/http"
+	"slices"
 	"sort"
 )
 
@@ -12,7 +13,8 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 		return
 	}
 	resumable := true
-	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, PlaybackStateFilter{Resumable: &resumable, IncludeOrphaned: true})
+	filter := PlaybackStateFilter{Resumable: &resumable, IncludeOrphaned: true}
+	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, filter)
 	if err != nil {
 		http.Error(w, "resume unavailable", http.StatusInternalServerError)
 		return
@@ -21,48 +23,36 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 		return stateRecency(states[i]).After(stateRecency(states[j]))
 	})
 	requestQuery := resolutionQueryKeys(r.URL.Query())
-	resolved, err := s.resolveItemsByID(r.Context(), ex, itemResolutionRequest{
-		ids:              playbackStateIDs(states),
-		query:            requestQuery,
-		includeScope:     true,
-		learnChildCounts: true,
+	page := localPageFromQuery(r.URL.Query())
+	paged, total, err := s.resolveCandidatePage(ex, page, itemResolutionRequest{
+		ids:         playbackStateIDs(states),
+		query:       requestQuery,
+		preloaded:   playbackStatesByID(states),
+		stateFilter: filter,
 		match: func(item map[string]any) bool {
 			return itemMatchesResolutionQuery(item, requestQuery)
 		},
+	}, func(entries []resolvedItem) ([]resolvedItem, error) {
+		entries = slices.Clone(entries)
+		slices.SortStableFunc(entries, func(left, right resolvedItem) int {
+			return stateRecency(*right.state).Compare(stateRecency(*left.state))
+		})
+		seenSeries := map[string]bool{}
+		return slices.DeleteFunc(entries, func(entry resolvedItem) bool {
+			if entry.outcome != resolutionKeep || !entry.state.IsResumable() {
+				return true
+			}
+			seriesID, _ := stringField(entry.item, "SeriesId")
+			if seriesID != "" && seenSeries[seriesID] {
+				return true
+			}
+			seenSeries[seriesID] = true
+			return false
+		}), nil
 	})
 	if err != nil {
 		writePersonalError(w, "resume unavailable", err)
 		return
 	}
-	items := make([]any, 0, len(resolved))
-	for _, entry := range resolved {
-		if !entry.state.IsResumable() {
-			continue
-		}
-		rewritten := s.rewriteProxyJSON(r.Context(), ex.forUpstream(entry.upstream), entry.item)
-		if m, ok := rewritten.(map[string]any); ok {
-			items = append(items, m)
-		}
-	}
-	items = groupResumeItems(items)
-	page := localPageFromQuery(r.URL.Query())
-	paged, total := pageSlice(items, page)
-	writeJSON(w, http.StatusOK, map[string]any{"Items": paged, "TotalRecordCount": total, "StartIndex": page.start})
-}
-
-func groupResumeItems(items []any) []any {
-	grouped := make([]any, 0, len(items))
-	seenSeries := map[string]bool{}
-	for _, item := range items {
-		if m, ok := item.(map[string]any); ok {
-			if seriesID, _ := stringField(m, "SeriesId"); seriesID != "" {
-				if seenSeries[seriesID] {
-					continue
-				}
-				seenSeries[seriesID] = true
-			}
-		}
-		grouped = append(grouped, item)
-	}
-	return grouped
+	s.writeCandidatePage(ex, page, paged, total, newPageChildCounts(), PlaybackAggregates{})
 }
