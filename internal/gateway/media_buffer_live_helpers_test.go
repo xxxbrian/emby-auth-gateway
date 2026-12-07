@@ -32,39 +32,36 @@ func (s *mediaBufferLiveState) completedAt() time.Time {
 	return s.completedAtMS(s.clock.nowMS())
 }
 
+// Test-only guarded setter: production publishes through the PreTerminal
+// variants from the copy loop, which already knows the state is live.
 func (s *mediaBufferLiveState) projectAllocation(target, owned, debt int64) {
-	if s == nil || s.terminal.Load() {
-		return
+	if s != nil && !s.terminal.Load() {
+		s.projectAllocationPreTerminal(target, owned, debt)
 	}
-	s.projectAllocationPreTerminal(target, owned, debt)
 }
 
 func (s *mediaBufferLiveState) projectBlocker(blocker telemetry.MediaBufferAllocationBlocker) {
-	if s == nil || s.terminal.Load() {
-		return
+	if s != nil && !s.terminal.Load() {
+		s.projectBlockerPreTerminal(blocker)
 	}
-	s.projectBlockerPreTerminal(blocker)
 }
 
 func (s *mediaBufferLiveState) setQueued(bytes int64) {
-	if s == nil || s.terminal.Load() {
-		return
+	if s != nil && !s.terminal.Load() {
+		s.setQueuedPreTerminal(bytes)
 	}
-	s.setQueuedPreTerminal(bytes)
 }
 
 func (s *mediaBufferLiveState) setWriting(bytes int64) {
-	if s == nil || s.terminal.Load() {
-		return
+	if s != nil && !s.terminal.Load() {
+		s.setWritingPreTerminal(bytes)
 	}
-	s.setWritingPreTerminal(bytes)
 }
 
 func (s *mediaBufferLiveState) markTerminal() {
-	if s == nil {
-		return
+	if s != nil {
+		s.markTerminalAt(s.clock.nowMS())
 	}
-	s.markTerminalAt(s.clock.nowMS())
 }
 
 // requestSnapshot is the test-only read of a request's controller state.

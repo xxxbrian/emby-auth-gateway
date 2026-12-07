@@ -76,41 +76,40 @@ func (s *Server) probeUpstreamPublic(ctx context.Context, runtime *UpstreamRunti
 // One public probe serves both the metadata refresh and the anonymous image
 // namespace validation that follows it; startup runs this instead of a separate
 // ValidateAnonymousImageNamespace so /System/Info/Public is hit once.
+//
+// The two results are independent. A failed metadata write still records a
+// namespace proven by the same probe, and namespace validation keeps its own
+// static/mismatch/transient classification, so anonymous images stay available
+// for a healthy origin and fail closed otherwise.
 func (s *Server) RefreshUpstreamServerInfo(ctx context.Context) error {
 	s.anonymousImages.validateMu.Lock()
 	defer s.anonymousImages.validateMu.Unlock()
-	var refreshErr error
-	namespaceKey := anonymousImageNamespaceKey{}
-	namespaceKeyValid := false
+	writeErr, validationErr := s.refreshUpstreamServerInfoLocked(ctx)
+	return errors.Join(writeErr, validationErr)
+}
+
+// refreshUpstreamServerInfoLocked runs one probe and reports the metadata write
+// error separately from the namespace validation error. Callers must hold the
+// namespace validate lock.
+func (s *Server) refreshUpstreamServerInfoLocked(ctx context.Context) (writeErr, validationErr error) {
 	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
-		refreshErr = err
-	} else if key, keyErr := anonymousImageNamespaceKeyFor(runtime); keyErr != nil {
-		refreshErr = keyErr
-	} else if metadata, err := s.probeUpstreamPublic(ctx, runtime); err != nil {
-		refreshErr = err
-	} else {
-		namespaceKey, namespaceKeyValid = key, true
-		if err := s.store.UpdateUpstreamServerInfo(ctx, UpstreamServerInfoUpdate{
-			SourceID: runtime.Source.ID, ServerID: runtime.Source.ServerID, ServerName: metadata.Name, ServerVersion: metadata.Version, CheckedAt: time.Now().UTC(),
-		}); err != nil {
-			refreshErr = err
+		return nil, s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology unavailable")
+	}
+	key, err := anonymousImageNamespaceKeyFor(runtime)
+	if err != nil {
+		return nil, s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology invalid")
+	}
+	metadata, err := s.probeUpstreamPublic(ctx, runtime)
+	if err != nil {
+		kind := AnonymousImageNamespaceTransientError
+		if errors.Is(err, ErrUpstreamServerInfoConflict) {
+			kind = AnonymousImageNamespaceMismatchError
 		}
+		return nil, s.setAnonymousImageNamespaceFailure(kind, "anonymous image active endpoint probe unavailable")
 	}
-	var validationErr error
-	switch {
-	case namespaceKeyValid && refreshErr == nil:
-		validationErr = s.recordAnonymousImageNamespace(ctx, namespaceKey)
-	case refreshErr == nil:
-		validationErr = s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology invalid")
-	default:
-		validationErr = s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceTransientError, "anonymous image active endpoint probe unavailable")
-	}
-	if refreshErr != nil && validationErr != nil {
-		return errors.Join(refreshErr, validationErr)
-	}
-	if refreshErr != nil {
-		return refreshErr
-	}
-	return validationErr
+	writeErr = s.store.UpdateUpstreamServerInfo(ctx, UpstreamServerInfoUpdate{
+		SourceID: runtime.Source.ID, ServerID: runtime.Source.ServerID, ServerName: metadata.Name, ServerVersion: metadata.Version, CheckedAt: time.Now().UTC(),
+	})
+	return writeErr, s.recordAnonymousImageNamespace(ctx, key)
 }
