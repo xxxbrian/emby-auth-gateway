@@ -3,10 +3,10 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,6 +30,9 @@ type subtitleHarness struct {
 	reads      atomic.Int32
 	cookieLeak atomic.Bool
 	requests   atomic.Int32
+	// subtitleStreams is the source's advertised subtitle tracks; the origin
+	// serves a caption only for one of their delivery paths.
+	subtitleStreams []any
 }
 
 func webContextCookie(t *testing.T, marker *webcontext.Manager, url string) *http.Cookie {
@@ -52,8 +55,30 @@ func newSubtitleHarness(t *testing.T, enabled, unavailable bool) *subtitleHarnes
 	return newSubtitleHarnessFull(t, enabled, unavailable, nil, false)
 }
 
+// captionFor returns the document the fixture origin serves for one of the
+// subtitle delivery paths this harness advertises, and "" for any other path.
+// Only the expected item, source and stream index are recognized, so serving a
+// caption proves index-specific delivery rather than any reachable document.
+func (h *subtitleHarness) captionFor(path string) string {
+	for _, raw := range h.subtitleStreams {
+		stream, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		delivery, _ := stream["DeliveryUrl"].(string)
+		delivery, _, _ = strings.Cut(delivery, "?")
+		// The routed upstream path keeps the gateway's mount prefix; the
+		// advertised path is the exact route and stream suffix that must match.
+		if delivery != "" && strings.HasSuffix(path, delivery) {
+			return captionVTT
+		}
+	}
+	return ""
+}
+
 // newSubtitleHarnessFull replaces the advertised subtitle streams and can make
-// every subtitle index serve a document. Video and audio stay at indexes 0 and 1.
+// every advertised index serve a document. Video and audio stay at indexes 0
+// and 1, and an unadvertised delivery path never serves one.
 func newSubtitleHarnessFull(t *testing.T, enabled, unavailable bool, subtitleStreams []any, documentEverywhere bool) *subtitleHarness {
 	t.Helper()
 	h := &subtitleHarness{}
@@ -63,6 +88,7 @@ func newSubtitleHarnessFull(t *testing.T, enabled, unavailable bool, subtitleStr
 			map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "IsExternal": true, "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
 		}
 	}
+	h.subtitleStreams = subtitleStreams
 	media := func() map[string]any {
 		streams := append([]any{
 			map[string]any{"Type": "Video", "Index": 0, "Codec": "h264"},
@@ -85,12 +111,18 @@ func newSubtitleHarnessFull(t *testing.T, enabled, unavailable bool, subtitleStr
 				http.Error(w, "invalid backend credentials", http.StatusUnauthorized)
 				return
 			}
-			w.Header().Set("Content-Type", "text/vtt")
-			// Index 2 stays empty unless the test asks for a document there, so
-			// the default fixture keeps its unavailable-track case.
-			if documentEverywhere || !strings.Contains(r.URL.Path, "/2/") {
-				_, _ = io.WriteString(w, captionVTT)
+			// Only a path this fixture advertises at the expected item, source
+			// and stream index serves a document; anything else is a miss, so a
+			// delivery assertion proves index-specific delivery rather than any
+			// caption the origin happens to hold. Index 2 stays empty unless the
+			// test asks for it, so the default fixture keeps its unavailable case.
+			document := h.captionFor(r.URL.Path)
+			if document == "" || !documentEverywhere && strings.Contains(r.URL.Path, "/2/") {
+				http.NotFound(w, r)
+				return
 			}
+			w.Header().Set("Content-Type", "text/vtt")
+			_, _ = io.WriteString(w, document)
 		case strings.HasSuffix(r.URL.Path, "/original.mkv"):
 			h.reads.Add(1)
 			w.Header().Set("ETag", `"source-one"`)
@@ -540,7 +572,9 @@ func TestSubtitleLanguageAliases(t *testing.T) {
 		{"script", "zh-Hans", false, "zh-Hans"}, {"region", "pt-BR", false, "pt-BR"},
 		{"empty", "", false, "und"}, {"unspecified", "und", false, "und"}, {"unspecified with subtag", "und-Latn", false, "und"},
 		{"unparseable", "x", false, "und"},
-		{"absent", nil, true, nil}, {"numeric", 46, false, 46},
+		{"absent", nil, true, nil},
+		// A JSON number decodes to float64; the assertion is on that decoded type.
+		{"numeric", 46, false, float64(46)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stream := map[string]any{"Type": "Subtitle", "Index": 5, "Codec": "subrip", "DisplayTitle": "Chinese (SUBRIP)", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/5/0/Stream.vtt?api_key=backend-token"}
@@ -558,16 +592,16 @@ func TestSubtitleLanguageAliases(t *testing.T) {
 			if offered == nil {
 				t.Fatalf("track with %#v was not offered", tc.raw)
 			}
+			// Key presence and value are separate contracts: an absent key must
+			// stay absent, and a present one must keep its decoded JSON type.
 			got, present := offered["Language"]
 			if present != !tc.absent {
 				t.Fatalf("Language present=%v want=%v", present, !tc.absent)
 			}
-			if want, isString := tc.want.(string); isString {
-				if got != want {
-					t.Fatalf("Language = %#v, want %q", got, want)
+			if present {
+				if reflect.TypeOf(got) != reflect.TypeOf(tc.want) || got != tc.want {
+					t.Fatalf("Language = %#v (%T), want %#v (%T)", got, got, tc.want, tc.want)
 				}
-			} else if present && fmt.Sprint(got) != fmt.Sprint(tc.want) {
-				t.Fatalf("Language = %#v, want the upstream value %#v", got, tc.want)
 			}
 			if offered["Index"] != float64(5) {
 				t.Fatalf("stream index changed: %#v", offered)

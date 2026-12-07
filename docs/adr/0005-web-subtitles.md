@@ -69,8 +69,10 @@ to an already-open subtitle menu or of immediate subtitles on a first visit.
 
 SRT cue text keeps the `i`, `b` and `u` emphasis tags WebVTT shares and escapes
 every other markup character, so a literal `<` or `&` in the source cannot open a
-tag or entity. Cue timing converts to WebVTT decimals and trailing cue settings
-are untouched; WebVTT and ASS/SSA documents pass through unchanged.
+tag or entity. Recognized tags are written in WebVTT's lowercase spelling, and a
+recognizable timing line ends a cue payload even when the source omits the blank
+separator. Cue timing converts to WebVTT decimals and trailing cue settings are
+untouched; WebVTT and ASS/SSA documents pass through unchanged.
 
 HTTP delivery authenticates both the gateway session and a bounded opaque grant
 scoped to its owner, playback, item, source, and track. Even a cached upstream

@@ -59,11 +59,12 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 				// settings are not timestamps and keep their own characters.
 				parts := timingLine.FindStringSubmatch(line)
 				lines[i] = strings.Replace(parts[1], ",", ".", 1) + parts[2] + strings.Replace(parts[3], ",", ".", 1) + parts[4]
-				// The payload runs to the next blank line. SRT carries inline
-				// emphasis, which WebVTT understands, so those tags survive;
-				// every other markup character is escaped so a literal "<" or
-				// "&" cannot open a tag or entity.
-				for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
+				// The payload runs to the next blank line, or stops at the next
+				// recognizable timing line when a source omits the separator.
+				// SRT carries inline emphasis, which WebVTT understands, so those
+				// tags survive; every other markup character is escaped so a
+				// literal "<" or "&" cannot open a tag or entity.
+				for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != "" && !timingLine.MatchString(lines[j]); j++ {
 					lines[j] = escapeSRTCueText(lines[j])
 				}
 			}
@@ -106,7 +107,9 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 
 // srtEmphasis and srtMarkup drive cue-text escaping: SRT's u/i/b emphasis tags
 // survive because WebVTT shares them, and every other markup character is
-// escaped so literal text cannot open a tag or entity.
+// escaped so literal text cannot open a tag or entity. WebVTT tag names are
+// lowercase, so recognized tags are rewritten in that spelling; the Emby Web
+// overlay parser and VTTCue.getCueAsHTML only build emphasis for it.
 var (
 	srtEmphasis = regexp.MustCompile(`(?i)</?[uib]>`)
 	srtMarkup   = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
@@ -117,7 +120,7 @@ func escapeSRTCueText(line string) string {
 	last := 0
 	for _, loc := range srtEmphasis.FindAllStringIndex(line, -1) {
 		out.WriteString(srtMarkup.Replace(line[last:loc[0]]))
-		out.WriteString(line[loc[0]:loc[1]])
+		out.WriteString(strings.ToLower(line[loc[0]:loc[1]]))
 		last = loc[1]
 	}
 	out.WriteString(srtMarkup.Replace(line[last:]))
