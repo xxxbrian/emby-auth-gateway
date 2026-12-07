@@ -1,12 +1,10 @@
 package gateway
 
 import (
-	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
@@ -95,13 +93,13 @@ func newMediaBufferLiveState(identity mediaBufferLiveIdentity, clock *mediaBuffe
 	if clock == nil {
 		clock = newMediaBufferClock()
 	}
-	identity.BootID = sanitizeMediaBufferIdentity(identity.BootID)
-	identity.UserID = sanitizeMediaBufferIdentity(identity.UserID)
-	identity.Username = sanitizeMediaBufferIdentity(identity.Username)
-	identity.Device = sanitizeMediaBufferIdentity(identity.Device)
-	identity.ItemID = sanitizeMediaBufferIdentity(identity.ItemID)
-	identity.SourceRef = sanitizeMediaBufferIdentity(identity.SourceRef)
-	identity.MediaMode = sanitizeMediaBufferIdentity(identity.MediaMode)
+	identity.BootID = observe.SanitizeMediaBufferIdentity(identity.BootID)
+	identity.UserID = observe.SanitizeMediaBufferIdentity(identity.UserID)
+	identity.Username = observe.SanitizeMediaBufferIdentity(identity.Username)
+	identity.Device = observe.SanitizeMediaBufferIdentity(identity.Device)
+	identity.ItemID = observe.SanitizeMediaBufferIdentity(identity.ItemID)
+	identity.SourceRef = observe.SanitizeMediaBufferIdentity(identity.SourceRef)
+	identity.MediaMode = observe.SanitizeMediaBufferIdentity(identity.MediaMode)
 	now := clock.nowMS()
 	state := &mediaBufferLiveState{identity: identity, clock: clock, startedAt: clock.origin.UTC()}
 	state.lifecycle.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferLifecycleStarting), now))
@@ -109,42 +107,6 @@ func newMediaBufferLiveState(identity mediaBufferLiveIdentity, clock *mediaBuffe
 	state.consumer.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferConsumerIdle), now))
 	state.blocker.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferBlockerNone), now))
 	return state
-}
-
-func sanitizeMediaBufferIdentity(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	var builder strings.Builder
-	if len(value) < 256 {
-		builder.Grow(len(value))
-	} else {
-		builder.Grow(256)
-	}
-	space := false
-	for _, r := range value {
-		if unicode.IsSpace(r) {
-			space = builder.Len() > 0
-			continue
-		}
-		if r == 0 || unicode.IsControl(r) {
-			continue
-		}
-		if space {
-			if builder.Len()+1 > 256 {
-				break
-			}
-			builder.WriteByte(' ')
-			space = false
-		}
-		size := utf8.RuneLen(r)
-		if size < 0 || builder.Len()+size > 256 {
-			break
-		}
-		builder.WriteRune(r)
-	}
-	return builder.String()
 }
 
 func packMediaBufferAllocation(targetBytes, ownedBytes, debtBytes int64) uint64 {

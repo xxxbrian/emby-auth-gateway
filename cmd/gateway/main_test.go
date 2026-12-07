@@ -14,6 +14,7 @@ import (
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
@@ -103,7 +104,7 @@ func TestCleanupGatewaySessionsKeepsOnlyRecentActiveOrRevokedSessions(t *testing
 	createGatewaySession(t, app, userID, "revoked-recent", now.Add(24*time.Hour), &revokedRecent)
 	createGatewaySession(t, app, userID, "active", now.Add(24*time.Hour), nil)
 
-	if err := cleanupGatewaySessions(t.Context(), app, now); err != nil {
+	if err := pbstore.New(app).PruneGatewaySessions(t.Context(), now); err != nil {
 		t.Fatalf("cleanup gateway sessions: %v", err)
 	}
 

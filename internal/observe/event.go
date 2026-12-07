@@ -30,6 +30,12 @@ const (
 	ReliabilityOverlay       = "overlay"        // local UserData could not be merged into a response
 )
 
+// Upstream auth refresh ErrorKind values.
+const (
+	AuthErrorRefreshFailed   = "refresh_failed"
+	AuthErrorAuthUnavailable = "auth_unavailable"
+)
+
 // Outcome values (low cardinality).
 const (
 	OutcomeOK      = "ok"

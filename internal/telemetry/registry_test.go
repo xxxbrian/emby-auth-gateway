@@ -475,13 +475,13 @@ func TestAuthStateThreeStateTransitions(t *testing.T) {
 		Kind:      observe.KindUpstreamAuthRefresh,
 		At:        failAt,
 		Outcome:   observe.OutcomeError,
-		ErrorKind: AuthErrorRefreshFailed,
+		ErrorKind: observe.AuthErrorRefreshFailed,
 	})
 	snap = r.LiveSnapshot()
 	if snap.Upstream.AuthState != AuthStateFailing {
 		t.Fatalf("after refresh fail: auth_state=%q", snap.Upstream.AuthState)
 	}
-	if snap.Upstream.LastAuthError != AuthErrorRefreshFailed {
+	if snap.Upstream.LastAuthError != observe.AuthErrorRefreshFailed {
 		t.Fatalf("after refresh fail: last_auth_error=%q", snap.Upstream.LastAuthError)
 	}
 	// last_auth_at remains last successful auth evidence.
@@ -494,10 +494,10 @@ func TestAuthStateThreeStateTransitions(t *testing.T) {
 		Kind:      observe.KindUpstreamAuthRefresh,
 		At:        failAt.Add(time.Second),
 		Outcome:   observe.OutcomeError,
-		ErrorKind: AuthErrorAuthUnavailable,
+		ErrorKind: observe.AuthErrorAuthUnavailable,
 	})
 	snap = r.LiveSnapshot()
-	if snap.Upstream.AuthState != AuthStateFailing || snap.Upstream.LastAuthError != AuthErrorAuthUnavailable {
+	if snap.Upstream.AuthState != AuthStateFailing || snap.Upstream.LastAuthError != observe.AuthErrorAuthUnavailable {
 		t.Fatalf("auth_unavailable: state=%q err=%q", snap.Upstream.AuthState, snap.Upstream.LastAuthError)
 	}
 
@@ -509,8 +509,8 @@ func TestAuthStateThreeStateTransitions(t *testing.T) {
 		ErrorKind: "connection reset by peer and a very long raw string",
 	})
 	snap = r.LiveSnapshot()
-	if snap.Upstream.LastAuthError != AuthErrorRefreshFailed {
-		t.Fatalf("raw error kind: last_auth_error=%q want %q", snap.Upstream.LastAuthError, AuthErrorRefreshFailed)
+	if snap.Upstream.LastAuthError != observe.AuthErrorRefreshFailed {
+		t.Fatalf("raw error kind: last_auth_error=%q want %q", snap.Upstream.LastAuthError, observe.AuthErrorRefreshFailed)
 	}
 
 	// Recovery via successful refresh: healthy, clears error, updates timestamp.
@@ -537,7 +537,7 @@ func TestAuthStateThreeStateTransitions(t *testing.T) {
 		Kind:      observe.KindUpstreamAuthRefresh,
 		At:        okAt.Add(time.Second),
 		Outcome:   observe.OutcomeError,
-		ErrorKind: AuthErrorRefreshFailed,
+		ErrorKind: observe.AuthErrorRefreshFailed,
 	})
 	recoverAt := okAt.Add(2 * time.Second)
 	r.handle(observe.Event{

@@ -22,7 +22,6 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
-	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
 var testHTTPClient = &http.Client{Timeout: 5 * time.Second}
@@ -1404,7 +1403,7 @@ func TestAuditLogsForAuthDependencyFailures(t *testing.T) {
 		if !hasAuditEvent(store, "backend_auth_failure") {
 			t.Fatalf("missing backend_auth_failure audit in %#v", store.AuditLogs)
 		}
-		if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorAuthUnavailable) {
+		if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorAuthUnavailable) {
 			t.Fatal("expected auth_unavailable observation on Ensure failure")
 		}
 	})
@@ -4569,12 +4568,12 @@ func TestEmitBackendAuthObservations(t *testing.T) {
 	}
 
 	s.emitBackendAuthRefresh(session, "backend_token_refresh_failure", http.StatusUnauthorized)
-	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorRefreshFailed) {
+	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorRefreshFailed) {
 		t.Fatal("expected refresh_failed observation")
 	}
 
 	s.emitAuthUnavailable(session)
-	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorAuthUnavailable) {
+	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorAuthUnavailable) {
 		t.Fatal("expected auth_unavailable observation")
 	}
 
@@ -4613,7 +4612,7 @@ func TestBackendAuthRefreshFailureReportingSkipsParentCancellation(t *testing.T)
 	if !hasAuditEvent(store, "backend_token_refresh_failure") {
 		t.Fatalf("confirmed live refresh failure was not audited: %#v", store.AuditLogs)
 	}
-	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorRefreshFailed) {
+	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorRefreshFailed) {
 		t.Fatal("expected refresh_failed observation for live request")
 	}
 }
@@ -4655,7 +4654,7 @@ func TestFetchBackendJSONEmitsConfirmedRefreshFailure(t *testing.T) {
 	if !hasAuditEvent(store, "backend_token_refresh_failure") {
 		t.Fatalf("missing refresh failure audit: %#v", store.AuditLogs)
 	}
-	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorRefreshFailed) {
+	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorRefreshFailed) {
 		t.Fatal("expected refresh_failed observation from fetchBackendJSON")
 	}
 }

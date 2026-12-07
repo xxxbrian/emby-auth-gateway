@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xxxbrian/emby-auth-gateway/internal/adminapi"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 
 	"github.com/pocketbase/dbx"
@@ -46,45 +46,18 @@ func TestMountAdminEmptyOriginOK(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No GATEWAY_ADMIN_ORIGIN / PUBLIC_URL required; empty config mounts.
-	if _, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
+	if _, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now()); err != nil {
 		t.Fatalf("mount with empty origin must succeed: %v", err)
 	}
 }
 
-func TestMountAdminForwardsMediaBufferEnabled(t *testing.T) {
-	original := newAdminAPIForMount
-	t.Cleanup(func() { newAdminAPIForMount = original })
-	var captured adminapi.Config
-	newAdminAPIForMount = func(cfg adminapi.Config) (*adminapi.Server, error) {
-		captured = cfg
-		return adminapi.New(cfg)
-	}
+func TestMountAdminRequiresReconfigureGate(t *testing.T) {
 	app := newTestApp(t)
 	r, err := apis.NewRouter(app)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return true }}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
-		t.Fatal(err)
-	}
-	if captured.MediaBufferEnabled == nil || !captured.MediaBufferEnabled() {
-		t.Fatal("media buffer enabled callback was not forwarded")
-	}
-	if captured.AcquireReconfigure == nil {
-		t.Fatal("reconfigure gate was not forwarded")
-	}
-
-	r, err = apis.NewRouter(app)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now(), "boot"); err != nil {
-		t.Fatal(err)
-	}
-	if captured.MediaBufferEnabled != nil {
-		t.Fatal("nil media buffer enabled callback was not preserved")
-	}
-	if _, err := mountAdmin(r, app, adminConfig{}, nil, nil, false, time.Now(), "boot"); err == nil {
+	if _, err := mountAdmin(r, app, adminConfig{}, nil, nil, false, time.Now()); err == nil {
 		t.Fatal("mount without a reconfigure gate must fail")
 	}
 }
@@ -119,7 +92,7 @@ func TestMountedMediaBufferDisabledVersusMissingProvider(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return tc.enabled }}, registry, noReconfigureGate, false, time.Now(), registry.BootID()); err != nil {
+			if _, err := mountAdmin(r, app, adminConfig{MediaBufferEnabled: func() bool { return tc.enabled }}, registry, noReconfigureGate, false, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			h, err := r.BuildMux()
@@ -307,7 +280,7 @@ func TestRegistrationPathNotCapturedBySPAWhenAdminMountedWebDisabled(t *testing.
 	}), false)
 
 	reg := telemetry.New(nil)
-	_, err := mountAdmin(r, app, adminConfig{}, reg, noReconfigureGate, false /* web not ready */, time.Now().UTC(), "boot")
+	_, err := mountAdmin(r, app, adminConfig{}, reg, noReconfigureGate, false /* web not ready */, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +331,7 @@ func TestRegistrationHandlerWhenWebReadyStillWorksWithAdmin(t *testing.T) {
 	// Web ready: registration mounted by mountGatewayRoutes.
 	mountGatewayRoutes(r, http.NotFoundHandler(), http.NotFoundHandler(), true)
 
-	_, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, true, time.Now().UTC(), "boot")
+	_, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, true, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +353,7 @@ func TestCleanupAuditLogs(t *testing.T) {
 	if err := pbschema.Ensure(app); err != nil {
 		t.Fatal(err)
 	}
-	if err := cleanupAuditLogs(t.Context(), app, time.Now().UTC(), 30); err != nil {
+	if err := pbstore.New(app).PruneAuditLogs(t.Context(), time.Now().UTC(), 30); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -391,12 +364,12 @@ func TestCleanupKeepsRowsAtTheMillisecondCutoff(t *testing.T) {
 	for _, test := range []struct {
 		table, field string
 		retention    time.Duration
-		cleanup      func(context.Context, core.App, time.Time) error
+		cleanup      func(*pbstore.Store, context.Context, time.Time) error
 	}{
-		{"gateway_sessions", "expires_at", 7 * 24 * time.Hour, cleanupGatewaySessions},
-		{"gateway_sessions", "revoked_at", 7 * 24 * time.Hour, cleanupGatewaySessions},
-		{"audit_logs", "created", 30 * 24 * time.Hour, func(ctx context.Context, app core.App, at time.Time) error {
-			return cleanupAuditLogs(ctx, app, at, 30)
+		{"gateway_sessions", "expires_at", 7 * 24 * time.Hour, (*pbstore.Store).PruneGatewaySessions},
+		{"gateway_sessions", "revoked_at", 7 * 24 * time.Hour, (*pbstore.Store).PruneGatewaySessions},
+		{"audit_logs", "created", 30 * 24 * time.Hour, func(store *pbstore.Store, ctx context.Context, at time.Time) error {
+			return store.PruneAuditLogs(ctx, at, 0)
 		}},
 	} {
 		t.Run(test.field, func(t *testing.T) {
@@ -417,14 +390,15 @@ func TestCleanupKeepsRowsAtTheMillisecondCutoff(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := test.cleanup(t.Context(), app, now); err != nil {
+			store := pbstore.New(app)
+			if err := test.cleanup(store, t.Context(), now); err != nil {
 				t.Fatal(err)
 			}
 			rows, err := app.FindRecordsByFilter(test.table, "", "id", 0, 0)
 			if err != nil || len(rows) != 1 || rows[0].Id != "equal" {
 				t.Fatalf("cleanup %s retained %v, %v, want only the cutoff row", test.field, rows, err)
 			}
-			if err := test.cleanup(t.Context(), app, now.Add(time.Nanosecond)); err != nil {
+			if err := test.cleanup(store, t.Context(), now.Add(time.Nanosecond)); err != nil {
 				t.Fatal(err)
 			}
 			if count, err := app.CountRecords(test.table); err != nil || count != 0 {

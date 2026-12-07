@@ -11,7 +11,6 @@ import (
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
-	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
 func (ex *proxyExchange) redactAuditPath(path string) string {
@@ -99,7 +98,7 @@ func (s *Server) emitBackendAuthRefresh(session *domain.Session, event string, s
 		ev.Outcome = observe.OutcomeOK
 	case "backend_token_refresh_failure":
 		ev.Outcome = observe.OutcomeError
-		ev.ErrorKind = telemetry.AuthErrorRefreshFailed
+		ev.ErrorKind = observe.AuthErrorRefreshFailed
 	default:
 		return
 	}
@@ -111,7 +110,7 @@ func (s *Server) emitAuthUnavailable(session *domain.Session) {
 	s.emit(observe.Event{
 		Kind:      observe.KindUpstreamAuthRefresh,
 		Outcome:   observe.OutcomeError,
-		ErrorKind: telemetry.AuthErrorAuthUnavailable,
+		ErrorKind: observe.AuthErrorAuthUnavailable,
 		UserID:    sessionGatewayUserID(session),
 		Username:  sessionUsername(session),
 		SessionID: sessionTokenHash(session),

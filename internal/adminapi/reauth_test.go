@@ -328,6 +328,43 @@ func TestReconfigureKeepsTicketWhenRefusedBeforeTheSwap(t *testing.T) {
 	}
 }
 
+func TestReconfigureCommitConflictSpendsTicketAndRollsBackProbe(t *testing.T) {
+	t.Parallel()
+	var source *core.Record
+	var upstream *reconfigureUpstream
+	var f *reauthFixture
+	f = newReauthFixture(t, func(_ context.Context, force bool) (func(bool), error) {
+		source.Set("auth_generation_id", "concurrent-generation")
+		if err := f.app.Save(source); err != nil {
+			return nil, err
+		}
+		return func(swapped bool) { upstream.record(fmt.Sprintf("gate force=%t release swapped=%t", force, swapped)) }, nil
+	})
+	upstream = newReconfigureUpstream(t, f.app)
+	before, err := controlplane.LoadUpstreamState(f.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source = before.Source
+	ticket := f.ticket(t)
+	headers := map[string]string{adminauth.ReauthHeader: ticket}
+	rr := f.do(t, http.MethodPost, "/admin/api/v1/upstream/reconfigure", reconfigureBody(upstream.URL, true), headers)
+	decodeEnvelope(t, rr, http.StatusConflict, "upstream_conflict")
+	if events := upstream.snapshot(); fmt.Sprint(events) != "[login gate force=true release swapped=false logout]" {
+		t.Fatalf("commit conflict events = %v", events)
+	}
+	if err := f.sessions.CheckReauth(f.cookie.Value, ticket); !errors.Is(err, adminauth.ErrReauthInvalid) {
+		t.Fatalf("ticket after commit conflict = %v, want spent ticket", err)
+	}
+	after, err := controlplane.LoadUpstreamState(f.app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Source.GetString("auth_generation_id") != "concurrent-generation" || after.Source.GetString("backend_token") != source.GetString("backend_token") {
+		t.Fatal("commit conflict overwrote the concurrent source")
+	}
+}
+
 func TestInvalidProbeMetadataKeepsReauthTicket(t *testing.T) {
 	t.Parallel()
 	const (

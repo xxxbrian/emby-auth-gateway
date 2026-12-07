@@ -560,10 +560,10 @@ func (r *Registry) markAuthHealthyLocked(at time.Time) {
 // stableAuthError maps an observation ErrorKind to a bounded wire code.
 func stableAuthError(kind string) string {
 	switch kind {
-	case AuthErrorAuthUnavailable:
-		return AuthErrorAuthUnavailable
+	case observe.AuthErrorAuthUnavailable:
+		return observe.AuthErrorAuthUnavailable
 	default:
-		return AuthErrorRefreshFailed
+		return observe.AuthErrorRefreshFailed
 	}
 }
 
