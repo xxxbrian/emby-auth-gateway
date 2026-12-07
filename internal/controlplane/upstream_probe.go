@@ -16,7 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pocketbase/pocketbase/core"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 const upstreamResponseLimit = 1 << 20
@@ -50,7 +50,7 @@ type upstreamProbeResult struct {
 
 type upstreamProbeRequest struct {
 	baseURL, deviceID, expectedServerID string
-	identity                            gateway.BackendClientIdentity
+	identity                            domain.BackendClientIdentity
 	reusesStoredPassword                bool
 	checkRetryURL                       func(string) error
 }
@@ -190,9 +190,9 @@ func NormalizeUpstreamURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-func embyAuthorization(identity gateway.BackendClientIdentity, deviceID, userID, token string) string {
+func embyAuthorization(identity domain.BackendClientIdentity, deviceID, userID, token string) string {
 	identity = identity.WithDefaults()
-	return gateway.AuthHeader{Scheme: "Emby", Client: identity.Client, Device: identity.Device, DeviceID: deviceID, Version: identity.Version, UserID: userID, Token: token}.String()
+	return domain.AuthHeader{Scheme: "Emby", Client: identity.Client, Device: identity.Device, DeviceID: deviceID, Version: identity.Version, UserID: userID, Token: token}.String()
 }
 
 func upstreamURL(baseURL, suffix string) string { return strings.TrimRight(baseURL, "/") + suffix }
@@ -233,7 +233,7 @@ func probeUpstreamPublic(ctx context.Context, client *http.Client, request upstr
 		effective = alt
 	}
 	publicID := firstNonEmptyTrimmed(public.ID, public.ServerID)
-	if publicID == "" || utf8.RuneCountInString(publicID) > gateway.UpstreamServerIDMaxLength {
+	if publicID == "" || utf8.RuneCountInString(publicID) > domain.UpstreamServerIDMaxLength {
 		return public, "", effective, fmt.Errorf("%w: invalid public info server ID", ErrUpstreamProbe)
 	}
 	if request.expectedServerID != "" && publicID != strings.TrimSpace(request.expectedServerID) {
@@ -264,7 +264,7 @@ func embyBaseRetryURL(baseURL string, probeErr error) string {
 	return ""
 }
 
-func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, username, password, deviceID string, identity gateway.BackendClientIdentity, public upstreamPublicInfo, publicID string) (upstreamProbeResult, error) {
+func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, username, password, deviceID string, identity domain.BackendClientIdentity, public upstreamPublicInfo, publicID string) (upstreamProbeResult, error) {
 	body, err := json.Marshal(map[string]string{"Username": username, "Pw": password})
 	if err != nil {
 		return upstreamProbeResult{}, fmt.Errorf("encode authentication request: %w", err)
@@ -289,8 +289,8 @@ func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, use
 		return result, fmt.Errorf("%w: authentication server ID does not match public info", ErrUpstreamProbe)
 	}
 	result.serverID, result.serverName, result.version = publicID, firstNonEmpty(auth.ServerName, public.Name), firstNonEmpty(auth.Version, public.Version)
-	if utf8.RuneCountInString(result.serverName) > gateway.UpstreamServerNameMaxLength || utf8.RuneCountInString(result.version) > gateway.UpstreamServerVersionMaxLength ||
-		len(result.userID) > gateway.UpstreamBackendUserIDMaxLength || (&core.TextField{}).ValidatePlainValue(result.token) != nil {
+	if utf8.RuneCountInString(result.serverName) > domain.UpstreamServerNameMaxLength || utf8.RuneCountInString(result.version) > domain.UpstreamServerVersionMaxLength ||
+		len(result.userID) > domain.UpstreamBackendUserIDMaxLength || (&core.TextField{}).ValidatePlainValue(result.token) != nil {
 		return result, fmt.Errorf("%w: response exceeds upstream source field limits", ErrUpstreamProbe)
 	}
 	return result, nil
@@ -333,7 +333,7 @@ func ProbeEndpointWebSocket(ctx context.Context, baseURL, userAgent, token strin
 		return sanitizeWebSocketProbeError(err)
 	}
 	if strings.TrimSpace(userAgent) == "" {
-		userAgent = gateway.DefaultBackendClientIdentity().UserAgent
+		userAgent = domain.DefaultBackendClientIdentity().UserAgent
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Connection", "Upgrade")
@@ -382,7 +382,7 @@ func sanitizeWebSocketProbeError(err error) error {
 }
 
 // UpstreamRequest performs an Emby HTTP request (exported for tests via pbsetup wrappers).
-func UpstreamRequest(ctx context.Context, client *http.Client, method, endpoint string, body []byte, identity gateway.BackendClientIdentity, deviceID, userID, token string, output any, allowEmptySuccess bool) error {
+func UpstreamRequest(ctx context.Context, client *http.Client, method, endpoint string, body []byte, identity domain.BackendClientIdentity, deviceID, userID, token string, output any, allowEmptySuccess bool) error {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, endpoint, bytes.NewReader(body))

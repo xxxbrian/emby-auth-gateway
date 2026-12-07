@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func (s *Server) writeLatestItems(ex *proxyExchange) {
@@ -29,14 +31,14 @@ func (s *Server) writeLatestItems(ex *proxyExchange) {
 	played := true
 	var playedSet map[string]bool
 	if len(pq.filters) == 0 {
-		states, err := s.store.ListPlaybackStates(ctx, session.GatewayUserID, PlaybackStateFilter{Played: &played})
+		states, err := s.personal.ListPlaybackStates(ctx, session.GatewayUserID, domain.PlaybackStateFilter{Played: &played})
 		if err != nil {
-			writePersonalError(w, "latest unavailable", fmt.Errorf("%w: load played items: %w", ErrStoreUnavailable, err))
+			writePersonalError(w, "latest unavailable", fmt.Errorf("%w: load played items: %w", domain.ErrStoreUnavailable, err))
 			return
 		}
 		playedSet = playbackStateSet(states)
 	}
-	states := map[string]*PlaybackState{}
+	states := map[string]*domain.PlaybackState{}
 	counts := newPageChildCounts()
 	for requestLimit := limit; ; requestLimit = min(requestLimit*3, latestBackfillLimit) {
 		q.Set("Limit", strconv.Itoa(requestLimit))
@@ -59,7 +61,7 @@ func (s *Server) writeLatestItems(ex *proxyExchange) {
 		}
 		entries, err := s.reconcilePageItems(ctx, ex.forUpstream(upstream), candidates, states)
 		if err != nil {
-			writePersonalError(w, "latest unavailable", fmt.Errorf("%w: load latest playback state: %w", ErrStoreUnavailable, err))
+			writePersonalError(w, "latest unavailable", fmt.Errorf("%w: load latest playback state: %w", domain.ErrStoreUnavailable, err))
 			return
 		}
 		items := resolvedItemMaps(entries)
@@ -80,13 +82,13 @@ func (s *Server) writeLatestItems(ex *proxyExchange) {
 					total := counts.episodeTotal(entry.item)
 					played = total > 0 && aggregate.PlayedCount >= total
 				}
-				return id == "" || !pq.matchesState(PlaybackState{Played: played})
+				return id == "" || !pq.matchesState(domain.PlaybackState{Played: played})
 			})
 		}
 		if len(entries) >= limit || len(extracted) < requestLimit || requestLimit == latestBackfillLimit {
 			entries = entries[:min(limit, len(entries))]
 			counts.apply(ctx, ex, resolvedItemMaps(entries), &aggregates, true)
-			counts.save(ctx, s.store)
+			counts.save(ctx, s.personal)
 			writeJSON(w, backendStatus, s.rewritePersonalPage(ctx, ex, entries, aggregates))
 			return
 		}

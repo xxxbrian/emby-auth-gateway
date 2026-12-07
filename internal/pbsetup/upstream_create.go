@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/spf13/cobra"
@@ -84,7 +84,7 @@ func newUpstreamCreateCommand(app core.App) *cobra.Command {
 			return nil
 		},
 	}
-	defaults := gateway.DefaultBackendClientIdentity()
+	defaults := domain.DefaultBackendClientIdentity()
 	cmd.Flags().StringVar(&opts.EmbyBaseURL, "emby-url", "", "Real Emby base URL")
 	cmd.Flags().StringVar(&opts.BackendUsername, "backend-username", "", "Controlled real Emby username")
 	cmd.Flags().StringVar(&opts.BackendPassword, "backend-password", "", "Controlled real Emby password")
@@ -110,8 +110,8 @@ func (o upstreamOptions) validate() error {
 	return nil
 }
 
-func (o upstreamOptions) identity() gateway.BackendClientIdentity {
-	return gateway.BackendClientIdentity{UserAgent: o.BackendUserAgent, Client: o.BackendAuthorizationClient, Device: o.BackendAuthorizationDevice, Version: o.BackendAuthorizationVersion}.WithDefaults()
+func (o upstreamOptions) identity() domain.BackendClientIdentity {
+	return domain.BackendClientIdentity{UserAgent: o.BackendUserAgent, Client: o.BackendAuthorizationClient, Device: o.BackendAuthorizationDevice, Version: o.BackendAuthorizationVersion}.WithDefaults()
 }
 
 func (o upstreamOptions) toInput() controlplane.UpstreamReconfigureInput {
@@ -139,7 +139,7 @@ func normalizeUpstreamURL(raw string) (string, error) {
 	return controlplane.NormalizeUpstreamURL(raw)
 }
 
-func upstreamRequest(ctx context.Context, client *http.Client, method, endpoint string, body []byte, identity gateway.BackendClientIdentity, deviceID, userID, token string, output any, allowEmptySuccess bool) error {
+func upstreamRequest(ctx context.Context, client *http.Client, method, endpoint string, body []byte, identity domain.BackendClientIdentity, deviceID, userID, token string, output any, allowEmptySuccess bool) error {
 	return controlplane.UpstreamRequest(ctx, client, method, endpoint, body, identity, deviceID, userID, token, output, allowEmptySuccess)
 }
 

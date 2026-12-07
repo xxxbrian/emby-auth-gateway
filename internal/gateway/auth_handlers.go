@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 )
 
@@ -50,8 +51,8 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	user, err := s.store.AuthenticateGatewayUser(ctx, form.Username, password)
-	if err != nil && !errors.Is(err, ErrInvalidCredentials) {
+	user, err := s.auth.AuthenticateGatewayUser(ctx, form.Username, password)
+	if err != nil && !errors.Is(err, domain.ErrInvalidCredentials) {
 		s.auditLoginFailure(r, nil, "authentication unavailable", http.StatusInternalServerError)
 		s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeError, Username: form.Username})
 		http.Error(w, "authentication unavailable", http.StatusInternalServerError)
@@ -61,7 +62,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	attempt.settle(failed)
 	if failed {
 		if user == nil && strings.TrimSpace(form.Username) != "" {
-			user, _ = s.store.FindGatewayUserByUsername(ctx, form.Username)
+			user, _ = s.auth.FindGatewayUserByUsername(ctx, form.Username)
 		}
 		s.rejectInvalidCredentials(w, r, form.Username, user)
 		return
@@ -75,7 +76,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	session := &Session{
+	session := &domain.Session{
 		GatewayTokenHash: tokenHash,
 		GatewayUserID:    user.ID,
 		GatewayUsername:  user.Username,
@@ -88,12 +89,12 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:        now,
 		ExpiresAt:        now.Add(defaultSessionTTL),
 	}
-	if err := s.store.SaveSession(ctx, session, user.AuthFingerprint); err != nil {
-		if errors.Is(err, ErrInvalidCredentials) {
+	if err := s.auth.SaveSession(ctx, session, user.AuthFingerprint); err != nil {
+		if errors.Is(err, domain.ErrInvalidCredentials) {
 			s.rejectInvalidCredentials(w, r, form.Username, user)
 			return
 		}
-		s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "session_save_failure", Message: "session save failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusInternalServerError})
+		s.audit(ctx, domain.AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "session_save_failure", Message: "session save failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusInternalServerError})
 		s.emit(observe.Event{
 			Kind:     observe.KindAuthLogin,
 			Outcome:  observe.OutcomeError,
@@ -104,7 +105,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "session save failed", http.StatusInternalServerError)
 		return
 	}
-	s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "login_success", Message: "login succeeded", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusOK})
+	s.audit(ctx, domain.AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "login_success", Message: "login succeeded", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusOK})
 	s.emit(observe.Event{
 		Kind:      observe.KindAuthLogin,
 		Outcome:   observe.OutcomeOK,
@@ -119,7 +120,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, authenticationResultDTO(*user, session, token, s.cfg.GatewayServerID))
 }
 
-func (s *Server) rejectInvalidCredentials(w http.ResponseWriter, r *http.Request, username string, user *GatewayUser) {
+func (s *Server) rejectInvalidCredentials(w http.ResponseWriter, r *http.Request, username string, user *domain.GatewayUser) {
 	s.auditLoginFailure(r, user, "invalid credentials", http.StatusUnauthorized)
 	s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeDenied, Username: username})
 	http.Error(w, "failed to authenticate", http.StatusUnauthorized)
@@ -160,7 +161,7 @@ func (s *Server) handleLogout(ex *proxyExchange) {
 		return
 	}
 	ex.session = session
-	if err := s.store.RevokeSession(r.Context(), HashToken(token)); err != nil {
+	if err := s.auth.RevokeSession(r.Context(), HashToken(token)); err != nil {
 		ex.audit(r.Context(), "logout_failure", "session revoke failed", http.StatusInternalServerError)
 		http.Error(w, "session revoke failed", http.StatusInternalServerError)
 		return
@@ -176,7 +177,7 @@ func (s *Server) handleLogout(ex *proxyExchange) {
 }
 
 func (s *Server) handlePublicUsers(w http.ResponseWriter, r *http.Request) {
-	users, err := s.store.ListPublicUsers(r.Context())
+	users, err := s.auth.ListPublicUsers(r.Context())
 	if err != nil {
 		http.Error(w, "users unavailable", http.StatusInternalServerError)
 		return
@@ -207,7 +208,7 @@ func (s *Server) handlePublicSystemInfo(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) publicSystemInfoVersion(ctx context.Context) string {
-	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+	runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return defaultBackendServerVersion
 	}
@@ -217,7 +218,7 @@ func (s *Server) publicSystemInfoVersion(ctx context.Context) string {
 	if err := s.RefreshUpstreamServerInfo(ctx); err != nil {
 		return defaultBackendServerVersion
 	}
-	runtime, err = s.store.LoadDefaultUpstreamRuntime(ctx)
+	runtime, err = s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err == nil && strings.TrimSpace(runtime.Source.ServerVersion) != "" {
 		return strings.TrimSpace(runtime.Source.ServerVersion)
 	}
@@ -270,13 +271,13 @@ func (s *Server) handleCurrentUser(ex *proxyExchange) {
 	writeJSON(w, http.StatusOK, privateUserDTO(session.GatewayUsername, session.SyntheticUserID, s.cfg.GatewayServerID))
 }
 
-func (s *Server) activeSession(w http.ResponseWriter, r *http.Request, token string) (*Session, int) {
+func (s *Server) activeSession(w http.ResponseWriter, r *http.Request, token string) (*domain.Session, int) {
 	if token == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return nil, http.StatusUnauthorized
 	}
-	session, err := s.store.FindSessionByTokenHash(r.Context(), HashToken(token))
-	if err != nil && !errors.Is(err, ErrNotFound) {
+	session, err := s.auth.FindSessionByTokenHash(r.Context(), HashToken(token))
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		http.Error(w, "session unavailable", http.StatusInternalServerError)
 		return nil, http.StatusInternalServerError
 	}
@@ -288,8 +289,8 @@ func (s *Server) activeSession(w http.ResponseWriter, r *http.Request, token str
 	return session, http.StatusOK
 }
 
-func (s *Server) auditLoginFailure(r *http.Request, user *GatewayUser, message string, status int) {
-	entry := AuditLog{
+func (s *Server) auditLoginFailure(r *http.Request, user *domain.GatewayUser, message string, status int) {
+	entry := domain.AuditLog{
 		Event:    "login_failure",
 		Message:  message,
 		RemoteIP: s.clientIP(r),
@@ -304,7 +305,7 @@ func (s *Server) auditLoginFailure(r *http.Request, user *GatewayUser, message s
 	s.audit(r.Context(), entry)
 }
 
-func userDTO(user GatewayUser, serverID string) map[string]any {
+func userDTO(user domain.GatewayUser, serverID string) map[string]any {
 	return map[string]any{
 		"Name":                  user.Username,
 		"ServerId":              serverID,
@@ -316,7 +317,7 @@ func userDTO(user GatewayUser, serverID string) map[string]any {
 	}
 }
 
-func authenticationResultDTO(user GatewayUser, session *Session, token, serverID string) map[string]any {
+func authenticationResultDTO(user domain.GatewayUser, session *domain.Session, token, serverID string) map[string]any {
 	userObj := privateUserDTO(user.Username, user.SyntheticUserID, serverID)
 	sessionInfo := map[string]any{
 		"ServerId":           serverID,
@@ -339,7 +340,7 @@ func authenticationResultDTO(user GatewayUser, session *Session, token, serverID
 }
 
 func privateUserDTO(username, syntheticID, serverID string) map[string]any {
-	userObj := userDTO(GatewayUser{Username: username, SyntheticUserID: syntheticID}, serverID)
+	userObj := userDTO(domain.GatewayUser{Username: username, SyntheticUserID: syntheticID}, serverID)
 	userObj["Configuration"] = map[string]any{
 		"PlayDefaultAudioTrack":      true,
 		"SubtitleMode":               "Smart",

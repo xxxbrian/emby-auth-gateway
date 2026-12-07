@@ -17,6 +17,7 @@ import (
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 )
 
@@ -58,9 +59,9 @@ func TestConcurrentFirstPersonalWrites(t *testing.T) {
 				go func() {
 					<-start
 					if collection == "user_item_data" {
-						results <- store.SavePlaybackState(ctx, gateway.PlaybackState{GatewayUserID: userID, ItemID: "item-1", PlaybackPositionTicks: 100})
+						results <- store.SavePlaybackState(ctx, domain.PlaybackState{GatewayUserID: userID, ItemID: "item-1", PlaybackPositionTicks: 100})
 					} else {
-						results <- store.SaveDisplayPreference(ctx, gateway.DisplayPreference{GatewayUserID: userID, PreferenceID: "home", Client: "web", PayloadJSON: `{}`})
+						results <- store.SaveDisplayPreference(ctx, domain.DisplayPreference{GatewayUserID: userID, PreferenceID: "home", Client: "web", PayloadJSON: `{}`})
 					}
 				}()
 			}
@@ -127,7 +128,7 @@ func TestConcurrentPersonalWritesPreserveProgressAndEnrichment(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if _, err := store.FindPlaybackState(ctx, userID, "item-1"); !errors.Is(err, gateway.ErrNotFound) {
+	if _, err := store.FindPlaybackState(ctx, userID, "item-1"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("state while metadata is pending: %v, want ErrNotFound", err)
 	}
 	progress := postPersonalData(ctx, handler, "/Sessions/Playing/Progress", strings.NewReader(`{
@@ -364,7 +365,7 @@ func personalWriteHandler(t *testing.T, app core.App) (*Store, http.Handler, str
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = store.SaveSession(t.Context(), &gateway.Session{
+	err = store.SaveSession(t.Context(), &domain.Session{
 		GatewayTokenHash: gateway.HashToken("personal-token"), GatewayUserID: userID,
 		SyntheticUserID: "personal-user", Client: "web", ExpiresAt: time.Now().Add(time.Hour),
 	}, user.AuthFingerprint)

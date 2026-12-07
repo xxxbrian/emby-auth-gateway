@@ -263,7 +263,7 @@ func assertMediaBufferServerPhase(t *testing.T, server *Server, controller *medi
 	if meter.ActiveTransferCount() != activeTransfers {
 		t.Fatalf("active transfers=%d want %d", meter.ActiveTransferCount(), activeTransfers)
 	}
-	if got := len(server.store.(*MemoryStore).AuditLogs); got != audits {
+	if got := len(server.audits.(*MemoryStore).AuditLogs); got != audits {
 		t.Fatalf("audits=%d want %d", got, audits)
 	}
 	if _, err := server.TryAcquireReconfigure(context.Background(), false); !errors.Is(err, ErrActiveMedia) {

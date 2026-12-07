@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 type AnonymousImageNamespaceErrorKind uint8
@@ -32,7 +34,7 @@ const anonymousImageNamespaceMaxAge = 2 * time.Hour
 
 type AnonymousImageOrigin struct {
 	BaseURL         string
-	ClientIdentity  BackendClientIdentity
+	ClientIdentity  domain.BackendClientIdentity
 	BackendServerID string
 }
 type anonymousImageNamespaceKey struct{ sourceID, serverID, endpointID, baseURL, userAgent, client, device, deviceID, version string }
@@ -49,8 +51,8 @@ type anonymousImageNamespaceState struct {
 	snapshot   anonymousImageNamespaceSnapshot
 }
 
-func anonymousImageNamespaceKeyFor(runtime *UpstreamRuntime) (anonymousImageNamespaceKey, error) {
-	if runtime == nil || ValidateUpstreamRuntime(*runtime) != nil {
+func anonymousImageNamespaceKeyFor(runtime *domain.UpstreamRuntime) (anonymousImageNamespaceKey, error) {
+	if runtime == nil || domain.ValidateUpstreamRuntime(*runtime) != nil {
 		return anonymousImageNamespaceKey{}, errors.New("invalid singleton upstream topology")
 	}
 	endpoint, err := runtime.DefaultEndpoint()
@@ -60,7 +62,7 @@ func anonymousImageNamespaceKeyFor(runtime *UpstreamRuntime) (anonymousImageName
 	i := runtime.Source.ClientIdentity
 	return anonymousImageNamespaceKey{runtime.Source.ID, runtime.Source.ServerID, endpoint.ID, endpoint.BaseURL, i.UserAgent, i.Client, i.Device, i.DeviceID, i.Version}, nil
 }
-func anonymousImageOriginFor(runtime *UpstreamRuntime) AnonymousImageOrigin {
+func anonymousImageOriginFor(runtime *domain.UpstreamRuntime) AnonymousImageOrigin {
 	endpoint, err := runtime.DefaultEndpoint()
 	if err != nil {
 		return AnonymousImageOrigin{}
@@ -74,7 +76,7 @@ func anonymousImageOriginFor(runtime *UpstreamRuntime) AnonymousImageOrigin {
 func (s *Server) ValidateAnonymousImageNamespace(ctx context.Context) error {
 	s.anonymousImages.validateMu.Lock()
 	defer s.anonymousImages.validateMu.Unlock()
-	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+	runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology unavailable", err)
 	}
@@ -92,7 +94,7 @@ func (s *Server) ValidateAnonymousImageNamespace(ctx context.Context) error {
 // probed runtime for the matching key. The reload catches a singleton change
 // that landed between the probe and this call.
 func (s *Server) recordAnonymousImageNamespace(ctx context.Context, key anonymousImageNamespaceKey) error {
-	current, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+	current, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceTransientError, "anonymous image singleton changed during validation", err)
 	}
@@ -108,7 +110,7 @@ func (s *Server) recordAnonymousImageNamespace(ctx context.Context, key anonymou
 // server ID is a mismatch, because the configured topology is intact but the
 // endpoint answers for a different server.
 func anonymousImageNamespaceFailureKind(err error) AnonymousImageNamespaceErrorKind {
-	if errors.Is(err, ErrUpstreamServerInfoConflict) {
+	if errors.Is(err, domain.ErrUpstreamServerInfoConflict) {
 		return AnonymousImageNamespaceMismatchError
 	}
 	return AnonymousImageNamespaceTransientError
@@ -117,7 +119,7 @@ func anonymousImageNamespaceFailureKind(err error) AnonymousImageNamespaceErrorK
 // anonymousImageNamespaceProbeMessage keeps the mismatch and generic probe
 // failures distinguishable in the redacted diagnostic.
 func anonymousImageNamespaceProbeMessage(err error) string {
-	if errors.Is(err, ErrUpstreamServerInfoConflict) {
+	if errors.Is(err, domain.ErrUpstreamServerInfoConflict) {
 		return "anonymous image backend server identity mismatch"
 	}
 	return "anonymous image active endpoint probe unavailable"
@@ -142,7 +144,7 @@ func (s *Server) ValidatedAnonymousImageOrigin(ctx context.Context) (AnonymousIm
 	if !snapshot.available || s.anonymousImageNow().Sub(snapshot.validatedAt) > anonymousImageNamespaceMaxAge {
 		return AnonymousImageOrigin{}, false
 	}
-	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+	runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return AnonymousImageOrigin{}, false
 	}

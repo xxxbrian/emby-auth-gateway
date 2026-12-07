@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func (s *Server) writeResumeItems(ex *proxyExchange) {
@@ -13,8 +15,8 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 		return
 	}
 	resumable := true
-	filter := PlaybackStateFilter{Resumable: &resumable, IncludeOrphaned: true}
-	states, err := s.store.ListPlaybackStates(r.Context(), session.GatewayUserID, filter)
+	filter := domain.PlaybackStateFilter{Resumable: &resumable, IncludeOrphaned: true}
+	states, err := s.personal.ListPlaybackStates(r.Context(), session.GatewayUserID, filter)
 	if err != nil {
 		http.Error(w, "resume unavailable", http.StatusInternalServerError)
 		return
@@ -54,5 +56,5 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 		writePersonalError(w, "resume unavailable", err)
 		return
 	}
-	s.writeCandidatePage(ex, page, paged, total, newPageChildCounts(), PlaybackAggregates{})
+	s.writeCandidatePage(ex, page, paged, total, newPageChildCounts(), domain.PlaybackAggregates{})
 }

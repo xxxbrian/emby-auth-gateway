@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 // Personal data handlers (resume/favorites/latest/next-up/sessions) run before
@@ -26,7 +28,7 @@ import (
 
 func (s *Server) handlePlaybackReport(ex *proxyExchange) {
 	if err := s.recordPlaybackRequest(ex); err != nil {
-		if errors.Is(err, ErrBadRequest) {
+		if errors.Is(err, domain.ErrBadRequest) {
 			http.Error(ex.w, "bad request body", http.StatusBadRequest)
 			return
 		}
@@ -41,7 +43,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 	w, r, session := ex.w, ex.r, ex.session
 	now := time.Now().UTC()
 	updatesPlayed := false
-	writeState := func(itemID string, update func(*PlaybackState)) {
+	writeState := func(itemID string, update func(*domain.PlaybackState)) {
 		state, err := s.stateForItem(r.Context(), session, itemID)
 		if err != nil {
 			s.noteUserDataWriteFailure(ex)
@@ -49,7 +51,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 			return
 		}
 		metadata := s.fetchPlaybackStateMetadata(ex, itemID)
-		apply := func(state *PlaybackState) bool {
+		apply := func(state *domain.PlaybackState) bool {
 			wasContainer := isPlaybackContainer(state.ItemType)
 			itemType, confirmed := applyPlaybackStateEnrichment(state, metadata)
 			if updatesPlayed && (wasContainer || isPlaybackContainer(itemType)) && (!confirmed || !isPlaybackContainer(itemType)) {
@@ -74,7 +76,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 			}
 		}
 		if valid {
-			state, err = s.store.UpdatePlaybackState(r.Context(), session.GatewayUserID, itemID, func(current *PlaybackState) {
+			state, err = s.personal.UpdatePlaybackState(r.Context(), session.GatewayUserID, itemID, func(current *domain.PlaybackState) {
 				next := *current
 				if valid = apply(&next); valid {
 					*current = next
@@ -97,7 +99,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 	switch ex.route.kind {
 	case routePlayedItem:
 		updatesPlayed = true
-		writeState(itemID, func(state *PlaybackState) {
+		writeState(itemID, func(state *domain.PlaybackState) {
 			state.Played = r.Method == http.MethodPost
 			if state.Played {
 				state.PlayCount++
@@ -110,12 +112,12 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 			}
 		})
 	case routeFavoriteItem:
-		writeState(itemID, func(state *PlaybackState) {
+		writeState(itemID, func(state *domain.PlaybackState) {
 			state.IsFavorite = r.Method == http.MethodPost
 		})
 	case routeItemRating:
 		likes, hasLikes := requestLikes(r)
-		writeState(itemID, func(state *PlaybackState) {
+		writeState(itemID, func(state *domain.PlaybackState) {
 			if r.Method == http.MethodDelete || !hasLikes {
 				state.Likes = nil
 			} else {
@@ -129,7 +131,7 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 			return true
 		}
 		_, updatesPlayed = boolField(body, "Played")
-		writeState(itemID, func(state *PlaybackState) {
+		writeState(itemID, func(state *domain.PlaybackState) {
 			applyUserDataBodyToState(body, state, now)
 		})
 	case routeHideFromResume:
@@ -138,14 +140,14 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return true
 		}
-		writeState(itemID, func(state *PlaybackState) {
+		writeState(itemID, func(state *domain.PlaybackState) {
 			state.HideFromResume = hide
 		})
 	}
 	return true
 }
 
-func (s *Server) setContainerPlayed(ctx context.Context, ex *proxyExchange, container PlaybackState) error {
+func (s *Server) setContainerPlayed(ctx context.Context, ex *proxyExchange, container domain.PlaybackState) error {
 	session := ex.session
 	query := url.Values{"ParentId": {container.ItemID}, "Recursive": {"true"}, "IncludeItemTypes": {"Episode"}}
 	episodes, complete, _ := s.fetchCompleteEpisodes(ctx, ex, userItemsPath(session.SyntheticUserID), query)
@@ -160,7 +162,7 @@ func (s *Server) setContainerPlayed(ctx context.Context, ex *proxyExchange, cont
 	}
 	byID := resolvedItemsByID(episodes)
 	ids := itemIDsFromBaseItems(episodes)
-	resolve := func(state *PlaybackState) error {
+	resolve := func(state *domain.PlaybackState) error {
 		if state.ItemID == container.ItemID ||
 			reconcileResolvedItem(state, byID[state.ItemID], true, container.UpdatedAt) != resolutionKeep ||
 			(state.ItemType != "" && !strings.EqualFold(state.ItemType, "Episode")) {
@@ -176,12 +178,12 @@ func (s *Server) setContainerPlayed(ctx context.Context, ex *proxyExchange, cont
 		state.SyntheticUserID = session.SyntheticUserID
 		return nil
 	}
-	states, err := s.store.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, ids)
+	states, err := s.personal.ListPlaybackStatesByItemIDs(ctx, session.GatewayUserID, ids)
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
-		candidate := PlaybackState{ItemID: id}
+		candidate := domain.PlaybackState{ItemID: id}
 		if state := states[id]; state != nil {
 			candidate = *state
 		}
@@ -189,7 +191,7 @@ func (s *Server) setContainerPlayed(ctx context.Context, ex *proxyExchange, cont
 			return err
 		}
 	}
-	return s.store.SetEpisodesPlayed(ctx, session.GatewayUserID, ids, container.Played, resolve)
+	return s.personal.SetEpisodesPlayed(ctx, session.GatewayUserID, ids, container.Played, resolve)
 }
 
 func (s *Server) handleDisplayPreferences(ex *proxyExchange) bool {
@@ -200,7 +202,7 @@ func (s *Server) handleDisplayPreferences(ex *proxyExchange) bool {
 		client = session.Client
 	}
 	if r.Method == http.MethodGet {
-		preference, err := s.store.FindDisplayPreference(r.Context(), session.GatewayUserID, parts[1], client)
+		preference, err := s.personal.FindDisplayPreference(r.Context(), session.GatewayUserID, parts[1], client)
 		if err != nil || preference == nil || strings.TrimSpace(preference.PayloadJSON) == "" {
 			writeJSON(w, http.StatusOK, map[string]any{})
 			return true
@@ -224,7 +226,7 @@ func (s *Server) handleDisplayPreferences(ex *proxyExchange) bool {
 		http.Error(w, "bad request body", http.StatusBadRequest)
 		return true
 	}
-	if err := s.store.SaveDisplayPreference(r.Context(), DisplayPreference{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, PreferenceID: parts[1], Client: client, PayloadJSON: string(data), UpdatedAt: time.Now().UTC()}); err != nil {
+	if err := s.personal.SaveDisplayPreference(r.Context(), domain.DisplayPreference{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, PreferenceID: parts[1], Client: client, PayloadJSON: string(data), UpdatedAt: time.Now().UTC()}); err != nil {
 		s.noteUserDataWriteFailure(ex)
 		http.Error(w, "display preferences unavailable", http.StatusInternalServerError)
 		return true
@@ -252,7 +254,7 @@ func (s *Server) writePersonalFilteredItems(ex *proxyExchange) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if !pq.matchesState(PlaybackState{}) {
+	if !pq.matchesState(domain.PlaybackState{}) {
 		s.writePositivePersonalItems(ex, pq)
 		return
 	}
@@ -299,7 +301,7 @@ func (s *Server) fetchBackendJSON(ctx context.Context, ex *proxyExchange, escape
 	return s.fetchBackendJSONFrom(ctx, ex, upstream, escapedRel, rawQuery)
 }
 
-func (s *Server) personalUpstreamSnapshot(ctx context.Context, session *Session) (upstreamRequestSnapshot, error) {
+func (s *Server) personalUpstreamSnapshot(ctx context.Context, session *domain.Session) (upstreamRequestSnapshot, error) {
 	runtime, err := s.upstreamAuth.Ensure(ctx)
 	if err != nil {
 		// Confirmed Ensure failure only; cancellation/deadline must not flip auth state.
@@ -340,17 +342,17 @@ func (s *Server) fetchBackendJSONFrom(ctx context.Context, ex *proxyExchange, up
 	return value, resp.StatusCode, upstream, nil
 }
 
-func (s *Server) stateForItem(ctx context.Context, session *Session, itemID string) (*PlaybackState, error) {
-	state, err := s.store.FindPlaybackState(ctx, session.GatewayUserID, itemID)
+func (s *Server) stateForItem(ctx context.Context, session *domain.Session, itemID string) (*domain.PlaybackState, error) {
+	state, err := s.personal.FindPlaybackState(ctx, session.GatewayUserID, itemID)
 	if err == nil && state != nil {
 		state.SyntheticUserID = session.SyntheticUserID
 		return state, nil
 	}
-	if errors.Is(err, ErrNotFound) {
-		return &PlaybackState{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, ItemID: itemID}, nil
+	if errors.Is(err, domain.ErrNotFound) {
+		return &domain.PlaybackState{GatewayUserID: session.GatewayUserID, SyntheticUserID: session.SyntheticUserID, ItemID: itemID}, nil
 	}
 	if err == nil {
-		return nil, fmt.Errorf("%w: find playback state returned nil", ErrStoreUnavailable)
+		return nil, fmt.Errorf("%w: find playback state returned nil", domain.ErrStoreUnavailable)
 	}
 	return nil, err
 }
@@ -364,7 +366,7 @@ func (s *Server) fetchPlaybackStateMetadata(ex *proxyExchange, itemID string) ma
 	return item
 }
 
-func applyPlaybackStateEnrichment(state *PlaybackState, item map[string]any) (string, bool) {
+func applyPlaybackStateEnrichment(state *domain.PlaybackState, item map[string]any) (string, bool) {
 	if item == nil {
 		return "", false
 	}
@@ -377,7 +379,7 @@ func applyPlaybackStateEnrichment(state *PlaybackState, item map[string]any) (st
 	return itemType, id == state.ItemID && outcome == resolutionKeep
 }
 
-func applyUserDataBodyToState(body map[string]any, state *PlaybackState, now time.Time) {
+func applyUserDataBodyToState(body map[string]any, state *domain.PlaybackState, now time.Time) {
 	if played, ok := boolField(body, "Played"); ok {
 		if played && !state.Played {
 			state.PlayCount++
@@ -391,7 +393,7 @@ func applyUserDataBodyToState(body map[string]any, state *PlaybackState, now tim
 	}
 	if hasPosition {
 		state.PlaybackPositionTicks = max(0, ticks)
-		state.recomputePlayedPercentage()
+		recomputePlayedPercentage(state)
 	} else if percentage, ok := float64Field(body, "PlayedPercentage"); ok {
 		state.PlayedPercentage = &percentage
 	}
@@ -424,7 +426,7 @@ func readJSONBody(r *http.Request, limit int64) (map[string]any, error) {
 	return body, nil
 }
 
-func userDataDTO(state *PlaybackState) map[string]any {
+func userDataDTO(state *domain.PlaybackState) map[string]any {
 	data := map[string]any{}
 	applyPlaybackStateToUserData(data, state, nil, nil)
 	return data
@@ -505,7 +507,7 @@ func filterItemsValue(value any, keep func(map[string]any) bool) any {
 	return value
 }
 
-func mergeItemMetadata(state *PlaybackState, item map[string]any) {
+func mergeItemMetadata(state *domain.PlaybackState, item map[string]any) {
 	if v, ok := stringField(item, "Name"); ok {
 		state.ItemName = v
 	}
@@ -535,7 +537,7 @@ func mergeItemMetadata(state *PlaybackState, item map[string]any) {
 const fingerprintVersion = "v1:"
 const fingerprintMaxLength = 255
 
-func reconcileFingerprint(state *PlaybackState, fingerprint string) (compatible, confirmed bool) {
+func reconcileFingerprint(state *domain.PlaybackState, fingerprint string) (compatible, confirmed bool) {
 	stored, incoming := storedFingerprintParts(state), fingerprintParts(fingerprint)
 	compatible, confirmed = compareFingerprintParts(stored, incoming)
 	if !compatible {
@@ -626,7 +628,7 @@ func compareFingerprintParts(stored, incoming url.Values) (compatible, confirmed
 	return true, pathMatch || providerMatch || complete
 }
 
-func storedFingerprintParts(state *PlaybackState) url.Values {
+func storedFingerprintParts(state *domain.PlaybackState) url.Values {
 	parts := fingerprintParts(state.Fingerprint)
 	legacy := !strings.HasPrefix(state.Fingerprint, fingerprintVersion)
 	if legacy {
@@ -686,7 +688,7 @@ func queryHasPersonalFilter(q url.Values, names ...string) bool {
 	return false
 }
 
-func playbackStateIDs(states []PlaybackState) []string {
+func playbackStateIDs(states []domain.PlaybackState) []string {
 	ids := make([]string, 0, len(states))
 	for _, state := range states {
 		if state.ItemID != "" {
@@ -696,7 +698,7 @@ func playbackStateIDs(states []PlaybackState) []string {
 	return ids
 }
 
-func playbackStateSet(states []PlaybackState) map[string]bool {
+func playbackStateSet(states []domain.PlaybackState) map[string]bool {
 	set := map[string]bool{}
 	for _, state := range states {
 		if state.ItemID != "" {
@@ -706,7 +708,7 @@ func playbackStateSet(states []PlaybackState) map[string]bool {
 	return set
 }
 
-func stateRecency(state PlaybackState) time.Time {
+func stateRecency(state domain.PlaybackState) time.Time {
 	if state.LastPlayedDate != nil {
 		return *state.LastPlayedDate
 	}

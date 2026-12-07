@@ -25,7 +25,7 @@ func MediaSourceRef(serverID, backendUserID string) string {
 // AdminMediaSourceRef reads the current, pinned catalogue identity without
 // logging in a synthetic gateway user or resolving personal playback data.
 func (s *Server) AdminMediaSourceRef(ctx context.Context) (string, error) {
-	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+	runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return "", err
 	}

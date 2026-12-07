@@ -64,7 +64,7 @@ func checkForcedMediaCopy(t *testing.T, name string) {
 		t.Fatalf("forced gate error = %v", err)
 	}
 	abort := <-panicked
-	audits := len(server.store.(*MemoryStore).AuditLogs)
+	audits := len(server.audits.(*MemoryStore).AuditLogs)
 	if abort != http.ErrAbortHandler || body.closes != 1 || server.ActiveMediaCopies() != 0 || meter.ActiveTransferCount() != 0 || audits != 0 {
 		t.Fatalf("outcome = %v, closes = %d, copies = %d, transfers = %d, audits = %d", abort, body.closes, server.ActiveMediaCopies(), meter.ActiveTransferCount(), audits)
 	}

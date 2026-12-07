@@ -12,7 +12,7 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/types"
 
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 )
 
@@ -273,7 +273,7 @@ func TestUserMediaPagesThroughPlaybackWrites(t *testing.T) {
 	userID := seedMediaUser(t, app, "alice")
 	at := time.Date(2026, time.July, 17, 12, 30, 0, 123000000, time.UTC)
 	for i, itemID := range []string{"older", "newer"} {
-		if _, err := store.UpdatePlaybackState(ctx, userID, itemID, func(state *gateway.PlaybackState) {
+		if _, err := store.UpdatePlaybackState(ctx, userID, itemID, func(state *domain.PlaybackState) {
 			state.PlaybackPositionTicks = 10000000
 			state.IsFavorite = true
 			state.UpdatedAt = at.Add(time.Duration(i) * time.Minute)

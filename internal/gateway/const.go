@@ -29,9 +29,5 @@ const (
 	defaultMinResumeDurationSeconds = 300.0
 	embyTicksPerSecond              = int64(10_000_000)
 
-	defaultBackendUserAgent            = "SenPlayer/6.1.3"
-	defaultBackendAuthorizationClient  = "SenPlayer"
-	defaultBackendAuthorizationDevice  = "Mac"
-	defaultBackendAuthorizationVersion = "6.1.3"
-	defaultBackendServerVersion        = "4.8.11.0"
+	defaultBackendServerVersion = "4.8.11.0"
 )

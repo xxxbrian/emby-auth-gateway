@@ -82,7 +82,7 @@ func (s *Server) tryDownloadDirectStreamFallback(ex *proxyExchange) (upstreamRes
 	}
 	result, err := s.doUpstreamWithRefresh(ctx, upstream, upstreamCall{
 		build: func(current upstreamRequestSnapshot, _ bool) (*http.Request, error) {
-			decision, err := s.store.CheckPathPolicy(ctx, r.Method, reference.Path)
+			decision, err := s.policy.CheckPathPolicy(ctx, r.Method, reference.Path)
 			if err != nil || !decision.Allowed {
 				return nil, errDownloadFallbackUnavailable
 			}
@@ -119,7 +119,7 @@ func (s *Server) fetchDownloadPlaybackInfo(ctx context.Context, escapedItemID, m
 	escapedRel := "/Items/" + escapedItemID + "/PlaybackInfo"
 	result, err := s.doUpstreamWithRefresh(ctx, upstream, upstreamCall{
 		build: func(current upstreamRequestSnapshot, _ bool) (*http.Request, error) {
-			decision, err := s.store.CheckPathPolicy(ctx, http.MethodPost, rel)
+			decision, err := s.policy.CheckPathPolicy(ctx, http.MethodPost, rel)
 			if err != nil || !decision.Allowed {
 				return nil, errDownloadFallbackUnavailable
 			}

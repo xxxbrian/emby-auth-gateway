@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/pocketbase/pocketbase/core"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 // ErrEndpointInvalid is returned when an endpoint mutation violates topology
@@ -336,23 +336,23 @@ func endpointDTOFromRecord(record *core.Record) EndpointDTO {
 }
 
 // validateEndpointTopologyAfterMutation is a defensive consistency check after
-// any endpoint write (used by tests); it mirrors gateway.ValidateUpstreamEndpoints.
+// any endpoint write (used by tests); it mirrors domain.ValidateUpstreamEndpoints.
 func validateEndpointTopologyAfterMutation(app core.App) error {
 	state, err := LoadUpstreamState(app)
 	if err != nil {
 		return err
 	}
 	if state.Source == nil {
-		return gateway.ErrUpstreamNotFound
+		return domain.ErrUpstreamNotFound
 	}
-	endpoints := make(gateway.UpstreamEndpoints, 0, len(state.Endpoints))
+	endpoints := make(domain.UpstreamEndpoints, 0, len(state.Endpoints))
 	for _, record := range state.Endpoints {
-		endpoint := gateway.UpstreamEndpoint{
+		endpoint := domain.UpstreamEndpoint{
 			ID: record.Id, SourceID: record.GetString("source"), Key: record.GetString("key"),
 			BaseURL: record.GetString("base_url"), Enabled: record.GetBool("enabled"),
 			Default: record.GetBool("is_default"),
 		}
 		endpoints = append(endpoints, endpoint)
 	}
-	return gateway.ValidateUpstreamEndpoints(state.Source.Id, endpoints)
+	return domain.ValidateUpstreamEndpoints(state.Source.Id, endpoints)
 }

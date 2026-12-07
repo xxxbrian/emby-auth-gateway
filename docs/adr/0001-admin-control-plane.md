@@ -71,7 +71,11 @@ everything else, whose details stay in the server log.
 - Full queue increments drop counters and never changes proxy responses.
 - No global ResponseWriter wrapper for metrics.
 - Admin reads use bounded SQL via `adminquery`, not `gateway.Store` expansion.
-- Dependency direction: `observe` ← `gateway`/`telemetry`; composition only in `cmd/gateway`.
+- Dependency direction: `observe` ← `gateway`/`telemetry`; shared domain
+  vocabulary, validation, errors and playback predicates live in
+  `internal/domain` (no gateway, PocketBase, media or Admin runtime imports),
+  depended on by `gateway`, `pbstore`, `controlplane` and `pbsetup`;
+  composition only in `cmd/gateway`.
 - The gateway stops request and background admission and cancels their work
   before PocketBase's HTTP shutdown hook. It joins requests, the shared live
   frame producer, and admin and media workers, drains audits and telemetry, and
