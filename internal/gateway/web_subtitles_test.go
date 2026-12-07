@@ -40,6 +40,10 @@ type subtitleHarness struct {
 	cacheDir string
 	// recorder captures every synthetic upstream request when set.
 	recorder *upstreamRecorder
+	// blockSubtitleFetch holds subtitle document responses while it is set, so a
+	// test can inspect the gateway with the worker mid-request. It is written by
+	// the test goroutine and read by the origin handler.
+	blockSubtitleFetch atomic.Pointer[chan struct{}]
 	// counting replaces the server's store so authorization work is measurable.
 	counting *countingStore
 	// documentEverywhere makes every subtitle index serve a document.
@@ -220,6 +224,14 @@ func newSubtitleHarnessFull(t *testing.T, enabled, unavailable bool, subtitleStr
 			w.Header().Set("Content-Type", "text/vtt")
 			// Index 2 stays empty unless the test asks for a document there, so
 			// the default fixture keeps its unavailable-track case.
+			if block := h.blockSubtitleFetch.Load(); block != nil && strings.Contains(r.URL.Path, "/Subtitles/") {
+				// Hold the document so the worker stays mid-fetch. A bounded wait
+				// keeps the fixture from wedging a test that never releases it.
+				select {
+				case <-*block:
+				case <-time.After(2 * time.Second):
+				}
+			}
 			if h.documentEverywhere || documentEverywhere || !strings.Contains(r.URL.Path, "/2/") {
 				_, _ = io.WriteString(w, captionDocumentFor(r.URL.Path))
 			}
@@ -1210,7 +1222,10 @@ func TestWebSubtitleProjectionReusesRequestAuthorization(t *testing.T) {
 	}
 	// The request's own load plus one projection load, and one delivery
 	// decision per source - not per track and not per source for the rest.
-	if sessions, runtimes, policies, rules := h.counting.reset(); sessions != 2 || runtimes != 2 || rules != 2 || policies != int32(len(captions)+1) {
+	// The proxy's own load, one projection load, and one delivery-policy decision
+	// per source from each of the two decisive checks: the input's own and the
+	// scoped narrowing, which share the projection's cached lookups.
+	if sessions, runtimes, policies, rules := h.counting.reset(); sessions != 2 || runtimes != 4 || rules != 4 || policies != 2*int32(len(captions))+1 {
 		t.Fatalf("warm lookups: sessions=%d runtimes=%d policies=%d rules=%d", sessions, runtimes, policies, rules)
 	}
 	// Ready-only item detail projects the same caption with no worker, no origin
@@ -1219,7 +1234,9 @@ func TestWebSubtitleProjectionReusesRequestAuthorization(t *testing.T) {
 	if got := h.multiCaptions(t, h.sourcesOf(t, "web-token", h.cookie, true)); len(got) != len(captions) {
 		t.Fatalf("listing projected %d captions, want %d", len(got), len(captions))
 	}
-	if sessions, runtimes, policies, rules := h.counting.reset(); sessions != 2 || runtimes != 2 || rules != 2 || policies != int32(len(captions)+1) {
+	// A ready-only detail pays the same two decisive checks from its own cached
+	// projection lookups; the proxy's detail reads are included above.
+	if sessions, runtimes, policies, rules := h.counting.reset(); sessions != 2 || runtimes != 4 || rules != 4 || policies != 2*int32(len(captions))+1 {
 		t.Fatalf("listing lookups: sessions=%d runtimes=%d policies=%d rules=%d", sessions, runtimes, policies, rules)
 	}
 	if probes := h.probes.Load(); probes != cold {
@@ -1258,53 +1275,82 @@ func captionURLsOf(t *testing.T, media map[string]any) []string {
 	return urls
 }
 
-// Only a PlaybackInfo negotiation admits preparation. A cold item detail and a
-// detail during a running probe both project without starting or widening work,
-// and stopping playback still cancels the run the detail did not adopt.
+// Only a PlaybackInfo negotiation admits preparation. A cold detail and a detail
+// that advertises an extra track while the same source's PlaybackInfo is blocked
+// both project only, and stopping playback still cancels that run.
 func TestItemDetailNeverAdmitsSubtitlePreparation(t *testing.T) {
 	h := newSubtitleHarness(t, true, false)
-	// Cold detail: nothing is prepared, so nothing is offered and nothing ran.
-	if got := h.multiCaptions(t, h.sourcesOf(t, "web-token", h.cookie, true)); len(got) != 0 {
+	recorder := &upstreamRecorder{}
+	h.recorder = recorder
+	// Cold detail: nothing prepared, so nothing is offered and nothing ran.
+	if got := h.multiCaptions(t, h.detail(t)); len(got) != 0 {
 		t.Fatalf("cold detail offered %v", got)
 	}
 	if h.probes.Load() != 0 || len(h.manager.Snapshot().Jobs) != 0 {
 		t.Fatalf("cold detail made %d probes and %d jobs", h.probes.Load(), len(h.manager.Snapshot().Jobs))
 	}
-	// Warm the source through PlaybackInfo, then add an unseen track to the
-	// detail response. The detail must not add it or keep the run alive.
+
+	// Hold the origin's document responses, start a real PlaybackInfo on this
+	// source, then issue a detail advertising an extra track while it is blocked.
+	block := make(chan struct{})
+	h.blockSubtitleFetch.Store(&block)
+	defer close(block)
+	mark := recorder.mark()
 	h.info(t, "web-token", h.cookie, "")
-	waitHarnessIdle(t, h)
-	before := h.probes.Load()
-	extra := newSubtitleHarnessFull(t, true, false, []any{
-		map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
-		map[string]any{"Type": "Subtitle", "Index": 7, "Codec": "vtt", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/7/0/Stream.vtt?api_key=backend-token"},
-	}, true)
-	detail := extra.sourcesOf(t, "web-token", extra.cookie, true)
-	if extra.probes.Load() != 0 {
-		t.Fatalf("detail with an extra track probed %d documents", extra.probes.Load())
+	waitHarnessProbing(t, h)
+	// The same source advertises an unseen track 7 in this response.
+	if got := h.multiCaptions(t, h.detail(t)); len(got) != 0 {
+		t.Fatalf("detail projected unprepared captions: %v", got)
 	}
-	if got := extra.multiCaptions(t, detail); len(got) != 0 {
-		t.Fatalf("detail projected captions that were never prepared: %v", got)
+	for _, req := range recorder.since(mark) {
+		if strings.Contains(req.Path, "/Subtitles/7/") {
+			t.Fatalf("detail fetched an extra track: %#v", req)
+		}
 	}
-	if h.probes.Load() != before {
-		t.Fatalf("detail changed the warmed source: %d -> %d probes", before, h.probes.Load())
+	if jobs := len(h.manager.Snapshot().Jobs); jobs != 1 {
+		t.Fatalf("detail changed the running source: %d jobs", jobs)
 	}
-	// Stopping playback leaves no active work behind.
+	// Stopping playback cancels the blocked run the detail did not adopt.
 	h.manager.End(HashToken("web-token"), "play")
+	h.blockSubtitleFetch.Store(nil)
+	waitHarnessIdle(t, h)
 	if h.manager.HasActiveWork() {
 		t.Fatal("stopping playback left preparation running")
 	}
 }
 
-// waitHarnessIdle blocks until the manager has no active worker.
-func waitHarnessIdle(t *testing.T, h *subtitleHarness) {
+// detail performs the authenticated item-detail GET a browsing client issues and
+// returns every MediaSource it advertised.
+func (h *subtitleHarness) detail(t *testing.T) []map[string]any {
+	t.Helper()
+	req := mustRequest(t, http.MethodGet, h.server.URL+"/emby/Items/item?api_key=web-token", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome")
+	req.AddCookie(h.cookie)
+	resp := do(t, req)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("item detail status: %d", resp.StatusCode)
+	}
+	var value map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&value); err != nil {
+		t.Fatal(err)
+	}
+	var sources []map[string]any
+	for _, raw := range value["MediaSources"].([]any) {
+		sources = append(sources, raw.(map[string]any))
+	}
+	return sources
+}
+
+// waitHarnessProbing waits until the harness worker is mid-fetch.
+func waitHarnessProbing(t *testing.T, h *subtitleHarness) {
 	t.Helper()
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		if !h.manager.HasActiveWork() {
+		if h.manager.HasActiveWork() {
 			return
 		}
 	}
-	t.Fatal("subtitle worker did not finish")
+	t.Fatal("subtitle worker never started")
 }
 
 // A credential rotation injected between the worker's preliminary check and its
@@ -1332,4 +1378,15 @@ func TestWorkerRotationBetweenCheckAndRequestFetchesNothing(t *testing.T) {
 			t.Fatalf("worker used a stale credential: %#v", req)
 		}
 	}
+}
+
+// waitHarnessIdle blocks until the manager has no active worker.
+func waitHarnessIdle(t *testing.T, h *subtitleHarness) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if !h.manager.HasActiveWork() {
+			return
+		}
+	}
+	t.Fatal("subtitle worker did not finish")
 }

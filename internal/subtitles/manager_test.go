@@ -1189,3 +1189,227 @@ func TestScopedAuthorityNeverBypassesDeliveryPolicy(t *testing.T) {
 		t.Fatalf("authority admitted an input with no fresh callback: %#v", got)
 	}
 }
+
+// A track whose owner has gone is skipped so a later track with its own
+// eligible owner is still prepared. Without the skip the pass ends at the
+// ownerless track and the peer's track only completes on a later re-dispatch.
+func TestOwnerlessTrackIsSkippedForLaterOwners(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	owner := input()
+	owner.Tracks = []Track{{Index: 0, Codec: "subrip", Language: "eng"}}
+	peer := input()
+	peer.Owner, peer.PlaybackID = "peer", "peer-play"
+	peer.Tracks = []Track{{Index: 1, Codec: "subrip", Language: "chi"}}
+	block := make(chan struct{})
+	var once sync.Once
+	owner.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+		once.Do(func() { close(block) })
+		<-ctx.Done()
+		return nil, "", ctx.Err()
+	}
+	go m.Prepare(context.Background(), owner, selected(0))
+	<-block
+	// The peer joins the same job with a divergent track list and queues behind.
+	if got := m.Prepare(context.Background(), peer, selected(1)); len(got) != 0 {
+		t.Fatalf("peer ran without a worker: %#v", got)
+	}
+	// The owner leaves: track 0 loses its only eligible owner while track 1 keeps
+	// one. The follow-up must skip track 0 and still prepare track 1.
+	m.End(owner.Owner, owner.PlaybackID)
+	// Wait for the single pass that follows the stop: track 0 is skipped and
+	// track 1 is prepared within it, so no extra request is needed.
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		m.mu.Lock()
+		j := m.jobs[hash(owner.SourceKey, owner.SourceID)]
+		ready := j.tracks[1].state == phaseReady && j.tracks[0].state != phaseProbing && !j.running
+		m.mu.Unlock()
+		if ready {
+			break
+		}
+	}
+	states := map[int]TrackView{}
+	for _, track := range m.Snapshot().Jobs[0].Tracks {
+		states[track.Index] = track
+	}
+	if states[1].State != "ready" {
+		t.Fatalf("the later owner's track was not prepared: %#v", states)
+	}
+	if body := readReady(t, m, peer, m.Prepare(context.Background(), peer, Selection{})); body != vtt {
+		t.Fatalf("peer caption = %q", body)
+	}
+}
+
+// The adopting Off playback is not its own peer: with no independent viewer the
+// retired preview is cancelled, and with one the run survives.
+func TestOffIsNotItsOwnPeer(t *testing.T) {
+	for _, withPeer := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no peer", true: "independent peer"}[withPeer], func(t *testing.T) {
+			m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+			preview := input()
+			preview.PlaybackID = "preview:item"
+			stopped := make(chan struct{})
+			var once sync.Once
+			started := make(chan struct{})
+			release := make(chan struct{})
+			preview.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+				once.Do(func() { close(started) })
+				select {
+				case <-release:
+					return []byte(vtt), "vtt", nil
+				case <-ctx.Done():
+					close(stopped)
+					return nil, "", ctx.Err()
+				}
+			}
+			go m.Prepare(context.Background(), preview, Selection{Probe: true})
+			<-started
+			if withPeer {
+				peer := preview
+				peer.Owner, peer.PlaybackID = "peer", "peer-play"
+				if got := m.Prepare(context.Background(), peer, Selection{Probe: true}); len(got) != 0 {
+					t.Fatalf("peer ran without a worker: %#v", got)
+				}
+			}
+			// The gateway negotiates PlaybackInfo with Probe=true; Off is index -1.
+			off := -1
+			actual := preview
+			actual.PlaybackID = "actual-play"
+			_ = m.Prepare(context.Background(), actual, Selection{Playback: true, Probe: true, Index: &off})
+			if !withPeer {
+				select {
+				case <-stopped:
+				case <-time.After(time.Second):
+					t.Fatal("Off kept its own retired preview alive")
+				}
+			} else {
+				select {
+				case <-stopped:
+					t.Fatal("Off canceled an independent peer")
+				default:
+				}
+			}
+			close(release)
+			waitIdle(t, m)
+		})
+	}
+}
+
+// A stop and a request cancellation both settle through the same ownership-aware
+// path: established outcomes survive, an independent admission keeps working,
+// and a disconnected queued request leaves no queued entry behind.
+func TestCancellationSettlesByOwnership(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: time.Second})
+	owner := input()
+	owner.Tracks = []Track{{Index: 0, Codec: "subrip", Language: "eng"}, {Index: 1, Codec: "subrip", Language: "chi"}}
+	owner.Fetch = func(_ context.Context, track Track) ([]byte, string, error) {
+		if track.Index == 0 {
+			return []byte(vtt), "vtt", nil
+		}
+		return nil, "", ErrUnavailable
+	}
+	_ = m.Prepare(context.Background(), owner, selected(0))
+	waitIdle(t, m)
+	// A passive projection of another viewer is a lease, not an admission.
+	passive := owner
+	passive.Owner, passive.PlaybackID = "passive", "passive-play"
+	_ = m.Prepare(context.Background(), passive, Selection{})
+	tracks := map[int]TrackView{}
+	for _, track := range m.Snapshot().Jobs[0].Tracks {
+		tracks[track.Index] = track
+	}
+	if tracks[0].State != "ready" || tracks[1].Reason != "upstream_unavailable" {
+		t.Fatalf("fixture did not establish both outcomes: %#v", tracks)
+	}
+	m.End(owner.Owner, owner.PlaybackID)
+	tracks = map[int]TrackView{}
+	for _, track := range m.Snapshot().Jobs[0].Tracks {
+		tracks[track.Index] = track
+	}
+	if tracks[0].State != "ready" {
+		t.Fatalf("stop dropped the completed result: %#v", tracks[0])
+	}
+	if tracks[1].Reason == reasonViewerLeft {
+		t.Fatalf("stop overwrote an established failure: %#v", tracks[1])
+	}
+	// A queued request that disconnects before its shared budget expires leaves
+	// the queue and no worker behind.
+	release := blockedFetch(t, m, blockingInput("blocked"), selected(0))
+	queued := blockingInput("queued")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); m.Prepare(ctx, queued, selected(0)) }()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if m.jobState(queued.SourceID) == "queued" {
+			break
+		}
+	}
+	if state := m.jobState(queued.SourceID); state != "queued" {
+		t.Fatalf("request never queued: %q", state)
+	}
+	cancel()
+	<-done
+	// The cancelled request leaves no queued entry once the worker that blocked
+	// it moves on: the entry is pruned before the next dispatch.
+	release()
+	waitIdle(t, m)
+	if n := m.queueLen(); n != 0 {
+		t.Fatalf("a disconnected request left %d queue entries after the worker moved", n)
+	}
+	if state := m.jobState(queued.SourceID); state == "queued" || state == "preparing" {
+		t.Fatalf("a disconnected request stayed %q", state)
+	}
+}
+
+// blockingInput is a distinct source whose fetch blocks until released.
+func blockingInput(source string) Input {
+	in := input()
+	in.Owner, in.PlaybackID = source, source+"-play"
+	in.SourceID, in.SourceKey = source+"-source", source+"-key"
+	return in
+}
+
+// jobState reports one source's serialized job state.
+func (m *Manager) jobState(sourceID string) string {
+	for _, view := range m.Snapshot().Jobs {
+		if view.SourceID == sourceID {
+			return view.State
+		}
+	}
+	return ""
+}
+
+// queueLen reports how many jobs are waiting for a worker.
+func (m *Manager) queueLen() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.queue)
+}
+
+// A warm no-wait projection takes the scoped admission decision once, and an
+// input track denial survives a scoped callback that allows the same track.
+func TestScopedDecisionCountedOnceAndCannotWiden(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	var scoped atomic.Int32
+	in.ValidTrack = func(context.Context, Track) bool { return true }
+	ready := m.Prepare(context.Background(), in, selected(0))
+	_ = readReady(t, m, in, ready)
+	waitIdle(t, m)
+	allow := &Authority{
+		Valid:      func(context.Context) bool { scoped.Add(1); return true },
+		ValidTrack: func(context.Context, Track) bool { return true },
+	}
+	if got := m.Prepare(context.Background(), in, Selection{Authority: allow}); len(got) != 1 {
+		t.Fatalf("warm projection = %#v", got)
+	}
+	if n := scoped.Load(); n != 1 {
+		t.Fatalf("a warm no-wait projection asked the scoped decision %d times", n)
+	}
+	// The input's own denial still wins over a scoped allowance.
+	deny := in
+	deny.PlaybackID = "denied"
+	deny.ValidTrack = func(context.Context, Track) bool { return false }
+	if got := m.Prepare(context.Background(), deny, Selection{Authority: allow}); len(got) != 0 {
+		t.Fatalf("scoped allowance overturned the input denial: %#v", got)
+	}
+}
