@@ -841,7 +841,8 @@ func blockedFetch(t *testing.T, m *Manager, in Input, selection Selection) func(
 // the deferred job still runs once a worker frees up.
 func TestSnapshotReportsQueueAndArtifactTruthfully(t *testing.T) {
 	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
-	release := blockedFetch(t, m, input(), selected(0))
+	first := input()
+	release := blockedFetch(t, m, first, selected(0))
 	deferred := input()
 	deferred.Owner, deferred.PlaybackID, deferred.SourceID, deferred.SourceKey = "b", "b-play", "b-source", "b-key"
 	var fetched atomic.Int32
@@ -853,68 +854,77 @@ func TestSnapshotReportsQueueAndArtifactTruthfully(t *testing.T) {
 	for _, view := range m.Snapshot().Jobs {
 		states[view.SourceID] = view.State
 	}
-	if states[deferred.SourceID] != "queued" {
-		t.Fatalf("capacity-deferred job state = %q, want queued", states[deferred.SourceID])
+	if states[deferred.SourceID] != "queued" || states[first.SourceID] != "preparing" {
+		t.Fatalf("job states = %v, want a preparing job and a queued one", states)
 	}
+	assertPrepared(t, m, deferred.SourceID, 0, 2, "unknown", "")
+
+	// Stopping the queued waiter leaves the queue, records why, and must not
+	// refresh the running job, which is unrelated to this stop.
+	m.mu.Lock()
+	otherAt := m.jobs[hash(first.SourceKey, first.SourceID)].updated
+	m.mu.Unlock()
+	m.End(deferred.Owner, deferred.PlaybackID)
+	m.mu.Lock()
+	remaining, running := len(m.queue), m.jobs[hash(first.SourceKey, first.SourceID)].updated
+	m.mu.Unlock()
+	if remaining != 0 || !running.Equal(otherAt) {
+		t.Fatalf("stopped waiter: queued=%d, unrelated timestamp moved=%v", remaining, !running.Equal(otherAt))
+	}
+	assertPrepared(t, m, deferred.SourceID, 0, 2, "unavailable", reasonViewerLeft)
+
+	// Re-admit the waiter and release the worker: both prepare.
+	deferred.PlaybackID = "b-play-2"
+	_ = m.Prepare(context.Background(), deferred, selected(0))
 	release()
 	waitIdle(t, m)
-	if s := m.Snapshot(); s.ReadyTracks == 0 || s.PendingTracks != 0 {
-		t.Fatalf("prepared tracks: pending=%d ready=%d", s.PendingTracks, s.ReadyTracks)
+	assertPrepared(t, m, deferred.SourceID, 2, 0, "ready", "")
+
+	// The cache drops one artifact while the job keeps its recorded result: the
+	// totals and the track detail both stop calling it prepared.
+	m.mu.Lock()
+	evicted := m.jobs[hash(first.SourceKey, first.SourceID)].tracks[0].artifact
+	m.mu.Unlock()
+	if evicted == "" {
+		t.Fatal("prepared track recorded no artifact to evict")
 	}
-	if got := m.Prepare(context.Background(), deferred, Selection{}); len(got) != 1 {
-		t.Fatalf("deferred job produced no prepared track: %#v", got)
+	m.store.Delete(evicted)
+	assertPrepared(t, m, first.SourceID, 1, 1, "unavailable", reasonCacheUnusable)
+	assertPrepared(t, m, deferred.SourceID, 1, 1, "ready", "")
+
+	// A retained artifact that stops being current keeps its bytes on disk but is
+	// no longer prepared, so only the reason distinguishes it from an eviction.
+	m.mu.Lock()
+	retained := m.jobs[hash(deferred.SourceKey, deferred.SourceID)].tracks[0]
+	file := retained.artifact
+	retained.state, retained.reason = phaseUnavailable, reasonSourceChanged
+	m.mu.Unlock()
+	assertPrepared(t, m, deferred.SourceID, 0, 2, "unavailable", reasonSourceChanged)
+	if lease, err := m.store.Open(file); err != nil {
+		t.Fatalf("retained artifact is unreadable: %v", err)
+	} else {
+		_ = lease.Close()
 	}
 }
 
-// A queued waiter stopped before it runs leaves the queue, records why, and
-// keeps its idle timestamp so eviction can still reclaim it.
-func TestStoppedQueuedWaiterLeavesTheQueue(t *testing.T) {
-	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
-	release := blockedFetch(t, m, input(), selected(0))
-	waiter := input()
-	waiter.Owner, waiter.PlaybackID, waiter.SourceID, waiter.SourceKey = "waiting", "waiting-play", "waiting-source", "waiting-key"
-	waiter.Fetch = func(context.Context, Track) ([]byte, string, error) { return []byte(vtt), "vtt", nil }
-	if got := m.Prepare(context.Background(), waiter, selected(0)); len(got) != 0 {
-		t.Fatalf("queued waiter ran while the only worker was busy: %#v", got)
+// assertPrepared checks one snapshot: the exact totals, and one source's single
+// track state and reason, so the counters and the rows cannot drift apart.
+func assertPrepared(t *testing.T, m *Manager, sourceID string, ready, pending int, state, reason string) {
+	t.Helper()
+	s := m.Snapshot()
+	if s.ReadyTracks != ready || s.PendingTracks != pending {
+		t.Fatalf("pending=%d ready=%d, want pending=%d ready=%d", s.PendingTracks, s.ReadyTracks, pending, ready)
 	}
-	m.mu.Lock()
-	queued := len(m.queue)
-	// The other job is unrelated to this stop and must not be kept alive.
-	otherAt := m.jobs[hash("source-key", "source")].updated
-	m.mu.Unlock()
-	if queued != 1 {
-		t.Fatalf("queue holds %d jobs, want the stopped waiter", queued)
-	}
-	m.End(waiter.Owner, waiter.PlaybackID)
-	m.mu.Lock()
-	remaining := len(m.queue)
-	job := m.jobs[hash(waiter.SourceKey, waiter.SourceID)]
-	other := m.jobs[hash("source-key", "source")]
-	m.mu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("stopped waiter stayed queued: %d entries", remaining)
-	}
-	if job == nil || !job.updated.After(otherAt) {
-		t.Fatalf("stopped waiter did not record its own transition: %v", job.updated)
-	}
-	if other == nil || !other.updated.Equal(otherAt) {
-		t.Fatalf("an unrelated stop refreshed another job: %v -> %v", otherAt, other.updated)
-	}
-	for _, view := range m.Snapshot().Jobs {
-		if view.SourceID != waiter.SourceID {
+	for _, job := range s.Jobs {
+		if job.SourceID != sourceID {
 			continue
 		}
-		if view.State == "queued" || view.State == "preparing" {
-			t.Fatalf("stopped waiter still reported %q", view.State)
+		if len(job.Tracks) != 1 || job.Tracks[0].State != state || job.Tracks[0].Reason != reason {
+			t.Fatalf("%s tracks = %+v, want one %q/%q", sourceID, job.Tracks, state, reason)
 		}
-		for _, track := range view.Tracks {
-			if track.Reason != reasonViewerLeft {
-				t.Fatalf("stopped waiter reason = %q", track.Reason)
-			}
-		}
+		return
 	}
-	release()
-	waitIdle(t, m)
+	t.Fatalf("%s is missing from the snapshot", sourceID)
 }
 
 // A track selected while a pass is running is prepared by the follow-up, and an

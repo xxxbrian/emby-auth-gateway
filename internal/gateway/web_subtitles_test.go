@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -994,8 +995,13 @@ func TestColdStartSubtitleOriginTrafficAB(t *testing.T) {
 	if len(prepared) == 0 {
 		t.Fatal("cold start made no upstream request at all")
 	}
-	// The item negotiates two subtitle tracks; index 2 stays empty upstream and
-	// index 3 is the only prepared caption. Both are its own documents.
+	// The item negotiates two subtitle tracks. Index 2 stays empty upstream and
+	// index 3 is the only prepared caption, so cold preparation may fetch
+	// exactly those two documents for this item and source - nothing else.
+	want := map[string]int{
+		"/emby/Videos/item/source/Subtitles/2/0/Stream.vtt": 1,
+		"/emby/Videos/item/source/Subtitles/3/0/Stream.vtt": 1,
+	}
 	documents := map[string]int{}
 	for _, req := range prepared {
 		switch {
@@ -1003,7 +1009,7 @@ func TestColdStartSubtitleOriginTrafficAB(t *testing.T) {
 			if !strings.Contains(req.RawQuery, "IsPlayback=true") {
 				t.Fatalf("unexpected negotiation query %q", req.RawQuery)
 			}
-		case req.Method == http.MethodGet && strings.HasPrefix(req.Path, "/emby/Videos/item/source/Subtitles/"):
+		case req.Method == http.MethodGet && want[req.Path] > 0:
 			documents[req.Path]++
 			if req.Credential != "backend-token" || req.RawQuery != "api_key=backend-token" {
 				t.Fatalf("document fetch used %q queried %q", req.Credential, req.RawQuery)
@@ -1015,13 +1021,8 @@ func TestColdStartSubtitleOriginTrafficAB(t *testing.T) {
 			t.Fatalf("upstream request %s carried Range %q", req.Path, req.Range)
 		}
 	}
-	for path, count := range documents {
-		if count != 1 {
-			t.Fatalf("document %s fetched %d times, want once", path, count)
-		}
-	}
-	if documents["/emby/Videos/item/source/Subtitles/3/0/Stream.vtt"] != 1 {
-		t.Fatalf("the prepared caption's document was not fetched exactly once: %v", documents)
+	if !maps.Equal(documents, want) {
+		t.Fatalf("subtitle documents fetched %v, want exactly %v", documents, want)
 	}
 	if h.reads.Load() != 0 {
 		t.Fatalf("cold preparation read playback source %d times", h.reads.Load())
@@ -1050,15 +1051,15 @@ func TestColdStartSubtitleOriginTrafficAB(t *testing.T) {
 	if tail := recorder.since(mark); len(tail) != 0 {
 		t.Fatalf("delivery after rotation reached the origin: %#v", tail)
 	}
-	// A current credential renegotiates and serves the same bytes again.
+	// A current credential renegotiates and serves the same bytes again. The
+	// fresh request may mint a new local grant id.
 	fresh := h.preparedCaptions(t)
 	if len(fresh) != len(captions) {
 		t.Fatalf("renegotiation prepared %d captions, want %d", len(fresh), len(captions))
 	}
-	// A fresh request may mint a new grant id; the delivered bytes are the same.
-	for i, caption := range fresh {
-		if index := strings.Index(caption.URL.Path, "/gateway-subtitles/"); index < 0 || !strings.HasSuffix(caption.URL.Path, "/stream.vtt") {
-			t.Fatalf("renegotiated caption %d is not a local delivery: %q", i, caption.URL.Path)
+	for _, caption := range fresh {
+		if !strings.Contains(caption.URL.Path, "/gateway-subtitles/") {
+			t.Fatalf("renegotiated caption is not a local delivery: %q", caption.URL.Path)
 		}
 		if body := captionBody(t, h, caption); body != captionVTT {
 			t.Fatalf("renegotiated caption %q delivered %q", caption.URL, body)
@@ -1159,49 +1160,39 @@ func readBodyOf(t *testing.T, resp *http.Response) string {
 // that decision. Repeating the session, runtime or rule lookup per source or
 // track is a budget regression; the worker's own reads are separate.
 func TestWebSubtitleProjectionReusesRequestAuthorization(t *testing.T) {
-	// Only the track that serves a document is advertised, so a ready-only
-	// projection has no pending track that would legitimately be probed again.
+	// Only the track that serves a document is advertised, so a ready projection
+	// has no pending track that would legitimately start a worker.
 	h := newSubtitleHarnessFull(t, true, false, []any{
 		map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "vtt", "Language": "eng", "DeliveryMethod": "External", "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.vtt?api_key=backend-token"},
 	}, false)
 	captions := h.preparedCaptions(t)
-	coldProbes := h.probes.Load()
-	if len(captions) != 1 || coldProbes != 1 {
-		t.Fatalf("cold start: %d captions from %d document fetches", len(captions), coldProbes)
+	cold := h.probes.Load()
+	if len(captions) != 1 || cold != 1 {
+		t.Fatalf("cold start: %d captions from %d document fetches", len(captions), cold)
 	}
+	// Warm: the proxy authenticates the request once, then one projection reads
+	// the session, runtime and rules once and checks one delivery path.
 	h.counting.reset()
 	if got := h.multiCaptions(t, h.sourcesOf(t, "web-token", h.cookie, false)); len(got) != len(captions) {
 		t.Fatalf("warm projection listed %d captions, want %d", len(got), len(captions))
 	}
-	sessions, runtimes, policies, rules := h.counting.reset()
-	if sessions != 2 || runtimes != 2 || rules != 2 {
-		t.Fatalf("warm lookups: sessions=%d runtimes=%d rules=%d, want the request plus one projection", sessions, runtimes, rules)
+	if sessions, runtimes, policies, rules := h.counting.reset(); sessions != 2 || runtimes != 2 || policies != 2 || rules != 2 {
+		t.Fatalf("warm lookups: sessions=%d runtimes=%d policies=%d rules=%d, want 2 and 2", sessions, runtimes, policies, rules)
 	}
-	// One decision per projected subtitle path, plus the proxy's own route.
-	if policies != int32(len(captions)+1) {
-		t.Fatalf("warm checked %d delivery paths, want %d", policies, len(captions)+1)
-	}
-	if probes := h.probes.Load(); probes != coldProbes {
-		t.Fatalf("warm projection fetched %d subtitle documents, want none beyond the %d cold ones", probes, coldProbes)
-	}
-
-	// Ready-only item detail projects the same caption with the same single
-	// projection decision, no worker and no origin request.
+	// Ready-only item detail projects the same caption with no worker, no origin
+	// request, and its own bounded proxy reads rather than per-track repeat.
 	h.counting.reset()
 	if got := h.multiCaptions(t, h.sourcesOf(t, "web-token", h.cookie, true)); len(got) != len(captions) {
 		t.Fatalf("listing projected %d captions, want %d", len(got), len(captions))
 	}
-	// The item-detail route performs its own metadata reads, so the invariant is
-	// that the projection adds a bounded, track-independent amount.
-	sessions, runtimes, policies, rules = h.counting.reset()
-	if sessions > 3 || runtimes > 4 || rules > 3 || policies > 3 {
-		t.Fatalf("listing lookups: sessions=%d runtimes=%d rules=%d policies=%d", sessions, runtimes, rules, policies)
+	if sessions, runtimes, policies, rules := h.counting.reset(); sessions > 3 || runtimes > 4 || rules > 3 || policies > 2 {
+		t.Fatalf("listing lookups: sessions=%d runtimes=%d policies=%d rules=%d", sessions, runtimes, policies, rules)
 	}
-	if probes := h.probes.Load(); probes != coldProbes {
-		t.Fatalf("ready-only projection fetched %d subtitle documents, want none beyond the %d cold ones", probes, coldProbes)
+	if probes := h.probes.Load(); probes != cold {
+		t.Fatalf("projection fetched %d subtitle documents, want none beyond the %d cold ones", probes, cold)
 	}
 	if h.reads.Load() != 0 {
-		t.Fatal("ready-only projection read a media source")
+		t.Fatal("projection read a media source")
 	}
 	if body := captionBody(t, h, captions[0]); body != captionVTT {
 		t.Fatalf("caption delivered %q", body)
