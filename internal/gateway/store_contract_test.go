@@ -5,14 +5,12 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
 	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
-	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
@@ -28,7 +26,6 @@ type storeContractFixture struct {
 	aliceID, bobID string
 	seedUpstream   func(t *testing.T) string
 	disableUser    func(t *testing.T, id string)
-	addPolicy      func(t *testing.T, p pathpolicy.Policy)
 	addRouteRule   func(t *testing.T, r routepolicy.Rule)
 }
 
@@ -52,36 +49,21 @@ func newMemoryStoreContractFixture(t *testing.T) storeContractFixture {
 	s.Users["bob"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "bob", Username: "bob", SyntheticUserID: "syn-bob", Enabled: true, AuthFingerprint: "fp-bob"}, Password: "test-pass"}
 	return storeContractFixture{
 		store: s, aliceID: "alice", bobID: "bob",
-		seedUpstream: func(t *testing.T) string {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.UpstreamSources["source"] = domain.UpstreamSource{
-				ID: "source", Key: "default", ServerID: "server", ServerName: "old name", ServerVersion: "old version",
-				BackendUsername: "backend", BackendPassword: "password",
-				ClientIdentity: domain.BackendClientIdentity{UserAgent: "agent", Client: "client", Device: "device", DeviceID: "device-id", Version: "1.0"},
-			}
+		seedUpstream: func(*testing.T) string {
+			source := validMemoryUpstreamSource()
+			source.ServerName, source.ServerVersion = "old name", "old version"
+			s.UpstreamSources[source.ID] = source
 			s.UpstreamEndpoints["active"] = domain.UpstreamEndpoint{ID: "active", SourceID: "source", Key: "primary", BaseURL: "https://emby.example", Enabled: true, Default: true}
 			s.UpstreamEndpoints["inactive"] = domain.UpstreamEndpoint{ID: "inactive", SourceID: "source", Key: "backup", BaseURL: "http://backup.example/base", Enabled: false}
-			return "source"
+			return source.ID
 		},
 		disableUser: func(t *testing.T, id string) {
-			s.mu.Lock()
 			u := s.Users[id]
 			u.Enabled = false
 			s.Users[id] = u
-			s.mu.Unlock()
-		},
-		addPolicy: func(t *testing.T, p pathpolicy.Policy) {
-			if p.Enabled {
-				s.mu.Lock()
-				s.PathPolicies = append(s.PathPolicies, p)
-				s.mu.Unlock()
-			}
 		},
 		addRouteRule: func(t *testing.T, r routepolicy.Rule) {
-			s.mu.Lock()
 			s.RouteRules = append(s.RouteRules, r)
-			s.mu.Unlock()
 		},
 	}
 }
@@ -141,9 +123,6 @@ func newPBStoreContractFixture(t *testing.T) storeContractFixture {
 				t.Fatal(err)
 			}
 		},
-		addPolicy: func(t *testing.T, p pathpolicy.Policy) {
-			saveRec("path_policies", map[string]any{"method": p.Method, "path": p.Path, "action": p.Action, "reason": p.Reason, "priority": p.Priority, "enabled": p.Enabled}, "")
-		},
 		addRouteRule: func(t *testing.T, r routepolicy.Rule) {
 			saveRec("route_rules", map[string]any{"method": r.Method, "path": r.Path, "transport": r.Transport, "target": r.Target, "priority": r.Priority, "enabled": r.Enabled, "reason": r.Reason}, "")
 		},
@@ -151,10 +130,8 @@ func newPBStoreContractFixture(t *testing.T) storeContractFixture {
 }
 
 func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFixture) {
-	ctx := context.Background()
-
 	t.Run("personal_nullable_isolation_and_prefs", func(t *testing.T) {
-		f := open(t)
+		f, ctx := open(t), t.Context()
 		dislike, zeroPct := false, 0.0
 		playedAt := time.Date(2026, 7, 17, 12, 30, 0, 123000000, time.UTC)
 		seenAt := playedAt.Add(time.Minute)
@@ -211,28 +188,28 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 	})
 
 	t.Run("playback_filter_order_aggregates_and_writes", func(t *testing.T) {
-		f := open(t)
+		f, ctx := open(t), t.Context()
 		t1 := time.Date(2026, 7, 17, 10, 0, 0, 0, time.UTC)
 		t2, t3 := t1.Add(time.Minute), t1.Add(2*time.Minute)
+		ids := map[string]string{}
 		for _, seed := range []domain.PlaybackState{
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "legacy", SeriesID: "s1", SeasonID: "se1", Played: true, IsFavorite: true, PlaybackPositionTicks: 10, LastPlayedDate: &t1, UpdatedAt: t1},
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "hidden", ItemType: "EPISODE", SeriesID: "s1", SeasonID: "se1", PlaybackPositionTicks: 20, HideFromResume: true, UpdatedAt: t2},
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "orphan", ItemType: "Episode", SeriesID: "s1", SeasonID: "se1", Played: true, IsFavorite: true, PlaybackPositionTicks: 30, OrphanedAt: &t1, LastPlayedDate: &t3, UpdatedAt: t1},
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "container", ItemType: "sErIeS", SeriesID: "s1", SeasonID: "se1", Played: true, IsFavorite: true, PlaybackPositionTicks: 40, LastPlayedDate: &t3, UpdatedAt: t3},
 			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "container-only", ItemType: "Series", SeriesID: "s-only", Played: true, UpdatedAt: t1},
+			{GatewayUserID: f.aliceID, SyntheticUserID: "syn-alice", ItemID: "unscoped", ItemType: "Episode", Played: true, UpdatedAt: t1.Add(-time.Minute)},
 			{GatewayUserID: f.bobID, SyntheticUserID: "syn-bob", ItemID: "bob-ep", ItemType: "Episode", SeriesID: "s1", SeasonID: "se1", Played: true, IsFavorite: true, PlaybackPositionTicks: 50, UpdatedAt: t3},
 		} {
-			s := seed
-			if _, err := f.store.UpdatePlaybackState(ctx, s.GatewayUserID, s.ItemID, func(cur *domain.PlaybackState) { *cur = s }); err != nil {
+			state, err := f.store.UpdatePlaybackState(ctx, seed.GatewayUserID, seed.ItemID, func(current *domain.PlaybackState) { *current = seed })
+			if err != nil {
 				t.Fatal(err)
 			}
+			ids[seed.ItemID] = state.ID
 		}
-		listed, err := f.store.ListPlaybackStates(ctx, f.aliceID, domain.PlaybackStateFilter{SeriesID: "s1", SeasonID: "se1"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := []string{listed[0].ItemID, listed[1].ItemID, listed[2].ItemID}; !slices.Equal(got, []string{"container", "hidden", "legacy"}) {
-			t.Fatalf("order = %v", got)
+		orphans := []string{"legacy", "orphan"}
+		if ids["legacy"] < ids["orphan"] {
+			slices.Reverse(orphans)
 		}
 		yes, no := true, false
 		for _, tc := range []struct {
@@ -240,10 +217,12 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 			filter domain.PlaybackStateFilter
 			want   []string
 		}{
+			{"scoped", domain.PlaybackStateFilter{SeriesID: "s1", SeasonID: "se1"}, []string{"container", "hidden", "legacy"}},
 			{"resumable", domain.PlaybackStateFilter{Resumable: &yes, Played: &yes, Favorite: &yes, SeriesID: "s1", SeasonID: "se1"}, []string{"legacy"}},
-			{"orphans", domain.PlaybackStateFilter{Resumable: &yes, IncludeOrphaned: true}, []string{"legacy", "orphan"}},
+			{"orphans", domain.PlaybackStateFilter{Resumable: &yes, IncludeOrphaned: true}, orphans},
 			{"non_resumable", domain.PlaybackStateFilter{Resumable: &no, SeriesID: "s1", SeasonID: "se1"}, []string{"container", "hidden"}},
 			{"containers", domain.PlaybackStateFilter{Played: &no, IncludeContainerCandidates: true, SeriesID: "s1"}, []string{"container", "hidden", "legacy"}},
+			{"unscoped", domain.PlaybackStateFilter{Played: &yes, SeriesID: "s1", SeasonID: "se1", IncludeUnscoped: true}, []string{"container", "legacy", "unscoped"}},
 		} {
 			rows, err := f.store.ListPlaybackStates(ctx, f.aliceID, tc.filter)
 			if err != nil {
@@ -253,7 +232,6 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 			for _, r := range rows {
 				got = append(got, r.ItemID)
 			}
-			slices.Sort(got)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("%s = %v, want %v", tc.name, got, tc.want)
 			}
@@ -268,17 +246,53 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		if s1 := agg.Series["s1"]; s1.KnownItemCount != 2 || s1.PlayedCount != 1 || s1.LastPlayedDate == nil || !s1.LastPlayedDate.Equal(t1) || s1.LastActivityDate == nil || !s1.LastActivityDate.Equal(t2) {
 			t.Fatalf("s1 aggregate = %+v", s1)
 		}
-		longName := strings.Repeat("映", 256)
+		boundedName := strings.Repeat("映", 255)
+		longName := boundedName + "映"
 		if err := f.store.UpdatePlaybackResolutions(ctx, f.aliceID, []string{"legacy", "missing-row"}, func(s *domain.PlaybackState) {
 			s.ItemName, s.ItemType, s.Played, s.UpdatedAt = longName, "Episode", false, t3
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if after, err := f.store.FindPlaybackState(ctx, f.aliceID, "legacy"); err != nil || after.ItemName != strings.Repeat("映", 255) || !after.Played || !after.IsFavorite || !after.UpdatedAt.Equal(t1) {
+		if after, err := f.store.FindPlaybackState(ctx, f.aliceID, "legacy"); err != nil || after.ItemName != boundedName || !after.Played || !after.IsFavorite || !after.UpdatedAt.Equal(t1) {
 			t.Fatalf("after resolution = %+v, err=%v", after, err)
 		}
 		if _, err := f.store.FindPlaybackState(ctx, f.aliceID, "missing-row"); !errors.Is(err, domain.ErrNotFound) {
 			t.Fatalf("resolution created missing row: err=%v", err)
+		}
+		itemIDs := []string{"legacy", "hidden"}
+		for _, batch := range []struct {
+			name  string
+			write func(context.Context, func(*domain.PlaybackState)) error
+		}{
+			{"resolve", func(ctx context.Context, resolve func(*domain.PlaybackState)) error {
+				return f.store.UpdatePlaybackResolutions(ctx, f.aliceID, itemIDs, resolve)
+			}},
+			{"mark_played", func(ctx context.Context, resolve func(*domain.PlaybackState)) error {
+				return f.store.SetEpisodesPlayed(ctx, f.aliceID, itemIDs, true, func(state *domain.PlaybackState) error {
+					resolve(state)
+					return nil
+				})
+			}},
+		} {
+			t.Run(batch.name+"_rolls_back_on_cancel", func(t *testing.T) {
+				canceled, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				err := batch.write(canceled, func(state *domain.PlaybackState) {
+					state.ItemName = "canceled"
+					if state.ItemID == "hidden" {
+						cancel()
+					}
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("batch error = %v, want context.Canceled", err)
+				}
+				for itemID, wantName := range map[string]string{"legacy": boundedName, "hidden": ""} {
+					state, err := f.store.FindPlaybackState(t.Context(), f.aliceID, itemID)
+					if err != nil || state == nil || state.ItemName != wantName || state.Played != (itemID == "legacy") {
+						t.Fatalf("item %q after canceled batch = %+v, err=%v", itemID, state, err)
+					}
+				}
+			})
 		}
 		if err := f.store.SetEpisodesPlayed(ctx, f.aliceID, []string{"hidden", "fresh-ep"}, true, func(s *domain.PlaybackState) error {
 			s.SyntheticUserID, s.ItemType, s.ItemName = "syn-alice", "Episode", longName
@@ -287,7 +301,7 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 			t.Fatal(err)
 		}
 		h, err := f.store.FindPlaybackState(ctx, f.aliceID, "hidden")
-		if err != nil || !h.Played || !h.HideFromResume || h.PlayCount != 1 || h.ItemName != strings.Repeat("映", 255) || h.PlayedPercentage == nil || *h.PlayedPercentage != 100 {
+		if err != nil || !h.Played || !h.HideFromResume || h.PlayCount != 1 || h.ItemName != boundedName || h.PlayedPercentage == nil || *h.PlayedPercentage != 100 {
 			t.Fatalf("SetEpisodesPlayed(true) = %+v, err=%v", h, err)
 		}
 		if err := f.store.SetEpisodesPlayed(ctx, f.aliceID, []string{"hidden"}, false, func(s *domain.PlaybackState) error { return nil }); err != nil {
@@ -307,48 +321,45 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		}
 	})
 
-	t.Run("upstream_auth_sessions_policies_and_routes", func(t *testing.T) {
-		f := open(t)
+	t.Run("upstream_auth_sessions_and_routes", func(t *testing.T) {
+		f, ctx := open(t), t.Context()
 		if _, err := f.store.LoadDefaultUpstreamRuntime(ctx); !errors.Is(err, domain.ErrUpstreamNotFound) {
 			t.Fatalf("empty runtime err = %v", err)
 		}
 		sourceID := f.seedUpstream(t)
 		rt, err := f.store.LoadDefaultUpstreamRuntime(ctx)
-		if err != nil || rt.Source.ID != sourceID {
+		if err != nil || rt.Source.ID != sourceID || rt.Source.AuthGenerationID != "" {
 			t.Fatalf("runtime = %+v, err=%v", rt, err)
 		}
-		if err := f.store.RecordUpstreamAuthFailure(ctx, nil, time.Now().UTC(), "fail"); !errors.Is(err, domain.ErrBadRequest) {
-			t.Fatalf("nil expected err = %v", err)
+		defaultEndpoint, err := rt.DefaultEndpoint()
+		if err != nil || defaultEndpoint.Key != "primary" {
+			t.Fatalf("default endpoint = %+v, err=%v", defaultEndpoint, err)
 		}
 		at := time.Date(2026, 7, 17, 12, 0, 0, 123000000, time.UTC)
+		if err := f.store.RecordUpstreamAuthFailure(ctx, nil, at, "fail"); !errors.Is(err, domain.ErrBadRequest) {
+			t.Fatalf("nil expected err = %v", err)
+		}
 		if err := f.store.RecordUpstreamAuthFailure(ctx, rt, at, "status 401"); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.store.RecordUpstreamAuthFailure(ctx, rt, at.Add(-time.Millisecond), "stale"); !errors.Is(err, domain.ErrUpstreamAuthConflict) {
 			t.Fatalf("stale failure err = %v", err)
 		}
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		winners := 0
+		authenticatedAt := at.Add(time.Minute).In(time.FixedZone("offset", 3600))
+		results := make(chan error, 2)
 		for _, gen := range []string{"gen-a", "gen-b"} {
-			wg.Add(1)
-			go func(g string) {
-				defer wg.Done()
-				err := f.store.CompareAndSwapUpstreamAuth(ctx, domain.UpstreamAuthUpdate{
-					SourceID: sourceID, GenerationID: g, DeviceID: "dev-2", BackendUserID: "bu", BackendToken: "tok", AuthenticatedAt: at.Add(time.Minute),
+			go func() {
+				results <- f.store.CompareAndSwapUpstreamAuth(ctx, domain.UpstreamAuthUpdate{
+					SourceID: sourceID, GenerationID: gen, DeviceID: "dev-2", BackendUserID: "bu", BackendToken: "tok", AuthenticatedAt: authenticatedAt,
 				})
-				if err == nil {
-					mu.Lock()
-					winners++
-					mu.Unlock()
-				} else if !errors.Is(err, domain.ErrUpstreamAuthConflict) {
-					t.Errorf("CAS error: %v", err)
-				}
-			}(gen)
+			}()
 		}
-		wg.Wait()
-		if winners != 1 {
-			t.Fatalf("CAS winners = %d, want 1", winners)
+		first, second := <-results, <-results
+		if first == nil {
+			first, second = second, first
+		}
+		if !errors.Is(first, domain.ErrUpstreamAuthConflict) || second != nil {
+			t.Fatalf("CAS results = (%v, %v), want one success and one conflict", first, second)
 		}
 		if err := f.store.UpdateUpstreamServerInfo(ctx, domain.UpstreamServerInfoUpdate{SourceID: sourceID, ServerID: "server", ServerName: "new name", CheckedAt: at}); err != nil {
 			t.Fatal(err)
@@ -356,8 +367,19 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		if err := f.store.UpdateUpstreamServerInfo(ctx, domain.UpstreamServerInfoUpdate{SourceID: sourceID, ServerID: "other", CheckedAt: at}); !errors.Is(err, domain.ErrUpstreamServerInfoConflict) {
 			t.Fatalf("mismatch err = %v", err)
 		}
-		if updated, err := f.store.LoadDefaultUpstreamRuntime(ctx); err != nil || updated.Source.ServerName != "new name" || updated.Source.ServerVersion != "old version" {
-			t.Fatalf("updated runtime = %+v, err=%v", updated, err)
+		updated, err := f.store.LoadDefaultUpstreamRuntime(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := updated.Source
+		if (source.AuthGenerationID != "gen-a" && source.AuthGenerationID != "gen-b") ||
+			source.ClientIdentity.DeviceID != "dev-2" || source.BackendToken != "tok" ||
+			source.TokenUpdatedAt == nil || !source.TokenUpdatedAt.Equal(authenticatedAt) || source.LastLoginError != "" ||
+			source.ServerName != "new name" || source.ServerVersion != "old version" {
+			t.Fatalf("updated source = %+v", source)
+		}
+		if backup := updated.Endpoints.ByKey("backup"); backup == nil || backup.BaseURL != "http://backup.example/base" {
+			t.Fatalf("updated backup = %+v", backup)
 		}
 		user, err := f.store.AuthenticateGatewayUser(ctx, "alice", "test-pass")
 		if err != nil || user.ID != f.aliceID {
@@ -391,10 +413,6 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		}
 		if exists, err := f.store.SessionTokenExists(ctx, tokenHash); err != nil || !exists {
 			t.Fatalf("disabled SessionTokenExists = (%v, %v)", exists, err)
-		}
-		f.addPolicy(t, pathpolicy.Policy{Method: "GET", Path: "/Blocked", Action: "deny", Reason: "no", Priority: 10, Enabled: true})
-		if dec, err := f.store.CheckPathPolicy(ctx, "GET", "/Blocked"); err != nil || dec.Allowed {
-			t.Fatalf("CheckPathPolicy = %+v, err=%v", dec, err)
 		}
 		f.addRouteRule(t, routepolicy.Rule{Path: "/low", Target: "a", Priority: 1, Enabled: true})
 		f.addRouteRule(t, routepolicy.Rule{Path: "/off", Target: "b", Priority: 99, Enabled: false})

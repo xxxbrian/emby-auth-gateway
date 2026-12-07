@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
+	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 	"github.com/xxxbrian/emby-auth-gateway/internal/subtitles"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 	"github.com/xxxbrian/emby-auth-gateway/internal/webcontext"
@@ -232,10 +235,10 @@ func TestCachedWebSubtitleRechecksOriginalPolicyAndUpstreamBinding(t *testing.T)
 		want   int
 	}{
 		{"original subtitle path denied", func(store *MemoryStore) {
-			store.PathPolicies = []PathPolicy{{Method: http.MethodGet, Path: "/Videos/item/source/Subtitles/3/0/Stream.vtt", Action: "deny", Enabled: true}}
+			store.PathPolicies = []pathpolicy.Policy{{Method: http.MethodGet, Path: "/Videos/item/source/Subtitles/3/0/Stream.vtt", Action: "deny", Enabled: true}}
 		}, http.StatusNotFound},
 		{"unrelated subtitle path denied", func(store *MemoryStore) {
-			store.PathPolicies = []PathPolicy{{Method: http.MethodGet, Path: "/Videos/item/source/Subtitles/2/0/Stream.vtt", Action: "deny", Enabled: true}}
+			store.PathPolicies = []pathpolicy.Policy{{Method: http.MethodGet, Path: "/Videos/item/source/Subtitles/2/0/Stream.vtt", Action: "deny", Enabled: true}}
 		}, http.StatusOK},
 		{"backend identity replaced", func(store *MemoryStore) {
 			source := store.UpstreamSources["source"]
@@ -253,8 +256,8 @@ func TestCachedWebSubtitleRechecksOriginalPolicyAndUpstreamBinding(t *testing.T)
 			store.UpstreamEndpoints["endpoint"] = endpoint
 		}, http.StatusNotFound},
 		{"original caption route replaced", func(store *MemoryStore) {
-			store.UpstreamEndpoints["alternate"] = UpstreamEndpoint{ID: "alternate", SourceID: "source", Key: "alternate", BaseURL: "http://127.0.0.1:1/emby", Enabled: true}
-			store.RouteRules = []RouteRule{{Method: http.MethodGet, Path: "/Videos/item/source/Subtitles/3/0/Stream.vtt", Target: "alternate", Enabled: true}}
+			store.UpstreamEndpoints["alternate"] = domain.UpstreamEndpoint{ID: "alternate", SourceID: "source", Key: "alternate", BaseURL: "http://127.0.0.1:1/emby", Enabled: true}
+			store.RouteRules = []routepolicy.Rule{{Method: http.MethodGet, Path: "/Videos/item/source/Subtitles/3/0/Stream.vtt", Target: "alternate", Enabled: true}}
 		}, http.StatusNotFound},
 		{"credentials rotate without identity change", func(store *MemoryStore) {
 			source := store.UpstreamSources["source"]

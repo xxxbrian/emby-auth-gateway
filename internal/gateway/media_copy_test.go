@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 // ActiveMediaCopies reports admitted copies that are still in progress or in
@@ -44,7 +46,7 @@ func TestActiveMediaCopiesTracksInflightCopy(t *testing.T) {
 	go func() {
 		defer close(done)
 		resp := mediaBufferServerResponse(req, http.StatusOK, int64(len(src.payload)), io.NopCloser(src))
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	}()
 
 	select {
@@ -352,7 +354,7 @@ func TestMediaCopyFailureAuditing(t *testing.T) {
 			resp := &http.Response{StatusCode: tt.status, Header: header, Body: tt.body, ContentLength: tt.length, Request: req}
 
 			requireAbortHandler(t, func() {
-				server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+				server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 			})
 			if len(store.AuditLogs) != tt.wantAudits {
 				t.Fatal("unexpected media failure audit count")

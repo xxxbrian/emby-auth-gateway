@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 const nextUpPagePath = "/Shows/NextUp?EnableImages=false"
@@ -25,8 +27,8 @@ func nextUpTestEpisode(seriesID, itemID string, season, index int) map[string]an
 	}
 }
 
-func nextUpTestState(seriesID string, playedAt time.Time) PlaybackState {
-	return PlaybackState{
+func nextUpTestState(seriesID string, playedAt time.Time) domain.PlaybackState {
+	return domain.PlaybackState{
 		ItemID: seriesID + "-watched", ItemName: seriesID + "-watched", ItemType: "Episode",
 		SeriesID: seriesID, Played: true, LastPlayedDate: &playedAt, UpdatedAt: playedAt,
 		Fingerprint: itemFingerprint(nextUpTestEpisode(seriesID, "", 1, 1)),
@@ -52,7 +54,7 @@ func TestNextUpNonActiveSeriesDoNotUseEpisodeFetches(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			t.Parallel()
 			watchedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-			states := []PlaybackState{nextUpTestState("active", watchedAt)}
+			states := []domain.PlaybackState{nextUpTestState("active", watchedAt)}
 			states[0].Played, states[0].PlaybackPositionTicks = false, 500
 			newer := 21
 			var wantRepairs int32
@@ -138,7 +140,7 @@ func TestNextUpDeepPagesCountEligibleEpisodesAndBreakTies(t *testing.T) {
 	t.Parallel()
 	const activeSeries = 105
 	playedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	states := make([]PlaybackState, 0, activeSeries)
+	states := make([]domain.PlaybackState, 0, activeSeries)
 	want := make([]string, 0, activeSeries)
 	for index := range activeSeries {
 		seriesID := fmt.Sprintf("series-%03d", index)
@@ -207,7 +209,7 @@ func TestNextUpSpecialsRequireViewingHistory(t *testing.T) {
 		{name: "watched", played: true, want: "special-one"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			state := PlaybackState{
+			state := domain.PlaybackState{
 				GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "special-zero", ItemName: "special-zero",
 				ItemType: "Episode", SeriesID: "show", IsFavorite: true, PlaybackPositionTicks: test.position,
 				HideFromResume: test.hidden, Played: test.played,
@@ -328,7 +330,7 @@ func TestNextUpProjectsCandidatesAndHydratesOnlyThePage(t *testing.T) {
 					t.Errorf("unexpected upstream request %s", r.URL.Path)
 				}
 			}, nextUpTestState("12", playedAt), active, nextUpTestState("14", playedAt),
-				PlaybackState{ItemID: "17", SeriesID: "13", IsFavorite: true})
+				domain.PlaybackState{ItemID: "17", SeriesID: "13", IsFavorite: true})
 			memory.Store(store)
 			path := nextUpPagePath + "&StartIndex=1&Limit=1&parentid=library&recursive=true&enableimagetypes=Primary&imagetypelimit=1"
 			if test.fields != "" {
@@ -406,7 +408,7 @@ func TestNextUpCacheSeparatesScopeAndUpstreamGeneration(t *testing.T) {
 
 func rotateNextUpTestUpstream(t *testing.T, ctx context.Context, store *MemoryStore) {
 	t.Helper()
-	if err := store.CompareAndSwapUpstreamAuth(ctx, UpstreamAuthUpdate{
+	if err := store.CompareAndSwapUpstreamAuth(ctx, domain.UpstreamAuthUpdate{
 		SourceID: "source", ExpectedGenerationID: "generation", GenerationID: "replacement",
 		BackendUserID: "backend-user", BackendToken: "replacement-token", DeviceID: "replacement-device", AuthenticatedAt: time.Now(),
 	}); err != nil {
@@ -521,7 +523,7 @@ func TestNextUpEpisodeCacheExpiresAndEvicts(t *testing.T) {
 func TestNextUpEpisodeFetchConcurrencyAndCancellation(t *testing.T) {
 	t.Parallel()
 	started, canceled := make(chan struct{}, 16), make(chan struct{}, 16)
-	states := make([]PlaybackState, 0, 8)
+	states := make([]domain.PlaybackState, 0, 8)
 	now := time.Now()
 	for index := range 8 {
 		states = append(states, nextUpTestState("show-"+strconv.Itoa(index), now))

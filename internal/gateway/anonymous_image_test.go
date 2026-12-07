@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/image/webp"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
@@ -809,7 +810,7 @@ func TestAnonymousItemImageUsesOnlySelectedIngress(t *testing.T) {
 	defer selected.Close()
 	defer other.Close()
 	store := anonymousImageTestStore(selected.URL+"/emby", namespace)
-	store.UpstreamEndpoints["inactive"] = UpstreamEndpoint{ID: "inactive", SourceID: "source", Key: "secondary", BaseURL: other.URL + "/emby", Enabled: false}
+	store.UpstreamEndpoints["inactive"] = domain.UpstreamEndpoint{ID: "inactive", SourceID: "source", Key: "secondary", BaseURL: other.URL + "/emby", Enabled: false}
 	server := NewServer(Config{}, store)
 	if err := server.ValidateAnonymousImageNamespace(context.Background()); err != nil {
 		t.Fatal(err)

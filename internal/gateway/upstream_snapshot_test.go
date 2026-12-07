@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestSnapshotFailedHTTPRefreshKeepsOriginalResponseSanitization(t *testing.T) {
@@ -52,7 +54,7 @@ func TestSnapshotSuccessfulRefreshUsesCompleteReplacement(t *testing.T) {
 	server := NewServer(Config{}, NewMemoryStore())
 	session := testSession()
 	old := upstreamRequestSnapshot{baseURL: "https://old.example/emby", serverID: "old-server", userID: "old-user", token: "old-token", identity: backendIdentityForTest("old-device")}
-	newSnapshot := upstreamRequestSnapshot{baseURL: "https://new.example/emby", serverID: "new-server", userID: "new-user", token: "new-token", identity: BackendClientIdentity{UserAgent: "new-agent", Client: "new-client", Device: "new-device", DeviceID: "new-device-id", Version: "new-version"}}
+	newSnapshot := upstreamRequestSnapshot{baseURL: "https://new.example/emby", serverID: "new-server", userID: "new-user", token: "new-token", identity: domain.BackendClientIdentity{UserAgent: "new-agent", Client: "new-client", Device: "new-device", DeviceID: "new-device-id", Version: "new-version"}}
 	rw := proxyRewriter{session: session, upstream: newSnapshot, clientToken: "gateway-token", serverID: "gateway-server"}
 	q, err := rw.proxyURL("/Users/"+session.SyntheticUserID+"/Items", "api_key=gateway-token")
 	if err != nil {
@@ -75,7 +77,7 @@ func TestProxyURLRewritesOnlyUserIDSegment(t *testing.T) {
 		{"/viewer/%62ase", "viewer", "/Items/viewer/Images/Primary", "/viewer/%62ase/Items/viewer/Images/Primary"},
 		{"/viewer/%62ase", "Reading Club", "/u%73ers/Reading%20Club/Items/%31-%25", "/viewer/%62ase/u%73ers/upstream-user/Items/%31-%25"},
 	} {
-		rw := proxyRewriter{session: &Session{SyntheticUserID: tc.id}, upstream: upstreamRequestSnapshot{baseURL: "https://upstream.example" + tc.basePath, userID: "upstream-user"}}
+		rw := proxyRewriter{session: &domain.Session{SyntheticUserID: tc.id}, upstream: upstreamRequestSnapshot{baseURL: "https://upstream.example" + tc.basePath, userID: "upstream-user"}}
 		target, err := rw.proxyURL(tc.rel, "")
 		if err != nil {
 			t.Fatal(err)

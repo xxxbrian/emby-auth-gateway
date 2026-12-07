@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 // countingChildCountStore records batch vs single child-count saves so tests
@@ -17,7 +19,7 @@ type countingChildCountStore struct {
 	singleCalls int
 }
 
-func (c *countingChildCountStore) SaveItemChildCounts(ctx context.Context, counts []ItemChildCount) error {
+func (c *countingChildCountStore) SaveItemChildCounts(ctx context.Context, counts []domain.ItemChildCount) error {
 	c.mu.Lock()
 	c.batchCalls++
 	c.batchItems += len(counts)
@@ -25,7 +27,7 @@ func (c *countingChildCountStore) SaveItemChildCounts(ctx context.Context, count
 	return c.MemoryStore.SaveItemChildCounts(ctx, counts)
 }
 
-func (c *countingChildCountStore) SaveItemChildCount(ctx context.Context, count ItemChildCount) error {
+func (c *countingChildCountStore) SaveItemChildCount(ctx context.Context, count domain.ItemChildCount) error {
 	c.mu.Lock()
 	c.singleCalls++
 	c.mu.Unlock()
@@ -39,7 +41,7 @@ type bestEffortChildCountStore struct {
 	failIDs map[string]bool
 }
 
-func (s *bestEffortChildCountStore) SaveItemChildCounts(ctx context.Context, counts []ItemChildCount) error {
+func (s *bestEffortChildCountStore) SaveItemChildCounts(ctx context.Context, counts []domain.ItemChildCount) error {
 	var firstErr error
 	for _, count := range counts {
 		if s.failIDs[count.ItemID] {
@@ -60,7 +62,7 @@ func TestSaveItemChildCountsBestEffortContinuesAfterEntryFailure(t *testing.T) {
 		MemoryStore: NewMemoryStore(),
 		failIDs:     map[string]bool{"bad": true},
 	}
-	err := store.SaveItemChildCounts(context.Background(), []ItemChildCount{
+	err := store.SaveItemChildCounts(context.Background(), []domain.ItemChildCount{
 		{ItemID: "bad", ChildCount: 1},
 		{ItemID: "good-1", ChildCount: 3},
 		{ItemID: "good-2", ChildCount: 5},

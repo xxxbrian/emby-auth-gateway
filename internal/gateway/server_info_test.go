@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 // refreshProbeBackend serves the Emby public info probe and counts it. mode ""
@@ -39,7 +41,7 @@ type failingServerInfoStore struct {
 	writeErr error
 }
 
-func (s *failingServerInfoStore) UpdateUpstreamServerInfo(context.Context, UpstreamServerInfoUpdate) error {
+func (s *failingServerInfoStore) UpdateUpstreamServerInfo(context.Context, domain.UpstreamServerInfoUpdate) error {
 	return s.writeErr
 }
 
@@ -53,7 +55,7 @@ func TestRefreshUpstreamServerInfoOutcomes(t *testing.T) {
 	const topologyUnavailable = "anonymous image singleton topology unavailable"
 	writeErr := errors.New("metadata write failed")
 	corrupt := func(store *MemoryStore) {
-		store.UpstreamSources["source-2"] = UpstreamSource{ID: "source-2", Key: "default", ServerID: serverID, BackendUsername: "backend", ClientIdentity: backendIdentityForTest("device")}
+		store.UpstreamSources["source-2"] = domain.UpstreamSource{ID: "source-2", Key: "default", ServerID: serverID, BackendUsername: "backend", ClientIdentity: backendIdentityForTest("device")}
 	}
 	cases := []struct {
 		name, mode string
@@ -69,11 +71,11 @@ func TestRefreshUpstreamServerInfoOutcomes(t *testing.T) {
 		{name: "write succeeds", probes: 1, validated: true},
 		{name: "write error keeps origin", probes: 1, writeErr: writeErr, validated: true},
 		{name: "unavailable topology", mutate: func(store *MemoryStore) {
-			store.UpstreamSources, store.UpstreamEndpoints = map[string]UpstreamSource{}, map[string]UpstreamEndpoint{}
-		}, cause: ErrUpstreamNotFound, message: topologyUnavailable, want: AnonymousImageNamespaceStaticError},
-		{name: "invalid topology", mutate: corrupt, cause: ErrInvalidUpstreamTopology, message: topologyUnavailable, want: AnonymousImageNamespaceStaticError},
+			store.UpstreamSources, store.UpstreamEndpoints = map[string]domain.UpstreamSource{}, map[string]domain.UpstreamEndpoint{}
+		}, cause: domain.ErrUpstreamNotFound, message: topologyUnavailable, want: AnonymousImageNamespaceStaticError},
+		{name: "invalid topology", mutate: corrupt, cause: domain.ErrInvalidUpstreamTopology, message: topologyUnavailable, want: AnonymousImageNamespaceStaticError},
 		{name: "canceled runtime lookup", ctx: canceledContext(), cause: context.Canceled, message: topologyUnavailable, want: AnonymousImageNamespaceStaticError},
-		{name: "server id mismatch", mode: "other-server", probes: 1, cause: ErrUpstreamServerInfoConflict, message: "anonymous image backend server identity mismatch", want: AnonymousImageNamespaceMismatchError},
+		{name: "server id mismatch", mode: "other-server", probes: 1, cause: domain.ErrUpstreamServerInfoConflict, message: "anonymous image backend server identity mismatch", want: AnonymousImageNamespaceMismatchError},
 		{name: "probe unavailable", mode: "unavailable", probes: 1, message: "anonymous image active endpoint probe unavailable", want: AnonymousImageNamespaceTransientError},
 	}
 	for _, testCase := range cases {

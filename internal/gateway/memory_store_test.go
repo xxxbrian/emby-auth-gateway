@@ -344,9 +344,10 @@ func (m *MemoryStore) UpdatePlaybackResolutions(ctx context.Context, gatewayUser
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	staged := make(map[string]*domain.PlaybackState, len(itemIDs))
 	for _, id := range itemIDs {
 		key := playbackStateKey(gatewayUserID, id)
-		if saved := m.PlaybackStates[key]; saved != nil {
+		if saved := cmp.Or(staged[key], m.PlaybackStates[key]); saved != nil {
 			state := saved.Clone()
 			before := state.Clone()
 			resolve(&state)
@@ -354,11 +355,17 @@ func (m *MemoryStore) UpdatePlaybackResolutions(ctx context.Context, gatewayUser
 				state.BoundDisplayNames(before)
 				updated := saved.Clone()
 				updated.ApplyResolution(state)
-				m.PlaybackStates[key] = &updated
+				staged[key] = &updated
 			}
 		}
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for key, state := range staged {
+		m.PlaybackStates[key] = state
+	}
+	return nil
 }
 
 func (m *MemoryStore) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*domain.PlaybackState) error) error {
@@ -417,10 +424,13 @@ func (m *MemoryStore) SetEpisodesPlayed(ctx context.Context, gatewayUserID strin
 		cloned := next.Clone()
 		staged[key] = &cloned
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for key, state := range staged {
 		m.PlaybackStates[key] = state
 	}
-	return ctx.Err()
+	return nil
 }
 
 func (m *MemoryStore) ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (domain.PlaybackAggregates, error) {
