@@ -463,7 +463,11 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		if err != nil || primary.BaseURL != "https://emby.example" || afterCAS.Source.ServerID != "server" {
 			t.Fatalf("after CAS, primary = %+v, server ID = %q, err=%v", primary, afterCAS.Source.ServerID, err)
 		}
-		if err := f.store.UpdateUpstreamServerInfo(ctx, domain.UpstreamServerInfoUpdate{SourceID: sourceID, ServerID: "server", ServerName: "new name", CheckedAt: at}); err != nil {
+		serverName := strings.Repeat("界", domain.UpstreamServerNameMaxLength)
+		serverVersion := strings.Repeat("界", domain.UpstreamServerVersionMaxLength)
+		checkedAt := time.Date(2026, 7, 17, 13, 0, 0, 123456789, time.FixedZone("offset", 3600))
+		serverInfo := domain.UpstreamServerInfoUpdate{SourceID: sourceID, ServerID: "server", ServerName: serverName, CheckedAt: checkedAt}
+		if err := f.store.UpdateUpstreamServerInfo(ctx, serverInfo); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.store.UpdateUpstreamServerInfo(ctx, domain.UpstreamServerInfoUpdate{SourceID: sourceID, ServerID: "other", CheckedAt: at}); !errors.Is(err, domain.ErrUpstreamServerInfoConflict) {
@@ -477,11 +481,24 @@ func runStoreContractSuite(t *testing.T, open func(t *testing.T) storeContractFi
 		if (source.AuthGenerationID != "gen-a" && source.AuthGenerationID != "gen-b") ||
 			source.ClientIdentity.DeviceID != "dev-2" || source.BackendToken != "tok" ||
 			source.TokenUpdatedAt == nil || !source.TokenUpdatedAt.Equal(authenticatedAt) || source.LastLoginError != "" ||
-			source.ServerName != "new name" || source.ServerVersion != "old version" {
+			source.ServerName != serverName || source.ServerVersion != "old version" ||
+			source.VersionCheckedAt == nil || !source.VersionCheckedAt.Equal(checkedAt.UTC().Truncate(time.Millisecond)) || source.VersionCheckedAt.Location() != time.UTC {
 			t.Fatalf("updated source = %+v", source)
 		}
 		if backup := updated.Endpoints.ByKey("backup"); backup == nil || backup.BaseURL != "http://backup.example/base" {
 			t.Fatalf("updated backup = %+v", backup)
+		}
+		serverInfo.ServerName, serverInfo.ServerVersion, serverInfo.CheckedAt = "", serverVersion, checkedAt.Add(time.Hour)
+		if err := f.store.UpdateUpstreamServerInfo(ctx, serverInfo); err != nil {
+			t.Fatalf("update version: %v", err)
+		}
+		updated, err = f.store.LoadDefaultUpstreamRuntime(ctx)
+		if err != nil || updated.Source.ServerName != serverName || updated.Source.ServerVersion != serverVersion {
+			t.Fatalf("version-only update = %+v, err=%v", updated, err)
+		}
+		serverInfo.ServerName = serverName
+		if err := f.store.UpdateUpstreamServerInfo(ctx, serverInfo); err != nil {
+			t.Fatalf("exact repeat update: %v", err)
 		}
 		user, err := f.store.AuthenticateGatewayUser(ctx, "alice", "test-pass")
 		if err != nil || user.ID != f.aliceID {

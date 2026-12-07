@@ -189,58 +189,6 @@ func TestUpstreamRuntimePreContractAndManagedAuthValidation(t *testing.T) {
 	}
 }
 
-func TestUpdateUpstreamServerInfo(t *testing.T) {
-	app := newTestApp(t)
-	store := New(app)
-	source := createUpstreamSource(t, app)
-	createUpstreamEndpoint(t, app, source.Id, "primary", "https://emby.example", true)
-	source.Set("server_name", "old name")
-	source.Set("server_version", "old version")
-	source.Set("backend_token", "old-token")
-	if err := app.Save(source); err != nil {
-		t.Fatalf("save fixture: %v", err)
-	}
-	previousUpdated := source.GetDateTime("updated")
-	at := time.Date(2026, 7, 16, 12, 0, 0, 123456789, time.FixedZone("offset", 3600))
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", ServerName: "new name", CheckedAt: at}); err != nil {
-		t.Fatalf("update name: %v", err)
-	}
-	runtime, err := store.LoadDefaultUpstreamRuntime(context.Background())
-	wantCheckedAt := at.UTC().Truncate(time.Millisecond)
-	if err != nil || runtime.Source.ServerName != "new name" || runtime.Source.ServerVersion != "old version" || runtime.Source.VersionCheckedAt == nil || !runtime.Source.VersionCheckedAt.Equal(wantCheckedAt) || runtime.Source.BackendToken != "old-token" {
-		t.Fatalf("updated runtime = %#v, %v", runtime, err)
-	}
-	record, err := app.FindRecordById("upstream_sources", source.Id)
-	rawCheckedAt, ok := record.GetRaw("version_checked_at").(types.DateTime)
-	if err != nil || !ok || rawCheckedAt.String() != wantCheckedAt.Format(types.DefaultDateLayout) {
-		t.Fatalf("canonical checked timestamp = %#v, %v", record.GetRaw("version_checked_at"), err)
-	}
-	if got := record.GetDateTime("updated"); got.String() <= previousUpdated.String() {
-		t.Errorf("source updated = %q, want after %q", got.String(), previousUpdated.String())
-	}
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", ServerVersion: "new version", CheckedAt: at.Add(time.Hour)}); err != nil {
-		t.Fatalf("update version: %v", err)
-	}
-	runtime, err = store.LoadDefaultUpstreamRuntime(context.Background())
-	if err != nil || runtime.Source.ServerName != "new name" || runtime.Source.ServerVersion != "new version" {
-		t.Fatalf("empty preserve runtime = %#v, %v", runtime, err)
-	}
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", ServerName: "new name", ServerVersion: "new version", CheckedAt: at.Add(time.Hour)}); err != nil {
-		t.Fatalf("exact no-op update: %v", err)
-	}
-	unicodeName := strings.Repeat("界", 255)
-	unicodeVersion := strings.Repeat("界", 80)
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", ServerName: unicodeName, ServerVersion: unicodeVersion, CheckedAt: at}); err != nil {
-		t.Fatalf("unicode boundary update: %v", err)
-	}
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", ServerName: unicodeName + "界", CheckedAt: at}); !errors.Is(err, domain.ErrBadRequest) {
-		t.Fatalf("unicode name max+1 error = %v", err)
-	}
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", ServerVersion: unicodeVersion + "界", CheckedAt: at}); !errors.Is(err, domain.ErrBadRequest) {
-		t.Fatalf("unicode version max+1 error = %v", err)
-	}
-}
-
 func TestUpdateUpstreamServerInfoErrorsAndConcurrentAuth(t *testing.T) {
 	app := newTestApp(t)
 	store := New(app)
@@ -261,8 +209,6 @@ func TestUpdateUpstreamServerInfoErrorsAndConcurrentAuth(t *testing.T) {
 	for _, record := range []*core.Record{endpoint, backup} {
 		endpointSnapshots[record.Id] = upstreamEndpointSnapshot{source: record.GetString("source"), key: record.GetString("key"), baseURL: record.GetString("base_url"), active: record.GetBool("active")}
 	}
-	metadataAt := time.Date(2026, 7, 16, 12, 0, 0, 123456789, time.FixedZone("offset", 3600))
-	authenticatedAt := time.Date(2026, 7, 16, 12, 1, 0, 987654321, time.FixedZone("offset", -3600))
 	update := domain.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "server", CheckedAt: time.Now()}
 	for _, invalid := range []domain.UpstreamServerInfoUpdate{{SourceID: " source", ServerID: "server", CheckedAt: time.Now()}, {SourceID: source.Id, ServerID: " server", CheckedAt: time.Now()}, {SourceID: source.Id, ServerID: "server", ServerName: string(make([]byte, 256)), CheckedAt: time.Now()}, {SourceID: source.Id, ServerID: "server", ServerVersion: string(make([]byte, 81)), CheckedAt: time.Now()}, {SourceID: source.Id, ServerID: "server"}} {
 		if err := store.UpdateUpstreamServerInfo(context.Background(), invalid); !errors.Is(err, domain.ErrBadRequest) {
@@ -280,6 +226,25 @@ func TestUpdateUpstreamServerInfoErrorsAndConcurrentAuth(t *testing.T) {
 	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.Id, ServerID: "other", CheckedAt: time.Now()}); !errors.Is(err, domain.ErrUpstreamServerInfoConflict) {
 		t.Fatalf("namespace mismatch error = %v", err)
 	}
+
+	previousUpdated := source.GetDateTime("updated")
+	update.CheckedAt = time.Date(2026, 7, 16, 12, 0, 0, 123456789, time.FixedZone("offset", 3600))
+	if err := store.UpdateUpstreamServerInfo(t.Context(), update); err != nil {
+		t.Fatalf("update checked timestamp: %v", err)
+	}
+	var stored struct {
+		CheckedAt string `db:"version_checked_at"`
+		Updated   string `db:"updated"`
+	}
+	err = app.DB().NewQuery("SELECT version_checked_at, updated FROM upstream_sources WHERE id = {:id}").
+		Bind(dbx.Params{"id": source.Id}).One(&stored)
+	wantCheckedAt := update.CheckedAt.UTC().Truncate(time.Millisecond).Format(types.DefaultDateLayout)
+	if err != nil || stored.CheckedAt != wantCheckedAt || stored.Updated <= previousUpdated.String() {
+		t.Fatalf("stored metadata dates = %+v, %v, want checked date %q and updated after %q", stored, err, wantCheckedAt, previousUpdated.String())
+	}
+
+	metadataAt := update.CheckedAt.Add(time.Minute)
+	authenticatedAt := time.Date(2026, 7, 16, 12, 1, 0, 987654321, time.FixedZone("offset", -3600))
 	start := make(chan struct{})
 	errs := make(chan error, 2)
 	go func() {

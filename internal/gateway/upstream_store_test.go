@@ -147,36 +147,6 @@ func TestMemoryStoreUpstreamCASMatchesPocketBaseBeforeTopologyValidation(t *test
 	}
 }
 
-func TestMemoryStoreUpdateUpstreamServerInfo(t *testing.T) {
-	store := NewMemoryStore()
-	source := validMemoryUpstreamSource()
-	source.ServerName = "old name"
-	source.ServerVersion = "old version"
-	source.AuthGenerationID = "old-generation"
-	source.BackendToken = "old-token"
-	store.UpstreamSources[source.ID] = source
-	store.UpstreamEndpoints["endpoint"] = domain.UpstreamEndpoint{ID: "endpoint", SourceID: source.ID, Key: "primary", BaseURL: "https://emby.example", Enabled: true, Default: true}
-	at := time.Date(2026, 7, 16, 12, 0, 0, 123456789, time.FixedZone("offset", 3600))
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.ID, ServerID: source.ServerID, ServerName: "new name", CheckedAt: at}); err != nil {
-		t.Fatalf("update name: %v", err)
-	}
-	got := store.UpstreamSources[source.ID]
-	wantCheckedAt := at.UTC().Truncate(time.Millisecond)
-	if got.ServerName != "new name" || got.ServerVersion != "old version" || got.VersionCheckedAt == nil || !got.VersionCheckedAt.Equal(wantCheckedAt) || got.VersionCheckedAt.Location() != time.UTC || got.AuthGenerationID != "old-generation" || got.BackendToken != "old-token" {
-		t.Fatalf("unexpected metadata update: %#v", got)
-	}
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.ID, ServerID: source.ServerID, ServerVersion: "new version", CheckedAt: at.Add(time.Hour)}); err != nil {
-		t.Fatalf("update version: %v", err)
-	}
-	got = store.UpstreamSources[source.ID]
-	if got.ServerName != "new name" || got.ServerVersion != "new version" {
-		t.Fatalf("empty metadata values were not preserved independently: %#v", got)
-	}
-	if err := store.UpdateUpstreamServerInfo(context.Background(), domain.UpstreamServerInfoUpdate{SourceID: source.ID, ServerID: source.ServerID, ServerName: "new name", ServerVersion: "new version", CheckedAt: at.Add(time.Hour)}); err != nil {
-		t.Fatalf("exact no-op update: %v", err)
-	}
-}
-
 func TestMemoryStoreUpdateUpstreamServerInfoErrorsDoNotMutate(t *testing.T) {
 	store := NewMemoryStore()
 	source := validMemoryUpstreamSource()
