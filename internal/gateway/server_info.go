@@ -73,19 +73,39 @@ func (s *Server) probeUpstreamPublic(ctx context.Context, runtime *UpstreamRunti
 
 // RefreshUpstreamServerInfo refreshes only the configured singleton metadata.
 // A probe error leaves authentication and ordinary proxy service untouched.
+// One public probe serves both the metadata refresh and the anonymous image
+// namespace validation that follows it; startup runs this instead of a separate
+// ValidateAnonymousImageNamespace so /System/Info/Public is hit once.
 func (s *Server) RefreshUpstreamServerInfo(ctx context.Context) error {
+	s.anonymousImages.validateMu.Lock()
+	defer s.anonymousImages.validateMu.Unlock()
 	var refreshErr error
+	namespaceKey := anonymousImageNamespaceKey{}
+	namespaceKeyValid := false
 	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		refreshErr = err
+	} else if key, keyErr := anonymousImageNamespaceKeyFor(runtime); keyErr != nil {
+		refreshErr = keyErr
 	} else if metadata, err := s.probeUpstreamPublic(ctx, runtime); err != nil {
 		refreshErr = err
-	} else if err := s.store.UpdateUpstreamServerInfo(ctx, UpstreamServerInfoUpdate{
-		SourceID: runtime.Source.ID, ServerID: runtime.Source.ServerID, ServerName: metadata.Name, ServerVersion: metadata.Version, CheckedAt: time.Now().UTC(),
-	}); err != nil {
-		refreshErr = err
+	} else {
+		namespaceKey, namespaceKeyValid = key, true
+		if err := s.store.UpdateUpstreamServerInfo(ctx, UpstreamServerInfoUpdate{
+			SourceID: runtime.Source.ID, ServerID: runtime.Source.ServerID, ServerName: metadata.Name, ServerVersion: metadata.Version, CheckedAt: time.Now().UTC(),
+		}); err != nil {
+			refreshErr = err
+		}
 	}
-	validationErr := s.ValidateAnonymousImageNamespace(ctx)
+	var validationErr error
+	switch {
+	case namespaceKeyValid && refreshErr == nil:
+		validationErr = s.recordAnonymousImageNamespace(ctx, namespaceKey)
+	case refreshErr == nil:
+		validationErr = s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceStaticError, "anonymous image singleton topology invalid")
+	default:
+		validationErr = s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceTransientError, "anonymous image active endpoint probe unavailable")
+	}
 	if refreshErr != nil && validationErr != nil {
 		return errors.Join(refreshErr, validationErr)
 	}

@@ -112,24 +112,6 @@ type MediaBufferLivePage struct {
 	HasMore    bool
 }
 
-type MediaBufferObservationCompleteness uint8
-
-const (
-	MediaBufferObservationComplete MediaBufferObservationCompleteness = iota
-	MediaBufferObservationLimited
-	MediaBufferObservationUnavailable
-)
-
-type MediaBufferLiveAggregate struct {
-	ObservedActiveRequests   int
-	UnobservedActiveRequests int
-	QueuedBytes              int64
-	WritingBytes             int64
-	LiveRegistrationDrops    uint64
-	CompletionDrops          uint64
-	Completeness             MediaBufferObservationCompleteness
-}
-
 type MediaBufferCompletion struct {
 	Terminal          MediaBufferLiveSnapshot
 	Outcome           string
@@ -304,35 +286,4 @@ func (r *MediaBufferLiveRegistry) CompactTerminal() int {
 	}
 	r.slots = r.slots[:write]
 	return removed
-}
-
-// Aggregate selects the first at most activeN nonterminal rows in raw-ID order.
-func (r *MediaBufferLiveRegistry) Aggregate(activeN uint32) MediaBufferLiveAggregate {
-	if r == nil {
-		return MediaBufferLiveAggregate{Completeness: MediaBufferObservationUnavailable}
-	}
-	result := MediaBufferLiveAggregate{
-		LiveRegistrationDrops: r.registrationDrops.Load(),
-		CompletionDrops:       r.completionDrops.Load(),
-		Completeness:          MediaBufferObservationComplete,
-	}
-	r.mu.RLock()
-	for _, state := range r.slots {
-		if result.ObservedActiveRequests >= int(activeN) {
-			break
-		}
-		snapshot := state.MediaBufferLiveSnapshot()
-		if snapshot.Terminal {
-			continue
-		}
-		result.ObservedActiveRequests++
-		result.QueuedBytes += snapshot.QueuedBytes
-		result.WritingBytes += snapshot.WritingBytes
-	}
-	r.mu.RUnlock()
-	result.UnobservedActiveRequests = int(activeN) - result.ObservedActiveRequests
-	if result.UnobservedActiveRequests > 0 {
-		result.Completeness = MediaBufferObservationLimited
-	}
-	return result
 }

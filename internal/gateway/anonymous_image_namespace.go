@@ -63,6 +63,8 @@ func anonymousImageOriginFor(runtime *UpstreamRuntime) AnonymousImageOrigin {
 	return AnonymousImageOrigin{BaseURL: endpoint.BaseURL, ClientIdentity: runtime.Source.ClientIdentity, BackendServerID: runtime.Source.ServerID}
 }
 
+// ValidateAnonymousImageNamespace probes the active endpoint and records the
+// namespace an anonymous image request may use.
 func (s *Server) ValidateAnonymousImageNamespace(ctx context.Context) error {
 	s.anonymousImages.validateMu.Lock()
 	defer s.anonymousImages.validateMu.Unlock()
@@ -81,6 +83,13 @@ func (s *Server) ValidateAnonymousImageNamespace(ctx context.Context) error {
 		}
 		return s.setAnonymousImageNamespaceFailure(kind, "anonymous image active endpoint probe unavailable")
 	}
+	return s.recordAnonymousImageNamespace(ctx, key)
+}
+
+// recordAnonymousImageNamespace stores the validated snapshot after the caller
+// probed runtime for the matching key. The reload catches a singleton change
+// that landed between the probe and this call.
+func (s *Server) recordAnonymousImageNamespace(ctx context.Context, key anonymousImageNamespaceKey) error {
 	current, err := s.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return s.setAnonymousImageNamespaceFailure(AnonymousImageNamespaceTransientError, "anonymous image singleton changed during validation")
@@ -117,25 +126,4 @@ func (s *Server) ValidatedAnonymousImageOrigin(ctx context.Context) (AnonymousIm
 		return AnonymousImageOrigin{}, false
 	}
 	return snapshot.origin, true
-}
-func (s *Server) AnonymousImageNamespaceDiagnostic() string {
-	s.anonymousImages.mu.RLock()
-	defer s.anonymousImages.mu.RUnlock()
-	return s.anonymousImages.snapshot.diagnostic
-}
-func (s *Server) AnonymousImageNamespaceValidatedAt() time.Time {
-	s.anonymousImages.mu.RLock()
-	defer s.anonymousImages.mu.RUnlock()
-	return s.anonymousImages.snapshot.validatedAt
-}
-func (s *Server) AnonymousImageNamespaceFingerprintChanged(ctx context.Context) bool {
-	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
-	if err != nil {
-		return true
-	}
-	key, err := anonymousImageNamespaceKeyFor(runtime)
-	s.anonymousImages.mu.RLock()
-	snapshot := s.anonymousImages.snapshot
-	s.anonymousImages.mu.RUnlock()
-	return err != nil || key != snapshot.key
 }

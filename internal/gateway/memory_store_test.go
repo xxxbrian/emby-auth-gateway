@@ -235,18 +235,6 @@ func (m *MemoryStore) ListPublicUsers(ctx context.Context) ([]GatewayUser, error
 	return users, nil
 }
 
-func (m *MemoryStore) FindUserBySyntheticID(ctx context.Context, syntheticID string) (*GatewayUser, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, user := range m.Users {
-		if user.SyntheticUserID == syntheticID {
-			u := user.GatewayUser
-			return &u, nil
-		}
-	}
-	return nil, ErrNotFound
-}
-
 func (m *MemoryStore) RecordAudit(ctx context.Context, entry AuditLog) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

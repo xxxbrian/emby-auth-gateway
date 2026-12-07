@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"io"
 	"testing"
 	"time"
 
@@ -40,29 +41,12 @@ func TestByteMeterLiveTotalsBeforeEnd(t *testing.T) {
 	if m.ActiveTransferCount() != 0 {
 		t.Fatal("expected no active transfers")
 	}
-	if m.CompletedEgress() != 1_000_000 {
-		t.Fatalf("completed=%d", m.CompletedEgress())
-	}
-	// End is idempotent.
+	// End is idempotent: a second call keeps the retained handle bytes.
 	h.End(nil)
-	if m.CompletedEgress() != 1_000_000 {
-		t.Fatalf("double end completed=%d", m.CompletedEgress())
+	if in, out := h.Bytes(); in != 1_000_000 || out != 1_000_000 {
+		t.Fatalf("double end retained bytes in=%d out=%d", in, out)
 	}
 }
-
-func TestByteMeterNoteError(t *testing.T) {
-	m := NewByteMeter()
-	m.NoteError()
-	h := m.BeginTransfer(TransferMeta{SessionID: "s"})
-	h.End(ioStubErr{})
-	if m.ErrorTotal() != 2 {
-		t.Fatalf("errors=%d want 2", m.ErrorTotal())
-	}
-}
-
-type ioStubErr struct{}
-
-func (ioStubErr) Error() string { return "stub" }
 
 func TestLiveBytesDriveSnapshotMbpsWithoutPhaseEnd(t *testing.T) {
 	r := New(nil)
@@ -129,4 +113,45 @@ func TestSampleLiveBytesOnceWhileTransferOpen(t *testing.T) {
 	}
 
 	h.End(nil)
+}
+
+// TestRetainedMeterAndOutcomeCountersAfterAPIRemoval pins what P41 kept when it
+// dropped the unused completion totals: cumulative forwarded bytes still come
+// from the meter, and request outcomes still come from one KindRequest event.
+func TestRetainedMeterAndOutcomeCountersAfterAPIRemoval(t *testing.T) {
+	r := New(nil)
+	base := time.Date(2026, 7, 21, 9, 0, 0, 0, time.UTC)
+	r.now = func() time.Time { return base }
+
+	handle := r.Meter().BeginTransfer(TransferMeta{SessionID: "s1", ItemID: "i1", MediaMode: observe.MediaDirect})
+	handle.AddEgress(3_000_000)
+	handle.AddIngress(1_000_000)
+	if in, out := r.Meter().Totals(); in != 1_000_000 || out != 3_000_000 {
+		t.Fatalf("forwarded totals in=%d out=%d", in, out)
+	}
+	var prevIn, prevOut uint64
+	r.SampleLiveBytesOnce(base, &prevIn, &prevOut)
+	handle.End(io.ErrUnexpectedEOF)
+	if in, out := handle.Bytes(); in != 1_000_000 || out != 3_000_000 {
+		t.Fatalf("retained handle bytes in=%d out=%d", in, out)
+	}
+	// Ending must not move the cumulative counters backwards.
+	if in, out := r.Meter().Totals(); in != 1_000_000 || out != 3_000_000 {
+		t.Fatalf("totals after end in=%d out=%d", in, out)
+	}
+	if r.Meter().ActiveTransferCount() != 0 {
+		t.Fatalf("transfers still open: %d", r.Meter().ActiveTransferCount())
+	}
+
+	r.handle(observe.Event{Kind: observe.KindRequest, At: base, StatusClass: observe.Status2xx, Outcome: observe.OutcomeOK})
+	r.handle(observe.Event{Kind: observe.KindRequest, At: base, StatusClass: observe.Status5xx, Outcome: observe.OutcomeError})
+	r.handle(observe.Event{Kind: observe.KindRequest, At: base, StatusClass: observe.Status0, Outcome: observe.OutcomeCanceled})
+	r.handle(observe.Event{Kind: observe.KindUpstreamRequest, At: base, StatusClass: observe.Status2xx, Outcome: observe.OutcomeOK, DurationMS: 5})
+	counters := r.sec.sum(base, rpsWindowSec)
+	if counters.Requests != 3 || counters.Errors != 1 {
+		t.Fatalf("request outcomes = %d requests / %d errors, want 3/1", counters.Requests, counters.Errors)
+	}
+	if counters.UpstreamRequests != 1 || counters.BytesOut != 3_000_000 {
+		t.Fatalf("retained counters = %+v", counters)
+	}
 }

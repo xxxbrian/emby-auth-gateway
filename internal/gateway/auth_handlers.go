@@ -24,10 +24,9 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	if attempt == nil {
 		s.auditLoginFailure(r, nil, "login blocked", http.StatusUnauthorized)
 		s.emit(observe.Event{
-			Kind:       observe.KindAuthLogin,
-			Outcome:    observe.OutcomeDenied,
-			RouteClass: observe.RouteAuth,
-			Username:   form.Username,
+			Kind:     observe.KindAuthLogin,
+			Outcome:  observe.OutcomeDenied,
+			Username: form.Username,
 		})
 		http.Error(w, "failed to authenticate", http.StatusUnauthorized)
 		return
@@ -42,10 +41,9 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		attempt.settle(false)
 		s.auditLoginFailure(r, nil, "missing credentials", http.StatusBadRequest)
 		s.emit(observe.Event{
-			Kind:       observe.KindAuthLogin,
-			Outcome:    observe.OutcomeError,
-			RouteClass: observe.RouteAuth,
-			Username:   form.Username,
+			Kind:     observe.KindAuthLogin,
+			Outcome:  observe.OutcomeError,
+			Username: form.Username,
 		})
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -55,7 +53,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 	user, err := s.store.AuthenticateGatewayUser(ctx, form.Username, password)
 	if err != nil && !errors.Is(err, ErrInvalidCredentials) {
 		s.auditLoginFailure(r, nil, "authentication unavailable", http.StatusInternalServerError)
-		s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeError, RouteClass: observe.RouteAuth, Username: form.Username})
+		s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeError, Username: form.Username})
 		http.Error(w, "authentication unavailable", http.StatusInternalServerError)
 		return
 	}
@@ -97,25 +95,23 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		}
 		s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "session_save_failure", Message: "session save failed", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusInternalServerError})
 		s.emit(observe.Event{
-			Kind:       observe.KindAuthLogin,
-			Outcome:    observe.OutcomeError,
-			RouteClass: observe.RouteAuth,
-			UserID:     user.ID,
-			Username:   user.Username,
-			Device:     identity.Device,
+			Kind:     observe.KindAuthLogin,
+			Outcome:  observe.OutcomeError,
+			UserID:   user.ID,
+			Username: user.Username,
+			Device:   identity.Device,
 		})
 		http.Error(w, "session save failed", http.StatusInternalServerError)
 		return
 	}
 	s.audit(ctx, AuditLog{GatewayUserID: user.ID, SyntheticUserID: user.SyntheticUserID, Event: "login_success", Message: "login succeeded", RemoteIP: s.clientIP(r), Method: r.Method, Path: r.URL.Path, Status: http.StatusOK})
 	s.emit(observe.Event{
-		Kind:       observe.KindAuthLogin,
-		Outcome:    observe.OutcomeOK,
-		RouteClass: observe.RouteAuth,
-		UserID:     user.ID,
-		Username:   user.Username,
-		SessionID:  tokenHash,
-		Device:     identity.Device,
+		Kind:      observe.KindAuthLogin,
+		Outcome:   observe.OutcomeOK,
+		UserID:    user.ID,
+		Username:  user.Username,
+		SessionID: tokenHash,
+		Device:    identity.Device,
 	})
 
 	w.Header().Set("Cache-Control", "no-store")
@@ -125,7 +121,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) rejectInvalidCredentials(w http.ResponseWriter, r *http.Request, username string, user *GatewayUser) {
 	s.auditLoginFailure(r, user, "invalid credentials", http.StatusUnauthorized)
-	s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeDenied, RouteClass: observe.RouteAuth, Username: username})
+	s.emit(observe.Event{Kind: observe.KindAuthLogin, Outcome: observe.OutcomeDenied, Username: username})
 	http.Error(w, "failed to authenticate", http.StatusUnauthorized)
 }
 

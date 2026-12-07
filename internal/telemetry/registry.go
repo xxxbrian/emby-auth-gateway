@@ -238,27 +238,6 @@ func (r *Registry) SampleLiveBytesOnce(at time.Time, prevIn, prevOut *uint64) {
 	r.mu.Unlock()
 }
 
-// NoteSessionActivity records request activity for session liveness (5m TTL).
-// IP is stored for current-state only and never used as a series label.
-func (r *Registry) NoteSessionActivity(sessionID, userID, username, device, ip string) {
-	if r == nil || sessionID == "" {
-		return
-	}
-	now := r.now()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[sessionID]
-	if s == nil {
-		s = &sessionState{SessionID: sessionID}
-		r.sessions[sessionID] = s
-	}
-	s.UserID = firstNonEmpty(userID, s.UserID)
-	s.Username = firstNonEmpty(username, s.Username)
-	s.Device = firstNonEmpty(device, s.Device)
-	s.IP = firstNonEmpty(ip, s.IP)
-	s.LastSeen = now
-}
-
 // ActiveSessionCount returns sessions with last_seen within 5 minutes.
 func (r *Registry) ActiveSessionCount() int {
 	if r == nil {

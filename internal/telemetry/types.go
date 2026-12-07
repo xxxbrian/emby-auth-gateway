@@ -136,7 +136,6 @@ type sessionState struct {
 	UserID    string
 	Username  string
 	Device    string
-	IP        string
 	LastSeen  time.Time
 }
 

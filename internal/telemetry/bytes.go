@@ -57,11 +57,9 @@ const endedTransferCapacity = 4096
 
 // ByteMeter holds monotonic ingress/egress totals and active transfer handles.
 type ByteMeter struct {
-	ingress          atomic.Uint64
-	egress           atomic.Uint64
-	completedEgress  atomic.Uint64
-	completedIngress atomic.Uint64
-	errors           atomic.Uint64 // media/proxy body errors for sampler
+	ingress atomic.Uint64
+	egress  atomic.Uint64
+	errors  atomic.Uint64 // media/proxy body errors for sampler
 
 	nextID atomic.Uint64
 
@@ -125,20 +123,12 @@ func (m *ByteMeter) Totals() (ingress, egress uint64) {
 	return m.ingress.Load(), m.egress.Load()
 }
 
-// ErrorTotal returns monotonic proxy/media body error count.
+// ErrorTotal returns the live media/proxy body error count.
 func (m *ByteMeter) ErrorTotal() uint64 {
 	if m == nil {
 		return 0
 	}
 	return m.errors.Load()
-}
-
-// CompletedEgress returns bytes from transfers that have ended.
-func (m *ByteMeter) CompletedEgress() uint64 {
-	if m == nil {
-		return 0
-	}
-	return m.completedEgress.Load()
 }
 
 // BeginTransfer registers an active transfer and returns a handle for atomics-only I/O.
@@ -221,15 +211,6 @@ func (h *TransferHandle) End(err error) {
 		h.meter.ended.Push(TransferEnd{ID: id, SessionID: tr.meta.SessionID, UserID: tr.meta.UserID, ItemID: tr.meta.ItemID, StartedAt: tr.startedAt, EndedAt: time.Now().UTC(), BytesOut: tr.egress.Load()})
 	}
 	h.meter.mu.Unlock()
-	if tr == nil {
-		return
-	}
-	if e := tr.egress.Load(); e > 0 {
-		h.meter.completedEgress.Add(uint64(e))
-	}
-	if i := tr.ingress.Load(); i > 0 {
-		h.meter.completedIngress.Add(uint64(i))
-	}
 }
 
 // ActiveTransferCount returns the number of open transfer handles.

@@ -1395,3 +1395,41 @@ func createGatewayUser(t *testing.T, app core.App, username, syntheticUserID str
 	}
 	return record.Id
 }
+
+// TestRecordMappingsRoundTripParity pins the PocketBase→domain mappings that
+// P41 kept. They read the columns the write path sets, so a renamed column or a
+// changed presence rule fails here instead of silently dropping state.
+func TestRecordMappingsRoundTripParity(t *testing.T) {
+	t.Parallel()
+	app := newTestApp(t)
+	store := New(app)
+	ctx := t.Context()
+
+	loginAt := time.Date(2026, 7, 20, 8, 0, 0, 0, time.UTC)
+	source := createUpstreamSource(t, app)
+	for column, value := range map[string]any{
+		"server_name": "Emby", "server_version": "4.8.11.0", "backend_user_id": "backend-user",
+		"backend_token": "backend-token", "auth_generation_id": "generation",
+		"token_updated_at": loginAt, "last_login_at": loginAt, "last_login_error": "stale login error",
+	} {
+		source.Set(column, value)
+	}
+	if err := app.Save(source); err != nil {
+		t.Fatalf("save source: %v", err)
+	}
+	createUpstreamEndpoint(t, app, source.Id, "primary", "https://emby.example/base", true)
+
+	runtime, err := store.LoadDefaultUpstreamRuntime(ctx)
+	if err != nil {
+		t.Fatalf("load runtime: %v", err)
+	}
+	src := runtime.Source
+	wantIdentity := gateway.BackendClientIdentity{UserAgent: "agent", Client: "client", Device: "device", DeviceID: "device-id", Version: "1.0"}
+	if src.ServerName != "Emby" || src.ServerVersion != "4.8.11.0" || src.BackendToken != "backend-token" || src.AuthGenerationID != "generation" || src.LastLoginError != "stale login error" || src.ClientIdentity != wantIdentity || src.TokenUpdatedAt == nil || !src.TokenUpdatedAt.Equal(loginAt) {
+		t.Fatalf("source mapping = %#v", src)
+	}
+	endpoint, err := runtime.DefaultEndpoint()
+	if err != nil || endpoint.Key != "primary" || !endpoint.Enabled || !endpoint.Default {
+		t.Fatalf("endpoint mapping = %#v, %v", endpoint, err)
+	}
+}

@@ -47,7 +47,6 @@ type Store interface {
 	AuthenticateGatewayUser(ctx context.Context, username, password string) (*GatewayUser, error)
 	FindGatewayUserByUsername(ctx context.Context, username string) (*GatewayUser, error)
 	ListPublicUsers(ctx context.Context) ([]GatewayUser, error)
-	FindUserBySyntheticID(ctx context.Context, syntheticID string) (*GatewayUser, error)
 	RecordAudit(ctx context.Context, entry AuditLog) error
 	CheckPathPolicy(ctx context.Context, method, relativePath string) (PathPolicyDecision, error)
 	// ListRouteRules returns enabled upstream routing rules for request-level

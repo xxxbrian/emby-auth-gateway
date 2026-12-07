@@ -169,9 +169,9 @@ func (r *gatewayRuntime) startGatewayBackground() {
 	}
 	go func() {
 		defer r.work.Done()
-		if err := r.gateway.ValidateAnonymousImageNamespace(r.ctx); err != nil && r.ctx.Err() == nil {
-			r.app.Logger().Warn("Anonymous image namespace unavailable", "error", err)
-		}
+		// RefreshUpstreamServerInfo validates the anonymous image namespace after
+		// its own public probe, so a separate validate here would make startup
+		// probe /System/Info/Public twice back to back.
 		r.refreshUpstream()
 	}()
 }
