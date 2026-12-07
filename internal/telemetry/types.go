@@ -32,12 +32,6 @@ const (
 	AuthStateFailing = "failing"
 )
 
-// Stable last_auth_error codes (bounded; never raw error strings).
-const (
-	AuthErrorRefreshFailed   = "refresh_failed"
-	AuthErrorAuthUnavailable = "auth_unavailable"
-)
-
 // UpstreamStatus summarizes recent upstream health.
 type UpstreamStatus struct {
 	LastOKAt        *time.Time `json:"last_ok_at,omitempty"`

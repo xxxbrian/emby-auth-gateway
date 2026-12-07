@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -9,15 +8,10 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
-	"time"
-
-	"github.com/xxxbrian/emby-auth-gateway/internal/adminapi"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
-	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
-	"github.com/pocketbase/pocketbase/tools/router"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
 )
 
 func TestMediaBufferEnabledBoolean(t *testing.T) {
@@ -502,123 +496,56 @@ func TestCgroupV1UnlimitedSentinels(t *testing.T) {
 	}
 }
 
-func TestInjectMediaBufferStartupStopsBeforeServingAndInjectsController(t *testing.T) {
-	failedInjectionCalled := false
-	failure := newMediaBufferStartupFake(map[string]string{mediaBufferEnabledEnv: "invalid"})
-	err := injectMediaBufferStartup(failure.deps(), func(*gateway.MediaBuffer) {
-		failedInjectionCalled = true
-	})
-	if err == nil || failedInjectionCalled {
-		t.Fatalf("error=%v injectionCalled=%v", err, failedInjectionCalled)
-	}
-
-	injected := false
-	enabled := newMediaBufferStartupFake(map[string]string{mediaBufferEnabledEnv: "true", mediaBufferBudgetEnv: "32KiB"})
-	if err := injectMediaBufferStartup(enabled.deps(), func(controller *gateway.MediaBuffer) {
-		injected = controller != nil
-	}); err != nil || !injected {
-		t.Fatalf("error=%v injected=%v", err, injected)
-	}
-
-	disabled := newMediaBufferStartupFake(nil)
-	if err := injectMediaBufferStartup(disabled.deps(), func(controller *gateway.MediaBuffer) {
-		if controller != nil {
-			t.Fatal("disabled startup injected a controller")
-		}
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
-	originalDeps := mediaBufferStartupDepsForServe
-	originalNewGateway := newGatewayServerForServe
-	originalMountGateway := mountGatewayRoutesForServe
-	originalMountAdmin := mountAdminForServe
-	t.Cleanup(func() {
-		mediaBufferStartupDepsForServe = originalDeps
-		newGatewayServerForServe = originalNewGateway
-		mountGatewayRoutesForServe = originalMountGateway
-		mountAdminForServe = originalMountAdmin
-	})
-
-	var stages []string
-	installServeOrderingSeams := func(fake *mediaBufferStartupFake, wantProvider bool) {
-		mediaBufferStartupDepsForServe = func() mediaBufferStartupDeps { return fake.deps() }
-		newGatewayServerForServe = func(cfg gateway.Config, store gateway.Store) *gateway.Server {
-			stages = append(stages, "gateway-construction")
-			if (cfg.MediaBuffer != nil) != wantProvider || cfg.MediaBufferLive == nil {
-				t.Fatalf("gateway media buffer enabled=%v live=%v want provider=%v", cfg.MediaBuffer != nil, cfg.MediaBufferLive != nil, wantProvider)
+	t.Setenv("GATEWAY_AUDIO_TRANSCODING_ENABLED", "false")
+	t.Setenv("GATEWAY_WEB_SUBTITLES_ENABLED", "false")
+	t.Setenv("GATEWAY_WEB_ASSETS_DIR", "")
+	t.Setenv(mediaBufferBudgetEnv, "32KiB")
+	for _, test := range []struct {
+		value   string
+		enabled bool
+		err     error
+	}{
+		{value: "invalid", err: errMediaBufferStartupConfig},
+		{value: "true", enabled: true},
+		{value: "false"},
+	} {
+		t.Run(test.value, func(t *testing.T) {
+			t.Setenv(mediaBufferEnabledEnv, test.value)
+			app := newTestApp(t)
+			if err := pbschema.Ensure(app); err != nil {
+				t.Fatal(err)
 			}
-			return gateway.NewServer(cfg, store)
-		}
-		mountGatewayRoutesForServe = func(*router.Router[*core.RequestEvent], http.Handler, http.Handler, bool) {
-			stages = append(stages, "gateway-routes")
-		}
-		mountAdminForServe = func(_ *router.Router[*core.RequestEvent], _ core.App, cfg adminConfig, registry *telemetry.Registry, acquireReconfigure func(context.Context, bool) (func(bool), error), _ bool, _ time.Time, _ string) (*adminapi.Server, error) {
-			stages = append(stages, "admin-routes")
-			if status := registry.MediaBufferAggregateSnapshot(); status.Enabled != wantProvider {
-				t.Fatalf("telemetry provider at admin mount = %+v", status)
+			runtime := bindGatewayRuntime(app)
+			t.Cleanup(func() {
+				if err := runtime.close(); err != nil {
+					t.Error(err)
+				}
+			})
+			router, err := apis.NewRouter(app)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if acquireReconfigure == nil {
-				t.Fatal("admin mounted without a reconfigure gate")
+			nextCalled := false
+			err = app.OnServe().Trigger(&core.ServeEvent{App: app, Router: router, Server: &http.Server{}}, func(e *core.ServeEvent) error {
+				nextCalled = true
+				if runtime.gateway == nil || runtime.adminAPI == nil {
+					return errors.New("serve continued before gateway and Admin construction")
+				}
+				if snapshot := runtime.gateway.MediaBufferControllerSnapshot(); snapshot.Enabled != test.enabled {
+					t.Errorf("media buffer enabled = %t, want %t", snapshot.Enabled, test.enabled)
+				}
+				handler, err := e.Router.BuildMux()
+				e.Server.Handler = handler
+				return err
+			})
+			if !errors.Is(err, test.err) || nextCalled != (test.err == nil) {
+				t.Fatalf("startup error = %v, continued = %t, want error %v", err, nextCalled, test.err)
 			}
-			if cfg.MediaBufferEnabled == nil || cfg.MediaBufferEnabled() != wantProvider {
-				t.Fatalf("admin media buffer enabled=%v want=%v", cfg.MediaBufferEnabled != nil && cfg.MediaBufferEnabled(), wantProvider)
+			if test.err != nil && (runtime.gateway != nil || runtime.emitter != nil || runtime.adminAPI != nil) {
+				t.Fatal("invalid configuration acquired runtime resources")
 			}
-			return nil, nil
-		}
-	}
-
-	invalid := newMediaBufferStartupFake(map[string]string{mediaBufferEnabledEnv: "invalid"})
-	installServeOrderingSeams(invalid, false)
-	invalidNext := false
-	invalidApp := newGatewayApp()
-	invalidRouter, err := apis.NewRouter(invalidApp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = invalidApp.OnServe().Trigger(&core.ServeEvent{App: invalidApp, Router: invalidRouter, Server: &http.Server{}}, func(*core.ServeEvent) error {
-		invalidNext = true
-		return nil
-	})
-	if err == nil || invalidNext || len(stages) != 0 {
-		t.Fatalf("invalid startup error=%v next=%v stages=%v", err, invalidNext, stages)
-	}
-
-	stages = nil
-	valid := newMediaBufferStartupFake(map[string]string{mediaBufferEnabledEnv: "true", mediaBufferBudgetEnv: "32KiB"})
-	installServeOrderingSeams(valid, true)
-	validApp := newGatewayApp()
-	t.Cleanup(func() { _ = terminate(validApp) })
-	validRouter, err := apis.NewRouter(validApp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = validApp.OnServe().Trigger(&core.ServeEvent{App: validApp, Router: validRouter, Server: &http.Server{}}, func(*core.ServeEvent) error {
-		stages = append(stages, "next")
-		return nil
-	})
-	wantStages := []string{"gateway-construction", "gateway-routes", "admin-routes", "next"}
-	if err != nil || !reflect.DeepEqual(stages, wantStages) {
-		t.Fatalf("valid startup error=%v stages=%v want=%v", err, stages, wantStages)
-	}
-
-	stages = nil
-	disabled := newMediaBufferStartupFake(nil)
-	installServeOrderingSeams(disabled, false)
-	disabledApp := newGatewayApp()
-	t.Cleanup(func() { _ = terminate(disabledApp) })
-	disabledRouter, err := apis.NewRouter(disabledApp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = disabledApp.OnServe().Trigger(&core.ServeEvent{App: disabledApp, Router: disabledRouter, Server: &http.Server{}}, func(*core.ServeEvent) error {
-		stages = append(stages, "next")
-		return nil
-	})
-	if err != nil || !reflect.DeepEqual(stages, wantStages) {
-		t.Fatalf("disabled startup error=%v stages=%v want=%v", err, stages, wantStages)
+		})
 	}
 }
 

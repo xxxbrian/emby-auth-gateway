@@ -944,7 +944,6 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 		BackendAuthorizationDevice:  body.BackendAuthorizationDevice,
 		BackendAuthorizationVersion: body.BackendAuthorizationVersion,
 		AllowCreate:                 false,
-		Force:                       body.Force,
 		Gate:                        gate,
 	})
 	var busy *reconfigureBusy

@@ -40,6 +40,8 @@ pending and the completion cursor at its last commit. Bounded queues and
 retained samples limit retries. `/history/status` counts write errors and gaps.
 Hour rollups and retention run in that same transaction when due every 10
 minutes. A late minute written for a retained hour refolds that hour.
+Gateway session and audit retention queries belong to `internal/pbstore`.
+`cmd/gateway` schedules those jobs and joins any active run during shutdown.
 
 On shutdown the gateway ends work admission, joins its producers and drains
 the telemetry queue before the recorder runs one final bounded transaction.

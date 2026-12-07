@@ -13,7 +13,6 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminapi"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
-	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminui"
 	"github.com/xxxbrian/emby-auth-gateway/internal/history"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
@@ -35,8 +34,6 @@ type adminConfig struct {
 	History            adminapi.HistoryReader
 	HistoryStatus      func() history.Status
 }
-
-var newAdminAPIForMount = adminapi.New
 
 func adminConfigFromEnv() adminConfig {
 	days := 30
@@ -85,7 +82,6 @@ func mountAdmin(
 	acquireReconfigure func(ctx context.Context, force bool) (release func(swapped bool), err error),
 	webReady bool,
 	startedAt time.Time,
-	bootID string,
 ) (*adminapi.Server, error) {
 	if r == nil {
 		return nil, nil
@@ -105,17 +101,15 @@ func mountAdmin(
 	// Match both collection name and resolved id (clients may use either).
 	bindSuperuserAuthRateLimit(r, adminauth.NewRateLimiter(superuserAuthRateLimit, superuserAuthRateWindow), superuserAuthCollectionIDs(app)...)
 
-	api, err := newAdminAPIForMount(adminapi.Config{
+	api, err := adminapi.New(adminapi.Config{
 		App:                app,
 		Media:              cfg.Media,
 		MatchMediaIdentity: cfg.MatchMediaIdentity,
-		Sessions:           adminauth.NewStore(adminauth.DefaultMaxSessions),
-		Query:              adminquery.New(app, adminquery.DefaultConcurrency),
 		Telemetry:          registry,
 		MediaBufferEnabled: cfg.MediaBufferEnabled,
 		AcquireReconfigure: acquireReconfigure,
 		StartedAt:          startedAt,
-		BootID:             bootID,
+		BootID:             registry.BootID(),
 		History:            cfg.History,
 		HistoryStatus:      cfg.HistoryStatus,
 	})
@@ -155,14 +149,4 @@ func mountAdmin(
 	r.Any("/admin/{path...}", spaAction).Unbind(apis.DefaultCorsMiddlewareId)
 
 	return api, nil
-}
-
-func cleanupAuditLogs(ctx context.Context, app core.App, now time.Time, retentionDays int) error {
-	if retentionDays <= 0 {
-		retentionDays = 30
-	}
-	cutoff := cleanupDateCeiling(now.Add(-time.Duration(retentionDays) * 24 * time.Hour))
-	_, err := app.DB().NewQuery("delete from audit_logs where created < {:cutoff}").
-		WithContext(ctx).Bind(map[string]any{"cutoff": cutoff}).Execute()
-	return err
 }

@@ -24,10 +24,6 @@ const upstreamResponseLimit = 1 << 20
 // ErrUpstreamProbe reports a failed upstream request or an invalid upstream response.
 var ErrUpstreamProbe = errors.New("upstream probe failed")
 
-// cleanupGraceTimeout is the maximum time a logout may outlive a cancelled
-// setup operation. It is deliberately shorter than the normal request limit.
-const cleanupGraceTimeout = 2 * time.Second
-
 type upstreamPublicInfo struct {
 	ID       string `json:"Id"`
 	ServerID string `json:"ServerId"`
@@ -64,29 +60,27 @@ func (e *upstreamStatusError) Error() string {
 	return fmt.Sprintf("unexpected HTTP status %d", e.status)
 }
 
-// NewUpstreamHTTPClient is a test hook for injecting HTTP clients.
-// Redirects are not followed automatically: a gateway root often 308s to
-// /emby/web/ (HTML), which is not a valid Emby API base. Callers should use
-// the Emby API base path (e.g. https://host/emby). See probeUpstreamPublic.
-var NewUpstreamHTTPClient = func() *http.Client {
+// A gateway root often redirects to /emby/web/. The public probe can select
+// /emby explicitly before any credentials are sent.
+func newUpstreamHTTPClient() *http.Client {
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-// ResolveBackendPassword returns a non-empty backend password for probe/reconfigure.
+// resolveBackendPassword returns a non-empty backend password for probing.
 // When password is empty and an existing upstream source stores a password, that
 // stored secret is reused only if targetBaseURL exactly matches the currently
 // configured upstream endpoint base after NormalizeUpstreamURL (no path
 // equivalence shortcuts). This prevents a compromised admin session from
 // probing attacker URLs with the stored credential. Empty password with no
 // reusable secret returns a clear error.
-func ResolveBackendPassword(app core.App, password, targetBaseURL string) (string, error) {
+func resolveBackendPassword(app core.App, password, targetBaseURL string) (string, error) {
 	if password != "" {
 		return password, nil
 	}
 	if app == nil {
 		return "", fmt.Errorf("%w: backend password is required", ErrInvalidInput)
 	}
-	state, err := LoadUpstreamStateForCreate(app)
+	state, err := LoadUpstreamState(app)
 	if err != nil {
 		return "", err
 	}
@@ -150,7 +144,7 @@ func ProbeUpstream(ctx context.Context, app core.App, in UpstreamReconfigureInpu
 	if username == "" {
 		return "", "", "", "", 0, fmt.Errorf("%w: backend username is required", ErrInvalidInput)
 	}
-	password, err := ResolveBackendPassword(app, in.BackendPassword, baseURL)
+	password, err := resolveBackendPassword(app, in.BackendPassword, baseURL)
 	if err != nil {
 		return "", "", "", "", 0, err
 	}
@@ -164,12 +158,10 @@ func ProbeUpstream(ctx context.Context, app core.App, in UpstreamReconfigureInpu
 		baseURL: baseURL, deviceID: deviceID, identity: identity, reusesStoredPassword: in.BackendPassword == "",
 	}, username, password)
 	latencyMS = time.Since(start).Milliseconds()
-	if effectiveBase != "" {
-		baseURL = effectiveBase
+	candidate := upstreamToken{
+		baseURL: effectiveBase, identity: identity, deviceID: deviceID, userID: probe.userID, token: probe.token,
 	}
-	if probe.token != "" {
-		_ = cleanupInvocationToken(ctx, app, baseURL, identity, deviceID, probe.userID, probe.token)
-	}
+	_ = candidate.rollback(ctx, app)
 	if err != nil {
 		return "", "", "", "", latencyMS, err
 	}
@@ -198,7 +190,7 @@ func embyAuthorization(identity domain.BackendClientIdentity, deviceID, userID, 
 func upstreamURL(baseURL, suffix string) string { return strings.TrimRight(baseURL, "/") + suffix }
 
 func probeUpstream(ctx context.Context, request upstreamProbeRequest, username, password string) (upstreamProbeResult, string, error) {
-	client := NewUpstreamHTTPClient()
+	client := newUpstreamHTTPClient()
 	public, publicID, effectiveBase, err := probeUpstreamPublic(ctx, client, request)
 	if err != nil {
 		return upstreamProbeResult{}, effectiveBase, err
@@ -212,7 +204,7 @@ func probeUpstream(ctx context.Context, request upstreamProbeRequest, username, 
 func probeUpstreamPublic(ctx context.Context, client *http.Client, request upstreamProbeRequest) (upstreamPublicInfo, string, string, error) {
 	public := upstreamPublicInfo{}
 	effective := request.baseURL
-	err := UpstreamRequest(ctx, client, http.MethodGet, upstreamURL(effective, "/System/Info/Public"), nil, request.identity, request.deviceID, "", "", &public, false)
+	err := upstreamRequest(ctx, client, http.MethodGet, upstreamURL(effective, "/System/Info/Public"), nil, request.identity, request.deviceID, "", "", &public, false)
 	if err != nil {
 		alt := embyBaseRetryURL(effective, err)
 		if alt == "" {
@@ -227,7 +219,7 @@ func probeUpstreamPublic(ctx context.Context, client *http.Client, request upstr
 			}
 		}
 		public = upstreamPublicInfo{}
-		if err := UpstreamRequest(ctx, client, http.MethodGet, upstreamURL(alt, "/System/Info/Public"), nil, request.identity, request.deviceID, "", "", &public, false); err != nil {
+		if err := upstreamRequest(ctx, client, http.MethodGet, upstreamURL(alt, "/System/Info/Public"), nil, request.identity, request.deviceID, "", "", &public, false); err != nil {
 			return public, "", effective, fmt.Errorf("%w: public info after adding /emby: %w", ErrUpstreamProbe, err)
 		}
 		effective = alt
@@ -270,7 +262,7 @@ func authenticateUpstream(ctx context.Context, client *http.Client, baseURL, use
 		return upstreamProbeResult{}, fmt.Errorf("encode authentication request: %w", err)
 	}
 	var rawAuth json.RawMessage
-	if err := UpstreamRequest(ctx, client, http.MethodPost, upstreamURL(baseURL, "/Users/AuthenticateByName"), body, identity, deviceID, "", "", &rawAuth, false); err != nil {
+	if err := upstreamRequest(ctx, client, http.MethodPost, upstreamURL(baseURL, "/Users/AuthenticateByName"), body, identity, deviceID, "", "", &rawAuth, false); err != nil {
 		var status *upstreamStatusError
 		if errors.As(err, &status) && (status.status == http.StatusUnauthorized || status.status == http.StatusForbidden) {
 			return upstreamProbeResult{}, fmt.Errorf("%w: authentication probe was rejected by the upstream", ErrInvalidInput)
@@ -381,8 +373,7 @@ func sanitizeWebSocketProbeError(err error) error {
 	}
 }
 
-// UpstreamRequest performs an Emby HTTP request (exported for tests via pbsetup wrappers).
-func UpstreamRequest(ctx context.Context, client *http.Client, method, endpoint string, body []byte, identity domain.BackendClientIdentity, deviceID, userID, token string, output any, allowEmptySuccess bool) error {
+func upstreamRequest(ctx context.Context, client *http.Client, method, endpoint string, body []byte, identity domain.BackendClientIdentity, deviceID, userID, token string, output any, allowEmptySuccess bool) error {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, endpoint, bytes.NewReader(body))

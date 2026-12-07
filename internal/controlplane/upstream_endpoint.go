@@ -101,7 +101,7 @@ func UpsertEndpoint(ctx context.Context, app core.App, in EndpointUpsertInput) (
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		current, err := LoadUpstreamStateForCreate(txApp)
+		current, err := LoadUpstreamState(txApp)
 		if err != nil {
 			return err
 		}
