@@ -7,6 +7,8 @@ import (
 	"testing"
 )
 
+// countingChildCountStore records batch vs single child-count saves so tests
+// can assert the personal-page path never degrades to per-item writes.
 type countingChildCountStore struct {
 	*MemoryStore
 	mu          sync.Mutex
@@ -28,72 +30,6 @@ func (c *countingChildCountStore) SaveItemChildCount(ctx context.Context, count 
 	c.singleCalls++
 	c.mu.Unlock()
 	return c.MemoryStore.SaveItemChildCount(ctx, count)
-}
-
-func TestLearnChildCountsFromItemsBatchesSaves(t *testing.T) {
-	store := &countingChildCountStore{MemoryStore: NewMemoryStore()}
-	session := &Session{SyntheticUserID: "user-1"}
-	items := []map[string]any{
-		{"Id": "a", "Type": "Season", "ChildCount": 3},
-		{"Id": "a", "Type": "Series", "RecursiveItemCount": 5, "ChildCount": 1},
-		{"Id": "c", "Type": "Season", "ChildCount": 2, "RecursiveItemCount": 10},
-		{"Id": "", "Type": "Season", "ChildCount": 9},
-		{"Id": "d", "Type": "Series", "ChildCount": 2},
-	}
-
-	learnChildCountsFromItems(context.Background(), store, session, items)
-
-	if store.batchCalls != 1 {
-		t.Fatalf("SaveItemChildCounts calls = %d, want 1", store.batchCalls)
-	}
-	if store.batchItems != 3 {
-		t.Fatalf("SaveItemChildCounts items = %d, want 3", store.batchItems)
-	}
-	if store.singleCalls != 0 {
-		t.Fatalf("SaveItemChildCount calls = %d, want 0", store.singleCalls)
-	}
-
-	seasonA, seriesA, seasonC := episodeCountKey("Season", "a"), episodeCountKey("Series", "a"), episodeCountKey("Season", "c")
-	counts, err := store.ListItemChildCounts(context.Background(), []string{seasonA, seriesA, seasonC, episodeCountKey("Series", "d")})
-	if err != nil {
-		t.Fatalf("list child counts: %v", err)
-	}
-	if len(counts) != 3 || counts[seasonA].ChildCount != 3 || counts[seriesA].ChildCount != 5 || counts[seasonC].ChildCount != 2 {
-		t.Fatalf("unexpected persisted counts: %#v", counts)
-	}
-}
-
-func TestLearnChildCountsFromItemsDedupesByItemID(t *testing.T) {
-	store := &countingChildCountStore{MemoryStore: NewMemoryStore()}
-	session := &Session{SyntheticUserID: "user-1"}
-	items := []map[string]any{
-		{"Id": "a", "Type": "Series", "RecursiveItemCount": 3},
-		{"Id": "a", "Type": "Series", "RecursiveItemCount": 7}, // last non-zero wins
-		{"Id": "b", "Type": "Season", "ChildCount": 2},
-		{"Id": "b", "Type": "Season", "ChildCount": 0}, // zero ignored; prior 2 kept via last non-zero
-		{"Id": "a", "Type": "Series", "RecursiveItemCount": 9},
-	}
-
-	learnChildCountsFromItems(context.Background(), store, session, items)
-
-	if store.batchCalls != 1 {
-		t.Fatalf("SaveItemChildCounts calls = %d, want 1", store.batchCalls)
-	}
-	if store.batchItems != 2 {
-		t.Fatalf("SaveItemChildCounts items = %d, want 2 (deduped)", store.batchItems)
-	}
-
-	seriesA, seasonB := episodeCountKey("Series", "a"), episodeCountKey("Season", "b")
-	counts, err := store.ListItemChildCounts(context.Background(), []string{seriesA, seasonB})
-	if err != nil {
-		t.Fatalf("list child counts: %v", err)
-	}
-	if counts[seriesA].ChildCount != 9 {
-		t.Fatalf("a ChildCount = %d, want 9 (last non-zero)", counts[seriesA].ChildCount)
-	}
-	if counts[seasonB].ChildCount != 2 {
-		t.Fatalf("b ChildCount = %d, want 2", counts[seasonB].ChildCount)
-	}
 }
 
 // bestEffortChildCountStore mirrors pbstore.SaveItemChildCounts failure policy:

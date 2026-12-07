@@ -2,6 +2,7 @@ package adminquery
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/types"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
@@ -38,6 +40,7 @@ func seedAuditRecord(t *testing.T, app core.App, event string, status int, kind 
 }
 
 func TestAuditErrorsFilterBeforePagingAndStableCursor(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 	q := New(app, 2)
 	ctx := context.Background()
@@ -75,7 +78,8 @@ func TestAuditErrorsFilterBeforePagingAndStableCursor(t *testing.T) {
 	}
 }
 
-func TestAuditDetailsRedactionAndLegacyCursor(t *testing.T) {
+func TestAuditDetailsRedactionAndCursorValidation(t *testing.T) {
+	t.Parallel()
 	app := newTestApp(t)
 	q := New(app, 1)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -87,17 +91,16 @@ func TestAuditDetailsRedactionAndLegacyCursor(t *testing.T) {
 	if strings.Contains(row.Message, "never-show") || row.Path != "/emby/Videos/123/stream" {
 		t.Fatalf("unsafe detail: %+v", row)
 	}
-	p, err := q.ListAuditPage(context.Background(), AuditFilter{From: now.Add(-time.Hour), To: now, Cursor: now.Format(time.RFC3339Nano)})
-	if err != nil || len(p.Items) != 1 {
-		t.Fatalf("legacy cursor: %+v %v", p, err)
-	}
-	_, err = q.ListAuditPage(context.Background(), AuditFilter{From: now.Add(-time.Hour), To: now, Cursor: "malformed"})
-	if err == nil {
-		t.Fatal("accepted invalid cursor")
+	// A bare RFC3339 timestamp is not a cursor: only the encoded
+	// time+id cursor keeps page boundaries stable while rows are inserted.
+	for _, raw := range []string{"malformed", now.Format(time.RFC3339Nano), now.UTC().Format(types.DefaultDateLayout)} {
+		if _, err := q.ListAuditPage(context.Background(), AuditFilter{From: now.Add(-time.Hour), To: now, Cursor: raw}); !errors.Is(err, ErrInvalidQuery) {
+			t.Fatalf("cursor %q accepted: %v", raw, err)
+		}
 	}
 }
 
-func TestAuditRangeAndLegacyCursorAtMillisecondBoundaries(t *testing.T) {
+func TestAuditRangeAtMillisecondBoundaries(t *testing.T) {
 	t.Parallel()
 	app := newTestApp(t)
 	q := New(app, 1)
@@ -108,28 +111,71 @@ func TestAuditRangeAndLegacyCursorAtMillisecondBoundaries(t *testing.T) {
 	upper := seedAuditRecord(t, app, "upper", 200, "", to)
 	seedAuditRecord(t, app, "after", 200, "", to.Add(time.Millisecond))
 
+	// A whole-millisecond from is inclusive; a sub-millisecond one is exclusive
+	// because the column only stores milliseconds.
 	for _, test := range []struct {
-		from   time.Time
-		cursor string
-		want   []string
+		from time.Time
+		want []string
 	}{
-		{from, "", []string{upper, lower}},
-		{from.Add(time.Nanosecond), "", []string{upper}},
-		{from, to.Format(time.RFC3339Nano), []string{lower}},
-		{from, to.Add(time.Nanosecond).Format(time.RFC3339Nano), []string{upper, lower}},
+		{from, []string{upper, lower}},
+		{from.Add(time.Nanosecond), []string{upper}},
 	} {
-		page, err := q.ListAuditPage(t.Context(), AuditFilter{From: test.from, To: to, Cursor: test.cursor})
+		page, err := q.ListAuditPage(t.Context(), AuditFilter{From: test.from, To: to})
 		got := make([]string, 0, len(page.Items))
 		for _, row := range page.Items {
 			got = append(got, row.ID)
 		}
 		if err != nil || !slices.Equal(got, test.want) {
-			t.Errorf("audit from %v with cursor %q = %v, %v, want %v", test.from, test.cursor, got, err, test.want)
+			t.Errorf("audit from %v = %v, %v, want %v", test.from, got, err, test.want)
 		}
 	}
 }
 
+func TestAuditCursorPagesTiedTimestampsInDescendingIDOrder(t *testing.T) {
+	t.Parallel()
+	app := newTestApp(t)
+	q := New(app, 1)
+	at := time.Date(2026, 7, 16, 12, 0, 0, 123_000_000, time.UTC)
+	// One timestamp for several rows: only the id tie-break keeps paging stable.
+	want := make([]string, 0, 4)
+	for range 4 {
+		want = append(want, seedAuditRecord(t, app, "login_success", 200, "", at))
+	}
+	slices.Sort(want)
+	slices.Reverse(want)
+	want = append(want, seedAuditRecord(t, app, "earlier", 200, "", at.Add(-time.Millisecond)))
+
+	filter := AuditFilter{From: at.Add(-time.Hour), To: at.Add(time.Hour), Limit: 1}
+	got := make([]string, 0, len(want))
+	for page := 1; ; page++ {
+		result, err := q.ListAuditPage(t.Context(), filter)
+		if err != nil {
+			t.Fatalf("page %d after %q: %v", page, filter.Cursor, err)
+		}
+		for _, row := range result.Items {
+			got = append(got, row.ID)
+			if slices.Contains(got[:len(got)-1], row.ID) {
+				t.Fatalf("page %d repeated %s", page, row.ID)
+			}
+		}
+		if !result.HasMore {
+			if result.NextCursor != "" {
+				t.Fatalf("final page kept next_cursor %q", result.NextCursor)
+			}
+			break
+		}
+		if result.NextCursor == "" {
+			t.Fatalf("page %d reports has_more without a cursor", page)
+		}
+		filter.Cursor = result.NextCursor
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("paged ids = %v, want %v", got, want)
+	}
+}
+
 func TestAuditRedactsJSONCredentials(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{
 		`{"AccessToken":"secret-value","Password":"secret-password","Authorization":"Bearer secret-bearer"}`,
 		`{"Password":"escaped\"secret-tail"}`,

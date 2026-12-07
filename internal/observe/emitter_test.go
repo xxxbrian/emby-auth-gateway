@@ -22,13 +22,13 @@ func TestTryEmitAndReceive(t *testing.T) {
 	e := NewEmitter(4)
 	defer e.Close()
 
-	ev := Event{Kind: KindRequest, RouteClass: RouteMetadata, Outcome: OutcomeOK}
+	ev := Event{Kind: KindRequest, StatusClass: Status2xx, Outcome: OutcomeOK}
 	if !e.TryEmit(ev) {
 		t.Fatal("expected emit success")
 	}
 	select {
 	case got := <-e.Events():
-		if got.Kind != KindRequest || got.RouteClass != RouteMetadata {
+		if got.Kind != KindRequest || got.StatusClass != Status2xx {
 			t.Fatalf("unexpected event: %+v", got)
 		}
 		if got.At.IsZero() {
@@ -135,31 +135,6 @@ func TestTryEmitCloseRace(t *testing.T) {
 	_ = emits.Load()
 	_ = drops.Load()
 	_ = e.Drops()
-}
-
-func TestClassifyRoute(t *testing.T) {
-	cases := []struct {
-		method, path, want string
-	}{
-		{"POST", "/Users/AuthenticateByName", RouteAuth},
-		{"POST", "/Sessions/Logout", RouteAuth},
-		{"GET", "/Items/abc/PlaybackInfo", RoutePlayback},
-		{"POST", "/Sessions/Playing/Progress", RoutePlayback},
-		{"GET", "/Videos/item1/stream", RouteMedia},
-		{"GET", "/Audio/item1/stream.mp3", RouteMedia},
-		{"GET", "/Items/x/Download", RouteMedia},
-		{"POST", "/Users/u/PlayedItems/i", RouteUserdata},
-		{"POST", "/Users/u/FavoriteItems/i", RouteUserdata},
-		{"GET", "/Users/u/Items", RouteMetadata},
-		{"GET", "/System/Info/Public", RouteMetadata},
-		{"GET", "/unknown/path", RouteOther},
-		{"GET", "Items/x?api_key=secret", RouteMetadata},
-	}
-	for _, tc := range cases {
-		if got := ClassifyRoute(tc.method, tc.path); got != tc.want {
-			t.Fatalf("ClassifyRoute(%q,%q)=%q want %q", tc.method, tc.path, got, tc.want)
-		}
-	}
 }
 
 func TestStatusClassOf(t *testing.T) {

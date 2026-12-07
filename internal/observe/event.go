@@ -30,16 +30,6 @@ const (
 	ReliabilityOverlay       = "overlay"        // local UserData could not be merged into a response
 )
 
-// Route class values (low cardinality).
-const (
-	RouteAuth     = "auth"
-	RouteMetadata = "metadata"
-	RouteUserdata = "userdata"
-	RouteMedia    = "media"
-	RoutePlayback = "playback"
-	RouteOther    = "other"
-)
-
 // Outcome values (low cardinality).
 const (
 	OutcomeOK      = "ok"
@@ -67,12 +57,6 @@ const (
 	MediaUnknown = "unknown"
 )
 
-// Direction values (low cardinality).
-const (
-	DirectionUpstream   = "upstream"
-	DirectionDownstream = "downstream"
-)
-
 // Playback event values.
 const (
 	PlaybackPlaying  = "playing"
@@ -87,13 +71,10 @@ type Event struct {
 	At   time.Time
 
 	// Fixed low-cardinality fields only.
-	RouteClass  string // auth|metadata|userdata|media|playback|other
 	Outcome     string // ok|error|denied|timeout
 	StatusClass string // 2xx|3xx|4xx|5xx|0
 	ErrorKind   string
 	MediaMode   string // direct|hls|range|unknown
-	Direction   string // upstream|downstream|""
-	Method      string
 
 	// Identity for current-state maps only (not time-series labels).
 	UserID    string

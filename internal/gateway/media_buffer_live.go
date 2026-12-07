@@ -36,12 +36,6 @@ func newMediaBufferClock() *mediaBufferClock {
 	return &mediaBufferClock{origin: time.Now()}
 }
 
-func newFakeMediaBufferClock(origin time.Time, initialMS int64) *mediaBufferClock {
-	value := &atomic.Int64{}
-	value.Store(initialMS)
-	return &mediaBufferClock{origin: origin.UTC(), fakeMS: value}
-}
-
 func (c *mediaBufferClock) nowMS() int64 {
 	if c == nil {
 		return 0
@@ -55,12 +49,6 @@ func (c *mediaBufferClock) nowMS() int64 {
 		return 0
 	}
 	return ms
-}
-
-func (c *mediaBufferClock) advance(delta time.Duration) {
-	if c != nil && c.fakeMS != nil {
-		c.fakeMS.Add(delta.Milliseconds())
-	}
 }
 
 type mediaBufferLiveIdentity struct {
@@ -257,13 +245,6 @@ func (s *mediaBufferLiveState) MediaBufferLiveBytes() (bytesRead, bytesWritten i
 	return s.fallbackRead.Load(), s.fallbackSent.Load()
 }
 
-func (s *mediaBufferLiveState) completedAt() time.Time {
-	if s == nil || s.clock == nil {
-		return time.Time{}
-	}
-	return s.completedAtMS(s.clock.nowMS())
-}
-
 func (s *mediaBufferLiveState) completedAtMS(now int64) time.Time {
 	return s.clock.origin.Add(time.Duration(now) * time.Millisecond).UTC()
 }
@@ -289,13 +270,6 @@ func (s *mediaBufferLiveState) byteFallbacks() (read, written *atomic.Int64) {
 	return &s.fallbackRead, &s.fallbackSent
 }
 
-func (s *mediaBufferLiveState) projectAllocation(target, owned, debt int64) {
-	if s == nil || s.terminal.Load() {
-		return
-	}
-	s.projectAllocationPreTerminal(target, owned, debt)
-}
-
 func (s *mediaBufferLiveState) projectAllocationPreTerminal(target, owned, debt int64) {
 	word := packMediaBufferAllocation(target, owned, debt)
 	if s.allocation.Load() == word {
@@ -304,13 +278,6 @@ func (s *mediaBufferLiveState) projectAllocationPreTerminal(target, owned, debt 
 	s.allocation.Store(word)
 	updateMediaBufferPeak(&s.peakOwned, owned)
 	updateMediaBufferPeak(&s.peakDebt, debt)
-}
-
-func (s *mediaBufferLiveState) projectBlocker(blocker telemetry.MediaBufferAllocationBlocker) {
-	if s == nil || s.terminal.Load() {
-		return
-	}
-	s.projectBlockerPreTerminal(blocker)
 }
 
 func (s *mediaBufferLiveState) projectBlockerPreTerminal(blocker telemetry.MediaBufferAllocationBlocker) {
@@ -435,13 +402,6 @@ func (s *mediaBufferLiveState) finishConsumerWait(state telemetry.MediaBufferCon
 	}
 }
 
-func (s *mediaBufferLiveState) setQueued(bytes int64) {
-	if s == nil || s.terminal.Load() {
-		return
-	}
-	s.setQueuedPreTerminal(bytes)
-}
-
 func (s *mediaBufferLiveState) setQueuedPreTerminal(bytes int64) {
 	s.queued.Store(bytes)
 	if bytes > 0 {
@@ -449,25 +409,11 @@ func (s *mediaBufferLiveState) setQueuedPreTerminal(bytes int64) {
 	}
 }
 
-func (s *mediaBufferLiveState) setWriting(bytes int64) {
-	if s == nil || s.terminal.Load() {
-		return
-	}
-	s.setWritingPreTerminal(bytes)
-}
-
 func (s *mediaBufferLiveState) setWritingPreTerminal(bytes int64) {
 	s.writing.Store(bytes)
 	if bytes > 0 {
 		updateMediaBufferPeak(&s.peakWriting, bytes)
 	}
-}
-
-func (s *mediaBufferLiveState) markTerminal() {
-	if s == nil {
-		return
-	}
-	s.markTerminalAt(s.clock.nowMS())
 }
 
 func (s *mediaBufferLiveState) markTerminalAt(now int64) {

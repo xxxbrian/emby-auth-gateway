@@ -50,7 +50,6 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 	s.emit(observe.Event{
 		Kind:          observe.KindPlayback,
 		Outcome:       observe.OutcomeOK,
-		RouteClass:    observe.RoutePlayback,
 		UserID:        session.GatewayUserID,
 		Username:      session.GatewayUsername,
 		SessionID:     session.GatewayTokenHash,

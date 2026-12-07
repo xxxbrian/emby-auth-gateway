@@ -50,13 +50,12 @@ func (s *Server) noteOverlayFailure(ctx context.Context, ex *proxyExchange) {
 
 func (s *Server) emitReliability(kind string, session *Session) {
 	s.emit(observe.Event{
-		Kind:       observe.KindReliability,
-		Outcome:    observe.OutcomeError,
-		ErrorKind:  kind,
-		RouteClass: observe.RouteUserdata,
-		UserID:     sessionGatewayUserID(session),
-		Username:   sessionUsername(session),
-		SessionID:  sessionTokenHash(session),
-		Device:     sessionDevice(session),
+		Kind:      observe.KindReliability,
+		Outcome:   observe.OutcomeError,
+		ErrorKind: kind,
+		UserID:    sessionGatewayUserID(session),
+		Username:  sessionUsername(session),
+		SessionID: sessionTokenHash(session),
+		Device:    sessionDevice(session),
 	})
 }

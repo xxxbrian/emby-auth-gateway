@@ -367,17 +367,6 @@ func (s *Store) ListPublicUsers(ctx context.Context) ([]gateway.GatewayUser, err
 	return users, nil
 }
 
-func (s *Store) FindUserBySyntheticID(ctx context.Context, syntheticID string) (*gateway.GatewayUser, error) {
-	record, err := s.app.FindFirstRecordByData("users", "synthetic_user_id", syntheticID)
-	if err != nil {
-		return nil, gateway.ErrNotFound
-	}
-	if !record.GetBool("enabled") {
-		return nil, gateway.ErrDisabled
-	}
-	return userFromRecord(record), nil
-}
-
 func (s *Store) CheckPathPolicy(ctx context.Context, method, relativePath string) (gateway.PathPolicyDecision, error) {
 	policies, err := s.enabledPathPolicies()
 	if err != nil {

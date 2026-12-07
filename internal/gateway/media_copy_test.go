@@ -13,6 +13,18 @@ import (
 	"time"
 )
 
+// ActiveMediaCopies reports admitted copies that are still in progress or in
+// cleanup. It is a test-only view of the gate: production reads the gate only
+// through TryAcquireReconfigure.
+func (s *Server) ActiveMediaCopies() int {
+	if s == nil {
+		return 0
+	}
+	s.mediaGate.mu.Lock()
+	defer s.mediaGate.mu.Unlock()
+	return len(s.mediaGate.copies)
+}
+
 func TestActiveMediaCopiesTracksInflightCopy(t *testing.T) {
 	store := NewMemoryStore()
 	server := NewServer(Config{}, store)

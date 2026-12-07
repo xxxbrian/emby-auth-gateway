@@ -138,7 +138,6 @@ func (s *Server) emitUpstreamAttempt(started time.Time, status int, err error) {
 	ev := observe.Event{
 		Kind:       observe.KindUpstreamRequest,
 		DurationMS: time.Since(started).Milliseconds(),
-		Direction:  observe.DirectionUpstream,
 	}
 	if err != nil {
 		ev.Outcome = observe.OutcomeError

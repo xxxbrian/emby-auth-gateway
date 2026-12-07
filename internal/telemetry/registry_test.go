@@ -73,7 +73,7 @@ func TestSessionTTL(t *testing.T) {
 	base := time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return base }
 
-	r.NoteSessionActivity("s1", "u1", "alice", "iPhone", "203.0.113.1")
+	r.handle(observe.Event{Kind: observe.KindSession, At: base, SessionID: "s1", UserID: "u1", Username: "alice", Device: "iPhone"})
 	if r.ActiveSessionCount() != 1 {
 		t.Fatalf("active sessions: %d", r.ActiveSessionCount())
 	}
@@ -588,7 +588,6 @@ func TestSnapshotRaceSafe(t *testing.T) {
 					Outcome:     observe.OutcomeOK,
 					StatusClass: observe.Status2xx,
 				})
-				r.NoteSessionActivity("s", "u", "user", "dev", "10.0.0.1")
 				_ = r.LiveSnapshot()
 				_ = r.ActivePlaybacks()
 				_ = r.ActiveTransfers()

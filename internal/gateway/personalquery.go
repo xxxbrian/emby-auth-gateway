@@ -1120,39 +1120,3 @@ func totalRecordCount(value any) (int, bool) {
 	}
 	return 0, false
 }
-
-func learnChildCountsFromItems(ctx context.Context, store Store, session *Session, items []map[string]any) {
-	if session == nil {
-		return
-	}
-	// Dedupe by ItemID; last non-zero explicit count wins.
-	byID := map[string]int{}
-	order := make([]string, 0, len(items))
-	for _, item := range items {
-		itemID, _ := stringField(item, "Id")
-		itemType, _ := stringField(item, "Type")
-		count := itemChildCount(item)
-		if itemID == "" || count <= 0 {
-			continue
-		}
-		itemID = episodeCountKey(itemType, itemID)
-		if _, seen := byID[itemID]; !seen {
-			order = append(order, itemID)
-		}
-		byID[itemID] = count
-	}
-	if len(byID) == 0 {
-		return
-	}
-	counts := make([]ItemChildCount, 0, len(order))
-	existing, _ := store.ListItemChildCounts(ctx, order)
-	for _, itemID := range order {
-		if byID[itemID] == existing[itemID].ChildCount {
-			continue
-		}
-		counts = append(counts, ItemChildCount{ItemID: itemID, ChildCount: byID[itemID]})
-	}
-	if len(counts) != 0 {
-		_ = store.SaveItemChildCounts(ctx, counts)
-	}
-}
