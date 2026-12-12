@@ -321,6 +321,33 @@ test('user details identify legacy synthetic IDs', async ({ page }) => {
   await expect(page.getByText(/Legacy synthetic user ID/)).toBeVisible();
 });
 
+test('user library distinguishes unverified media and retries without linking to another source', async ({ page }) => {
+  await mockAPI(page);
+  let verified = false;
+  await page.route('**/users/user-a/media?**', (route) => json(route, {
+    items: [
+      { id: 'saved', item_id: 'episode-6', item_name: 'Saved title', metadata_status: verified ? 'available' : 'unavailable', source_ref: verified ? SOURCE : '' },
+      { id: 'other', item_id: 'other', item_name: 'Other source', metadata_status: 'source_changed' },
+      { id: 'missing', item_id: 'missing', item_name: 'Missing title', metadata_status: 'missing' },
+      { id: 'reused', item_id: 'reused', item_name: 'Old title', metadata_status: 'identity_mismatch' },
+    ],
+    has_more: false,
+  }));
+  await open(page, '#/users/user-a?tab=library');
+  const rows = page.locator('main li');
+  const saved = rows.filter({ hasText: 'Saved title' });
+  await expect(saved).toContainText('Media details are temporarily unavailable');
+  await expect(saved.getByRole('button')).toHaveCount(0);
+  await expect(rows.filter({ hasText: 'Other source' })).toContainText('Different library source');
+  await expect(rows.filter({ hasText: 'Missing title' })).toContainText('No longer in the library');
+  await expect(rows.filter({ hasText: 'Old title' })).toContainText('The library item changed since it was saved');
+  verified = true;
+  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await retry.click();
+  await expect(rows.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
+  await expect(retry).toHaveCount(0);
+});
+
 test('media sheet keeps the route, closes with Escape and survives reload', async ({ page }) => {
   await mockAPI(page);
   await open(page, '#/playback?tab=now');
@@ -664,7 +691,7 @@ test('a held batch from the retired session never reaches the new session cache'
   await expect(page.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
 });
 
-test('an unavailable detail keeps warmed metadata and retries until the catalogue answers', async ({ page }) => {
+test('Buffer keeps the stream title during a failed detail lookup and recovers across reload', async ({ page }) => {
   await mockAPI(page);
   let details = 0;
   await page.route(/\/admin\/api\/v1\/media\/items\/episode-6(\?.*)?$/, (route) => {
@@ -672,8 +699,9 @@ test('an unavailable detail keeps warmed metadata and retries until the catalogu
     return json(route, details === 1 ? { id: 'episode-6', source_ref: SOURCE, status: 'unavailable' } : episode);
   });
 
-  await openNowPlaying(page);
-  await page.getByRole('button', { name: 'View media: The Signal' }).click();
+  await open(page, '#/performance?tab=buffer&stream=boot-qa:42');
+  const stream = page.getByRole('region', { name: 'Stream 42 detail' });
+  await stream.getByRole('button', { name: 'View media: The Signal' }).click();
   const dialog = page.getByRole('dialog');
   // A transient 200 "unavailable" keeps the batch-warmed title and context instead of reverting to a bare id.
   await expect.poll(() => details).toBe(1);
@@ -682,6 +710,11 @@ test('an unavailable detail keeps warmed metadata and retries until the catalogu
   // The retry budget is independent of the batch writes; the detail succeeds.
   await expect(dialog.getByText('A distress call pulls the crew off course.')).toBeVisible({ timeout: 15_000 });
   expect(details).toBeGreaterThanOrEqual(2);
+  await page.reload();
+  await expect(dialog.getByRole('heading', { name: 'The Signal' })).toBeVisible();
+  await expect(dialog.getByText('A distress call pulls the crew off course.')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await expect(stream).toBeVisible();
 });
 
 test('a failed metadata batch keeps the rows and the retry resolves them', async ({ page }) => {
@@ -910,3 +943,104 @@ for (const row of delayedApplyCases) {
     await delayedApplyAcrossSignOut(page, row.status);
   });
 }
+
+// The previous detail answer re-arms the query's timer asynchronously, so let
+// it settle before jumping and then wait for the route to answer `wanted` times.
+async function clockNextDetailAnswer(page: Page, calls: () => number, wanted: number, stepMs: number) {
+  await page.waitForTimeout(50);
+  await page.clock.fastForward(stepMs);
+  await expect.poll(calls).toBe(wanted);
+}
+
+test('Buffer stops after eight unavailable detail responses and recovers on Retry', async ({ page }) => {
+  await mockAPI(page);
+  await page.clock.install();
+  let answers = 0;
+  let available = false;
+  const unavailable = { id: 'episode-6', source_ref: SOURCE, status: 'unavailable' };
+  await page.route('**/admin/api/v1/media/items?**', (route) =>
+    json(route, { items: [available ? summaryOf(episode) : unavailable] }),
+  );
+  await page.route(/\/admin\/api\/v1\/media\/items\/episode-6(\?.*)?$/, (route) => {
+    answers++;
+    return json(route, available ? episode : unavailable);
+  });
+
+  await open(page, `#/performance?tab=buffer&stream=boot-qa:42&media=episode-6&media_source=${SOURCE}`);
+  const dialog = page.getByRole('dialog');
+  await expect.poll(() => answers).toBe(1);
+  await expect(dialog.getByRole('heading', { name: '#episode-6' })).toBeVisible();
+  await expect(dialog.getByText(/Retrying automatically/)).toBeVisible();
+
+  // The initial answer plus seven automatic refetches spend the budget.
+  for (let call = 2; call <= 8; call++) await clockNextDetailAnswer(page, () => answers, call, 4_000);
+  expect(answers).toBe(8);
+
+  // The endless spinner is gone: control returns to the reader.
+  const retry = dialog.getByRole('button', { name: /^(Retry|重试)$/ });
+  await expect(retry).toBeVisible();
+  await expect(dialog.getByText(/Retrying automatically/)).toHaveCount(0);
+  await expect(dialog).toHaveCount(1);
+  await page.clock.fastForward(30_000);
+  await page.waitForTimeout(150);
+  expect(answers).toBe(8);
+
+  // One manual retry fetches a usable answer and replaces the bare id in place.
+  await page.evaluate(() => ((window as any).__e2eMediaSheetSameDocument = true));
+  available = true;
+  await retry.click();
+  await expect.poll(() => answers).toBe(9);
+  await expect(dialog.getByRole('heading', { name: 'The Signal' })).toBeVisible();
+  await expect(dialog.getByText('A distress call pulls the crew off course.')).toBeVisible();
+  await expect(dialog.getByText('1920×1080')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: /^(Retry|重试)$/ })).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__e2eMediaSheetSameDocument)).toBe(true);
+  await expect(page).toHaveURL(/media=episode-6/);
+});
+
+test('a 503 refresh keeps the shown detail and the manual Retry recovers in place', async ({ page }) => {
+  await mockAPI(page);
+  await page.clock.install();
+  let answers = 0;
+  let failing = false;
+  let overview = 'A distress call pulls the crew off course.';
+  await page.route(/\/admin\/api\/v1\/media\/items\/episode-6(\?.*)?$/, (route) => {
+    answers++;
+    if (failing) return json(route, { error: 'upstream_unavailable', message: 'Emby is unavailable' }, 503);
+    return json(route, { ...episode, overview });
+  });
+
+  await open(page, `#/playback?tab=now&media=episode-6&media_source=${SOURCE}`);
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('heading', { name: 'The Signal' })).toBeVisible();
+  await expect(dialog.getByText(overview)).toBeVisible();
+  expect(answers).toBe(1);
+
+  // Let the detail TTL lapse, then reopen: the refresh is interrupted by 503.
+  await page.clock.fastForward(61_000);
+  expect(answers).toBe(1);
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await expect(dialog).toHaveCount(0);
+  failing = true;
+  await page.getByRole('button', { name: 'View media: The Signal' }).click();
+  // The shared 5xx policy retries twice before surfacing the error.
+  await clockNextDetailAnswer(page, () => answers, 3, 1_000);
+  await clockNextDetailAnswer(page, () => answers, 4, 2_000);
+
+  // The failed refresh keeps what was already shown and offers a retry.
+  const retry = dialog.getByRole('button', { name: /^(Retry|重试)$/ });
+  await expect(dialog.getByRole('alert')).toBeVisible();
+  await expect(retry).toBeVisible();
+  await expect(dialog.getByRole('heading', { name: 'The Signal' })).toBeVisible();
+  await expect(dialog.getByText(overview)).toBeVisible();
+
+  // Recovery replaces the stale detail in place; nothing reloads.
+  await page.evaluate(() => ((window as any).__e2eDetailRefreshSameDocument = true));
+  failing = false;
+  overview = 'The crew picked up a signal.';
+  await retry.click();
+  await expect.poll(() => answers).toBe(5);
+  await expect(dialog.getByText(overview)).toBeVisible();
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__e2eDetailRefreshSameDocument)).toBe(true);
+});

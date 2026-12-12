@@ -21,21 +21,34 @@ export const mediaQueryKey = (id: string, source: string | null | undefined) => 
 // writes renew its dataUpdatedAt, so detail freshness and the retry budget
 // may not read it. attempts counts consecutive outcomes needing a retry.
 const detailTrack = new Map<string, { fetchedAt: number; attempts: number }>();
+const DETAIL_RETRY_LIMIT = 8;
+const DETAIL_RETRY_DELAY = 4000;
 
 function trackKey(parts: readonly unknown[]): string {
   return `${(parts[1] as string) || ''}:${parts[2] as string}`;
 }
 
-/** Records one detail outcome; usable answers re-arm freshness and retries. */
-export function recordDetailOutcome(keyParts: readonly unknown[], outcome: 'usable' | 'retry') {
+export function recordDetailOutcome(keyParts: readonly unknown[], outcome: 'usable' | 'retry' | 'failed' | 'restart') {
   const key = trackKey(keyParts);
-  const prev = detailTrack.get(key) ?? { fetchedAt: 0, attempts: 0 };
-  detailTrack.set(key, outcome === 'usable' ? { fetchedAt: Date.now(), attempts: 0 } : { fetchedAt: prev.fetchedAt, attempts: prev.attempts + 1 });
+  const prev = mediaDetailState(keyParts);
+  let attempts = 0;
+  if (outcome === 'retry') attempts = prev.attempts + 1;
+  if (outcome === 'failed') attempts = DETAIL_RETRY_LIMIT;
+  detailTrack.set(key, { fetchedAt: outcome === 'usable' ? Date.now() : prev.fetchedAt, attempts });
 }
 
 /** Independent detail freshness and retry state for one shared media key. */
 export function mediaDetailState(keyParts: readonly unknown[]): { fetchedAt: number; attempts: number } {
   return detailTrack.get(trackKey(keyParts)) ?? { fetchedAt: 0, attempts: 0 };
+}
+
+export function mediaDetailRetryDelay(keyParts: readonly unknown[]): number | false {
+  const { attempts } = mediaDetailState(keyParts);
+  return attempts > 0 && attempts < DETAIL_RETRY_LIMIT ? DETAIL_RETRY_DELAY : false;
+}
+
+export function mediaDetailRetriesSpent(keyParts: readonly unknown[]): boolean {
+  return mediaDetailState(keyParts).attempts >= DETAIL_RETRY_LIMIT;
 }
 
 function mediaStaleTime(item: MediaItem | undefined): number {
@@ -61,7 +74,13 @@ queryClient.setQueryDefaults(['media'], {
 // copying entries into a parallel SvelteMap.
 let cacheRevision = $state(0);
 queryClient.getQueryCache().subscribe((event) => {
-  if (event.query.queryKey[0] === 'media') cacheRevision++;
+  if (event.query.queryKey[0] !== 'media') return;
+  // A later batch can clear the shared query's HTTP error, but it cannot
+  // answer the detail request. Keep manual retry available until it succeeds.
+  if (event.type === 'updated' && event.action.type === 'error' && event.query.state.status === 'error') {
+    recordDetailOutcome(event.query.queryKey, 'failed');
+  }
+  cacheRevision++;
 });
 
 const queued = new Map<string, { id: string; source: string }>();
@@ -121,9 +140,11 @@ function pruneMediaCache() {
   // Idle, unwatched entries age out MEDIA_GC_TIME after their last write.
   const now = Date.now();
   for (const q of all) if (idle(q) && now - q.state.dataUpdatedAt >= MEDIA_GC_TIME) drop(q);
-  const rest = queryClient.getQueryCache().findAll({ queryKey: ['media'] }).filter(idle).sort((a, b) => a.state.dataUpdatedAt - b.state.dataUpdatedAt);
-  const excess = queryClient.getQueryCache().findAll({ queryKey: ['media'] }).length - MAX_MEDIA_ENTRIES;
-  rest.slice(0, excess).forEach(drop);
+  const remaining = queryClient.getQueryCache().findAll({ queryKey: ['media'] });
+  const excess = remaining.length - MAX_MEDIA_ENTRIES;
+  if (excess <= 0) return;
+  const oldest = remaining.filter(idle).sort((a, b) => a.state.dataUpdatedAt - b.state.dataUpdatedAt);
+  oldest.slice(0, excess).forEach(drop);
 }
 
 export function publishMedia(item: MediaItem, source: string, opts: { merge?: boolean } = {}) {

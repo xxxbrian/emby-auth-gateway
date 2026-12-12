@@ -1,10 +1,13 @@
 <script lang="ts">
   import Notice from '../ui/Notice.svelte';
   // Global media detail sheet driven by ?media=&media_source= in the URL.
-  // A temporarily unavailable catalogue is retried automatically; the panel
-  // also lists who watched this item recently.
+  // A temporarily unavailable catalogue is retried automatically within a
+  // bounded budget; once it is spent the panel asks the reader to retry, so a
+  // slow backend cannot leave an endless spinner. The panel also lists who
+  // watched this item recently.
   import { createQuery } from '@tanstack/svelte-query';
   import { Copy, Check, Film, LoaderCircle } from '../../icons';
+  import Button from '../ui/Button.svelte';
   import Sheet from '../ui/Sheet.svelte';
   import Badge from '../ui/Badge.svelte';
   import KeyValue from '../ui/KeyValue.svelte';
@@ -13,7 +16,7 @@
   import { api } from '../../api/client.svelte';
   import { queryClient } from '../../api/queries';
   import type { HistoryPlayback, MediaItem, Page } from '../../api/types';
-  import { closeMedia, mediaDetailState, mediaQueryKey, recordDetailOutcome, selectedMedia } from '../../media.svelte';
+  import { closeMedia, mediaDetailRetriesSpent, mediaDetailRetryDelay, mediaDetailState, mediaQueryKey, mergeMediaItem, recordDetailOutcome, selectedMedia } from '../../media.svelte';
   import { clock, dateTime, episode, relative } from '../../format';
   import { t, tx } from '../../i18n/index.svelte';
   import { href } from '../../router.svelte';
@@ -43,20 +46,33 @@
       // unavailable keeps the last usable entry on screen and retries.
       if (data.status === 'unavailable') {
         recordDetailOutcome(queryKey, 'retry');
-        const prev = queryClient.getQueryData<MediaItem>(queryKey);
-        if (prev?.status === 'available') return { ...prev, stale: true };
-        if (prev?.status === 'missing' || prev?.status === 'source_changed') return prev;
-        return data;
+        return mergeMediaItem(queryClient.getQueryData<MediaItem>(queryKey), data);
       }
       recordDetailOutcome(queryKey, 'usable');
       return data;
     },
-    // A slow catalogue keeps retrying in the background, bounded per item.
-    refetchInterval: (q) => {
-      const track = mediaDetailState(q.queryKey);
-      return track.attempts > 0 && track.attempts < 8 ? 4000 : false;
-    },
+    // A slow catalogue is retried on a bounded budget, independently of the
+    // batch writes. HTTP failures stop the interval: the shared retry policy
+    // already made its attempts, so the panel shows QueryState's manual retry.
+    refetchInterval: (q) => (q.state.status === 'error' ? false : mediaDetailRetryDelay(q.queryKey)),
   }));
+
+  // The retry budget is read through the query state so each answer (data or
+  // error) re-evaluates it, and per source+id so switching items cannot borrow
+  // the previous item's spent budget.
+  let retriesSpent = $derived.by(() => {
+    void detail.dataUpdatedAt;
+    void detail.errorUpdatedAt;
+    return mediaDetailRetriesSpent(mediaQueryKey(ref?.id ?? '', ref?.source));
+  });
+
+  let retryQuery = $derived({ error: detail.error, refetch: retryDetail });
+
+  // A manual retry re-arms the budget and recovers in place; no page reload.
+  function retryDetail() {
+    recordDetailOutcome(mediaQueryKey(ref?.id ?? '', ref?.source), 'restart');
+    void detail.refetch();
+  }
 
   const watchers = createQuery(() => ({
     queryKey: ['history', 'playbacks', 'item', ref?.id ?? ''],
@@ -130,15 +146,20 @@
     {#if !ref.source}
       <Notice tone="neutral" class="mt-4">{t('media.no_source')}</Notice>
     {:else if detail.error}
-      <QueryState query={detail} class="mt-4" />
-    {:else if item?.status === 'unavailable'}
-      <Notice tone="warning" size="sm" role="status" class="mt-4 flex items-center gap-2">
-        <LoaderCircle class="size-4 shrink-0 animate-spin" />{t('media.slow_catalogue')}
-      </Notice>
+      <QueryState query={retryQuery} class="mt-4" />
     {:else if item?.status === 'missing'}
       <Notice tone="neutral" class="mt-4">{t('media.status.missing_long')}</Notice>
     {:else if item?.status === 'source_changed'}
       <Notice tone="neutral" class="mt-4">{t('media.status.source_changed_long')}</Notice>
+    {:else if retriesSpent}
+      <Notice tone="warning" size="sm" role="alert" class="mt-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <span>{t('media.slow_catalogue_stopped')}</span>
+        <Button size="sm" loading={detail.isFetching} onclick={retryDetail}>{t('common.retry')}</Button>
+      </Notice>
+    {:else if item?.status === 'unavailable'}
+      <Notice tone="warning" size="sm" role="status" class="mt-4 flex items-center gap-2">
+        <LoaderCircle class="size-4 shrink-0 animate-spin" />{t('media.slow_catalogue')}
+      </Notice>
     {/if}
 
     {#if item?.overview}

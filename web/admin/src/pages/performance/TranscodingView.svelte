@@ -11,6 +11,7 @@
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import MediaTitle from '../../lib/components/media/MediaTitle.svelte';
+  import { selectedMedia } from '../../lib/media.svelte';
   import { api, ApiError } from '../../lib/api/client.svelte';
   import type { TranscodeJob, TranscodeJobs } from '../../lib/api/types';
   import { bytes, clock, dateTime, num, relative, humanize } from '../../lib/format';
@@ -105,7 +106,7 @@
   </Card>
 {/if}
 
-<Sheet open={!!jobId} onclose={() => setQuery({ job: null, boot: null })} title={t('conversion.detail_title')} subtitle={job?.item_name} width="lg">
+<Sheet open={!!jobId && !selectedMedia()} onclose={() => setQuery({ job: null, boot: null })} title={t('conversion.detail_title')} subtitle={job?.item_name} width="lg">
   <section aria-label={t('conversion.detail_region')}>
     {#if detail.error}
       <Notice tone="neutral" size="sm" role="status">
