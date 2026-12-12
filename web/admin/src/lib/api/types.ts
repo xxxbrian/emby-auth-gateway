@@ -323,6 +323,22 @@ export interface ClientSession {
   active: boolean;
 }
 
+// The active count covers the full user scope, even on a filtered page.
+interface DirectoryPage<T> extends Page<T> {
+  total: number;
+  active_count: number;
+}
+
+export interface UserRow extends User {
+  active_sessions: number;
+}
+
+export interface UsersPage extends DirectoryPage<UserRow> {
+  user_count: number;
+}
+
+export type SessionsPage = DirectoryPage<ClientSession>;
+
 export interface UserMediaRow {
   id: string;
   item_id: string;

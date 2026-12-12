@@ -143,9 +143,12 @@ async function mockAPI(page: Page, opts: Options & { secondSource?: string } = {
       return json(route, episode);
     }
     if (p.includes('/images/')) return route.fulfill({ status: 200, contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64') });
-    if (p === '/users') return json(route, { items: [{ id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-86400 * 30), updated: iso(-86400) }] });
+    if (p === '/users') return json(route, {
+      items: [{ id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-86400 * 30), updated: iso(-86400), active_sessions: 0 }],
+      has_more: false, next_cursor: '', total: 1, user_count: 1, active_count: 0,
+    });
     if (p === '/users/user-a') return json(route, { id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-86400 * 30), updated: iso(-86400) });
-    if (p === '/sessions') return json(route, { items: [] });
+    if (p === '/sessions') return json(route, { items: [], has_more: false, next_cursor: '', total: 0, active_count: 0 });
     if (p === '/subtitles') {
       if (!opts.subtitles) return json(route, { enabled: false, boot_id: 'boot-qa', jobs: [], total_jobs: 0, next_cursor: '' });
       return json(route, {
@@ -339,6 +342,145 @@ test('user details identify legacy synthetic IDs', async ({ page }) => {
   await mockAPI(page);
   await open(page, '#/users/user-a');
   await expect(page.getByText(/Legacy synthetic user ID/)).toBeVisible();
+});
+
+test('user search reaches unloaded accounts and starts from the first page', async ({ page }) => {
+  await mockAPI(page);
+  const accounts = Array.from({ length: 501 }, (_, index) => ({
+    id: `user-${index}`, username: `viewer-${String(index).padStart(3, '0')}`, synthetic_user_id: `legacy-${index}`,
+    enabled: true, created: iso(-3600), updated: iso(-3600), active_sessions: index === 500 ? 7 : 1,
+  }));
+  await page.route(/\/admin\/api\/v1\/users(\?.*)?$/, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const q = params.get('q')?.toLowerCase() ?? '';
+    const results = accounts.filter((u) => u.username.includes(q) || u.synthetic_user_id.includes(q));
+    const start = Number(params.get('cursor'));
+    const end = start + Number(params.get('limit') || 500);
+    return json(route, {
+      items: results.slice(start, end), has_more: end < results.length, next_cursor: end < results.length ? String(end) : '',
+      total: results.length, user_count: accounts.length, active_count: 507,
+    });
+  });
+  await open(page, '#/users');
+  const list = page.getByRole('list', { name: 'Users', exact: true });
+  const more = page.getByRole('button', { name: 'Load more' });
+  await expect(list.getByRole('listitem')).toHaveCount(100);
+  await more.click();
+  await expect(list.getByRole('listitem')).toHaveCount(200);
+  const search = page.getByRole('searchbox', { name: 'Search users' });
+  await search.fill('LEGACY-500');
+  await expect(list.getByRole('listitem')).toHaveCount(1);
+  await expect(list).toContainText('viewer-500');
+  await expect(list).toContainText('7 devices');
+  await expect(more).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: /Users/ })).toContainText('501');
+  await expect(page.getByRole('tab', { name: /Signed-in devices/ })).toContainText('507');
+});
+
+test('session pages keep the selected scope and update device counts after sign-out', async ({ page }) => {
+  await page.clock.install();
+  await mockAPI(page);
+  const devices = [
+    { id: 'ended', device: 'Old phone', active: false },
+    { id: 'first', device: 'Living room', active: true },
+    { id: 'last', device: 'Kitchen', active: true },
+  ];
+  const activeCount = () => devices.filter((s) => s.active).length;
+  await page.route(/\/admin\/api\/v1\/users(\?.*)?$/, (route) => json(route, {
+    items: [{ id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-3600), updated: iso(-3600), active_sessions: activeCount() }],
+    total: 1, user_count: 1, active_count: activeCount(), has_more: false, next_cursor: '',
+  }));
+  await page.route(/\/admin\/api\/v1\/sessions(\?.*)?$/, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const rows = params.get('active') === 'true' ? devices.filter((d) => d.active) : devices;
+    const start = Number(params.get('cursor'));
+    const more = start + 1 < rows.length;
+    const items = rows.slice(start, start + 1).map((d) => ({
+      ...d, gateway_user_id: 'user-a', gateway_username: 'alice', created: iso(-3600), expires_at: iso(d.active ? 3600 : -1),
+    }));
+    return json(route, { items, has_more: more, next_cursor: more ? String(start + 1) : '', total: rows.length, active_count: activeCount() });
+  });
+  await page.route('**/sessions/last/revoke', (route) => {
+    expect(route.request().method()).toBe('POST');
+    devices[2].active = false;
+    return json(route, { revoked: true });
+  });
+  await open(page, '#/users?tab=sessions');
+  const panel = page.getByRole('tabpanel', { name: /Signed-in devices/ });
+  await expect(panel).toContainText('2 active');
+  await expect(panel).toContainText('Living room');
+  await panel.getByRole('button', { name: 'Load more' }).click();
+  await panel.getByRole('listitem').filter({ hasText: 'Kitchen' }).getByRole('button', { name: 'Sign out' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Sign out', exact: true }).click();
+  await expect(panel).toContainText('1 active');
+  await expect(panel).not.toContainText('Kitchen');
+  await expect(page.getByRole('tab', { name: /Signed-in devices/ })).toContainText('1');
+  await panel.getByRole('button', { name: 'All', exact: true }).click();
+  await expect(panel).toContainText('Old phone');
+  await page.getByRole('tab', { name: /Users/ }).click();
+  await expect(page.getByRole('tabpanel')).toContainText(/\b1 device/);
+  await page.getByRole('tab', { name: /Signed-in devices/ }).click();
+  await expect(panel).toContainText('Living room');
+  devices[1].active = false;
+  await page.clock.fastForward(31_000);
+  await expect(panel).toContainText('No sessions');
+  await expect(page.getByRole('tab', { name: /Signed-in devices/ })).toContainText('0');
+  await page.getByRole('tab', { name: /Users/ }).click();
+  await expect(page.getByRole('tabpanel')).toContainText('0 devices');
+});
+
+test('device pages keep the user filter when loading older sessions', async ({ page }) => {
+  await mockAPI(page);
+  let failNextPage = true;
+  await page.route(/\/admin\/api\/v1\/sessions(\?.*)?$/, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const older = params.get('cursor') === 'older';
+    if (older && failNextPage) {
+      failNextPage = false;
+      return json(route, { error: 'invalid_query', message: 'Unable to read the second page' }, 400);
+    }
+    const user = params.get('user_id');
+    const device = user !== 'user-a' ? 'Unrelated account' : older ? 'Tablet' : 'Phone';
+    const item = { id: device, device, gateway_user_id: user, active: true, created: iso(-3600), expires_at: iso(3600) };
+    return json(route, { items: [item], has_more: !older, next_cursor: older ? '' : 'older', total: 2, active_count: 2 });
+  });
+  await open(page, '#/users/user-a?tab=devices');
+  const devices = page.getByRole('tabpanel', { name: 'Devices' });
+  await expect(devices).toContainText('Phone');
+  await devices.getByRole('button', { name: 'Load more' }).click();
+  await expect(devices.getByRole('alert')).toBeVisible();
+  await expect(devices).toContainText('Phone');
+  await devices.getByRole('button', { name: 'Retry' }).click();
+  await expect(devices).toContainText('Tablet');
+  await expect(devices).not.toContainText('Unrelated account');
+  await expect(devices.getByRole('button', { name: 'Load more' })).toHaveCount(0);
+});
+
+test('watch history refreshes loaded pages and shows each session once', async ({ page }) => {
+  await page.clock.install();
+  await mockAPI(page);
+  const errors = collectErrors(page);
+  let refreshed = false;
+  await page.route('**/history/playbacks?**', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get('user_id')).toBe('user-a');
+    const older = { ...history, id: 'pb2', device: 'Tablet' };
+    if (params.get('cursor')) {
+      return json(route, { items: [history, older], has_more: false, next_cursor: '' });
+    }
+    return json(route, { items: [{ ...history, device: refreshed ? 'New device' : history.device }], has_more: true, next_cursor: 'past' });
+  });
+  await open(page, '#/users/user-a');
+  const panel = page.getByRole('tabpanel', { name: 'Watch history' });
+  await panel.getByRole('button', { name: 'Load more' }).click();
+  const rows = panel.locator('tbody tr');
+  await expect(rows).toHaveCount(2);
+  refreshed = true;
+  await page.clock.fastForward(61_000);
+  await expect(rows.first()).toContainText('New device');
+  await expect(rows.last()).toContainText('Tablet');
+  await expect(rows).toHaveCount(2);
+  expect(errors).toEqual([]);
 });
 
 test('user library distinguishes unverified media and retries without linking to another source', async ({ page }) => {
