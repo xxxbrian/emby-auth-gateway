@@ -74,6 +74,9 @@ func TestProxyRouteDispatchAndExchangeParity(t *testing.T) {
 	}{
 		{http.MethodGet, "/Users/gateway-user/Items/Latest", http.StatusForbidden, 0},
 		{http.MethodGet, "/Users/other/Items/Resume?Likes=true", http.StatusForbidden, 0},
+		{http.MethodPost, "/Users/other/FavoriteItems/i1/Delete", http.StatusForbidden, 0},
+		{http.MethodPost, "/Users/other/PlayedItems/i1/Delete", http.StatusForbidden, 0},
+		{http.MethodPost, "/Users/other/Items/i1/Rating/Delete", http.StatusForbidden, 0},
 		{http.MethodGet, "/Users/gateway-user/Items/Resume?Likes=true", http.StatusBadRequest, 0},
 		{http.MethodGet, "/Items/i1/PlaybackInfo?IsFavorite=true", http.StatusBadRequest, 0},
 		{http.MethodPost, "/Sessions/Playing/Ping", http.StatusNoContent, 0},

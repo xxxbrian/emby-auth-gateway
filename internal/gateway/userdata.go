@@ -96,11 +96,12 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 	}
 
 	itemID := ex.route.itemID
+	remove := r.Method == http.MethodDelete || ex.route.deleteAlias
 	switch ex.route.kind {
 	case routePlayedItem:
 		updatesPlayed = true
 		writeState(itemID, func(state *domain.PlaybackState) {
-			state.Played = r.Method == http.MethodPost
+			state.Played = !remove
 			if state.Played {
 				state.PlayCount++
 				state.PlaybackPositionTicks = 0
@@ -113,12 +114,12 @@ func (s *Server) handlePersonalStateWrite(ex *proxyExchange) bool {
 		})
 	case routeFavoriteItem:
 		writeState(itemID, func(state *domain.PlaybackState) {
-			state.IsFavorite = r.Method == http.MethodPost
+			state.IsFavorite = !remove
 		})
 	case routeItemRating:
 		likes, hasLikes := requestLikes(r)
 		writeState(itemID, func(state *domain.PlaybackState) {
-			if r.Method == http.MethodDelete || !hasLikes {
+			if remove || !hasLikes {
 				state.Likes = nil
 			} else {
 				state.Likes = &likes
