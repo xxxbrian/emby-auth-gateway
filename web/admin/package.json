@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "@tanstack/svelte-query": "^6.4.7",
-    "bits-ui": "^2.22.0",
+    "bits-ui": "^2.24.0",
     "carbon-icons-svelte": "^13.18.2",
     "uplot": "^1.6.32"
   }
