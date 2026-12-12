@@ -3,6 +3,7 @@ package gateway
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -277,6 +278,31 @@ func TestPersonalContainerFiltersUseCaseFoldedLibraryScope(t *testing.T) {
 	outside, err := store.FindPlaybackState(t.Context(), session.GatewayUserID, "outside")
 	if err != nil || outside == nil || outside.OrphanedAt != nil {
 		t.Errorf("scoped ID resolution marked the outside item missing: %#v, %v", outside, err)
+	}
+}
+
+func TestPlayedCandidatesOnlyBudgetPossibleExclusions(t *testing.T) {
+	t.Parallel()
+	pq := personalQuery{raw: url.Values{"IncludeItemTypes": {"Series"}}}
+	states := []domain.PlaybackState{
+		{ItemID: "stale", ItemType: "Series", Played: true},
+		{ItemID: "unplayed", ItemType: "Episode", SeriesID: "stale"},
+	}
+	for i := range personalNegativeMaxFetches*personalIDBatchLimit + 1 {
+		id := strconv.Itoa(i)
+		states = append(states, domain.PlaybackState{ItemID: "episode-" + id, ItemType: "Episode", SeriesID: "series-" + id})
+	}
+	states = append(states, domain.PlaybackState{ItemID: "played", ItemType: "Episode", SeriesID: "complete", Played: true})
+	for range 2 {
+		candidates := pq.playedCandidates(states, 1)
+		if len(candidates) != 1 || candidates["complete"].episodes.PlayedCount != 1 {
+			t.Fatalf("expected only the completed series, got %d candidates", len(candidates))
+		}
+		slices.Reverse(states)
+	}
+	states = append(states, domain.PlaybackState{ItemID: "other", ItemType: "Series", Played: true})
+	if pq.playedCandidates(states, 1) != nil {
+		t.Error("confirmation exceeded the remaining ID budget")
 	}
 }
 

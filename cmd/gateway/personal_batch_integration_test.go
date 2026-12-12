@@ -789,3 +789,389 @@ func TestGatewayDerivedPlayedContainersWithPBStore(t *testing.T) {
 		}
 	}
 }
+
+// negativeContainerFixture serves a Series or Season catalog where every
+// container owns one played episode and containers before unplayedCount own an
+// unplayed episode too, so only the trailing containers are fully played.
+type negativeContainerFixture struct {
+	kind     string
+	unplayed int
+	ids      []string
+	items    []map[string]any
+	episodes []map[string]any
+	counts   map[string]int
+
+	parentID string
+	// failConfirmation and omitConfirmationCounts model an origin that cannot
+	// prove derived-container totals: the page must stay 200 and keep the
+	// scan-based total instead of failing or over-subtracting.
+	failConfirmation       atomic.Bool
+	omitConfirmationCounts atomic.Bool
+	listCalls              atomic.Int32
+	idCalls                atomic.Int32
+	probeCalls             atomic.Int32
+	inventoryCalls         atomic.Int32
+}
+
+func newNegativeContainerFixture(kind string, total, unplayedCount int) *negativeContainerFixture {
+	f := &negativeContainerFixture{kind: kind, unplayed: unplayedCount, counts: map[string]int{}}
+	for index := range total {
+		id := fmt.Sprintf("%s-%04d", strings.ToLower(kind), index)
+		episodeCount := 1
+		if index < unplayedCount {
+			episodeCount = 2
+		}
+		f.ids = append(f.ids, id)
+		f.counts[id] = episodeCount
+		item := map[string]any{"Id": id, "Name": id, "Type": kind}
+		if kind == "Series" {
+			item["RecursiveItemCount"] = episodeCount
+		} else {
+			item["SeriesId"] = "show"
+			item["ChildCount"] = episodeCount
+		}
+		f.items = append(f.items, item)
+		for number := range episodeCount {
+			episode := map[string]any{"Id": fmt.Sprintf("ep-%s-%d", id, number), "Type": "Episode", "SeriesId": "show", "SeasonId": id}
+			if kind == "Series" {
+				episode["SeriesId"], episode["SeasonId"] = id, "season-"+id
+			}
+			f.episodes = append(f.episodes, episode)
+		}
+	}
+	return f
+}
+
+func (f *negativeContainerFixture) states() []domain.PlaybackState {
+	states := make([]domain.PlaybackState, 0, len(f.episodes))
+	for index, episode := range f.episodes {
+		id, _ := episode["Id"].(string)
+		seriesID, _ := episode["SeriesId"].(string)
+		seasonID, _ := episode["SeasonId"].(string)
+		states = append(states, domain.PlaybackState{ItemID: id, ItemType: "Episode", SeriesID: seriesID, SeasonID: seasonID,
+			Played: strings.HasSuffix(id, "-0"), UpdatedAt: time.Unix(int64(2000-index), 0)})
+	}
+	return states
+}
+
+func (f *negativeContainerFixture) upstream() http.Handler {
+	byID := make(map[string]map[string]any, len(f.items))
+	for _, item := range f.items {
+		byID[item["Id"].(string)] = item
+	}
+	withCount := func(item map[string]any, id string) map[string]any {
+		item = maps.Clone(item)
+		if f.kind == "Series" {
+			item["RecursiveItemCount"] = f.counts[id]
+		} else {
+			item["ChildCount"] = f.counts[id]
+		}
+		return item
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		start, _ := strconv.Atoi(q.Get("StartIndex"))
+		limit, _ := strconv.Atoi(q.Get("Limit"))
+		switch {
+		case strings.EqualFold(q.Get("IncludeItemTypes"), "Episode") && q.Get("ParentId") != "" && limit == 0:
+			f.probeCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}, "TotalRecordCount": f.counts[q.Get("ParentId")]})
+		case strings.EqualFold(q.Get("IncludeItemTypes"), "Episode"):
+			f.inventoryCalls.Add(1)
+			rows := f.episodes[min(start, len(f.episodes)):min(start+limit, len(f.episodes))]
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": rows, "TotalRecordCount": len(f.episodes)})
+		case q.Has("Ids"):
+			// The confirmation pass asks for the caller's scope with user data
+			// off; the scan's count lookup keeps user data on.
+			confirmation := q.Get("EnableUserData") == "false"
+			if confirmation && f.failConfirmation.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			f.idCalls.Add(1)
+			rows := make([]map[string]any, 0, limit)
+			for id := range strings.SplitSeq(q.Get("Ids"), ",") {
+				item, ok := byID[id]
+				if f.parentID != "" && (q.Get("ParentId") != f.parentID || q.Get("Recursive") != "true") && id == "oob-"+strings.ToLower(f.kind) {
+					rows = append(rows, map[string]any{"Id": id, "Type": f.kind, "RecursiveItemCount": 25, "ChildCount": 25})
+					continue
+				}
+				if !ok {
+					continue
+				}
+				if confirmation && f.omitConfirmationCounts.Load() {
+					item = maps.Clone(item)
+					delete(item, "RecursiveItemCount")
+					delete(item, "ChildCount")
+				} else {
+					item = withCount(item, id)
+				}
+				rows = append(rows, item)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": rows, "TotalRecordCount": len(rows)})
+		case q.Get("ParentId") != "" && f.parentID != "" && q.Get("ParentId") != f.parentID:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}, "TotalRecordCount": 0})
+		default:
+			f.listCalls.Add(1)
+			items := f.items
+			if term := q.Get("SearchTerm"); term != "" {
+				// Model an origin that applies search only to list requests.
+				items = slices.DeleteFunc(slices.Clone(items), func(item map[string]any) bool {
+					return !strings.Contains(item["Name"].(string), term)
+				})
+			}
+			rows := make([]map[string]any, 0, limit)
+			for _, item := range items[min(start, len(items)):min(start+limit, len(items))] {
+				rows = append(rows, withCount(item, item["Id"].(string)))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": rows, "TotalRecordCount": len(items)})
+		}
+	})
+}
+
+func (f *negativeContainerFixture) target(shape string, start, limit int) string {
+	query := "IsPlayed=false"
+	itemTypes, extra := f.kind, ""
+	switch shape {
+	case "unplayed-alias":
+		query = "Filters=IsUnplayed"
+	case "untyped":
+		itemTypes = ""
+	case "mixed-types":
+		itemTypes += ",Episode"
+	case "library-scope":
+		extra = "&ParentId=library-a&Recursive=true"
+	}
+	if itemTypes != "" {
+		query += "&IncludeItemTypes=" + itemTypes
+	}
+	return fmt.Sprintf("/emby/Users/syn-alice/Items?%s&StartIndex=%d&Limit=%d%s", query, start, limit, extra)
+}
+
+func (f *negativeContainerFixture) wantIDs(start, limit int) []string {
+	ids := make([]string, 0, min(limit, f.unplayed))
+	for index := start; index < min(start+limit, f.unplayed); index++ {
+		ids = append(ids, f.ids[index])
+	}
+	return ids
+}
+
+func (f *negativeContainerFixture) reset() {
+	f.listCalls.Store(0)
+	f.idCalls.Store(0)
+	f.probeCalls.Store(0)
+	f.inventoryCalls.Store(0)
+}
+
+// checkNegativeContainerPage asserts one IsPlayed=false page and its total.
+func checkNegativeContainerPage(t *testing.T, h *personalDataHarness, user personalDataUser, target string, start, wantTotal int) []string {
+	t.Helper()
+	var result struct {
+		Items []struct {
+			ID       string
+			UserData struct{ Played bool }
+		}
+		TotalRecordCount int
+		StartIndex       int
+	}
+	body := h.do(t, user, http.MethodGet, target, "", http.StatusOK)
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatalf("%s: decode %s: %v", target, body, err)
+	}
+	got := make([]string, 0, len(result.Items))
+	for _, item := range result.Items {
+		got = append(got, item.ID)
+		if item.UserData.Played {
+			t.Errorf("%s: page returned played container %s", target, item.ID)
+		}
+	}
+	if result.TotalRecordCount != wantTotal || result.StartIndex != start {
+		t.Errorf("%s: total = %d, start = %d, want %d, %d (body %s)", target, result.TotalRecordCount, result.StartIndex, wantTotal, start, body)
+	}
+	return got
+}
+
+func newNegativeContainerHarness(t *testing.T, fixture *negativeContainerFixture, ghosts bool) (*personalDataHarness, personalDataUser) {
+	t.Helper()
+	h := newPersonalDataHarnessWithUpstream(t, fixture.upstream())
+	user := h.loginUser(t, "alice", "syn-alice")
+	store := pbstore.New(h.app)
+	states := fixture.states()
+	if ghosts {
+		// Local playback rows without an upstream catalog entry, including
+		// episodes that belong to another library, must not lower the total.
+		played := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+		states = append(states,
+			domain.PlaybackState{ItemID: "ghost-series", ItemType: "Series", Played: true, LastPlayedDate: &played},
+			domain.PlaybackState{ItemID: "ghost-season", ItemType: "Season", SeriesID: "ghost-series", Played: true, LastPlayedDate: &played},
+			domain.PlaybackState{ItemID: "ghost-episode", ItemType: "Episode", SeriesID: "ghost-series", SeasonID: "ghost-season", Played: true, LastPlayedDate: &played})
+		for index := range 25 {
+			states = append(states, domain.PlaybackState{ItemID: fmt.Sprintf("oob-episode-%02d", index), ItemType: "Episode",
+				SeriesID: "oob-series", SeasonID: "oob-season", Played: true, LastPlayedDate: &played})
+		}
+	}
+	for _, state := range states {
+		seedPersonalState(t, store, user, state)
+	}
+	return h, user
+}
+
+func TestGatewayNegativeContainerTotalsWithPBStore(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"Series", "Season"} {
+		for _, test := range []struct {
+			shape  string
+			ghosts bool
+		}{{"default", false}, {"unplayed-alias", false}, {"untyped", false}, {"mixed-types", false}, {"library-scope", true}} {
+			t.Run(kind+"/"+test.shape, func(t *testing.T) {
+				t.Parallel()
+				const total, unplayed = 120, 110
+				fixture := newNegativeContainerFixture(kind, total, unplayed)
+				if test.shape == "library-scope" {
+					fixture.parentID = "library-a"
+				}
+				h, user := newNegativeContainerHarness(t, fixture, test.ghosts)
+				clearCounts := func(t *testing.T) {
+					t.Helper()
+					if _, err := h.app.DB().NewQuery("DELETE FROM item_child_counts").Execute(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				pages := [][2]int{{0, 1}, {0, 5}, {0, 110}, {0, 120}, {100, 1}, {109, 1}, {110, 1}}
+				for _, cold := range []bool{true, false} {
+					for _, page := range pages {
+						if cold {
+							clearCounts(t)
+						}
+						start, limit := page[0], page[1]
+						target := fixture.target(test.shape, start, limit)
+						got := checkNegativeContainerPage(t, h, user, target, start, unplayed)
+						if want := fixture.wantIDs(start, limit); !slices.Equal(got, want) {
+							t.Errorf("%s: ids = %v, want %v", target, got, want)
+						}
+					}
+				}
+				fixture.reset()
+				clearCounts(t)
+				checkNegativeContainerPage(t, h, user, fixture.target(test.shape, 0, 1), 0, unplayed)
+				// Mixed queries can also include individual episodes and seasons.
+				if fixture.listCalls.Load() != 1 || fixture.idCalls.Load() > 2 || fixture.probeCalls.Load() != 0 || fixture.inventoryCalls.Load() != 0 {
+					t.Errorf("%s cold limit=1 requests: list=%d ids=%d probes=%d inventory=%d, want one page fetch, at most two ID batches, no probes or inventory",
+						test.shape, fixture.listCalls.Load(), fixture.idCalls.Load(), fixture.probeCalls.Load(), fixture.inventoryCalls.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestGatewayUnplayedMixedCatalogWithPBStore(t *testing.T) {
+	t.Parallel()
+	fixture := newNegativeContainerFixture("Series", 120, 110)
+	// Only ten episodes are in the listing. Five are played.
+	fixture.items = append(fixture.items, fixture.episodes[:10]...)
+	h, user := newNegativeContainerHarness(t, fixture, true)
+	want := slices.Clone(fixture.ids[:110])
+	for i := 1; i < 10; i += 2 {
+		want = append(want, fixture.episodes[i]["Id"].(string))
+	}
+	for _, shape := range []string{"mixed-types", "untyped"} {
+		for _, page := range [][2]int{{0, 1}, {0, 5}, {109, 3}, {112, 5}, {115, 1}, {0, 130}} {
+			start, limit := page[0], page[1]
+			got := checkNegativeContainerPage(t, h, user, fixture.target(shape, start, limit), start, len(want))
+			expected := want[start:min(start+limit, len(want))]
+			if !slices.Equal(got, expected) {
+				t.Errorf("%s page %v returned %v, want %v", shape, page, got, expected)
+			}
+		}
+	}
+}
+
+func TestGatewayUnplayedSearchSkipsUnscopedIDLookups(t *testing.T) {
+	t.Parallel()
+	fixture := newNegativeContainerFixture("Series", 120, 110)
+	for _, item := range fixture.items[:110] {
+		item["Name"] = "Matching series"
+	}
+	h, user := newNegativeContainerHarness(t, fixture, false)
+	target := fixture.target("default", 0, 1) + "&SearchTerm=Matching"
+	checkNegativeContainerPage(t, h, user, target, 0, 110)
+	if got := fixture.idCalls.Load(); got != 0 {
+		t.Errorf("search made %d ID lookups, want none", got)
+	}
+}
+
+func TestGatewayNegativeContainerTotalsScaleWithPBStore(t *testing.T) {
+	t.Parallel()
+	const total, unplayed = 2100, 2000
+	fixture := newNegativeContainerFixture("Series", total, unplayed)
+	h, user := newNegativeContainerHarness(t, fixture, false)
+	for _, page := range [][2]int{{0, 1}, {unplayed - 1, 1}, {unplayed, 1}, {0, 1}} {
+		start, limit := page[0], page[1]
+		target := fixture.target("default", start, limit)
+		got := checkNegativeContainerPage(t, h, user, target, start, unplayed)
+		if want := fixture.wantIDs(start, limit); !slices.Equal(got, want) {
+			t.Errorf("%s: ids = %v, want %v", target, got, want)
+		}
+	}
+	// Confirmation batches stay inside the negative scan's request
+	// budget (personalNegativeMaxFetches) for 2,100 containers.
+	if list, ids := fixture.listCalls.Load(), fixture.idCalls.Load(); list > 12 || ids > 60 {
+		t.Errorf("upstream list=%d ids=%d, want <=12 and <=60", list, ids)
+	}
+}
+
+func TestGatewayNegativeContainerTotalsStayBoundedWithPBStore(t *testing.T) {
+	t.Parallel()
+	const total, unplayed = 120, 110
+	fixture := newNegativeContainerFixture("Series", total, unplayed)
+	h, user := newNegativeContainerHarness(t, fixture, false)
+	store := pbstore.New(h.app)
+	cold := func(t *testing.T) {
+		t.Helper()
+		if _, err := h.app.DB().NewQuery("DELETE FROM item_child_counts").Execute(); err != nil {
+			t.Fatal(err)
+		}
+		fixture.reset()
+	}
+	// An origin that cannot answer the confirmation pass keeps the scan-based
+	// total and still serves the page.
+	for _, test := range []struct {
+		name  string
+		apply func()
+	}{
+		{"confirmation failure", func() { fixture.failConfirmation.Store(true) }},
+		{"confirmation without counts", func() { fixture.omitConfirmationCounts.Store(true) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture.failConfirmation.Store(false)
+			fixture.omitConfirmationCounts.Store(false)
+			test.apply()
+			defer func() { fixture.failConfirmation.Store(false); fixture.omitConfirmationCounts.Store(false) }()
+			cold(t)
+			if got := checkNegativeContainerPage(t, h, user, fixture.target("default", 0, 1), 0, total); !slices.Equal(got, fixture.wantIDs(0, 1)) {
+				t.Errorf("ids = %v, want %v", got, fixture.wantIDs(0, 1))
+			}
+			if fixture.listCalls.Load() != 1 {
+				t.Errorf("list requests = %d, want 1", fixture.listCalls.Load())
+			}
+		})
+	}
+	// Proving the total must not write playback rows or off-page counts.
+	if fixture.failConfirmation.Load() || fixture.omitConfirmationCounts.Load() {
+		t.Fatal("confirmation flags leaked")
+	}
+	cold(t)
+	checkNegativeContainerPage(t, h, user, fixture.target("default", 0, 1), 0, unplayed)
+	states, err := store.ListPlaybackStates(t.Context(), user.id, domain.PlaybackStateFilter{IncludeOrphaned: true})
+	if want := len(fixture.episodes); err != nil || len(states) != want {
+		t.Errorf("playback rows = %d, err = %v, want %d", len(states), err, want)
+	}
+	var rows int
+	if err := h.app.DB().NewQuery("SELECT count(*) FROM item_child_counts").Row(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Errorf("child count rows = %d, want 0 when list counts are explicit", rows)
+	}
+}
