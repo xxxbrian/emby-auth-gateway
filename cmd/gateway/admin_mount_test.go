@@ -22,20 +22,6 @@ import (
 	"github.com/pocketbase/pocketbase/tools/types"
 )
 
-func TestAdminConfigFromEnv(t *testing.T) {
-	t.Setenv("GATEWAY_ADMIN_AUDIT_RETENTION_DAYS", "")
-	cfg := adminConfigFromEnv()
-	if cfg.AuditRetentionDays != 30 {
-		t.Fatalf("days=%d", cfg.AuditRetentionDays)
-	}
-
-	t.Setenv("GATEWAY_ADMIN_AUDIT_RETENTION_DAYS", "14")
-	cfg = adminConfigFromEnv()
-	if cfg.AuditRetentionDays != 14 {
-		t.Fatalf("%+v", cfg)
-	}
-}
-
 // noReconfigureGate is a reconfigure gate that never finds active media.
 func noReconfigureGate(context.Context, bool) (func(bool), error) { return func(bool) {}, nil }
 
@@ -353,8 +339,20 @@ func TestCleanupAuditLogs(t *testing.T) {
 	if err := pbschema.Ensure(app); err != nil {
 		t.Fatal(err)
 	}
-	if err := pbstore.New(app).PruneAuditLogs(t.Context(), time.Now().UTC(), 30); err != nil {
+	now := time.Now().UTC()
+	row := dbx.Params{"id": "recent", "created": now.AddDate(0, 0, -31).Format(types.DefaultDateLayout)}
+	if _, err := app.DB().Insert("audit_logs", row).Execute(); err != nil {
 		t.Fatal(err)
+	}
+	store := pbstore.New(app)
+	// 106752 days is the first whole day beyond time.Duration's range.
+	for _, days := range []int{106752, 2147483647} {
+		if err := store.PruneAuditLogs(t.Context(), now, days); err != nil {
+			t.Fatal(err)
+		}
+		if count, err := app.CountRecords("audit_logs"); err != nil || count != 1 {
+			t.Fatalf("retention of %d days kept %d rows, want 1: %v", days, count, err)
+		}
 	}
 }
 

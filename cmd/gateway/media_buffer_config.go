@@ -23,42 +23,32 @@ const (
 
 var errMediaBufferStartupConfig = errors.New("invalid media buffer startup configuration")
 
-type mediaBufferStartupDeps struct {
-	LookupEnv      func(string) (string, bool)
+// mediaBufferMachineDeps supplies everything automatic budget discovery
+// reads from the machine; the operator's settings arrive typed through the
+// single serviceEnv parse, so no environment is read here.
+type mediaBufferMachineDeps struct {
 	ReadFile       func(string) ([]byte, error)
 	PhysicalMemory func() (uint64, error)
 }
 
-func productionMediaBufferStartupDeps() mediaBufferStartupDeps {
-	return mediaBufferStartupDeps{
-		LookupEnv:      os.LookupEnv,
+func productionMediaBufferMachineDeps() mediaBufferMachineDeps {
+	return mediaBufferMachineDeps{
 		ReadFile:       os.ReadFile,
 		PhysicalMemory: physicalMemoryBytes,
 	}
 }
 
-func resolveMediaBufferStartup(deps mediaBufferStartupDeps) (*gateway.MediaBuffer, error) {
-	rawEnabled, present := deps.LookupEnv(mediaBufferEnabledEnv)
-	if !present {
+// resolveMediaBufferStartup builds the controller from the typed settings.
+// Invalid values can no longer reach this point: the parse pass rejected
+// them before any service started.
+func resolveMediaBufferStartup(env mediaBufferEnv, machine mediaBufferMachineDeps) (*gateway.MediaBuffer, error) {
+	if !env.Enabled {
 		return nil, nil
 	}
-	enabled, err := strconv.ParseBool(rawEnabled)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s must be a boolean: %v", errMediaBufferStartupConfig, mediaBufferEnabledEnv, err)
+	if env.BudgetSet {
+		return newStartupMediaBuffer(env.Budget)
 	}
-	if !enabled {
-		return nil, nil
-	}
-
-	if rawBudget, explicit := deps.LookupEnv(mediaBufferBudgetEnv); explicit {
-		budget, parseErr := parseExplicitMediaBufferBudget(rawBudget)
-		if parseErr != nil {
-			return nil, fmt.Errorf("%w: %s: %v", errMediaBufferStartupConfig, mediaBufferBudgetEnv, parseErr)
-		}
-		return newStartupMediaBuffer(budget)
-	}
-
-	budget, err := automaticStartupMediaBufferBudget(deps)
+	budget, err := automaticStartupMediaBufferBudget(env, machine)
 	if err != nil {
 		return nil, fmt.Errorf("%w: automatic budget: %v", errMediaBufferStartupConfig, err)
 	}
@@ -135,19 +125,17 @@ func multiplyByteQuantity(number, multiplier uint64) (uint64, bool) {
 	return number * multiplier, true
 }
 
-func automaticStartupMediaBufferBudget(deps mediaBufferStartupDeps) (uint64, error) {
+func automaticStartupMediaBufferBudget(env mediaBufferEnv, machine mediaBufferMachineDeps) (uint64, error) {
 	candidates := make([]uint64, 0, 5)
-	for _, source := range cgroupMemorySources(deps.ReadFile) {
-		if candidate, ok := readCgroupMemoryCandidate(deps.ReadFile, source.path, source.v1); ok {
+	for _, source := range cgroupMemorySources(machine.ReadFile) {
+		if candidate, ok := readCgroupMemoryCandidate(machine.ReadFile, source.path, source.v1); ok {
 			candidates = append(candidates, candidate)
 		}
 	}
-	if raw, ok := deps.LookupEnv(goMemoryLimitEnv); ok {
-		if candidate, valid := parseGoMemoryLimit(raw); valid {
-			candidates = append(candidates, candidate)
-		}
+	if env.GoMemLimit > 0 {
+		candidates = append(candidates, env.GoMemLimit)
 	}
-	if candidate, err := deps.PhysicalMemory(); err == nil && candidate > 0 {
+	if candidate, err := machine.PhysicalMemory(); err == nil && candidate > 0 {
 		candidates = append(candidates, candidate)
 	}
 

@@ -21,7 +21,13 @@ func (s *Store) PruneAuditLogs(ctx context.Context, now time.Time, retentionDays
 	if retentionDays <= 0 {
 		retentionDays = 30
 	}
-	cutoff := cleanupDateCeiling(now.Add(-time.Duration(retentionDays) * 24 * time.Hour))
+	// The setting can exceed time.Duration's range. If the cutoff predates
+	// year one, every stored row is within the retention window.
+	daysSinceYearOne := (now.Unix() - time.Time{}.Unix()) / 86400
+	if int64(retentionDays) > daysSinceYearOne {
+		return nil
+	}
+	cutoff := cleanupDateCeiling(now.UTC().AddDate(0, 0, -retentionDays))
 	_, err := s.app.DB().NewQuery("delete from audit_logs where created < {:cutoff}").
 		WithContext(ctx).Bind(dbx.Params{"cutoff": cutoff}).Execute()
 	return err

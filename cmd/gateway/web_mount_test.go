@@ -624,17 +624,6 @@ func TestWrapServerHandler(t *testing.T) {
 	})
 }
 
-func TestWebAssetsDirFromEnv(t *testing.T) {
-	t.Setenv("GATEWAY_WEB_ASSETS_DIR", "  /tmp/assets  ")
-	if got := webAssetsDirFromEnv(); got != "/tmp/assets" {
-		t.Fatalf("got %q", got)
-	}
-	t.Setenv("GATEWAY_WEB_ASSETS_DIR", "")
-	if got := webAssetsDirFromEnv(); got != "" {
-		t.Fatalf("got %q", got)
-	}
-}
-
 // --- test helpers ---
 
 func newTestApp(t *testing.T) *tests.TestApp {

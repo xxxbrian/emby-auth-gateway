@@ -148,7 +148,8 @@ func newBootID() string {
 
 // Start consumes observations and runs the samplers until ctx is done or the
 // emitter has been closed and drained. It joins the samplers before returning.
-// Only the first call runs the consumer.
+// The composition root owns the single call: only the first call runs the
+// consumer, and there is no supported second owner.
 func (r *Registry) Start(ctx context.Context) {
 	if r == nil || !r.startedSampling.CompareAndSwap(false, true) {
 		return
@@ -621,9 +622,16 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 	if ev.RunTimeTicks > 0 {
 		p.RunTimeTicks = ev.RunTimeTicks
 	}
-	p.Transcoding = nil
+	// PlaySessionId is optional on progress reports and clients omit it at
+	// times; an omitted id must not clear a conversion reference. A report
+	// that explicitly carries upstream playback identity positively ends the
+	// conversion, and so does a playing report with no conversion id, since
+	// playing starts a fresh playback session. A different conversion id
+	// replaces the reference and a stop removes the playback entirely.
 	if ev.PlaySessionID != "" {
 		p.Transcoding = &TranscodingReference{BootID: r.bootID, JobID: ev.PlaySessionID}
+	} else if ev.UpstreamPlayback || event == observe.PlaybackPlaying {
+		p.Transcoding = nil
 	}
 	p.LastSeen = at
 

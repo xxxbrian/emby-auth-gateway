@@ -19,6 +19,7 @@ func (s *Server) handleAuditDetail(e *core.RequestEvent) error {
 }
 
 func (s *Server) handleUserMedia(e *core.RequestEvent) error {
+	// One media page read is bounded so enrichment never outlives the client.
 	ctx, cancel := context.WithTimeout(e.Request.Context(), 5*time.Second)
 	defer cancel()
 	q := e.Request.URL.Query()
@@ -34,14 +35,24 @@ func (s *Server) handleUserMedia(e *core.RequestEvent) error {
 	// scope before and after the local read so concurrent reconfiguration never
 	// associates a page with an unverified account scope.
 	var sourceRef string
+	var initialSourceErr error
 	if s.cfg.Media != nil {
-		sourceRef, _ = s.cfg.Media.SourceRef(ctx)
+		// A failed initial lookup leaves the source unverified; the rows are
+		// reported unavailable rather than stripped or left unclassified.
+		sourceRef, initialSourceErr = s.cfg.Media.SourceRef(ctx)
 	}
 	page, err := s.cfg.Query.ListUserMedia(ctx, e.Request.PathValue("id"), q.Get("view"), q.Get("cursor"), limit)
 	if err != nil {
 		return err
 	}
-	if sourceRef != "" && s.cfg.Media != nil {
+	if initialSourceErr != nil && s.cfg.Media != nil {
+		for i := range page.Items {
+			if !page.Items[i].Orphaned {
+				page.Items[i].MetadataStatus = "unavailable"
+			}
+		}
+	}
+	if initialSourceErr == nil && sourceRef != "" && s.cfg.Media != nil {
 		// Resolve bounded batches without repairing or saving personal state.
 		// A same-server item ID can be reused: verify the existing fingerprint
 		// before attaching a shared catalogue reference to saved progress.
@@ -86,11 +97,27 @@ func (s *Server) handleUserMedia(e *core.RequestEvent) error {
 				row.SourceRef = sourceRef
 			}
 		}
-		current, sourceErr := s.cfg.Media.SourceRef(ctx)
+		// The final comparison is a fresh bounded read inside the request's
+		// cancellation chain: cancellation or a failed recheck leaves the
+		// source unverified, which is reported unavailable. Only a verified
+		// mismatch means the source changed; a timeout never masquerades as
+		// one.
+		freshCtx, freshCancel := context.WithTimeout(ctx, time.Second)
+		current, sourceErr := s.cfg.Media.SourceRef(freshCtx)
+		freshCancel()
 		if sourceErr != nil || current != sourceRef {
+			status := "source_changed"
+			if sourceErr != nil {
+				status = "unavailable"
+			}
 			for i := range page.Items {
+				if page.Items[i].Orphaned {
+					continue
+				}
 				page.Items[i].SourceRef = ""
-				page.Items[i].MetadataStatus = "source_changed"
+				if sourceErr != nil || page.Items[i].MetadataStatus != "missing" {
+					page.Items[i].MetadataStatus = status
+				}
 			}
 		}
 	}

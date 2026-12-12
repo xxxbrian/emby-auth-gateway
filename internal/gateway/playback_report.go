@@ -39,7 +39,7 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 	}
 	eventName := ex.route.playbackEvent
 	s.noteWebSubtitlePlayback(ex, details.PlaySessionID)
-	audioPlayID, audioPaused := s.noteAudioPlayback(ex, details)
+	audioPlayID, audioPaused, upstreamPlayback := s.noteAudioPlayback(ex, details)
 	paused := audioPaused
 	if audioPlayID == "" && details.IsPaused != nil {
 		paused = *details.IsPaused
@@ -49,21 +49,22 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 		sourceRef = s.cfg.Transcoder.SourceRef(session.GatewayTokenHash, audioPlayID)
 	}
 	s.emit(observe.Event{
-		Kind:          observe.KindPlayback,
-		Outcome:       observe.OutcomeOK,
-		UserID:        session.GatewayUserID,
-		Username:      session.GatewayUsername,
-		SessionID:     session.GatewayTokenHash,
-		Device:        session.Device,
-		ItemID:        details.ItemID,
-		SourceRef:     sourceRef,
-		ItemName:      details.ItemName,
-		PositionTicks: details.PositionTicks,
-		PlaybackEvent: eventName,
-		PlaySessionID: audioPlayID,
-		IsPaused:      paused,
-		PlayMethod:    details.PlayMethod,
-		RunTimeTicks:  max(0, details.RunTimeTicks),
+		Kind:             observe.KindPlayback,
+		Outcome:          observe.OutcomeOK,
+		UserID:           session.GatewayUserID,
+		Username:         session.GatewayUsername,
+		SessionID:        session.GatewayTokenHash,
+		Device:           session.Device,
+		ItemID:           details.ItemID,
+		SourceRef:        sourceRef,
+		ItemName:         details.ItemName,
+		PositionTicks:    details.PositionTicks,
+		PlaybackEvent:    eventName,
+		PlaySessionID:    audioPlayID,
+		UpstreamPlayback: upstreamPlayback,
+		IsPaused:         paused,
+		PlayMethod:       details.PlayMethod,
+		RunTimeTicks:     max(0, details.RunTimeTicks),
 	})
 	now := time.Now().UTC()
 	var metadata map[string]any

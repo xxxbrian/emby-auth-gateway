@@ -14,50 +14,6 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
 )
 
-func TestMediaBufferEnabledBoolean(t *testing.T) {
-	tests := []struct {
-		name       string
-		value      string
-		present    bool
-		wantEnable bool
-		wantErr    bool
-	}{
-		{name: "absent defaults disabled"},
-		{name: "false", value: "false", present: true},
-		{name: "False", value: "False", present: true},
-		{name: "FALSE", value: "FALSE", present: true},
-		{name: "zero", value: "0", present: true},
-		{name: "f", value: "f", present: true},
-		{name: "F", value: "F", present: true},
-		{name: "true", value: "true", present: true, wantEnable: true},
-		{name: "True", value: "True", present: true, wantEnable: true},
-		{name: "TRUE", value: "TRUE", present: true, wantEnable: true},
-		{name: "one", value: "1", present: true, wantEnable: true},
-		{name: "t", value: "t", present: true, wantEnable: true},
-		{name: "T", value: "T", present: true, wantEnable: true},
-		{name: "empty", value: "", present: true, wantErr: true},
-		{name: "yes", value: "yes", present: true, wantErr: true},
-		{name: "leading whitespace", value: " true", present: true, wantErr: true},
-		{name: "trailing whitespace", value: "false ", present: true, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			env := map[string]string{mediaBufferBudgetEnv: "32KiB"}
-			if tt.present {
-				env[mediaBufferEnabledEnv] = tt.value
-			}
-			fake := newMediaBufferStartupFake(env)
-			controller, err := resolveMediaBufferStartup(fake.deps())
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("error=%v wantErr=%v", err, tt.wantErr)
-			}
-			if err == nil && (controller != nil) != tt.wantEnable {
-				t.Fatalf("controller=%v want enabled=%v", controller, tt.wantEnable)
-			}
-		})
-	}
-}
-
 func TestParseExplicitMediaBufferBudget(t *testing.T) {
 	tests := []struct {
 		value   string
@@ -98,45 +54,28 @@ func TestParseExplicitMediaBufferBudget(t *testing.T) {
 	}
 }
 
-func TestMediaBufferDisabledIgnoresBudgetAndDiscovery(t *testing.T) {
-	lookups := []string{}
-	deps := mediaBufferStartupDeps{
-		LookupEnv: func(name string) (string, bool) {
-			lookups = append(lookups, name)
-			if name != mediaBufferEnabledEnv {
-				t.Fatalf("disabled mode looked up %s", name)
-			}
-			return "false", true
-		},
-		ReadFile: func(string) ([]byte, error) {
-			t.Fatal("disabled mode read cgroup files")
-			return nil, nil
-		},
-		PhysicalMemory: func() (uint64, error) {
-			t.Fatal("disabled mode discovered physical memory")
-			return 0, nil
-		},
+func TestMediaBufferDisabledNeverTouchesTheMachine(t *testing.T) {
+	machine := mediaBufferMachineDeps{
+		ReadFile:       func(string) ([]byte, error) { t.Fatal("disabled mode read cgroup files"); return nil, nil },
+		PhysicalMemory: func() (uint64, error) { t.Fatal("disabled mode discovered physical memory"); return 0, nil },
 	}
-	controller, err := resolveMediaBufferStartup(deps)
-	if err != nil || controller != nil || !reflect.DeepEqual(lookups, []string{mediaBufferEnabledEnv}) {
-		t.Fatalf("controller=%v error=%v lookups=%v", controller, err, lookups)
+	for _, env := range []mediaBufferEnv{{}, {BudgetSet: true, Budget: 32 << 10}} {
+		controller, err := resolveMediaBufferStartup(env, machine)
+		if err != nil || controller != nil {
+			t.Fatalf("env=%+v controller=%v error=%v", env, controller, err)
+		}
 	}
 }
 
 func TestMediaBufferExplicitBudgetBypassesDiscovery(t *testing.T) {
-	fake := newMediaBufferStartupFake(map[string]string{
-		mediaBufferEnabledEnv: "true",
-		mediaBufferBudgetEnv:  "2GiB",
-		goMemoryLimitEnv:      "1B",
-	})
-	fake.failOnRead = true
-	fake.failOnPhysical = true
-	controller, err := resolveMediaBufferStartup(fake.deps())
+	machine := mediaBufferMachineDeps{
+		ReadFile:       func(string) ([]byte, error) { t.Fatal("explicit budget read cgroup files"); return nil, nil },
+		PhysicalMemory: func() (uint64, error) { t.Fatal("explicit budget discovered physical memory"); return 0, nil },
+	}
+	env := mediaBufferEnv{Enabled: true, BudgetSet: true, Budget: 2 << 30, GoMemLimit: 1}
+	controller, err := resolveMediaBufferStartup(env, machine)
 	if err != nil || controller == nil {
 		t.Fatalf("controller=%v error=%v", controller, err)
-	}
-	if !reflect.DeepEqual(fake.lookups, []string{mediaBufferEnabledEnv, mediaBufferBudgetEnv}) {
-		t.Fatalf("lookups=%v", fake.lookups)
 	}
 }
 
@@ -236,7 +175,11 @@ func TestAutomaticMediaBufferCandidates(t *testing.T) {
 			fake.fileErrors = tt.fileErrors
 			fake.physical = tt.physical
 			fake.physicalErr = tt.physErr
-			got, err := automaticStartupMediaBufferBudget(fake.deps())
+			parsed, _, parseErr := parseServiceEnv(fake.lookup)
+			if parseErr != nil {
+				t.Fatalf("env parse: %v", parseErr)
+			}
+			got, err := automaticStartupMediaBufferBudget(parsed.MediaBuffer, fake.machine())
 			if (err != nil) != tt.wantErr || got != tt.want {
 				t.Fatalf("budget=%d error=%v want=%d error=%v reads=%v", got, err, tt.want, tt.wantErr, fake.reads)
 			}
@@ -535,6 +478,11 @@ func TestRegisteredOnServeMediaBufferOrdering(t *testing.T) {
 				if snapshot := runtime.gateway.MediaBufferControllerSnapshot(); snapshot.Enabled != test.enabled {
 					t.Errorf("media buffer enabled = %t, want %t", snapshot.Enabled, test.enabled)
 				}
+				// The telemetry provider is wired before Admin is mounted, so the
+				// live frame never reports a missing controller for a running buffer.
+				if aggregate := runtime.registry.MediaBufferAggregateSnapshot(); aggregate.Enabled != test.enabled {
+					t.Errorf("telemetry media buffer enabled = %t, want %t", aggregate.Enabled, test.enabled)
+				}
 				handler, err := e.Router.BuildMux()
 				e.Server.Handler = handler
 				return err
@@ -567,7 +515,6 @@ type mediaBufferStartupFake struct {
 	fileErrors     map[string]error
 	physical       uint64
 	physicalErr    error
-	lookups        []string
 	reads          []string
 	failOnRead     bool
 	failOnPhysical bool
@@ -577,13 +524,13 @@ func newMediaBufferStartupFake(env map[string]string) *mediaBufferStartupFake {
 	return &mediaBufferStartupFake{env: env, physicalErr: errors.New("physical memory unavailable")}
 }
 
-func (f *mediaBufferStartupFake) deps() mediaBufferStartupDeps {
-	return mediaBufferStartupDeps{
-		LookupEnv: func(name string) (string, bool) {
-			f.lookups = append(f.lookups, name)
-			value, ok := f.env[name]
-			return value, ok
-		},
+func (f *mediaBufferStartupFake) lookup(name string) (string, bool) {
+	value, ok := f.env[name]
+	return value, ok
+}
+
+func (f *mediaBufferStartupFake) machine() mediaBufferMachineDeps {
+	return mediaBufferMachineDeps{
 		ReadFile: func(path string) ([]byte, error) {
 			if f.failOnRead {
 				return nil, errors.New("unexpected cgroup discovery")

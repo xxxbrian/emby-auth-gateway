@@ -197,3 +197,40 @@ func mustAtoi(t *testing.T, s string) int {
 	}
 	return n
 }
+
+func TestRecorderKeepsPlaybackCountersFullWidth(t *testing.T) {
+	app := historyApp(t)
+	// Playback positions beyond 32 bits are ordinary for long media (four
+	// hours is 144e9 ticks); counters must round-trip at int64 width so an
+	// unchanged report is never written again.
+	const position = int64(1) << 33
+	const startPosition = int64(1) << 34
+	p := telemetry.Playback{SessionID: "s1", UserID: "u1", ItemID: "item-1", PositionTicks: position, StartPositionTicks: startPosition, StartedAt: t0, LastSeen: t0}
+	src := &fakeSource{boot: "boot-a", playbacks: []telemetry.Playback{p}, transfers: []telemetry.Transfer{{ID: 1, SessionID: "s1", UserID: "u1", ItemID: "item-1", BytesOut: int64(1) << 33}}}
+	now := t0.Add(5 * time.Second)
+	r := newTestRecorder(app, src, &now)
+	r.Step(now)
+
+	rec, err := app.FindFirstRecordByFilter(collectionPlaybacks, "item_id = 'item-1'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.GetInt64("position_ticks"); got != position {
+		t.Fatalf("position_ticks = %d, want %d", got, position)
+	}
+	if got := rec.GetInt64("start_position_ticks"); got != startPosition {
+		t.Fatalf("start_position_ticks = %d, want %d", got, startPosition)
+	}
+	if got := rec.GetInt64("bytes_out"); got != int64(1)<<33 {
+		t.Fatalf("bytes_out = %d, want %d", got, int64(1)<<33)
+	}
+
+	// A repeated cycle with identical input must not write the row again.
+	updated := rec.GetString("updated")
+	now = now.Add(playbackWriteEvery + time.Second)
+	r.Step(now)
+	rec, _ = app.FindRecordById(collectionPlaybacks, rec.Id)
+	if rec.GetString("updated") != updated {
+		t.Fatalf("unchanged full-width playback was rewritten: updated %q -> %q", updated, rec.GetString("updated"))
+	}
+}

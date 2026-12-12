@@ -232,7 +232,7 @@ func TestUserMediaIsLocalIsolatedAndFiltered(t *testing.T) {
 	ctx := context.Background()
 	a := seedMediaUser(t, app, "alice")
 	b := seedMediaUser(t, app, "bob")
-	seedUserMedia(t, app, a, "shared", 10000000, false, true, false)
+	seedUserMedia(t, app, a, "shared", 5_000_000_000, false, true, false)
 	seedUserMedia(t, app, b, "shared", 80000000, true, false, false)
 	seedUserMedia(t, app, a, "hidden", 10000000, false, false, true)
 	seedUserMedia(t, app, a, "finished", 10000000, true, false, false)
@@ -240,7 +240,8 @@ func TestUserMediaIsLocalIsolatedAndFiltered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Items) != 1 || p.Items[0].ItemID != "shared" || p.Items[0].PositionTicks != 10000000 || p.Items[0].Played {
+	if len(p.Items) != 1 || p.Items[0].ItemID != "shared" || p.Items[0].Played ||
+		p.Items[0].PositionTicks != 5_000_000_000 || p.Items[0].RuntimeTicks != 9_000_000_000 {
 		t.Fatalf("incorrect local resume: %+v", p)
 	}
 	p, err = q.ListUserMedia(ctx, b, "resume", "", 50)

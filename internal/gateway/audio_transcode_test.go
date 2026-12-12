@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
+	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
@@ -261,6 +262,7 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 	jobB, _ := postInfo("AudioStreamIndex=1&api_key=token-b")
 	postInfo(switchToDirectPlay + jobA)
 	const playing = "/Sessions/Playing"
+
 	post(playing+"/Progress", `{"ItemId":"item-1"}`, http.StatusNoContent)
 	post(playing, `{"ItemId":"item-1","PlayMethod":"DirectPlay"}`, http.StatusNoContent)
 	post(playing+"/Progress", `{"ItemId":"item-1","PlaySessionId":"`+jobB+`"}`, http.StatusNoContent)
@@ -278,6 +280,110 @@ func TestGatewayPlaybackInfoCapacityFallbackAndOwnerRetirement(t *testing.T) {
 		t.Fatal("logout did not retire only the caller's encoding")
 	}
 }
+
+// TestPlaybackReportsRetainTranscodingTelemetry feeds playback reports as
+// clients actually send them through the full gateway report path: progress
+// posts that omit the optional PlaySessionId must not clear the /live
+// transcoding reference, while a replacement id and a stop still do.
+func TestPlaybackReportsRetainTranscodingTelemetry(t *testing.T) {
+	requireAudioTestFFmpeg(t)
+	store := NewMemoryStore()
+	configureTestUpstream(store, newAudioTestBackend(t, 1024, ""))
+	store.Sessions[HashToken("gateway-token")] = testSession()
+
+	emitter := observe.NewEmitter(128)
+	t.Cleanup(emitter.Close)
+	registry := telemetry.New(emitter)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	go registry.Start(ctx)
+
+	manager, err := transcode.New(t.Context(), transcode.Config{CacheDir: t.TempDir(), Workers: 1, CacheBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	server := NewServer(Config{GatewayBasePath: "/emby", Transcoder: manager, Emitter: emitter}, store)
+
+	profile := `{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mkv,mp4","VideoCodec":"h264","AudioCodec":"aac"}],"TranscodingProfiles":[{"Type":"Video","Container":"m4s,ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac","MaxAudioChannels":"2"}]}}`
+	post := func(path, body string, status int) {
+		t.Helper()
+		playbackLifecycleRequest(t, server, http.MethodPost, path, body, status)
+	}
+	var body map[string]any
+	decodeJSON(t, playbackLifecycleRequest(t, server, http.MethodPost, "/Items/item-1/PlaybackInfo?IsPlayback=true&MediaSourceId=source-1&api_key=gateway-token", profile, http.StatusOK).Body, &body)
+	id, _ := body["PlaySessionId"].(string)
+	if !strings.HasPrefix(id, "eag-") {
+		t.Fatalf("local playback not negotiated: %+v", body)
+	}
+
+	playback := func() (telemetry.Playback, bool) {
+		for _, p := range registry.ActivePlaybacks() {
+			if p.SessionID == HashToken("gateway-token") && p.ItemID == "item-1" {
+				return p, true
+			}
+		}
+		return telemetry.Playback{}, false
+	}
+	referenceJob := func() string {
+		if p, ok := playback(); ok && p.Transcoding != nil {
+			return p.Transcoding.JobID
+		}
+		return ""
+	}
+	const playing = "/Sessions/Playing"
+	post(playing, `{"ItemId":"item-1","PlaySessionId":"`+id+`"}`, http.StatusNoContent)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && referenceJob() != id; time.Sleep(5 * time.Millisecond) {
+	}
+	if got := referenceJob(); got != id {
+		t.Fatalf("initial conversion reference = %q, want %q", got, id)
+	}
+
+	// The client omits PlaySessionId on ordinary progress reports; telemetry
+	// must keep associating the playback with its conversion.
+	post(playing+"/Progress", `{"ItemId":"item-1","PositionTicks":50000000}`, http.StatusNoContent)
+	// Wait for a positive signal — the position landing in the playback —
+	// so a slow emitter cannot make this negative assertion pass vacuously.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if p, ok := playback(); ok && p.PositionTicks == 50000000 {
+			break
+		}
+	}
+	if p, ok := playback(); !ok || p.PositionTicks != 50000000 {
+		t.Fatalf("progress never landed in the playback: %+v ok=%v", p, ok)
+	}
+	if got := referenceJob(); got != id {
+		t.Fatalf("omitted-id progress cleared the reference: job = %q, want %q", got, id)
+	}
+
+	// An explicit switch to upstream playback ends the conversion without
+	// the raw upstream id reaching telemetry; carrying the conversion id
+	// again afterwards exercises explicit replacement.
+	post(playing+"/Progress", `{"ItemId":"item-1","PlaySessionId":"upstream-raw-id","PositionTicks":70000000}`, http.StatusNoContent)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && referenceJob() != ""; time.Sleep(5 * time.Millisecond) {
+	}
+	if got := referenceJob(); got != "" {
+		t.Fatalf("upstream playback kept the conversion reference: job = %q", got)
+	}
+	post(playing+"/Progress", `{"ItemId":"item-1","PlaySessionId":"`+id+`","PositionTicks":80000000}`, http.StatusNoContent)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && referenceJob() != id; time.Sleep(5 * time.Millisecond) {
+	}
+	if got := referenceJob(); got != id {
+		t.Fatalf("conversion id did not re-establish the reference: job = %q, want %q", got, id)
+	}
+
+	// A stop ends the playback even without the conversion id.
+	post(playing+"/Stopped", `{"ItemId":"item-1"}`, http.StatusNoContent)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, ok := playback(); !ok {
+			return
+		}
+	}
+	if p, ok := playback(); ok {
+		t.Fatalf("stopped playback still active: %+v", p)
+	}
+}
+
 func TestAudioStopRecognizesPlaySessionIdCaseInsensitively(t *testing.T) {
 	// Emby clients spell PlaySessionId in different cases; the local stop must match all of them, exact spelling winning.
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

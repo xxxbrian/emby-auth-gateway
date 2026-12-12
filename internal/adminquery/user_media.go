@@ -96,7 +96,19 @@ func (q *Querier) ListUserMedia(ctx context.Context, userID, view, cursor string
 }
 
 func userMediaFromRecord(r *core.Record) UserMediaItem {
-	v := UserMediaItem{ID: r.Id, ItemID: r.GetString("item_id"), ItemName: r.GetString("item_name"), ItemType: r.GetString("item_type"), SeriesName: r.GetString("series_name"), RuntimeTicks: int64(r.GetInt("run_time_ticks")), PositionTicks: int64(r.GetInt("playback_position_ticks")), Played: r.GetBool("played"), IsFavorite: r.GetBool("is_favorite"), UpdatedAt: r.GetDateTime("updated").Time().UTC(), Orphaned: !r.GetDateTime("orphaned_at").IsZero()}
+	v := UserMediaItem{
+		ID:            r.Id,
+		ItemID:        r.GetString("item_id"),
+		ItemName:      r.GetString("item_name"),
+		ItemType:      r.GetString("item_type"),
+		SeriesName:    r.GetString("series_name"),
+		RuntimeTicks:  r.GetInt64("run_time_ticks"),
+		PositionTicks: r.GetInt64("playback_position_ticks"),
+		Played:        r.GetBool("played"),
+		IsFavorite:    r.GetBool("is_favorite"),
+		UpdatedAt:     r.GetDateTime("updated").Time().UTC(),
+		Orphaned:      !r.GetDateTime("orphaned_at").IsZero(),
+	}
 	if t := r.GetDateTime("last_played_date"); !t.IsZero() {
 		at := t.Time().UTC()
 		v.LastPlayedAt = &at

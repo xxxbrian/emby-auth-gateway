@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -201,7 +200,17 @@ func (runtime *gatewayRuntime) bindServe() {
 		}()
 		runtime.server = e.Server
 
-		mediaBuffer, err := resolveMediaBufferStartup(productionMediaBufferStartupDeps())
+		// Only serve validates the service settings. Direct commands can run
+		// even if a required service setting is invalid.
+		serviceCfg, configWarnings, configErr := parseServiceEnv(os.LookupEnv)
+		for _, warning := range configWarnings {
+			e.App.Logger().Warn(warning)
+		}
+		if configErr != nil {
+			return configErr
+		}
+
+		mediaBuffer, err := resolveMediaBufferStartup(serviceCfg.MediaBuffer, productionMediaBufferMachineDeps())
 		if err != nil {
 			return err
 		}
@@ -210,14 +219,19 @@ func (runtime *gatewayRuntime) bindServe() {
 		runtime.emitter = observe.NewEmitter(1024)
 		registry := telemetry.New(runtime.emitter)
 		runtime.registry = registry
-		audioCfg, audioEnabled, err := audioTranscodeConfig(os.LookupEnv, registry.BootID())
-		if err != nil {
-			return err
-		}
+		audioCfg, audioEnabled := serviceCfg.Audio.transcodeConfig(registry.BootID())
 		var audio *transcode.Manager
 		if audioEnabled {
 			audio, err = transcode.New(runtime.ctx, audioCfg)
 			if err != nil {
+				// The manager strips configured paths from its diagnostics;
+				// the composition root names the configuring key.
+				switch {
+				case errors.Is(err, transcode.ErrExecutableUnavailable):
+					return fmt.Errorf("%s: %w", audioFFmpegPathEnv, err)
+				case errors.Is(err, transcode.ErrCacheUnavailable):
+					return fmt.Errorf("%s: %w", audioCacheDirEnv, err)
+				}
 				return err
 			}
 			runtime.audio = audio
@@ -225,14 +239,15 @@ func (runtime *gatewayRuntime) bindServe() {
 			registry.SetTranscodingProvider(audio.Snapshot)
 		}
 		var captions *subtitles.Manager
-		web, err := newEmbyWebServer(webAssetsDirFromEnv(), os.Getenv("GATEWAY_PUBLIC_URL"))
+		web, err := newEmbyWebServer(serviceCfg.WebAssetsDir, serviceCfg.PublicURL)
 		if err != nil {
 			return err
 		}
 		runtime.web = web
 		webReady := webReadyForRootRedirect(web)
 		trustedProxy := trustedProxyFromSettings(e.App)
-		captionCfg, captionEnabled, captionErr := subtitleConfig(os.LookupEnv, registry.BootID())
+		captionCfg, captionEnabled := serviceCfg.Subtitles.subtitleConfig(registry.BootID())
+		captionInvalid := serviceCfg.Subtitles.Invalid
 		var webMarker *webcontext.Manager
 		captionReason := ""
 		if captionEnabled && webReady {
@@ -241,7 +256,7 @@ func (runtime *gatewayRuntime) bindServe() {
 				captionReason = "context_unavailable"
 			}
 		}
-		if captionErr != nil {
+		if captionInvalid {
 			captionReason = "invalid_configuration"
 		} else if captionEnabled && !webReady {
 			captionReason = "web_unavailable"
@@ -267,12 +282,12 @@ func (runtime *gatewayRuntime) bindServe() {
 		runtime.store = pbstore.New(e.App)
 
 		gw := gateway.NewServer(gateway.Config{
-			PublicBaseURL:            strings.TrimRight(os.Getenv("GATEWAY_PUBLIC_URL"), "/"),
+			PublicBaseURL:            strings.TrimRight(serviceCfg.PublicURL, "/"),
 			GatewayBasePath:          fixedGatewayBasePath,
-			GatewayServerID:          envDefault("GATEWAY_SERVER_ID", "emby-auth-gateway"),
-			MinResumePct:             envFloatDefault("GATEWAY_MIN_RESUME_PCT", 0),
-			MaxResumePct:             envFloatDefault("GATEWAY_MAX_RESUME_PCT", 0),
-			MinResumeDurationSeconds: envFloatDefault("GATEWAY_MIN_RESUME_DURATION_SECONDS", 0),
+			GatewayServerID:          serviceCfg.ServerID,
+			MinResumePct:             serviceCfg.MinResumePct,
+			MaxResumePct:             serviceCfg.MaxResumePct,
+			MinResumeDurationSeconds: serviceCfg.MinResumeDurationSeconds,
 			Emitter:                  runtime.emitter,
 			Meter:                    registry.Meter(),
 			MediaBuffer:              mediaBuffer,
@@ -291,7 +306,10 @@ func (runtime *gatewayRuntime) bindServe() {
 		}
 		mountGatewayRoutes(e.Router, webHandler, gw, webReady)
 
-		adminCfg := adminConfigFromEnv()
+		adminCfg := adminConfig{
+			AuditRetentionDays: serviceCfg.AuditRetentionDays,
+			HistoryRetention:   serviceCfg.HistoryRetention,
+		}
 		recorder := history.NewRecorder(e.App, registry, adminCfg.HistoryRetention)
 		adminCfg.History = history.NewReader(e.App, adminCfg.HistoryRetention)
 		adminCfg.HistoryStatus = recorder.Status
@@ -347,23 +365,4 @@ func bindTranscodeSessionRetirement(app core.App, audio *transcode.Manager) {
 		retire(e.Record)
 		return e.Next()
 	})
-}
-
-func envDefault(name, fallback string) string {
-	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
-		return value
-	}
-	return fallback
-}
-
-func envFloatDefault(name string, fallback float64) float64 {
-	value := strings.TrimSpace(os.Getenv(name))
-	if value == "" {
-		return fallback
-	}
-	parsed, err := strconv.ParseFloat(value, 64)
-	if err != nil {
-		return fallback
-	}
-	return parsed
 }
