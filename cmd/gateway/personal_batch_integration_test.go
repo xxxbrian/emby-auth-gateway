@@ -914,11 +914,18 @@ func (f *negativeContainerFixture) upstream() http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}, "TotalRecordCount": 0})
 		default:
 			f.listCalls.Add(1)
+			items := f.items
+			if term := q.Get("SearchTerm"); term != "" {
+				// Model an origin that applies search only to list requests.
+				items = slices.DeleteFunc(slices.Clone(items), func(item map[string]any) bool {
+					return !strings.Contains(item["Name"].(string), term)
+				})
+			}
 			rows := make([]map[string]any, 0, limit)
-			for _, item := range f.items[min(start, len(f.items)):min(start+limit, len(f.items))] {
+			for _, item := range items[min(start, len(items)):min(start+limit, len(items))] {
 				rows = append(rows, withCount(item, item["Id"].(string)))
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"Items": rows, "TotalRecordCount": len(f.items)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": rows, "TotalRecordCount": len(items)})
 		}
 	})
 }
@@ -1064,13 +1071,33 @@ func TestGatewayUnplayedMixedCatalogWithPBStore(t *testing.T) {
 	// Only ten episodes are in the listing. Five are played.
 	fixture.items = append(fixture.items, fixture.episodes[:10]...)
 	h, user := newNegativeContainerHarness(t, fixture, true)
+	want := slices.Clone(fixture.ids[:110])
+	for i := 1; i < 10; i += 2 {
+		want = append(want, fixture.episodes[i]["Id"].(string))
+	}
 	for _, shape := range []string{"mixed-types", "untyped"} {
-		for _, limit := range []int{1, 5, 130} {
-			got := checkNegativeContainerPage(t, h, user, fixture.target(shape, 0, limit), 0, 115)
-			if len(got) != min(limit, 115) {
-				t.Errorf("%s limit %d returned %d items", shape, limit, len(got))
+		for _, page := range [][2]int{{0, 1}, {0, 5}, {109, 3}, {112, 5}, {115, 1}, {0, 130}} {
+			start, limit := page[0], page[1]
+			got := checkNegativeContainerPage(t, h, user, fixture.target(shape, start, limit), start, len(want))
+			expected := want[start:min(start+limit, len(want))]
+			if !slices.Equal(got, expected) {
+				t.Errorf("%s page %v returned %v, want %v", shape, page, got, expected)
 			}
 		}
+	}
+}
+
+func TestGatewayUnplayedSearchSkipsUnscopedIDLookups(t *testing.T) {
+	t.Parallel()
+	fixture := newNegativeContainerFixture("Series", 120, 110)
+	for _, item := range fixture.items[:110] {
+		item["Name"] = "Matching series"
+	}
+	h, user := newNegativeContainerHarness(t, fixture, false)
+	target := fixture.target("default", 0, 1) + "&SearchTerm=Matching"
+	checkNegativeContainerPage(t, h, user, target, 0, 110)
+	if got := fixture.idCalls.Load(); got != 0 {
+		t.Errorf("search made %d ID lookups, want none", got)
 	}
 }
 
