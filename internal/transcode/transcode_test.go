@@ -492,7 +492,8 @@ func TestFragmentOrdinalsStayStableWithinCompleteSegments(t *testing.T) {
 				test.mutate(t, path)
 			}
 			// Window 0 emits segments 0-2 from the start; window 2 seeks to segment 1 before emitting segment 2 onward.
-			timeline, windows := fragmentWindows(t, path, test.container, test.duration, []int{0, 2})
+			starts := []int{0, 2}
+			timeline, windows := fragmentWindows(t, path, test.container, test.duration, starts)
 			if timeline.Len() < 3 {
 				t.Fatalf("timeline.Len() = %d, want the overlapping segment", timeline.Len())
 			}
@@ -509,10 +510,13 @@ func TestFragmentOrdinalsStayStableWithinCompleteSegments(t *testing.T) {
 				}
 			}
 			// Segment 2 is emitted whole by both windows: window 0 reaches it with two preroll segments, window 2 seeks into segment 1 and prerolls from there.
-			assertCompleteOverlap(t, windows[0].segments[2], windows[2].segments[2], windows[0].tracks, "segment 2", 0)
+			assertCompleteOverlap(t, windows[0].segments[2], windows[2].segments[2], "segment 2")
 			if test.terminal > 0 {
-				last := windows[0].segments[timeline.Len()-1]
-				assertTerminalVideoKey(t, last, windows[0].tracks, "last segment", test.terminal)
+				// Each window has its own movie tracks; assert the terminal key against both so a shifted copy cannot hide in either.
+				for _, start := range starts {
+					window := windows[start]
+					assertTerminalVideoKey(t, window.segments[timeline.Len()-1], window.tracks, fmt.Sprintf("window %d last segment", start), test.terminal)
+				}
 			}
 		})
 	}
@@ -847,10 +851,11 @@ func trafInfoAt(traf []byte) trafInfo {
 			}
 		case "tfhd":
 			info.track = binary.BigEndian.Uint32(box.data[4:])
-			for _, flag := range []uint32{0x1, 0x2} {
-				if flags&flag != 0 {
-					off += 8
-				}
+			if flags&0x1 != 0 {
+				off += 8 // base_data_offset
+			}
+			if flags&0x2 != 0 {
+				off += 4 // sample_description_index
 			}
 			if flags&0x8 != 0 && len(box.data) >= off+4 {
 				defaultDur = int64(binary.BigEndian.Uint32(box.data[off:]))
@@ -889,12 +894,34 @@ func trafInfoAt(traf []byte) trafInfo {
 	return info
 }
 
+// aacEnd requires one fragment to declare a positive duration for every AAC
+// sample and returns the coverage end, start plus the actual durations.
+func aacEnd(t *testing.T, fragment fragmentContent, label string) int64 {
+	t.Helper()
+	if fragment.audioSamples == 0 || len(fragment.audioTicks) != fragment.audioSamples {
+		t.Fatalf("%s carries %d AAC samples with %d durations", label, fragment.audioSamples, len(fragment.audioTicks))
+	}
+	end := fragment.audioStart
+	for i, ticks := range fragment.audioTicks {
+		if ticks <= 0 {
+			t.Fatalf("%s AAC sample %d has duration %d", label, i, ticks)
+		}
+		end += ticks
+	}
+	return end
+}
+
+// aacEdgeTicks is half a 48 kHz AAC frame: FFmpeg versions may align a preroll
+// cut to either side of the packet grid by this much. A dropped sample or a
+// zeroed duration moves an endpoint by a whole 1,024-tick frame.
+const aacEdgeTicks = 1024 / 2
+
 // assertCompleteOverlap requires one complete segment regenerated from two
 // preroll cuts to emit the same fragments: the same ordinal, byte-identical
-// copied video and matching AAC coverage. AAC payload bytes vary with the
-// preroll, so coverage is compared as sample counts plus the timing each traf
-// declares, not as payload.
-func assertCompleteOverlap(t *testing.T, first, second []fragmentContent, tracks []movieTrack, label string, terminal int64) {
+// copied video and contiguous AAC coverage ending at the same time. AAC payload
+// bytes and the exact boundary frame vary with the preroll, so coverage is
+// compared as actual timing, not as payload.
+func assertCompleteOverlap(t *testing.T, first, second []fragmentContent, label string) {
 	t.Helper()
 	if len(first) == 0 || len(second) == 0 {
 		t.Fatalf("%s is not emitted by both prerolls: %d vs %d fragments", label, len(first), len(second))
@@ -902,6 +929,7 @@ func assertCompleteOverlap(t *testing.T, first, second []fragmentContent, tracks
 	if len(first) != len(second) {
 		t.Fatalf("%s fragment count changed between prerolls: %d vs %d", label, len(first), len(second))
 	}
+	var firstEnd, secondEnd int64
 	for i, a := range first {
 		b := second[i]
 		if a.sequence != b.sequence || len(a.video) == 0 || !bytes.Equal(a.video, b.video) ||
@@ -909,28 +937,21 @@ func assertCompleteOverlap(t *testing.T, first, second []fragmentContent, tracks
 			t.Fatalf("%s fragment %d differs: ordinal %d/%d, video %d/%d bytes, %d/%d samples",
 				label, i, a.sequence, b.sequence, len(a.video), len(b.video), a.videoSamples, b.videoSamples)
 		}
-		if a.audioSamples == 0 || b.audioSamples == 0 {
-			t.Fatalf("%s fragment %d carries AAC samples from one preroll only: %d vs %d", label, i, a.audioSamples, b.audioSamples)
+		if i > 0 && a.audioStart != firstEnd {
+			t.Fatalf("%s fragment %d first preroll AAC starts at %d after %d", label, i, a.audioStart, firstEnd)
 		}
-		// AAC frames are cut on the encoder's packet grid, which the preroll
-		// sets, so one preroll may keep a partial first frame the other drops.
-		// Coverage is the interval both cover, within one frame and one start.
-		frame := a.audioTicks[0]
-		if frame <= 0 || len(a.audioTicks) != a.audioSamples || len(b.audioTicks) != b.audioSamples {
-			t.Fatalf("%s fragment %d AAC timing is undeclared: %v / %v", label, i, a.audioTicks, b.audioTicks)
+		if i > 0 && b.audioStart != secondEnd {
+			t.Fatalf("%s fragment %d second preroll AAC starts at %d after %d", label, i, b.audioStart, secondEnd)
 		}
-		if d := a.audioStart - b.audioStart; d >= frame || d <= -frame {
-			t.Fatalf("%s fragment %d AAC starts %d vs %d, more than one frame apart", label, i, a.audioStart, b.audioStart)
-		}
-		if n := a.audioSamples - b.audioSamples; n > 1 || n < -1 {
-			t.Fatalf("%s fragment %d AAC coverage %d vs %d frames, more than a boundary frame apart", label, i, a.audioSamples, b.audioSamples)
+		firstEnd = aacEnd(t, a, fmt.Sprintf("%s fragment %d first preroll", label, i))
+		secondEnd = aacEnd(t, b, fmt.Sprintf("%s fragment %d second preroll", label, i))
+		if absTicks(a.audioStart-b.audioStart) > aacEdgeTicks || absTicks(firstEnd-secondEnd) > aacEdgeTicks {
+			t.Fatalf("%s fragment %d AAC coverage [%d, %d) vs [%d, %d) exceeds %d ticks of drift",
+				label, i, a.audioStart, firstEnd, b.audioStart, secondEnd, aacEdgeTicks)
 		}
 	}
 	if want := uint32(len(first)); first[len(first)-1].sequence != want {
 		t.Fatalf("%s does not end on ordinal %d", label, want)
-	}
-	if terminal > 0 {
-		assertTerminalVideoKey(t, first, tracks, label, terminal)
 	}
 }
 
