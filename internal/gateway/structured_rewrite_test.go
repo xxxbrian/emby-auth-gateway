@@ -9,6 +9,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
 
 func TestBackendURLPreservesEscapingAndTrailingSlash(t *testing.T) {
@@ -82,7 +85,7 @@ func TestEscapedUpstreamBaseOrdinaryAndDownloadFallbackRegression(t *testing.T) 
 	store, session := testStore(backend.URL+base), testSession()
 	session.SyntheticUserID = "test"
 	store.Sessions[session.GatewayTokenHash] = session
-	store.PathPolicies = []PathPolicy{{ID: "deny-sys", Method: http.MethodGet, Path: "/System/Configuration", Action: "deny", Enabled: true}}
+	store.PathPolicies = []pathpolicy.Policy{{ID: "deny-sys", Method: http.MethodGet, Path: "/System/Configuration", Action: "deny", Enabled: true}}
 	gw := NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store)
 	get := func(path string) (int, string) {
 		rec := httptest.NewRecorder()
@@ -230,11 +233,11 @@ func TestPerRequestJSONOwnershipAndFieldPrecedence(t *testing.T) {
 	defer backend.Close()
 
 	store := testStore(backend.URL + "/emby")
-	s1 := &Session{GatewayUserID: "u1", GatewayUsername: "alice", SyntheticUserID: "test", GatewayTokenHash: HashToken("token-alice")}
-	s2 := &Session{GatewayUserID: "u2", GatewayUsername: "bob", SyntheticUserID: "other", GatewayTokenHash: HashToken("token-bob")}
+	s1 := &domain.Session{GatewayUserID: "u1", GatewayUsername: "alice", SyntheticUserID: "test", GatewayTokenHash: HashToken("token-alice")}
+	s2 := &domain.Session{GatewayUserID: "u2", GatewayUsername: "bob", SyntheticUserID: "other", GatewayTokenHash: HashToken("token-bob")}
 	store.Sessions[s1.GatewayTokenHash], store.Sessions[s2.GatewayTokenHash] = s1, s2
-	_ = store.SavePlaybackState(t.Context(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "test", ItemID: "movie-1", ItemType: "Movie", ItemName: "Stale Name", IsFavorite: true})
-	_ = store.SavePlaybackState(t.Context(), PlaybackState{GatewayUserID: "u2", SyntheticUserID: "other", ItemID: "movie-1", ItemType: "Movie", Played: true})
+	_ = store.SavePlaybackState(t.Context(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "test", ItemID: "movie-1", ItemType: "Movie", ItemName: "Stale Name", IsFavorite: true})
+	_ = store.SavePlaybackState(t.Context(), domain.PlaybackState{GatewayUserID: "u2", SyntheticUserID: "other", ItemID: "movie-1", ItemType: "Movie", Played: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store))
 	defer gw.Close()
 

@@ -5,15 +5,12 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminapi"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminmedia"
-	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminui"
 	"github.com/xxxbrian/emby-auth-gateway/internal/history"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
@@ -36,42 +33,6 @@ type adminConfig struct {
 	HistoryStatus      func() history.Status
 }
 
-var newAdminAPIForMount = adminapi.New
-
-func adminConfigFromEnv() adminConfig {
-	days := 30
-	if v := strings.TrimSpace(os.Getenv("GATEWAY_ADMIN_AUDIT_RETENTION_DAYS")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			days = n
-		}
-	}
-	return adminConfig{
-		AuditRetentionDays: days,
-		HistoryRetention:   historyRetentionFromEnv(os.LookupEnv),
-	}
-}
-
-// historyRetentionFromEnv reads GATEWAY_ADMIN_HISTORY_{MINUTE,HOUR,PLAYBACK,STREAM}_DAYS.
-// 0 keeps rows forever; invalid or negative values keep the default.
-func historyRetentionFromEnv(lookup func(string) (string, bool)) history.Retention {
-	ret := history.DefaultRetention()
-	for name, dst := range map[string]*time.Duration{
-		"GATEWAY_ADMIN_HISTORY_MINUTE_DAYS":   &ret.Minute,
-		"GATEWAY_ADMIN_HISTORY_HOUR_DAYS":     &ret.Hour,
-		"GATEWAY_ADMIN_HISTORY_PLAYBACK_DAYS": &ret.Playback,
-		"GATEWAY_ADMIN_HISTORY_STREAM_DAYS":   &ret.Stream,
-	} {
-		v, ok := lookup(name)
-		if !ok {
-			continue
-		}
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 && n <= 36500 {
-			*dst = time.Duration(n) * 24 * time.Hour
-		}
-	}
-	return ret
-}
-
 // mountAdmin mounts the admin API and SPA and returns the mounted API.
 // Always reserves /admin/service/registration/{path} so the SPA cannot capture it:
 // registration handler when webReady, deliberate 404 otherwise.
@@ -85,7 +46,6 @@ func mountAdmin(
 	acquireReconfigure func(ctx context.Context, force bool) (release func(swapped bool), err error),
 	webReady bool,
 	startedAt time.Time,
-	bootID string,
 ) (*adminapi.Server, error) {
 	if r == nil {
 		return nil, nil
@@ -105,17 +65,15 @@ func mountAdmin(
 	// Match both collection name and resolved id (clients may use either).
 	bindSuperuserAuthRateLimit(r, adminauth.NewRateLimiter(superuserAuthRateLimit, superuserAuthRateWindow), superuserAuthCollectionIDs(app)...)
 
-	api, err := newAdminAPIForMount(adminapi.Config{
+	api, err := adminapi.New(adminapi.Config{
 		App:                app,
 		Media:              cfg.Media,
 		MatchMediaIdentity: cfg.MatchMediaIdentity,
-		Sessions:           adminauth.NewStore(adminauth.DefaultMaxSessions),
-		Query:              adminquery.New(app, adminquery.DefaultConcurrency),
 		Telemetry:          registry,
 		MediaBufferEnabled: cfg.MediaBufferEnabled,
 		AcquireReconfigure: acquireReconfigure,
 		StartedAt:          startedAt,
-		BootID:             bootID,
+		BootID:             registry.BootID(),
 		History:            cfg.History,
 		HistoryStatus:      cfg.HistoryStatus,
 	})
@@ -155,14 +113,4 @@ func mountAdmin(
 	r.Any("/admin/{path...}", spaAction).Unbind(apis.DefaultCorsMiddlewareId)
 
 	return api, nil
-}
-
-func cleanupAuditLogs(ctx context.Context, app core.App, now time.Time, retentionDays int) error {
-	if retentionDays <= 0 {
-		retentionDays = 30
-	}
-	cutoff := cleanupDateCeiling(now.Add(-time.Duration(retentionDays) * 24 * time.Hour))
-	_, err := app.DB().NewQuery("delete from audit_logs where created < {:cutoff}").
-		WithContext(ctx).Bind(map[string]any{"cutoff": cutoff}).Execute()
-	return err
 }

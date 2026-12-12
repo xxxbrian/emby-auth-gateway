@@ -5,6 +5,9 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
+	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 )
 
 // failingStore fails the runtime and route lookups for the first call only, so
@@ -16,14 +19,14 @@ type failingStore struct {
 	failOnce                bool
 }
 
-func (f *failingStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*UpstreamRuntime, error) {
+func (f *failingStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*domain.UpstreamRuntime, error) {
 	if f.runtimeCalls.Add(1) == 1 && f.failOnce {
 		return nil, errors.New("runtime unavailable")
 	}
 	return f.MemoryStore.LoadDefaultUpstreamRuntime(ctx)
 }
 
-func (f *failingStore) ListRouteRules(ctx context.Context) ([]RouteRule, error) {
+func (f *failingStore) ListRouteRules(ctx context.Context) ([]routepolicy.Rule, error) {
 	if f.ruleCalls.Add(1) == 1 && f.failOnce {
 		return nil, errors.New("rules unavailable")
 	}
@@ -78,18 +81,14 @@ func TestProjectionScopeKeepsFailedLookups(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Third and fourth calls fail the store; the scope must cache the
-			// failure from its own first attempt and never retry it.
 			if tc.check(scope, captured) {
 				t.Fatalf("first %s succeeded unexpectedly", tc.name)
 			}
 			if tc.check(scope, captured) {
 				t.Fatalf("a retried %s flipped the same projection to allowed", tc.name)
 			}
-			// The failed lookup is remembered: the scope made exactly one attempt
-			// beyond whatever the fixture's own setup used.
-			if got := tc.calls(store); got > 2 {
-				t.Fatalf("%s was retried: %d calls", tc.name, got)
+			if got := tc.calls(store); got != 1 {
+				t.Fatalf("%s made %d calls, want one failed lookup", tc.name, got)
 			}
 		})
 	}

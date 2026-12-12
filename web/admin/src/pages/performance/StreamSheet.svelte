@@ -10,6 +10,7 @@
   import Progress from '../../lib/components/ui/Progress.svelte';
   import StatusDot from '../../lib/components/ui/StatusDot.svelte';
   import MediaTitle from '../../lib/components/media/MediaTitle.svelte';
+  import { selectedMedia } from '../../lib/media.svelte';
   import { api, ApiError } from '../../lib/api/client.svelte';
   import type { BufferStream } from '../../lib/api/types';
   import { bytes, ms, duration, dateTime, humanize } from '../../lib/format';
@@ -48,7 +49,7 @@
   }
 </script>
 
-<Sheet open={!!ref} onclose={close} title={t('stream.title', { id: ref?.id ?? '' })} subtitle={stream?.username ?? undefined} width="lg">
+<Sheet open={!!ref && !selectedMedia()} onclose={close} title={t('stream.title', { id: ref?.id ?? '' })} subtitle={stream?.username ?? undefined} width="lg">
   {#if gone === 'stream_not_found'}
     <Notice tone="neutral" role="status" class="mb-4">{t('stream.finished')}</Notice>
   {:else if gone === 'stale_boot'}

@@ -111,14 +111,13 @@ func (s *Server) writeConcurrentPlaybackDenied(ex *proxyExchange, key playbackGu
 		ex.audit(ex.r.Context(), "playback_concurrency_denied", "playback denied because the concurrent playback limit was exceeded", http.StatusForbidden)
 	}
 	s.emit(observe.Event{
-		Kind:       observe.KindCapacityReject,
-		Outcome:    observe.OutcomeDenied,
-		RouteClass: observe.RoutePlayback,
-		UserID:     sessionGatewayUserID(ex.session),
-		Username:   sessionUsername(ex.session),
-		SessionID:  sessionTokenHash(ex.session),
-		Device:     sessionDevice(ex.session),
-		ItemID:     key.ItemID,
+		Kind:      observe.KindCapacityReject,
+		Outcome:   observe.OutcomeDenied,
+		UserID:    sessionGatewayUserID(ex.session),
+		Username:  sessionUsername(ex.session),
+		SessionID: sessionTokenHash(ex.session),
+		Device:    sessionDevice(ex.session),
+		ItemID:    key.ItemID,
 	})
 	ex.w.Header().Set("Content-Type", "application/json")
 	ex.w.Header().Set("Cache-Control", "no-store")

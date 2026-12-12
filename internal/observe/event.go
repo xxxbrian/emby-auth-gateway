@@ -30,14 +30,10 @@ const (
 	ReliabilityOverlay       = "overlay"        // local UserData could not be merged into a response
 )
 
-// Route class values (low cardinality).
+// Upstream auth refresh ErrorKind values.
 const (
-	RouteAuth     = "auth"
-	RouteMetadata = "metadata"
-	RouteUserdata = "userdata"
-	RouteMedia    = "media"
-	RoutePlayback = "playback"
-	RouteOther    = "other"
+	AuthErrorRefreshFailed   = "refresh_failed"
+	AuthErrorAuthUnavailable = "auth_unavailable"
 )
 
 // Outcome values (low cardinality).
@@ -67,12 +63,6 @@ const (
 	MediaUnknown = "unknown"
 )
 
-// Direction values (low cardinality).
-const (
-	DirectionUpstream   = "upstream"
-	DirectionDownstream = "downstream"
-)
-
 // Playback event values.
 const (
 	PlaybackPlaying  = "playing"
@@ -87,13 +77,10 @@ type Event struct {
 	At   time.Time
 
 	// Fixed low-cardinality fields only.
-	RouteClass  string // auth|metadata|userdata|media|playback|other
 	Outcome     string // ok|error|denied|timeout
 	StatusClass string // 2xx|3xx|4xx|5xx|0
 	ErrorKind   string
 	MediaMode   string // direct|hls|range|unknown
-	Direction   string // upstream|downstream|""
-	Method      string
 
 	// Identity for current-state maps only (not time-series labels).
 	UserID    string
@@ -111,6 +98,10 @@ type Event struct {
 	IsPaused      bool
 	PlaybackEvent string // playing|progress|stopped
 	PlaySessionID string // verified local conversion playback identity, never a token
-	PlayMethod    string // DirectPlay|DirectStream|Transcode reported by the client; empty when unknown
-	RunTimeTicks  int64  // item runtime reported with playback, 0 when unknown
+	// UpstreamPlayback marks a report that explicitly carries playback identity
+	// owned upstream rather than a local conversion. It is a bounded boolean:
+	// the raw upstream identifier is never stored or emitted.
+	UpstreamPlayback bool
+	PlayMethod       string // DirectPlay|DirectStream|Transcode reported by the client; empty when unknown
+	RunTimeTicks     int64  // item runtime reported with playback, 0 when unknown
 }

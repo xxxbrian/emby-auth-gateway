@@ -3,11 +3,9 @@
   import { ChevronRight } from '../../lib/icons';
   import Card from '../../lib/components/ui/Card.svelte';
   import Stat from '../../lib/components/ui/Stat.svelte';
-  import Badge from '../../lib/components/ui/Badge.svelte';
   import StatusDot from '../../lib/components/ui/StatusDot.svelte';
   import Progress from '../../lib/components/ui/Progress.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
-  import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import LoadMore from '../../lib/components/ui/LoadMore.svelte';
   import Segmented from '../../lib/components/ui/Segmented.svelte';
@@ -18,7 +16,7 @@
   import { pick, bootMarkers } from '../../lib/components/charts/series';
   import StreamSheet from './StreamSheet.svelte';
   import { api } from '../../lib/api/client.svelte';
-  import { metricsQuery } from '../../lib/api/queries';
+  import { metricsQuery, minuteBucket } from '../../lib/api/queries';
   import type { BufferStreamsPage, HistoryStream, Page } from '../../lib/api/types';
   import { live } from '../../lib/live.svelte';
   import { rollingRange, setAbsolute } from '../../lib/time.svelte';
@@ -44,13 +42,19 @@
 
   // Problems first: an empty list is the healthy answer; "all" is opt-in.
   let outcome = $derived(router.route.query.get('outcome') === 'all' ? '' : 'errors');
+  // The request bounds and the query key are the same values: minute-aligned
+  // for rolling presets so the rolling clock cannot refetch inside a minute,
+  // exact for absolute zooms.
+  let bounds = $derived.by(() => {
+    if (range.preset) return { from: minuteBucket(range.from), to: minuteBucket(range.to, 'ceil') };
+    return { from: range.from.toISOString(), to: range.to.toISOString() };
+  });
   const completed = createInfiniteQuery(() => ({
-    queryKey: ['history', 'streams', outcome, range.from.toISOString().slice(0, 15), range.to.toISOString().slice(0, 15)],
+    queryKey: ['history', 'streams', outcome, bounds.from, bounds.to],
     initialPageParam: '',
     queryFn: ({ pageParam, signal }) =>
-      api<Page<HistoryStream>>('/history/streams', { query: { outcome, from: range.from.toISOString(), to: range.to.toISOString(), cursor: pageParam || undefined, limit: 50 }, signal }),
+      api<Page<HistoryStream>>('/history/streams', { query: { outcome, from: bounds.from, to: bounds.to, cursor: pageParam || undefined, limit: 50 }, signal }),
     getNextPageParam: (last: Page<HistoryStream>) => (last.has_more ? last.next_cursor : undefined),
-    refetchInterval: 30_000,
   }));
   let completedRows = $derived(completed.data?.pages.flatMap((p) => p.items) ?? []);
 
@@ -127,6 +131,7 @@
     onzoom={(a, b) => setAbsolute(a, b)}
     loading={metrics.isFetching && !metrics.isPending}
     error={metrics.error}
+    onretry={() => metrics.refetch()}
   />
   <ChartCard
     title={t('buffer.chart.streams')}
@@ -143,6 +148,7 @@
     onzoom={(a, b) => setAbsolute(a, b)}
     loading={metrics.isFetching && !metrics.isPending}
     error={metrics.error}
+    onretry={() => metrics.refetch()}
   />
   <ChartCard
     title={t('buffer.chart.waits')}
@@ -159,6 +165,7 @@
     onzoom={(a, b) => setAbsolute(a, b)}
     loading={metrics.isFetching && !metrics.isPending}
     error={metrics.error}
+    onretry={() => metrics.refetch()}
   />
   <ChartCard
     title={t('chart.bandwidth')}
@@ -173,6 +180,7 @@
     onzoom={(a, b) => setAbsolute(a, b)}
     loading={metrics.isFetching && !metrics.isPending}
     error={metrics.error}
+    onretry={() => metrics.refetch()}
   />
 </div>
 

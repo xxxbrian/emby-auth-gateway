@@ -57,6 +57,7 @@ type gatewayRuntime struct {
 	audio         *transcode.Manager
 	captions      *subtitles.Manager
 	emitter       *observe.Emitter
+	registry      *telemetry.Registry
 	telemetryStop context.CancelFunc
 	telemetryDone chan struct{}
 	historyStop   context.CancelFunc
@@ -81,6 +82,7 @@ func bindGatewayRuntime(app core.App) *gatewayRuntime {
 		}
 		return errors.Join(err, event.Next())
 	}})
+	r.bindServe()
 	return r
 }
 
@@ -139,13 +141,25 @@ func (r *gatewayRuntime) wrapHTTP() {
 	})
 }
 
+func (r *gatewayRuntime) acquireReconfigure(ctx context.Context, force bool) (func(bool), error) {
+	if !force {
+		if r.captions != nil && r.captions.HasActiveWork() {
+			return nil, gateway.ErrActiveMedia
+		}
+		if r.audio != nil && r.audio.HasActiveWork() {
+			return nil, gateway.ErrActiveMedia
+		}
+	}
+	return r.gateway.TryAcquireReconfigure(ctx, force)
+}
+
 func (r *gatewayRuntime) registerMaintenance(retentionDays int) error {
 	if err := r.app.Cron().Add(gatewaySessionCleanup, "@hourly", func() {
 		if !r.enter() {
 			return
 		}
 		defer r.work.Done()
-		if err := cleanupGatewaySessions(r.ctx, r.app, time.Now().UTC()); err != nil && r.ctx.Err() == nil {
+		if err := r.store.PruneGatewaySessions(r.ctx, time.Now().UTC()); err != nil && r.ctx.Err() == nil {
 			r.app.Logger().Warn("Failed to cleanup gateway sessions", "error", err)
 		}
 		r.refreshUpstream()
@@ -157,7 +171,7 @@ func (r *gatewayRuntime) registerMaintenance(retentionDays int) error {
 			return
 		}
 		defer r.work.Done()
-		if err := cleanupAuditLogs(r.ctx, r.app, time.Now().UTC(), retentionDays); err != nil && r.ctx.Err() == nil {
+		if err := r.store.PruneAuditLogs(r.ctx, time.Now().UTC(), retentionDays); err != nil && r.ctx.Err() == nil {
 			r.app.Logger().Warn("Failed to cleanup audit logs", "error", err)
 		}
 	})
@@ -169,9 +183,9 @@ func (r *gatewayRuntime) startGatewayBackground() {
 	}
 	go func() {
 		defer r.work.Done()
-		if err := r.gateway.ValidateAnonymousImageNamespace(r.ctx); err != nil && r.ctx.Err() == nil {
-			r.app.Logger().Warn("Anonymous image namespace unavailable", "error", err)
-		}
+		// RefreshUpstreamServerInfo validates the anonymous image namespace after
+		// its own public probe, so a separate validate here would make startup
+		// probe /System/Info/Public twice back to back.
 		r.refreshUpstream()
 	}()
 }
@@ -182,12 +196,12 @@ func (r *gatewayRuntime) refreshUpstream() {
 	}
 }
 
-func (r *gatewayRuntime) startObservability(registry *telemetry.Registry, recorder *history.Recorder) {
+func (r *gatewayRuntime) startObservability(recorder *history.Recorder) {
 	telemetryCtx, telemetryStop := context.WithCancel(context.Background())
 	r.telemetryStop, r.telemetryDone = telemetryStop, make(chan struct{})
 	go func() {
 		defer close(r.telemetryDone)
-		registry.Start(telemetryCtx)
+		r.registry.Start(telemetryCtx)
 	}()
 	historyCtx, historyStop := context.WithCancel(context.Background())
 	r.historyStop, r.historyDone = historyStop, make(chan struct{})

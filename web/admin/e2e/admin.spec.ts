@@ -185,20 +185,23 @@ test('save and preview a wildcard access policy', async ({ page }) => {
   await expect(page.getByRole('status').filter({ hasText: 'Denied' })).toBeVisible();
 });
 
-test('old admin addresses redirect to their new home', async ({ page }) => {
+test('unknown and pre-0.12.6 addresses show the not-found page and return home', async ({ page }) => {
   await login(page);
-  await page.goto('/admin/#/buffer?window=1h');
-  await expect(page).toHaveURL(/#\/performance\?.*tab=buffer/);
-  await expect(page.getByRole('tab', { name: 'Buffering' })).toHaveAttribute('aria-selected', 'true');
-  await page.goto('/admin/#/activity?tab=transfers');
-  await expect(page).toHaveURL(/#\/playback\?.*tab=now/);
-  await page.goto('/admin/#/transcoding?job=missing&boot=missing');
-  await expect(page.getByRole('region', { name: 'Conversion task details' })).toBeVisible();
+  for (const hash of ['#/buffer?window=1h', '#/activity?tab=transfers', '#/transcoding?job=missing&boot=missing', '#/users/%ZZ']) {
+    await page.goto(`/admin/${hash}`);
+    await expect(page.getByRole('heading', { name: 'Page not found', level: 1 })).toBeVisible();
+  }
+  await page.getByRole('link', { name: 'Go to overview' }).click();
+  await expect(page.getByRole('heading', { name: 'Overview', exact: true, level: 1 })).toBeVisible();
 });
 
-test('language switch translates the interface', async ({ page }) => {
+test('language switch loads Chinese on demand and persists across reload', async ({ page }) => {
   await login(page);
+  const zhRequest = page.waitForResponse((res) => /\/admin\/assets\/zh-[^/]+\.js$/.test(new URL(res.url()).pathname) && res.status() === 200);
   await page.getByRole('button', { name: 'Switch language' }).click();
+  await zhRequest;
+  await expect(page.getByRole('heading', { name: '概览', level: 1 })).toBeVisible();
+  await page.reload();
   await expect(page.getByRole('heading', { name: '概览', level: 1 })).toBeVisible();
   await page.getByRole('button', { name: '切换语言' }).click();
   await expect(page.getByRole('heading', { name: 'Overview', level: 1 })).toBeVisible();

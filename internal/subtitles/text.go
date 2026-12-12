@@ -3,6 +3,7 @@ package subtitles
 import (
 	"bytes"
 	"errors"
+	"html"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -46,22 +47,12 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 			return nil, "", 0, ErrUnavailable
 		}
 		lines := strings.Split(s, "\n")
-		for i, line := range lines {
-			if !timingLine.MatchString(line) {
-				continue
-			}
-			if i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
-				count++
-			}
-			if format == "srt" {
-				// WebVTT timing lines use dot decimals; an empty cue still emits
-				// its timing line. Only the two timestamps convert: trailing cue
-				// settings are not timestamps and keep their own characters.
-				parts := timingLine.FindStringSubmatch(line)
-				lines[i] = strings.Replace(parts[1], ",", ".", 1) + parts[2] + strings.Replace(parts[3], ",", ".", 1) + parts[4]
-				// Payload to the next blank line: emphasis survives, markup escapes.
-				for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
-					lines[j] = escapeSRTCueText(lines[j])
+		if format == "srt" {
+			lines, count = normalizeSRTCues(lines)
+		} else {
+			for i, line := range lines {
+				if timingLine.MatchString(line) && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
+					count++
 				}
 			}
 		}
@@ -101,26 +92,82 @@ func normalizeText(data []byte, format string) ([]byte, string, int, error) {
 	return []byte(s), format, count, nil
 }
 
-// SRT emphasis tags survive because WebVTT shares them; other markup escapes.
+// normalizeSRTCues converts every SRT timing line to WebVTT decimals and
+// rewrites each cue payload as WebVTT cue text. A timing line always survives,
+// even for an empty cue; only the two timestamps convert, because trailing cue
+// settings are not timestamps and keep their own characters. The reported count
+// uses the original payload, so a cue whose text was entirely markup still
+// counts as a cue rather than making the document look empty.
+func normalizeSRTCues(lines []string) ([]string, int) {
+	out := make([]string, 0, len(lines))
+	count := 0
+	for i := 0; i < len(lines); i++ {
+		parts := timingLine.FindStringSubmatch(lines[i])
+		if parts == nil {
+			out = append(out, lines[i])
+			continue
+		}
+		out = append(out, strings.Replace(parts[1], ",", ".", 1)+parts[2]+strings.Replace(parts[3], ",", ".", 1)+parts[4])
+		// The payload runs to the next blank line, or stops at the next
+		// recognizable timing line when a source omits the separator.
+		if i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
+			count++
+		}
+		for i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" && !timingLine.MatchString(lines[i+1]) {
+			i++
+			// A line that held nothing but markup is dropped instead of written
+			// as an empty line: inside a cue payload an empty line ends the cue
+			// block, and the rest of that cue would be lost.
+			if text := escapeSRTCueText(lines[i]); strings.TrimSpace(text) != "" {
+				out = append(out, text)
+			}
+		}
+	}
+	return out, count
+}
+
+// Match original source tags before decoding entities. Quoted font attributes
+// may contain '>', and a tag cannot consume text from the next line.
 var (
-	srtEmphasis = regexp.MustCompile(`(?i)</?[uib]>`)
-	srtMarkup   = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	srtTag    = regexp.MustCompile(`(?i)(</?[uib]>)|</font[ \t]*>|<font(?:[ \t]+(?:[^<>"']|"[^"<]*"|'[^'<]*')*)?>`)
+	srtEntity = regexp.MustCompile(`&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);|&(?:amp|lt|gt|quot|nbsp)\b`)
+	srtMarkup = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 )
 
 func escapeSRTCueText(line string) string {
 	var out strings.Builder
 	last := 0
-	for _, loc := range srtEmphasis.FindAllStringIndex(line, -1) {
-		out.WriteString(srtMarkup.Replace(line[last:loc[0]]))
-		out.WriteString(line[loc[0]:loc[1]])
+	for _, loc := range srtTag.FindAllStringSubmatchIndex(line, -1) {
+		out.WriteString(escapeSRTLiteral(line[last:loc[0]]))
+		if loc[2] >= 0 { // The first capture is a WebVTT emphasis tag.
+			out.WriteString(strings.ToLower(line[loc[2]:loc[3]]))
+		}
 		last = loc[1]
 	}
-	out.WriteString(srtMarkup.Replace(line[last:]))
+	out.WriteString(escapeSRTLiteral(line[last:]))
 	return out.String()
 }
 
-// textCodec reports whether an Emby subtitle codec can be delivered as text,
-// compared case-insensitively. Image and unknown codecs are refused early.
+func escapeSRTLiteral(text string) string {
+	if strings.Contains(text, "&") {
+		text = srtEntity.ReplaceAllStringFunc(text, decodeSRTEntity)
+	}
+	return srtMarkup.Replace(text)
+}
+
+func decodeSRTEntity(entity string) string {
+	decoded := html.UnescapeString(entity)
+	// The HTML decoder accepts legacy prefixes in unknown names like &notit;.
+	if len(decoded) > 1 && strings.HasSuffix(decoded, ";") {
+		return entity
+	}
+	// A decoded line break must never terminate a WebVTT cue.
+	if strings.ContainsAny(decoded, "\r\n\t") {
+		return " "
+	}
+	return decoded
+}
+
 func textCodec(codec string) bool {
 	switch strings.ToLower(strings.TrimSpace(codec)) {
 	case "srt", "subrip", "vtt", "webvtt", "ass", "ssa":

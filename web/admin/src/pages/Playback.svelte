@@ -56,7 +56,7 @@
       <Search class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-ink-3" />
       <input class="field pl-9" type="search" placeholder={t('history.search')} aria-label={t('history.search')} value={draft} oninput={(e) => onSearch(e.currentTarget.value)} />
     </div>
-    <PlaybackHistory search={q} from={range.from} to={range.to} />
+    <PlaybackHistory search={q} from={range.from} to={range.to} rolling={range.preset !== null} />
   {/if}
 </TabPanel>
 

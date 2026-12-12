@@ -16,7 +16,6 @@ import (
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/hook"
-	"github.com/xxxbrian/emby-auth-gateway/internal/adminapi"
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
@@ -56,7 +55,7 @@ func TestGatewayShutdownKeepsResourcesOpenOnMissedJoin(t *testing.T) {
 }
 
 func TestGatewayShutdownPersistsImmediateRequest(t *testing.T) {
-	app := newShutdownCLI(t, "")
+	app, _ := newShutdownCLI(t, "")
 	defer app.ClearBootstrap()
 	ready := make(chan context.Context, 1)
 	var server *http.Server
@@ -141,22 +140,10 @@ func TestGatewayFailedStartup(t *testing.T) {
 
 func testFailedStartup(t *testing.T, stallLive bool) {
 	t.Helper()
-	app := newShutdownCLI(t, writeReadyWebAssets(t))
-	original := newAdminAPIForMount
-	t.Cleanup(func() { newAdminAPIForMount = original })
+	app, runtime := newShutdownCLI(t, writeReadyWebAssets(t))
 	t.Cleanup(func() { _ = app.ClearBootstrap() })
 	building, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
-	if stallLive {
-		newAdminAPIForMount = func(cfg adminapi.Config) (*adminapi.Server, error) {
-			cfg.Telemetry.SetTranscodingProvider(func() transcode.Observation {
-				close(building)
-				<-release
-				return transcode.Observation{}
-			})
-			return original(cfg)
-		}
-	}
 	startupErr := errors.New("listener setup failed")
 	mounted, fail := make(chan http.Handler, 1), make(chan struct{})
 	app.OnServe().BindFunc(func(event *core.ServeEvent) error {
@@ -179,6 +166,11 @@ func testFailedStartup(t *testing.T, stallLive bool) {
 		t.Errorf("mount returned %d before startup failed", status)
 	}
 	if stallLive {
+		runtime.registry.SetTranscodingProvider(func() transcode.Observation {
+			close(building)
+			<-release
+			return transcode.Observation{}
+		})
 		select {
 		case <-building:
 		case <-startShutdownSSE(t, t.Context(), app, handler, httptest.NewRecorder()):
@@ -198,16 +190,18 @@ func testFailedStartup(t *testing.T, stallLive bool) {
 	}
 }
 
-func newShutdownCLI(t *testing.T, assets string) *pocketbase.PocketBase {
+func newShutdownCLI(t *testing.T, assets string) (*pocketbase.PocketBase, *gatewayRuntime) {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	t.Setenv(mediaBufferEnabledEnv, "false")
 	t.Setenv("GATEWAY_AUDIO_TRANSCODING_ENABLED", "false")
 	t.Setenv("GATEWAY_WEB_SUBTITLES_ENABLED", "false")
 	t.Setenv("GATEWAY_WEB_ASSETS_DIR", assets)
-	app := newCLIApp()
+	app := pocketbase.New()
+	runtime := bindGatewayApp(app)
+	registerSystemCommands(app)
 	app.RootCmd.SetArgs([]string{"serve", "--http=127.0.0.1:0"})
-	return app
+	return app, runtime
 }
 
 func startShutdownCLI(app *pocketbase.PocketBase) <-chan error {

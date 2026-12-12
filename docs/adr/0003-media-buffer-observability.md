@@ -154,6 +154,8 @@ Package ownership MUST be:
 
 - `internal/gateway`: controller-side sidecar, finite projection words, stream
   identity, capture-time sanitation, and bounded provider copies;
+- `internal/observe`: shared media identity text normalization at capture and
+  at DTO projection;
 - `internal/telemetry`: existing Registry boot identity accessor, bounded live
   buffer registry, dedicated media-buffer gauge ring, completion retention, and
   completion-drop accounting;

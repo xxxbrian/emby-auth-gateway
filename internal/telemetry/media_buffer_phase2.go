@@ -4,8 +4,8 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 )
 
 // These strings are the complete wire vocabulary for media-buffer telemetry.
@@ -223,35 +223,12 @@ type MediaBufferControllerSnapshot struct {
 }
 type MediaBufferControllerProvider func() MediaBufferControllerSnapshot
 
-func sanitizeMediaBufferString(v string) *string {
-	v = strings.TrimSpace(v)
-	var b strings.Builder
-	space := false
-	for _, r := range v {
-		if r == 0 || unicode.IsControl(r) {
-			continue
-		}
-		if unicode.IsSpace(r) {
-			space = b.Len() > 0
-			continue
-		}
-		if space {
-			if b.Len()+1 > 256 {
-				break
-			}
-			b.WriteByte(' ')
-			space = false
-		}
-		if b.Len()+utf8.RuneLen(r) > 256 {
-			break
-		}
-		b.WriteRune(r)
-	}
-	v = b.String()
-	if v == "" {
+func sanitizeMediaBufferString(raw string) *string {
+	value := observe.SanitizeMediaBufferIdentity(raw)
+	if value == "" {
 		return nil
 	}
-	return &v
+	return &value
 }
 func nonNegative(v int64) int64 {
 	if v < 0 {

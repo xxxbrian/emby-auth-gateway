@@ -283,7 +283,10 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 		m.enqueueLocked(j)
 	}
 	wait := j.changed
-	shouldWait := selection.Probe && j.running
+	// A probing admission waits while its job runs or while it queues behind
+	// another worker, so a request that disconnects while it waits retires its
+	// entry instead of leaving work to be dispatched after the request is gone.
+	shouldWait := selection.Probe && (j.running || m.queuedLocked(j))
 	m.mu.Unlock()
 	if shouldWait {
 		timer := time.NewTimer(m.cfg.PrepareTimeout)
@@ -300,7 +303,7 @@ func (m *Manager) Prepare(ctx context.Context, in Input, selection Selection) []
 			m.mu.Lock()
 			// A selected ready result can return immediately. Otherwise wait
 			// until the bounded job or prepare deadline completes.
-			done := !j.running
+			done := !j.running && !m.queuedLocked(j)
 			if selected != nil {
 				if t := j.tracks[*selected]; t != nil && t.state == phaseReady {
 					done = true
@@ -333,10 +336,10 @@ func (m *Manager) project(ctx context.Context, j *job, vk string, in Input, auth
 		m.mu.Unlock()
 		return nil
 	}
-	ready := make([]int, 0, len(in.Tracks))
+	ready := make([]Track, 0, len(in.Tracks))
 	for _, track := range in.Tracks {
 		if t := j.tracks[track.Index]; t != nil && t.state == phaseReady {
-			ready = append(ready, track.Index)
+			ready = append(ready, track)
 		}
 	}
 	m.mu.Unlock()
@@ -348,20 +351,14 @@ func (m *Manager) project(ctx context.Context, j *job, vk string, in Input, auth
 		scoped = authority.ValidTrack
 	}
 	allowed := make(map[int]bool, len(ready))
-	for _, index := range ready {
-		// A track the projection does not carry has no policy decision to make.
-		position := indexPosition(in.Tracks, index)
-		if position < 0 {
-			continue
-		}
-		track := in.Tracks[position]
+	for _, track := range ready {
 		if in.ValidTrack != nil && !in.ValidTrack(ctx, track) {
 			continue
 		}
 		if scoped != nil && !scoped(ctx, track) {
 			continue
 		}
-		allowed[index] = true
+		allowed[track.Index] = true
 	}
 	if ctx.Err() != nil {
 		return nil
@@ -372,17 +369,6 @@ func (m *Manager) project(ctx context.Context, j *job, vk string, in Input, auth
 		return nil
 	}
 	return m.readyLocked(j, in, allowed)
-}
-
-// indexPosition locates a stream index in the input's track list; -1 means the
-// projection does not carry it, so no policy decision can be attributed to it.
-func indexPosition(tracks []Track, index int) int {
-	for i, track := range tracks {
-		if track.Index == index {
-			return i
-		}
-	}
-	return -1
 }
 
 // Once actual playback owns this source, its earlier detail/negotiation
@@ -402,50 +388,24 @@ func (m *Manager) adoptPreviewsLocked(j *job, actualKey string, in Input, retire
 			}
 		}
 	}
-	if !retired || j.cancel == nil {
+	actual := j.viewers[actualKey]
+	if !retired || selectedInput(actual) {
 		return
 	}
-	// Explicit Off must not inherit preview-only work. Another owner with an
-	// explicit track selection needs the run finished, and a peer already
-	// admitted with Probe=true keeps its ordinary document probes alive even
-	// without a selection. A ready-only projection is not an owner, and the
-	// adopting playback is never its own peer: the gateway negotiates
-	// PlaybackInfo with Probe=true, so counting it would always keep the retired
-	// preview alive.
-	for key, v := range j.viewers {
-		if key == actualKey || v.passive {
-			continue
-		}
-		if selectedInput(v) || v.probe {
-			return
-		}
-	}
-	j.cancel()
+	// Off inherits the preview's grants, but only another owner may keep
+	// its running or queued preparation alive.
+	actual.passive = true
+	m.releaseLocked(j)
 }
 
-// retirePassiveLocked releases the ready-only projection this stop belongs to,
-// so a passive entry cannot outlive its own playback. Other viewers keep their
-// own leases; abandoned ones expire through maintenance.
-func (m *Manager) retirePassiveLocked(j *job, owner, playbackID string) {
-	key := viewerKey(owner, playbackID)
-	v := j.viewers[key]
-	if v == nil || !v.passive {
-		return
-	}
-	delete(j.viewers, key)
-}
-
-// releaseLocked retires one viewer's admissions on a job and settles what that
-// leaves behind. Other owners and ready-only leases keep the job alive; the last
-// owner leaving converts only unfinished work to a cancellation, so completed
-// results and established failures keep their own state.
-func (m *Manager) releaseLocked(j *job, owner, playbackID string) {
-	m.retirePassiveLocked(j, owner, playbackID)
+// releaseLocked cancels unfinished work after the last owner leaves. Ready
+// grants and existing failures retain their status.
+func (m *Manager) releaseLocked(j *job) {
 	if hasAdmissionLocked(j) {
 		return
 	}
 	for _, t := range j.tracks {
-		if t.state == phaseReady || t.state != phaseUnknown && t.state != phaseProbing {
+		if t.state != phaseUnknown && t.state != phaseProbing {
 			continue
 		}
 		t.state, t.reason, t.checked, t.demand = phaseUnavailable, reasonViewerLeft, time.Now(), false
@@ -481,7 +441,7 @@ func (m *Manager) cancelPrepare(err error, j *job, key string, current, previous
 		return
 	}
 	delete(j.viewers, key)
-	m.releaseLocked(j, current.input.Owner, current.input.PlaybackID)
+	m.releaseLocked(j)
 }
 
 func (m *Manager) readyLocked(j *job, in Input, allowed map[int]bool) []Ready {
@@ -536,17 +496,23 @@ func (m *Manager) signalLocked(j *job) {
 	j.updated = time.Now()
 }
 
+// queuedLocked reports whether j waits in the dispatch queue, which is the
+// state in which an obsolete admission can occupy capacity without a run.
+func (m *Manager) queuedLocked(j *job) bool {
+	for _, queued := range m.queue {
+		if queued == j {
+			return true
+		}
+	}
+	return false
+}
+
 // enqueueLocked records that j wants a worker and starts one if capacity is
 // free. A job stays queued only while every worker is busy, so releasing one
 // run always admits the oldest waiting job.
 func (m *Manager) enqueueLocked(j *job) {
-	if j.running || !m.wantsWorkLocked(j) {
+	if j.running || m.queuedLocked(j) || !m.wantsWorkLocked(j) {
 		return
-	}
-	for _, queued := range m.queue {
-		if queued == j {
-			return
-		}
 	}
 	m.queue = append(m.queue, j)
 	m.dispatchLocked()
@@ -667,7 +633,7 @@ func (m *Manager) run(ctx context.Context, j *job) {
 	m.mu.Unlock()
 	probes := 0
 	for _, index := range indices {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || probes >= 4 {
 			return
 		}
 		m.mu.Lock()
@@ -675,30 +641,16 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		// A track without an owning admission that carries it is skipped, not
 		// fatal for the pass: a later track may still belong to another owner.
 		in, ok := m.inputLocked(j, index, false)
-		if !ok {
+		if !ok || !t.phaseWantsProbe() {
 			m.mu.Unlock()
 			continue
 		}
-		probe := t.demand || t.state == phaseUnknown || t.state != phaseReady && time.Since(t.checked) >= retryDelay || t.state == phaseReady && time.Since(t.checked) >= probeLifetime
-		// A selection that arrived before this attempt is consumed by it; one
-		// that arrives during the fetch leaves demand set for the follow-up.
-		demanded := t.demand
+		// A selection during the fetch requests a retry only if this attempt fails.
 		t.demand = false
-		if probe {
-			t.state = phaseProbing
-			t.reason = ""
-			m.signalLocked(j)
-		}
+		t.state = phaseProbing
+		t.reason = ""
+		m.signalLocked(j)
 		m.mu.Unlock()
-		if !probe {
-			continue
-		}
-		if probes >= 4 {
-			m.mu.Lock()
-			t.state = phaseUnknown
-			m.mu.Unlock()
-			continue
-		}
 		if !textCodec(t.track.Codec) || in.Fetch == nil {
 			m.failed(j, t, "unsupported")
 			continue
@@ -714,18 +666,8 @@ func (m *Manager) run(ctx context.Context, j *job) {
 			err = ErrUnavailable
 		}
 		cancel()
-		m.mu.Lock()
-		late := t.demand && demanded
-		m.mu.Unlock()
 		if err != nil {
-			// A selection that arrived during this fetch is still owed its own
-			// attempt, so the follow-up retries instead of waiting out the
-			// backoff this failure would otherwise start.
-			if late {
-				m.failedDemanded(j, t, "upstream_unavailable")
-			} else {
-				m.failed(j, t, "upstream_unavailable")
-			}
+			m.failed(j, t, "upstream_unavailable")
 			continue
 		}
 		if len(data) == 0 {
@@ -787,27 +729,37 @@ func hasTrack(in Input, index int) bool {
 	return false
 }
 
-// failedDemanded records a retryable failure for a track a viewer had just
-// selected, leaving it eligible for the immediate follow-up attempt.
-func (m *Manager) failedDemanded(j *job, t *trackState, reason string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	t.state, t.reason, t.checked, t.demand = phaseUnavailable, reason, time.Time{}, true
-	m.signalLocked(j)
-}
-
 func (m *Manager) failed(j *job, t *trackState, reason string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.settleAbandonedLocked(j, t) {
+		return
+	}
 	t.state = phaseUnavailable
 	t.reason = reason
 	t.checked = time.Now()
 	m.signalLocked(j)
 }
 
+// A late worker result must preserve the cancellation recorded when the
+// last owner of this track left, even if other tracks still have owners.
+func (m *Manager) settleAbandonedLocked(j *job, t *trackState) bool {
+	if m.closed {
+		return false
+	}
+	if _, owned := m.inputLocked(j, t.track.Index, false); owned {
+		return false
+	}
+	if t.state == phaseUnknown || t.state == phaseProbing {
+		t.state, t.reason, t.checked, t.demand = phaseUnavailable, reasonViewerLeft, time.Now(), false
+		m.signalLocked(j)
+	}
+	return true
+}
+
 func (m *Manager) publish(ctx context.Context, j *job, t *trackState, key string, data []byte, format string, cues int) {
 	m.mu.Lock()
-	canceled := m.closed || ctx.Err() != nil || len(j.viewers) == 0
+	canceled := m.closed || ctx.Err() != nil || !hasAdmissionLocked(j)
 	m.mu.Unlock()
 	var putErr error
 	if !canceled {
@@ -817,7 +769,10 @@ func (m *Manager) publish(ctx context.Context, j *job, t *trackState, key string
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if canceled || m.closed || ctx.Err() != nil || len(j.viewers) == 0 {
+	if canceled || m.closed || ctx.Err() != nil || !hasAdmissionLocked(j) {
+		if m.settleAbandonedLocked(j, t) {
+			return
+		}
 		t.state = phaseUnavailable
 		t.reason = reasonStopped
 		t.checked = time.Now()
@@ -829,6 +784,7 @@ func (m *Manager) publish(ctx context.Context, j *job, t *trackState, key string
 		t.reason = reasonCacheUnusable
 	} else {
 		t.state = phaseReady
+		t.demand = false
 		t.reason = ""
 		t.artifact = key
 		t.format = format
@@ -898,7 +854,7 @@ func (m *Manager) endLocked(owner, playbackID string) {
 			continue
 		}
 		delete(j.viewers, key)
-		m.releaseLocked(j, owner, playbackID)
+		m.releaseLocked(j)
 	}
 	m.pruneLocked()
 	for id, g := range m.grants {

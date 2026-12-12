@@ -181,7 +181,7 @@ test('original Emby Web converts audio, seeks, switches tracks, and exposes isol
   const current = await jobs();
   expect(current.items.find(j => j.id === switchedID)?.playback_id).toBe(initialID);
   await expectRetiredSegment(initialID);
-  await admin.goto(`${base}/admin/#/transcoding?job=${switchedID}&boot=${current.boot_id}`);
+  await admin.goto(`${base}/admin/#/performance?tab=transcoding&job=${switchedID}&boot=${current.boot_id}`);
   await expect(admin.getByRole('region', { name: 'Conversion task details' })).toBeVisible();
   await expect(admin.getByText('Generation progress, not watched progress', { exact: true })).toBeVisible();
   await admin.screenshot({ path: testInfo.outputPath('admin-transcoding-desktop.png'), fullPage: true });

@@ -132,6 +132,7 @@ func splitFragments(r io.Reader, spec runSpec) error {
 	var current *cacheWriter
 	index := -1
 	var moof []byte
+	ordinal := 0
 	defer func() {
 		if current != nil {
 			current.abort()
@@ -215,6 +216,7 @@ func splitFragments(r io.Reader, spec runSpec) error {
 					}
 				}
 				index = next
+				ordinal = 0
 				if index >= spec.Start {
 					current, err = spec.Writer(index)
 					if err != nil {
@@ -223,10 +225,13 @@ func splitFragments(r io.Reader, spec runSpec) error {
 				}
 			}
 			moof = append(header, b...)
-			// Fragment sequence numbers are stable across regenerated intervals.
+			// Number fragments from one within each segment. A sparse keyframe
+			// index can map several fragments to the same cut, but emission order
+			// stays stable when a different preroll regenerates the segment.
+			ordinal++
 			_ = walkBoxes(b, func(box mp4Box) error {
 				if box.kind == "mfhd" && len(box.data) >= 8 {
-					binary.BigEndian.PutUint32(box.data[4:], uint32(spec.Timeline.Segment(pts)+1))
+					binary.BigEndian.PutUint32(box.data[4:], uint32(ordinal))
 				}
 				return nil
 			})

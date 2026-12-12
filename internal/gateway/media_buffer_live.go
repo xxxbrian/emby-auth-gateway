@@ -1,12 +1,10 @@
 package gateway
 
 import (
-	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
@@ -36,12 +34,6 @@ func newMediaBufferClock() *mediaBufferClock {
 	return &mediaBufferClock{origin: time.Now()}
 }
 
-func newFakeMediaBufferClock(origin time.Time, initialMS int64) *mediaBufferClock {
-	value := &atomic.Int64{}
-	value.Store(initialMS)
-	return &mediaBufferClock{origin: origin.UTC(), fakeMS: value}
-}
-
 func (c *mediaBufferClock) nowMS() int64 {
 	if c == nil {
 		return 0
@@ -55,12 +47,6 @@ func (c *mediaBufferClock) nowMS() int64 {
 		return 0
 	}
 	return ms
-}
-
-func (c *mediaBufferClock) advance(delta time.Duration) {
-	if c != nil && c.fakeMS != nil {
-		c.fakeMS.Add(delta.Milliseconds())
-	}
 }
 
 type mediaBufferLiveIdentity struct {
@@ -107,13 +93,13 @@ func newMediaBufferLiveState(identity mediaBufferLiveIdentity, clock *mediaBuffe
 	if clock == nil {
 		clock = newMediaBufferClock()
 	}
-	identity.BootID = sanitizeMediaBufferIdentity(identity.BootID)
-	identity.UserID = sanitizeMediaBufferIdentity(identity.UserID)
-	identity.Username = sanitizeMediaBufferIdentity(identity.Username)
-	identity.Device = sanitizeMediaBufferIdentity(identity.Device)
-	identity.ItemID = sanitizeMediaBufferIdentity(identity.ItemID)
-	identity.SourceRef = sanitizeMediaBufferIdentity(identity.SourceRef)
-	identity.MediaMode = sanitizeMediaBufferIdentity(identity.MediaMode)
+	identity.BootID = observe.SanitizeMediaBufferIdentity(identity.BootID)
+	identity.UserID = observe.SanitizeMediaBufferIdentity(identity.UserID)
+	identity.Username = observe.SanitizeMediaBufferIdentity(identity.Username)
+	identity.Device = observe.SanitizeMediaBufferIdentity(identity.Device)
+	identity.ItemID = observe.SanitizeMediaBufferIdentity(identity.ItemID)
+	identity.SourceRef = observe.SanitizeMediaBufferIdentity(identity.SourceRef)
+	identity.MediaMode = observe.SanitizeMediaBufferIdentity(identity.MediaMode)
 	now := clock.nowMS()
 	state := &mediaBufferLiveState{identity: identity, clock: clock, startedAt: clock.origin.UTC()}
 	state.lifecycle.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferLifecycleStarting), now))
@@ -121,42 +107,6 @@ func newMediaBufferLiveState(identity mediaBufferLiveIdentity, clock *mediaBuffe
 	state.consumer.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferConsumerIdle), now))
 	state.blocker.Store(packMediaBufferTimed(uint8(telemetry.MediaBufferBlockerNone), now))
 	return state
-}
-
-func sanitizeMediaBufferIdentity(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	var builder strings.Builder
-	if len(value) < 256 {
-		builder.Grow(len(value))
-	} else {
-		builder.Grow(256)
-	}
-	space := false
-	for _, r := range value {
-		if unicode.IsSpace(r) {
-			space = builder.Len() > 0
-			continue
-		}
-		if r == 0 || unicode.IsControl(r) {
-			continue
-		}
-		if space {
-			if builder.Len()+1 > 256 {
-				break
-			}
-			builder.WriteByte(' ')
-			space = false
-		}
-		size := utf8.RuneLen(r)
-		if size < 0 || builder.Len()+size > 256 {
-			break
-		}
-		builder.WriteRune(r)
-	}
-	return builder.String()
 }
 
 func packMediaBufferAllocation(targetBytes, ownedBytes, debtBytes int64) uint64 {
@@ -257,13 +207,6 @@ func (s *mediaBufferLiveState) MediaBufferLiveBytes() (bytesRead, bytesWritten i
 	return s.fallbackRead.Load(), s.fallbackSent.Load()
 }
 
-func (s *mediaBufferLiveState) completedAt() time.Time {
-	if s == nil || s.clock == nil {
-		return time.Time{}
-	}
-	return s.completedAtMS(s.clock.nowMS())
-}
-
 func (s *mediaBufferLiveState) completedAtMS(now int64) time.Time {
 	return s.clock.origin.Add(time.Duration(now) * time.Millisecond).UTC()
 }
@@ -289,13 +232,6 @@ func (s *mediaBufferLiveState) byteFallbacks() (read, written *atomic.Int64) {
 	return &s.fallbackRead, &s.fallbackSent
 }
 
-func (s *mediaBufferLiveState) projectAllocation(target, owned, debt int64) {
-	if s == nil || s.terminal.Load() {
-		return
-	}
-	s.projectAllocationPreTerminal(target, owned, debt)
-}
-
 func (s *mediaBufferLiveState) projectAllocationPreTerminal(target, owned, debt int64) {
 	word := packMediaBufferAllocation(target, owned, debt)
 	if s.allocation.Load() == word {
@@ -304,13 +240,6 @@ func (s *mediaBufferLiveState) projectAllocationPreTerminal(target, owned, debt 
 	s.allocation.Store(word)
 	updateMediaBufferPeak(&s.peakOwned, owned)
 	updateMediaBufferPeak(&s.peakDebt, debt)
-}
-
-func (s *mediaBufferLiveState) projectBlocker(blocker telemetry.MediaBufferAllocationBlocker) {
-	if s == nil || s.terminal.Load() {
-		return
-	}
-	s.projectBlockerPreTerminal(blocker)
 }
 
 func (s *mediaBufferLiveState) projectBlockerPreTerminal(blocker telemetry.MediaBufferAllocationBlocker) {
@@ -435,13 +364,6 @@ func (s *mediaBufferLiveState) finishConsumerWait(state telemetry.MediaBufferCon
 	}
 }
 
-func (s *mediaBufferLiveState) setQueued(bytes int64) {
-	if s == nil || s.terminal.Load() {
-		return
-	}
-	s.setQueuedPreTerminal(bytes)
-}
-
 func (s *mediaBufferLiveState) setQueuedPreTerminal(bytes int64) {
 	s.queued.Store(bytes)
 	if bytes > 0 {
@@ -449,25 +371,11 @@ func (s *mediaBufferLiveState) setQueuedPreTerminal(bytes int64) {
 	}
 }
 
-func (s *mediaBufferLiveState) setWriting(bytes int64) {
-	if s == nil || s.terminal.Load() {
-		return
-	}
-	s.setWritingPreTerminal(bytes)
-}
-
 func (s *mediaBufferLiveState) setWritingPreTerminal(bytes int64) {
 	s.writing.Store(bytes)
 	if bytes > 0 {
 		updateMediaBufferPeak(&s.peakWriting, bytes)
 	}
-}
-
-func (s *mediaBufferLiveState) markTerminal() {
-	if s == nil {
-		return
-	}
-	s.markTerminalAt(s.clock.nowMS())
 }
 
 func (s *mediaBufferLiveState) markTerminalAt(now int64) {

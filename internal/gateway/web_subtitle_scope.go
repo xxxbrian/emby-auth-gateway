@@ -6,8 +6,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 )
+
+// Only the projection context carries this key. Workers start from the
+// manager context and caption delivery starts from a new HTTP request.
+type subtitleProjectionKey struct{}
 
 // webSubtitleScope shares verified authorization inside one subtitle
 // projection so a multi-source response reads the session, runtime and rules
@@ -15,19 +20,20 @@ import (
 // caption delivery run their own checks.
 type webSubtitleScope struct {
 	server  *Server
-	session Session
+	session domain.Session
 	mu      sync.Mutex
-	runtime *UpstreamRuntime
+	runtime *domain.UpstreamRuntime
 	// runtimeErr remembers a failed runtime load for this projection so a
 	// denial cannot flip to an allowance later in the same response.
-	runtimeErr error
-	rules      []RouteRule
-	rulesErr   error
+	runtimeErr  error
+	rules       []routepolicy.Rule
+	rulesErr    error
+	pathAllowed map[string]bool
 	// checked and valid cache the session read for this projection only.
 	checked, valid bool
 }
 
-func (s *Server) newWebSubtitleScope(session *Session) *webSubtitleScope {
+func (s *Server) newWebSubtitleScope(session *domain.Session) *webSubtitleScope {
 	if s == nil || session == nil {
 		return nil
 	}
@@ -59,12 +65,26 @@ func (sc *webSubtitleScope) allowsTrack(ctx context.Context, captured upstreamRe
 	if sc == nil || path == "" || ctx.Err() != nil {
 		return false
 	}
-	decision, err := sc.server.store.CheckPathPolicy(ctx, http.MethodGet, path)
-	if err != nil || !decision.Allowed {
+	if !sc.allowPath(ctx, path) {
 		return false
 	}
 	current, err := sc.route(ctx, path)
 	return err == nil && sameSubtitleBinding(current, captured)
+}
+
+func (sc *webSubtitleScope) allowPath(ctx context.Context, path string) bool {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if allowed, ok := sc.pathAllowed[path]; ok {
+		return allowed
+	}
+	decision, err := sc.server.policy.CheckPathPolicy(ctx, http.MethodGet, path)
+	if sc.pathAllowed == nil {
+		sc.pathAllowed = make(map[string]bool)
+	}
+	allowed := err == nil && decision.Allowed
+	sc.pathAllowed[path] = allowed
+	return allowed
 }
 
 // sessionValid reads the session once per projection.
@@ -74,7 +94,7 @@ func (sc *webSubtitleScope) sessionValid(ctx context.Context) bool {
 	if sc.checked {
 		return sc.valid
 	}
-	session, err := sc.server.store.FindSessionByTokenHash(ctx, sc.session.GatewayTokenHash)
+	session, err := sc.server.auth.FindSessionByTokenHash(ctx, sc.session.GatewayTokenHash)
 	sc.valid = err == nil && session != nil && session.Active(time.Now().UTC()) && session.GatewayUserID == sc.session.GatewayUserID
 	sc.checked = true
 	return sc.valid
@@ -83,13 +103,13 @@ func (sc *webSubtitleScope) sessionValid(ctx context.Context) bool {
 // loadRuntime loads the runtime once per projection. A failure is remembered
 // too: retrying it would let an early source be denied and a later one allowed
 // inside the same response.
-func (sc *webSubtitleScope) loadRuntime(ctx context.Context) (*UpstreamRuntime, error) {
+func (sc *webSubtitleScope) loadRuntime(ctx context.Context) (*domain.UpstreamRuntime, error) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if sc.runtime != nil || sc.runtimeErr != nil {
 		return sc.runtime, sc.runtimeErr
 	}
-	runtime, err := sc.server.store.LoadDefaultUpstreamRuntime(ctx)
+	runtime, err := sc.server.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		sc.runtimeErr = err
 		return nil, err
@@ -107,11 +127,11 @@ func (sc *webSubtitleScope) route(ctx context.Context, path string) (upstreamReq
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if sc.rules == nil && sc.rulesErr == nil {
-		rules, err := sc.server.store.ListRouteRules(ctx)
+		rules, err := sc.server.policy.ListRouteRules(ctx)
 		if err != nil {
 			sc.rulesErr = err
 		} else if rules == nil {
-			sc.rules = []RouteRule{}
+			sc.rules = []routepolicy.Rule{}
 		} else {
 			sc.rules = rules
 		}

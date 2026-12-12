@@ -11,12 +11,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
 type audioSourceAccess struct {
 	server        *Server
-	session       Session
+	session       domain.Session
 	publicBase    string
 	upstream      upstreamRequestSnapshot
 	token, itemID string
@@ -41,7 +42,7 @@ func (s *Server) newAudioSourceAccess(rw proxyRewriter, itemID string, media tra
 }
 
 func (a *audioSourceAccess) valid(ctx context.Context) bool {
-	session, err := a.server.store.FindSessionByTokenHash(ctx, a.session.GatewayTokenHash)
+	session, err := a.server.auth.FindSessionByTokenHash(ctx, a.session.GatewayTokenHash)
 	return err == nil && session.Active(time.Now().UTC())
 }
 
@@ -108,7 +109,7 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 				}
 			}
 		}
-		decision, err := a.server.store.CheckPathPolicy(ctx, http.MethodGet, parsed.Path)
+		decision, err := a.server.policy.CheckPathPolicy(ctx, http.MethodGet, parsed.Path)
 		if err != nil || !decision.Allowed {
 			return nil, nil, transcode.ErrSource
 		}

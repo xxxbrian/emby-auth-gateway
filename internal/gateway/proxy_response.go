@@ -114,9 +114,6 @@ func (s *Server) abortProxyBody(ex *proxyExchange, err error) {
 	if ctx.Err() != nil || errors.As(err, &writeErr) {
 		panic(http.ErrAbortHandler)
 	}
-	if s.meter != nil {
-		s.meter.NoteError()
-	}
 	message := "backend response read failed"
 	if errors.Is(err, errInvalidImageBody) {
 		message = errInvalidImageBody.Error()

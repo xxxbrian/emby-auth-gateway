@@ -11,9 +11,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
-func newPersonalTestStore(t *testing.T, handler http.HandlerFunc, states ...PlaybackState) *MemoryStore {
+func newPersonalTestStore(t *testing.T, handler http.HandlerFunc, states ...domain.PlaybackState) *MemoryStore {
 	t.Helper()
 	backend := httptest.NewServer(handler)
 	t.Cleanup(backend.Close)
@@ -29,7 +31,7 @@ func newPersonalTestStore(t *testing.T, handler http.HandlerFunc, states ...Play
 	return store
 }
 
-func newPersonalTestServer(t *testing.T, handler http.HandlerFunc, states ...PlaybackState) *Server {
+func newPersonalTestServer(t *testing.T, handler http.HandlerFunc, states ...domain.PlaybackState) *Server {
 	t.Helper()
 	return NewServer(Config{GatewayBasePath: "/emby"}, newPersonalTestStore(t, handler, states...))
 }
@@ -55,7 +57,7 @@ func checkPersonalPage(t *testing.T, server *Server, path string, start, wantCou
 	}
 }
 
-func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, states ...PlaybackState) (*Server, *MemoryStore, func() []int) {
+func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, states ...domain.PlaybackState) (*Server, *MemoryStore, func() []int) {
 	t.Helper()
 	var startsMu sync.Mutex
 	var starts []int
@@ -74,6 +76,41 @@ func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, 
 	}
 }
 
+func TestFullLibraryPersonalListsResolveByID(t *testing.T) {
+	t.Parallel()
+	upstream := func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if query.Get("Ids") != "film" || query.Has("Filters") || query.Has("IsFavorite") || query.Has("IsPlayed") {
+			t.Errorf("unexpected upstream query %v", query)
+		}
+		items := []map[string]any{{"Id": "film", "Type": "Movie", "Name": "film"}}
+		// The observed origin returns an empty page for untyped recursive ID lookups.
+		if strings.EqualFold(firstQueryValueFold(query, "Recursive"), "true") &&
+			firstQueryValueFold(query, "IncludeItemTypes") == "" {
+			items = items[:0]
+		}
+		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
+	}
+	for _, tc := range []struct {
+		path  string
+		state domain.PlaybackState
+	}{
+		{"Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie&SortBy=SortName&Fields=Overview&Limit=24", domain.PlaybackState{IsFavorite: true}},
+		{"Items?IsFavorite=true&recursive=True&SearchTerm=film", domain.PlaybackState{IsFavorite: true}},
+		{"Items?IsPlayed=true&IncludeItemTypes=Movie&Recursive=true", domain.PlaybackState{Played: true}},
+		{"Items/Resume?Recursive=true", domain.PlaybackState{PlaybackPositionTicks: 200000000}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			tc.state.ItemID, tc.state.ItemType = "film", "Movie"
+			server := newPersonalTestServer(t, upstream, tc.state)
+			items, total, _ := getPersonalPage(t, server, "/Users/gateway-user/"+tc.path)
+			if total != 1 || !slices.Equal(itemIDsFromResponse(items), []string{"film"}) {
+				t.Errorf("returned %v, total %d", items, total)
+			}
+		})
+	}
+}
+
 func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T) {
 	t.Parallel()
 
@@ -84,9 +121,9 @@ func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T
 		"charlie": "2022-01-01T00:00:00Z",
 		"outside": "2025-01-01T00:00:00Z",
 	}
-	states := make([]PlaybackState, 0, len(createdDates))
+	states := make([]domain.PlaybackState, 0, len(createdDates))
 	for id := range createdDates {
-		states = append(states, PlaybackState{ItemID: id, ItemType: "Movie", IsFavorite: true})
+		states = append(states, domain.PlaybackState{ItemID: id, ItemType: "Movie", IsFavorite: true})
 	}
 	server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -145,10 +182,10 @@ func TestPersonalLocalPageBackfillsWithinResolutionWindow(t *testing.T) {
 		t.Run(endpoint, func(t *testing.T) {
 			t.Parallel()
 			var requested atomic.Int32
-			states := make([]PlaybackState, personalIDBatchLimit+20)
+			states := make([]domain.PlaybackState, personalIDBatchLimit+20)
 			seenAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 			for index := range states {
-				states[index] = PlaybackState{
+				states[index] = domain.PlaybackState{
 					ItemID: strconv.Itoa(index), ItemType: "Movie", ItemName: "Stored title", Fingerprint: "v1:type=movie",
 					PlaybackPositionTicks: 10, IsFavorite: true, LastSeenAt: &seenAt, UpdatedAt: seenAt.Add(-time.Duration(index) * time.Second),
 				}
@@ -186,7 +223,7 @@ func TestPersonalLocalPageBackfillsWithinResolutionWindow(t *testing.T) {
 			if count := requested.Load(); count != 3 {
 				t.Errorf("fully projected %d IDs, want 3 across two pages", count)
 			}
-			for _, original := range []PlaybackState{states[0], states[2], states[len(states)-1]} {
+			for _, original := range []domain.PlaybackState{states[0], states[2], states[len(states)-1]} {
 				after, err := store.FindPlaybackState(t.Context(), "u1", original.ItemID)
 				if err != nil || after.OrphanedAt != nil || after.ItemName != original.ItemName || !after.LastSeenAt.Equal(seenAt) {
 					t.Errorf("out-of-scope row %s was modified: %+v, err = %v", original.ItemID, after, err)
@@ -210,9 +247,9 @@ func TestPersonalPageResolutionWork(t *testing.T) {
 		t.Run(test.endpoint+strconv.Itoa(test.candidates)+"/live="+strconv.Itoa(test.live), func(t *testing.T) {
 			t.Parallel()
 			var calls, requested, projected atomic.Int32
-			states := make([]PlaybackState, test.candidates)
+			states := make([]domain.PlaybackState, test.candidates)
 			for index := range states {
-				states[index] = PlaybackState{
+				states[index] = domain.PlaybackState{
 					ItemID: strconv.Itoa(index), ItemType: "Movie", PlaybackPositionTicks: 100, IsFavorite: true,
 					UpdatedAt: time.Unix(int64(test.candidates-index), 0),
 				}
@@ -263,9 +300,9 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 		all[i] = map[string]any{"Id": "movie-" + strconv.Itoa(i), "Name": "Movie " + strconv.Itoa(i), "Type": "Movie"}
 	}
 	all[0]["Path"] = "/movie-0"
-	states := make([]PlaybackState, playedCount)
+	states := make([]domain.PlaybackState, playedCount)
 	for i := range playedCount {
-		states[i] = PlaybackState{ItemID: "movie-" + strconv.Itoa(i), ItemType: "Movie", Played: true}
+		states[i] = domain.PlaybackState{ItemID: "movie-" + strconv.Itoa(i), ItemType: "Movie", Played: true}
 	}
 	var catalogTotal atomic.Int32
 	catalogTotal.Store(totalMovies)
@@ -295,7 +332,7 @@ func TestNegativeDeepPageAndCursorSkipKnownExclusions(t *testing.T) {
 	if nextStarts := checkPage(2100, playedCount, "movie-2200", "movie-2299"); len(nextStarts) < 2 || nextStarts[0] != 2200 || nextStarts[1] != 0 {
 		t.Fatalf("backend starts after upstream total change = %v, want cursor probe followed by restart", nextStarts)
 	}
-	if _, err := store.UpdatePlaybackState(t.Context(), "u1", "movie-0", func(state *PlaybackState) {
+	if _, err := store.UpdatePlaybackState(t.Context(), "u1", "movie-0", func(state *domain.PlaybackState) {
 		state.Fingerprint = "v1:path=" + identityDigest("/replaced-movie-0") + "&type=movie"
 	}); err != nil {
 		t.Fatal(err)
@@ -330,14 +367,14 @@ func TestNegativeUnplayedTotalAcrossCursorPages(t *testing.T) {
 
 	const movies, series = 5, 3
 	catalog := make([]map[string]any, movies+series)
-	states := make([]PlaybackState, series)
+	states := make([]domain.PlaybackState, series)
 	for index := range movies {
 		catalog[index] = map[string]any{"Id": "movie-" + strconv.Itoa(index), "Type": "Movie"}
 	}
 	for index := range series {
 		showID := "show-" + strconv.Itoa(index)
 		catalog[movies+index] = map[string]any{"Id": showID, "Type": "Series", "RecursiveItemCount": 1}
-		states[index] = PlaybackState{ItemID: "episode-" + showID, ItemType: "Episode", SeriesID: showID, Played: true}
+		states[index] = domain.PlaybackState{ItemID: "episode-" + showID, ItemType: "Episode", SeriesID: showID, Played: true}
 	}
 	server, _, requestedStarts := newPersonalPagingTestServer(t, func() []map[string]any { return catalog }, states...)
 	const path = "/Users/gateway-user/Items?IsUnplayed=true&IncludeItemTypes=Movie,Series&Limit=5&StartIndex="
@@ -377,7 +414,7 @@ func TestNegativeScanStopsAtFetchBoundOrCancellation(t *testing.T) {
 				writeTestJSON(w, map[string]any{
 					"Items": []any{map[string]any{"Id": q.Get("StartIndex"), "Type": "Movie"}}, "TotalRecordCount": 6000,
 				})
-			}, PlaybackState{ItemID: "0", ItemType: "Movie", Played: true})
+			}, domain.PlaybackState{ItemID: "0", ItemType: "Movie", Played: true})
 			resp := httptest.NewRecorder()
 			const target = "/emby/Users/gateway-user/Items?api_key=gateway-token&IsPlayed=false&StartIndex=5000&Limit=1"
 			server.ServeHTTP(resp, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
@@ -401,7 +438,7 @@ func TestResumeDistinguishesUpstreamFailureFromEmptyResult(t *testing.T) {
 		default:
 			writeTestJSON(w, map[string]any{"Items": []any{}, "TotalRecordCount": 0})
 		}
-	}, PlaybackState{ItemID: "missing-1", ItemType: "Movie", PlaybackPositionTicks: 1200})
+	}, domain.PlaybackState{ItemID: "missing-1", ItemType: "Movie", PlaybackPositionTicks: 1200})
 	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
 	const path = "/Users/gateway-user/Items/Resume"

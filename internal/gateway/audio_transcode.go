@@ -265,21 +265,23 @@ func writeAudioError(w http.ResponseWriter, err error) {
 	writeJSON(w, status, map[string]string{"error": code, "message": code})
 }
 
-func (s *Server) noteAudioPlayback(ex *proxyExchange, details playbackDetails) (string, bool) {
+func (s *Server) noteAudioPlayback(ex *proxyExchange, details playbackDetails) (string, bool, bool) {
 	session := ex.session
 	playID := details.PlaySessionID
 	if s.cfg.Transcoder == nil {
-		return "", false
+		return "", false, false
 	}
 	if details.ItemID != "" && ex.route.playbackEvent != "stopped" {
 		directPlayStart := ex.route.playbackEvent == "playing" && (details.PlayMethod == "DirectPlay" || details.PlayMethod == "DirectStream")
 		s.cfg.Transcoder.RetireSuperseded(session.GatewayTokenHash, details.ItemID, playID, directPlayStart)
 	}
 	if !strings.HasPrefix(playID, "eag-") {
-		return "", false
+		// A supplied upstream identifier explicitly ends any conversion
+		// association; only its presence is reported, never the value.
+		return "", false, playID != ""
 	}
 	if !s.cfg.Transcoder.OwnsItem(session.GatewayTokenHash, playID, details.ItemID) {
-		return "", false
+		return "", false, false
 	}
 	var position *int64
 	if details.HasPositionTicks {
@@ -289,7 +291,7 @@ func (s *Server) noteAudioPlayback(ex *proxyExchange, details playbackDetails) (
 	s.cfg.Transcoder.NotePlayback(session.GatewayTokenHash, playID, position, details.IsPaused)
 	if ex.route.playbackEvent == "stopped" {
 		s.cfg.Transcoder.End(session.GatewayTokenHash, playID)
-		return playID, false
+		return playID, false, false
 	}
-	return playID, details.IsPaused != nil && *details.IsPaused
+	return playID, details.IsPaused != nil && *details.IsPaused, false
 }

@@ -124,15 +124,16 @@ func TestCountedIOInvalidAndShortWriteParity(t *testing.T) {
 	}
 }
 
-func TestCountEgressWriteFailureCountsOneError(t *testing.T) {
+func TestCountEgressWriteFailureIsReportedAndCountsNoBytes(t *testing.T) {
 	meter := telemetry.NewByteMeter()
-	w := &countedFailureWriter{err: errors.New("write failed")}
+	writeErr := errors.New("write failed")
+	w := &countedFailureWriter{err: writeErr}
 
-	if _, err := countEgressWrite(w, meter, nil, []byte("payload")); err == nil {
-		t.Fatal("expected write error")
+	if _, err := countEgressWrite(w, meter, nil, []byte("payload")); !errors.Is(err, writeErr) {
+		t.Fatalf("write error = %v, want %v", err, writeErr)
 	}
-	if got := meter.ErrorTotal(); got != 1 {
-		t.Fatalf("errors=%d want 1", got)
+	if in, out := meter.Totals(); in != 0 || out != 0 {
+		t.Fatalf("failed write counted bytes in=%d out=%d", in, out)
 	}
 }
 
@@ -196,12 +197,13 @@ func TestCommittedProxyCopyFailure(t *testing.T) {
 			if writer.Code != status {
 				t.Errorf("committed status = %d, want %d", writer.Code, status)
 			}
+			// Failed bodies are audited once; the meter keeps only forwarded bytes.
 			var want uint64
 			if tc.readErr != nil && !tc.canceled || tc.payload != "" {
 				want = 1
 			}
-			if errors, audits := meter.ErrorTotal(), len(store.AuditLogs); errors != want || audits != int(want) {
-				t.Fatalf("meter errors/audits = %d/%d, want %d/%d", errors, audits, want, want)
+			if audits := len(store.AuditLogs); audits != int(want) {
+				t.Fatalf("audits = %d, want %d", audits, want)
 			}
 			if want != 0 && (store.AuditLogs[0].Event != "proxy_read_failed" || store.AuditLogs[0].Status != http.StatusBadGateway ||
 				store.AuditLogs[0].Path != "/Items/[redacted]/Images/Primary" || store.AuditLogs[0].GatewayUserID != ex.session.GatewayUserID ||

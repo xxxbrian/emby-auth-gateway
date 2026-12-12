@@ -91,11 +91,14 @@ func (q *Querier) queryRecords(ctx context.Context, name, filter, sort string, l
 	return records, err
 }
 
+// auditFailureEvents lists gateway audit events that mark a failed operation
+// even when their HTTP status is below 400. Every value is emitted by
+// internal/gateway today; do not add speculative spellings here.
 var auditFailureEvents = []string{
 	"login_failure", "logout_failure", "session_save_failure", "backend_auth_failure",
-	"backend_token_refresh_failed", "backend_token_refresh_failure", "proxy_backend_unavailable",
+	"backend_token_refresh_failure", "proxy_backend_unavailable",
 	"proxy_read_failed", "proxy_invalid_image", "proxy_media_upstream_failed", "proxy_media_downstream_timeout",
-	"userdata_write_failed", "userdata_write_failure", "overlay_failed", "overlay_failure",
+	"userdata_write_failure", "overlay_failure",
 }
 
 func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, error) {
@@ -137,22 +140,12 @@ func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, 
 		}
 	}
 	if raw := strings.TrimSpace(f.Cursor); raw != "" {
-		// Legacy timestamp cursors retain their previous strictly-before behavior.
-		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			cursorOperator := "<"
-			if t.Nanosecond()%int(time.Millisecond) != 0 {
-				cursorOperator = "<="
-			}
-			filter += " && created " + cursorOperator + " {:cursor_time}"
-			params["cursor_time"] = t.UTC().Format(types.DefaultDateLayout)
-		} else {
-			c, err := decodeRecordCursor(raw, "audit")
-			if err != nil {
-				return p, err
-			}
-			filter += " && (created < {:cursor_time} || (created = {:cursor_time} && id < {:cursor_id}))"
-			params["cursor_time"], params["cursor_id"] = c.Time, c.ID
+		c, err := decodeRecordCursor(raw, "audit")
+		if err != nil {
+			return p, err
 		}
+		filter += " && (created < {:cursor_time} || (created = {:cursor_time} && id < {:cursor_id}))"
+		params["cursor_time"], params["cursor_id"] = c.Time, c.ID
 	}
 	records, err := q.queryRecords(ctx, "audit_logs", filter, "-created,-id", f.Limit+1, params)
 	if err != nil {

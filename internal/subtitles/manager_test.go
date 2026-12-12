@@ -272,7 +272,7 @@ func TestWorkerCapacityAndLastViewerCancellation(t *testing.T) {
 	peer := in
 	peer.Owner = "peer"
 	peer.PlaybackID = "peer-play"
-	_ = m.Prepare(context.Background(), peer, Selection{})
+	_ = m.Prepare(context.Background(), peer, selected(0))
 	m.End(in.Owner, in.PlaybackID)
 	select {
 	case <-canceled:
@@ -391,6 +391,205 @@ func TestSRTTimingLinesAreNormalizedOnEveryCue(t *testing.T) {
 		if strings.Contains(output, comma) {
 			t.Fatalf("comma decimal %q survived conversion:\n%s", comma, output)
 		}
+	}
+}
+
+// SRT documents keep their emphasis tags and escape every other markup
+// character, across more than one cue, with timing and settings preserved.
+// WebVTT tag names are lowercase, so mixed-case SRT tags are rewritten in that
+// spelling: the Emby Web overlay parser and VTTCue.getCueAsHTML only build
+// emphasis for lowercase tags.
+func TestSRTNormalizationEscapesLiteralMarkup(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000 position:50%\n<I>Italic</I> <B>bold</B> <U>under</U> 1 < 2 & 3 > 2 <script>x</script>\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n<i>Up</i> A & B < C > D\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		"<i>Italic</i>", "<b>bold</b>", "<u>under</u>",
+		"1 &lt; 2 &amp; 3 &gt; 2", "&lt;script&gt;x&lt;/script&gt;",
+		"A &amp; B &lt; C &gt; D",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	for _, absent := range []string{"<script>", "1 < 2", "<I>", "</I>", "<B>", "</B>", "<U>", "</U>"} {
+		if strings.Contains(body, absent) {
+			t.Fatalf("unexpected %q in %q", absent, body)
+		}
+	}
+	// Timing converts to WebVTT decimals and keeps the cue settings verbatim.
+	if !strings.Contains(body, "00:00:01.000 --> 00:00:03.000 position:50%") {
+		t.Fatalf("timing or settings changed: %q", body)
+	}
+	if !strings.Contains(body, "00:00:05.000 --> 00:00:07.000") {
+		t.Fatalf("second cue timing changed: %q", body)
+	}
+}
+
+// A source that omits the blank separator between cues still yields both cues:
+// a recognizable timing line ends the payload instead of being escaped as text.
+func TestSRTMissingBlankSeparatorKeepsBothCues(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\nFirst cue <i>one</i>\n" +
+		"2\n00:00:05,000 --> 00:00:07,000 align:start position:10%\nSecond cue \u00e9\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		"00:00:01.000 --> 00:00:03.000", "First cue <i>one</i>",
+		// The second timing line survives intact, with its trailing settings.
+		"00:00:05.000 --> 00:00:07.000 align:start position:10%", "Second cue \u00e9",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Count(body, "-->") != 2 {
+		t.Fatalf("a timing arrow was rewritten: %q", body)
+	}
+}
+
+// A font tag is presentation the Web client cannot use, so it is dropped and its
+// text stays. Case, attribute count and quoting, nesting, and an unpaired open or
+// close tag all behave alike: a font tag carries no state between lines.
+func TestSRTFontTagsAreStrippedKeepingText(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"documented", `<font color="red">red</font> Fish &amp; Chips`, `red Fish &amp; Chips`},
+		{"upper case", `<FONT COLOR="RED">red</FONT>`, `red`},
+		{"many attributes", `<font face="Arial" size="3" color=#ff0000>multi</font>`, `multi`},
+		{"bracket in attribute", `<font title="a>b">quoted</font>`, `quoted`},
+		{"no attributes", `a <font>b</font> c`, `a b c`},
+		{"nested", `<font color="red"><font size="2">deep</font></font>`, `deep`},
+		{"open only", `<font color="red">open`, `open`},
+		{"close only", `close</font>`, `close`},
+		{"spaced close", `<font color="red" >x</font >`, `x`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// A font tag opened on one line and closed on another keeps both its text lines
+// inside the same cue. A line that held nothing but markup is dropped rather
+// than written as an empty line, which would end the cue block early.
+func TestSRTFontTagAcrossLinesKeepsOneCue(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\n" +
+		"<font color=\"red\">\nline one\nline two\n</font>\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n<font size=\"2\">three</font>\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	want := "WEBVTT\n\n1\n00:00:01.000 --> 00:00:03.000\nline one\nline two\n\n" +
+		"2\n00:00:05.000 --> 00:00:07.000\nthree\n"
+	if got := string(data); got != want {
+		t.Fatalf("normalized output = %q, want %q", got, want)
+	}
+}
+
+// An HTML character reference is decoded exactly once and then escaped again, so
+// a decoded character can never become markup: an entity that spells a tag stays
+// visible text, and a doubled reference still shows one literal entity.
+func TestSRTEntitiesDecodeOnceAndStayLiteral(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"ampersand", `Fish &amp; Chips`, `Fish &amp; Chips`},
+		{"doubled", `&amp;amp;`, `&amp;amp;`},
+		{"tag entity", `&lt;font color="red"&gt;`, `&lt;font color="red"&gt;`},
+		{"emphasis entity", `&lt;b&gt;bold&lt;/b&gt;`, `&lt;b&gt;bold&lt;/b&gt;`},
+		{"quotes", `&#39;q&#39; &quot;d&quot;`, `'q' "d"`},
+		{"numeric", `&#x2014;`, "\u2014"},
+		{"unknown entity", `&bogus; &`, `&amp;bogus; &amp;`},
+		{"unterminated entity", `a &amp b`, `a &amp; b`},
+		{"ordinary words after ampersand", `&ampx &notit;`, `&amp;ampx &amp;notit;`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// Only the i, b and u emphasis tags WebVTT shares survive. A comparison, a lone
+// markup character, and any other tag are cue text and must be displayed.
+func TestSRTShowsUnknownMarkupLiterally(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"comparison", `1 < 2 & 3 > 2`, `1 &lt; 2 &amp; 3 &gt; 2`},
+		{"script", `<script>x</script>`, `&lt;script&gt;x&lt;/script&gt;`},
+		{"font prefix", `<font-size>t</font-size>`, `&lt;font-size&gt;t&lt;/font-size&gt;`},
+		{"class tag", `<c.yellow>t</c.yellow>`, `&lt;c.yellow&gt;t&lt;/c.yellow&gt;`},
+		{"bold attributes", `<b class="x">t`, `&lt;b class="x"&gt;t`},
+		{"brackets", `< >`, `&lt; &gt;`},
+		{"unterminated tag", `<font color="red>t`, `&lt;font color="red&gt;t`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// Malformed markup stays inside its own cue. An unterminated tag or attribute
+// quote is escaped as text instead of swallowing the rest of the document, and a
+// reference to a control character cannot insert the blank line that separates
+// cues.
+func TestSRTMalformedMarkupKeepsCueSegmentation(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\n<font color=\"red\nbroken\ntext\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n&#10;gap&#10;\n\n" +
+		"3\n00:00:09,000 --> 00:00:10,000\n<i>ok</i> &\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 3 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		`&lt;font color="red`, // unterminated tag and quote stay text
+		"broken\ntext\n", " gap \n", "<i>ok</i> &amp;\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Contains(body, `<font`) || strings.Contains(body, "&#10;") {
+		t.Fatalf("markup or a reference survived: %q", body)
+	}
+	// Each cue is one block: a single timing line followed by its payload.
+	blocks := strings.Split(strings.TrimPrefix(body, "WEBVTT\n\n"), "\n\n")
+	if len(blocks) != 3 {
+		t.Fatalf("blocks = %d, want 3: %q", len(blocks), body)
+	}
+	for i, block := range blocks {
+		lines := strings.Split(strings.TrimSuffix(block, "\n"), "\n")
+		timing := -1
+		for j, line := range lines {
+			if timingLine.MatchString(line) {
+				timing = j
+			}
+		}
+		if timing < 0 || timing+1 >= len(lines) || strings.TrimSpace(lines[timing+1]) == "" {
+			t.Fatalf("block %d is not a cue with payload: %q", i, block)
+		}
+	}
+}
+
+// WebVTT and ASS/SSA payloads are delivered unchanged: only SRT needs escaping.
+func TestWebVTTAndASSAreNotRewritten(t *testing.T) {
+	vtt := "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<i>kept</i> 1 < 2 & 3\n"
+	if data, format, _, err := normalizeText([]byte(vtt), "vtt"); err != nil || format != "vtt" || !strings.Contains(string(data), "<i>kept</i> 1 < 2 & 3") {
+		t.Fatalf("vtt rewritten: %q err=%v", data, err)
+	}
+	ass := "[Script Info]\nTitle: T\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}x{\\i0}\n"
+	if data, format, _, err := normalizeText([]byte(ass), "ass"); err != nil || format != "ass" || !strings.Contains(string(data), "{\\i1}x{\\i0}") {
+		t.Fatalf("ass rewritten: %q err=%v", data, err)
 	}
 }
 
@@ -632,8 +831,7 @@ func TestActualPlaybackAdoptsPreviewAndLastStopCancelsWork(t *testing.T) {
 	preview, stopped := blockedPreview(t, m)
 	actual := preview
 	actual.PlaybackID = "actual-playback"
-	index := 0
-	_ = m.Prepare(context.Background(), actual, Selection{Playback: true, Index: &index})
+	_ = m.Prepare(context.Background(), actual, selected(0))
 	if s := m.Snapshot(); len(s.Jobs) != 1 || s.Jobs[0].Viewers != 1 {
 		t.Fatalf("preview lease remained independent: %#v", s)
 	}
@@ -650,6 +848,26 @@ func TestActualPlaybackAdoptsPreviewAndLastStopCancelsWork(t *testing.T) {
 		t.Fatal("last playback stop left preview extraction alive")
 	}
 	waitIdle(t, m)
+}
+
+func TestSelectedPlaybackReusesSuccessfulPreviewFetch(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	preview := input()
+	preview.PlaybackID = "preview:item:source"
+	release := blockedFetch(t, m, preview, Selection{Probe: true})
+	actual := input()
+	var refetches atomic.Int32
+	actual.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		refetches.Add(1)
+		return []byte(vtt), "vtt", nil
+	}
+	m.Prepare(t.Context(), actual, selected(0))
+	release()
+	waitIdle(t, m)
+	if refetches.Load() != 0 {
+		t.Fatal("the same track was fetched again after its preview succeeded")
+	}
+	readReady(t, m, actual, m.Prepare(t.Context(), actual, Selection{}))
 }
 
 func TestActualOffRetiresPreviewWithoutCancelingPeerRecovery(t *testing.T) {
@@ -747,53 +965,6 @@ func TestReadyTrackAuthorizationRunsOutsideLockAndAppliesToCachedGrants(t *testi
 	}
 	if _, _, err := m.Open(context.Background(), in.Owner, in.ItemID, ready[0].ID); err == nil {
 		t.Fatal("revoked track grant remained readable")
-	}
-}
-
-// SRT documents keep their emphasis tags and escape every other markup
-// character, across more than one cue, with timing and settings preserved.
-func TestSRTNormalizationEscapesLiteralMarkup(t *testing.T) {
-	source := "1\n00:00:01,000 --> 00:00:03,000 position:50%\n<i>Italic</i> <b>bold</b> <u>under</u> 1 < 2 & 3 > 2 <script>x</script>\n\n" +
-		"2\n00:00:05,000 --> 00:00:07,000\nA & B < C > D\n"
-	data, format, cues, err := normalizeText([]byte(source), "srt")
-	if err != nil || format != "vtt" || cues != 2 {
-		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
-	}
-	body := string(data)
-	for _, want := range []string{
-		"<i>Italic</i>", "<b>bold</b>", "<u>under</u>",
-		"1 &lt; 2 &amp; 3 &gt; 2", "&lt;script&gt;x&lt;/script&gt;",
-		"A &amp; B &lt; C &gt; D",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("missing %q in %q", want, body)
-		}
-	}
-	if strings.Contains(body, "<script>") || strings.Contains(body, "1 < 2") {
-		t.Fatalf("literal markup not escaped: %q", body)
-	}
-	// Emphasis keeps the SRT tag spelling, including the case Emby wrote.
-	if got := escapeSRTCueText("a<I>b</I>c"); got != "a<I>b</I>c" {
-		t.Fatalf("emphasis tag was escaped: %q", got)
-	}
-	// Timing converts to WebVTT decimals and keeps the cue settings verbatim.
-	if !strings.Contains(body, "00:00:01.000 --> 00:00:03.000 position:50%") {
-		t.Fatalf("timing or settings changed: %q", body)
-	}
-	if !strings.Contains(body, "00:00:05.000 --> 00:00:07.000") {
-		t.Fatalf("second cue timing changed: %q", body)
-	}
-}
-
-// WebVTT and ASS/SSA payloads are delivered unchanged: only SRT needs escaping.
-func TestWebVTTAndASSAreNotRewritten(t *testing.T) {
-	vtt := "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<i>kept</i> 1 < 2 & 3\n"
-	if data, format, _, err := normalizeText([]byte(vtt), "vtt"); err != nil || format != "vtt" || !strings.Contains(string(data), "<i>kept</i> 1 < 2 & 3") {
-		t.Fatalf("vtt rewritten: %q err=%v", data, err)
-	}
-	ass := "[Script Info]\nTitle: T\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}x{\\i0}\n"
-	if data, format, _, err := normalizeText([]byte(ass), "ass"); err != nil || format != "ass" || !strings.Contains(string(data), "{\\i1}x{\\i0}") {
-		t.Fatalf("ass rewritten: %q err=%v", data, err)
 	}
 }
 
@@ -1145,6 +1316,83 @@ func TestStopKeepsCompletedAndFailedResults(t *testing.T) {
 	}
 }
 
+// A fetch that is still in flight when its last owner stops or disconnects is
+// not an upstream observation. The canceled error or publish it returns must
+// keep the release's viewer-left outcome instead of rewriting the reason, also
+// while an independent passive lease remains registered on the job.
+func TestCanceledFetchKeepsViewerLeftOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		disconnect, data, lease bool
+	}{
+		{name: "stop keeps viewer left", lease: true},
+		{name: "stop cancels publish", data: true, lease: true},
+		{name: "disconnect keeps viewer left", disconnect: true},
+		{name: "disconnect cancels publish", disconnect: true, data: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+			in := input()
+			started, stopped := make(chan struct{}), make(chan struct{})
+			var once, stopOnce sync.Once
+			in.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+				once.Do(func() { close(started) })
+				<-ctx.Done()
+				stopOnce.Do(func() { close(stopped) })
+				if tc.data {
+					return []byte(vtt), "vtt", nil
+				}
+				return nil, "", ctx.Err()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() { defer close(done); m.Prepare(ctx, in, selected(0)) }()
+			<-started
+			viewers := 0
+			if tc.lease {
+				lease := in
+				lease.Owner, lease.PlaybackID = "lease", "lease-play"
+				if got := m.Prepare(context.Background(), lease, Selection{}); len(got) != 0 {
+					t.Fatalf("passive lease projected %#v", got)
+				}
+				viewers = 1
+			}
+			if tc.disconnect {
+				cancel()
+			} else {
+				m.End(in.Owner, in.PlaybackID)
+			}
+			<-stopped
+			<-done
+			waitSettled(t, m, hash(in.SourceKey, in.SourceID))
+			job := m.Snapshot().Jobs[0]
+			if job.Viewers != viewers {
+				t.Fatalf("viewers = %d, want %d: %+v", job.Viewers, viewers, job)
+			}
+			if len(job.Tracks) != 1 || job.Tracks[0].State != "unavailable" || job.Tracks[0].Reason != reasonViewerLeft {
+				t.Fatalf("canceled fetch wrote %+v, want the release's viewer-left outcome", job.Tracks)
+			}
+		})
+	}
+}
+
+// waitSettled waits for one job's run to finish its own bookkeeping so a
+// serialized state read cannot race the worker that just left its fetch.
+func waitSettled(t *testing.T, m *Manager, key string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		m.mu.Lock()
+		j := m.jobs[key]
+		running := j != nil && j.running
+		m.mu.Unlock()
+		if !running {
+			return
+		}
+	}
+	t.Fatal("worker did not settle")
+}
+
 // A scoped authority without a track callback must not disable delivery-policy
 // enforcement, and an authority cannot admit a projection whose input carries no
 // fresh callback at all.
@@ -1239,8 +1487,84 @@ func TestOwnerlessTrackIsSkippedForLaterOwners(t *testing.T) {
 	}
 }
 
+// An ownerless track that sorts before a peer's eligible track must not end the
+// pass: the peer's own track is still prepared in that same run.
+func TestOwnerlessTrackBeforeOwnedPeerInOnePass(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	// Another source holds the only worker, so the target job cannot start
+	// before its first owner has gone.
+	release := blockedFetch(t, m, blockingInput("busy"), selected(0))
+	owner := input()
+	owner.Tracks = []Track{
+		{Index: 0, Codec: "subrip", External: true, Language: "eng"},
+		{Index: 1, Codec: "subrip", Language: "chi"},
+	}
+	if got := m.Prepare(context.Background(), owner, Selection{Probe: true}); len(got) != 0 {
+		t.Fatalf("owner prepared behind a busy worker: %#v", got)
+	}
+	// The peer carries only the second track and joins while the owner is still
+	// admitted, so the owner's departure leaves a job that still has an owner.
+	peer := owner
+	peer.Owner, peer.PlaybackID = "peer", "peer-play"
+	peer.Tracks = []Track{owner.Tracks[1]}
+	var stale atomic.Int32
+	peer.Fetch = func(_ context.Context, track Track) ([]byte, string, error) {
+		if track.Index != 1 {
+			stale.Add(1)
+		}
+		return []byte(vtt), "vtt", nil
+	}
+	if got := m.Prepare(context.Background(), peer, Selection{Probe: true}); len(got) != 0 {
+		t.Fatalf("peer prepared behind a busy worker: %#v", got)
+	}
+	m.End(owner.Owner, owner.PlaybackID)
+	if stale.Load() != 0 {
+		t.Fatal("work ran for the departed owner")
+	}
+	release()
+	waitIdle(t, m)
+	states := map[int]TrackView{}
+	for _, job := range m.Snapshot().Jobs {
+		if job.SourceID == owner.SourceID {
+			for _, track := range job.Tracks {
+				states[track.Index] = track
+			}
+		}
+	}
+	// The external track sorts first and has no eligible owner; the peer's track
+	// must still be prepared by the same pass.
+	if states[0].State != "unknown" || states[1].State != "ready" || stale.Load() != 0 {
+		t.Fatalf("ownerless track ended the pass: %#v", states)
+	}
+	if body := readReady(t, m, peer, m.Prepare(context.Background(), peer, Selection{})); body != vtt {
+		t.Fatalf("peer caption = %q", body)
+	}
+}
+
 // The adopting Off playback is not its own peer: with no independent viewer the
 // retired preview is cancelled, and with one the run survives.
+func TestOffRetiresQueuedPreviewBeforeDispatch(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	release := blockedFetch(t, m, input(), selected(0))
+	preview := input()
+	preview.SourceID, preview.PlaybackID = "queued", "preview:queued"
+	var calls atomic.Int32
+	preview.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		calls.Add(1)
+		return []byte(vtt), "vtt", nil
+	}
+	m.Prepare(t.Context(), preview, Selection{Probe: true})
+	actual := preview
+	actual.PlaybackID = "actual"
+	m.Prepare(t.Context(), actual, selected(-1))
+	assertPrepared(t, m, preview.SourceID, 0, 2, "unavailable", reasonViewerLeft)
+	release()
+	waitIdle(t, m)
+	if calls.Load() != 0 {
+		t.Fatal("a retired preview started after the worker became free")
+	}
+}
+
 func TestOffIsNotItsOwnPeer(t *testing.T) {
 	for _, withPeer := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no peer", true: "independent peer"}[withPeer], func(t *testing.T) {
@@ -1263,9 +1587,9 @@ func TestOffIsNotItsOwnPeer(t *testing.T) {
 			}
 			go m.Prepare(context.Background(), preview, Selection{Probe: true})
 			<-started
+			peer := preview
+			peer.Owner, peer.PlaybackID = "peer", "peer-play"
 			if withPeer {
-				peer := preview
-				peer.Owner, peer.PlaybackID = "peer", "peer-play"
 				if got := m.Prepare(context.Background(), peer, Selection{Probe: true}); len(got) != 0 {
 					t.Fatalf("peer ran without a worker: %#v", got)
 				}
@@ -1290,6 +1614,13 @@ func TestOffIsNotItsOwnPeer(t *testing.T) {
 			}
 			close(release)
 			waitIdle(t, m)
+			if withPeer {
+				// The same run finished the peer's document while the gateway flags
+				// kept it alive; the adopting Off playback cannot be its own peer.
+				if body := readReady(t, m, peer, m.Prepare(context.Background(), peer, Selection{})); body != vtt {
+					t.Fatalf("peer caption = %q", body)
+				}
+			}
 		})
 	}
 }
@@ -1331,10 +1662,24 @@ func TestCancellationSettlesByOwnership(t *testing.T) {
 	if tracks[1].Reason == reasonViewerLeft {
 		t.Fatalf("stop overwrote an established failure: %#v", tracks[1])
 	}
-	// A queued request that disconnects before its shared budget expires leaves
-	// the queue and no worker behind.
+	// The passive projection is an independent lease: it outlives the owner's
+	// stop without becoming preparation ownership again.
+	m.mu.Lock()
+	pj := m.jobs[hash(owner.SourceKey, owner.SourceID)]
+	lease, admitted := pj.viewers[viewerKey(passive.Owner, passive.PlaybackID)], hasAdmissionLocked(pj)
+	m.mu.Unlock()
+	if lease == nil || !lease.passive || admitted {
+		t.Fatalf("owner stop dropped the independent passive lease: viewer=%+v admits=%v", lease, admitted)
+	}
+	// A queued request that disconnects while the only worker is blocked retires
+	// its entry immediately: no dispatch, no fetch, and a viewer-left outcome.
 	release := blockedFetch(t, m, blockingInput("blocked"), selected(0))
 	queued := blockingInput("queued")
+	var queuedFetches atomic.Int32
+	queued.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		queuedFetches.Add(1)
+		return []byte(vtt), "vtt", nil
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); m.Prepare(ctx, queued, selected(0)) }()
@@ -1348,8 +1693,26 @@ func TestCancellationSettlesByOwnership(t *testing.T) {
 	}
 	cancel()
 	<-done
-	// The cancelled request leaves no queued entry once the worker that blocked
-	// it moves on: the entry is pruned before the next dispatch.
+	// The disconnect is honored while the worker that blocks the queue stays
+	// blocked: the entry is already gone instead of waiting for a free worker.
+	if n := m.queueLen(); n != 0 {
+		t.Fatalf("a disconnected request left %d queue entries while the worker stayed busy", n)
+	}
+	if state := m.jobState(queued.SourceID); state != "idle" {
+		t.Fatalf("a disconnected queued request is %q", state)
+	}
+	for _, job := range m.Snapshot().Jobs {
+		if job.SourceID != queued.SourceID {
+			continue
+		}
+		if job.Viewers != 0 || len(job.Tracks) != 1 || job.Tracks[0].State != "unavailable" || job.Tracks[0].Reason != reasonViewerLeft {
+			t.Fatalf("disconnected queued job = %+v, want no viewers and one viewer-left track", job)
+		}
+	}
+	if queuedFetches.Load() != 0 {
+		t.Fatalf("a disconnected queued request fetched %d documents", queuedFetches.Load())
+	}
+	// Freeing the worker then dispatches nothing for that request.
 	release()
 	waitIdle(t, m)
 	if n := m.queueLen(); n != 0 {
@@ -1357,6 +1720,9 @@ func TestCancellationSettlesByOwnership(t *testing.T) {
 	}
 	if state := m.jobState(queued.SourceID); state == "queued" || state == "preparing" {
 		t.Fatalf("a disconnected request stayed %q", state)
+	}
+	if queuedFetches.Load() != 0 {
+		t.Fatalf("a disconnected queued request fetched after the worker moved: %d", queuedFetches.Load())
 	}
 }
 

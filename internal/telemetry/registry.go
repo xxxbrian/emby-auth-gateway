@@ -148,7 +148,8 @@ func newBootID() string {
 
 // Start consumes observations and runs the samplers until ctx is done or the
 // emitter has been closed and drained. It joins the samplers before returning.
-// Only the first call runs the consumer.
+// The composition root owns the single call: only the first call runs the
+// consumer, and there is no supported second owner.
 func (r *Registry) Start(ctx context.Context) {
 	if r == nil || !r.startedSampling.CompareAndSwap(false, true) {
 		return
@@ -236,27 +237,6 @@ func (r *Registry) SampleLiveBytesOnce(at time.Time, prevIn, prevOut *uint64) {
 	r.sec.add(at, fn)
 	r.min.add(at, fn)
 	r.mu.Unlock()
-}
-
-// NoteSessionActivity records request activity for session liveness (5m TTL).
-// IP is stored for current-state only and never used as a series label.
-func (r *Registry) NoteSessionActivity(sessionID, userID, username, device, ip string) {
-	if r == nil || sessionID == "" {
-		return
-	}
-	now := r.now()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	s := r.sessions[sessionID]
-	if s == nil {
-		s = &sessionState{SessionID: sessionID}
-		r.sessions[sessionID] = s
-	}
-	s.UserID = firstNonEmpty(userID, s.UserID)
-	s.Username = firstNonEmpty(username, s.Username)
-	s.Device = firstNonEmpty(device, s.Device)
-	s.IP = firstNonEmpty(ip, s.IP)
-	s.LastSeen = now
 }
 
 // ActiveSessionCount returns sessions with last_seen within 5 minutes.
@@ -581,10 +561,10 @@ func (r *Registry) markAuthHealthyLocked(at time.Time) {
 // stableAuthError maps an observation ErrorKind to a bounded wire code.
 func stableAuthError(kind string) string {
 	switch kind {
-	case AuthErrorAuthUnavailable:
-		return AuthErrorAuthUnavailable
+	case observe.AuthErrorAuthUnavailable:
+		return observe.AuthErrorAuthUnavailable
 	default:
-		return AuthErrorRefreshFailed
+		return observe.AuthErrorRefreshFailed
 	}
 }
 
@@ -642,9 +622,16 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 	if ev.RunTimeTicks > 0 {
 		p.RunTimeTicks = ev.RunTimeTicks
 	}
-	p.Transcoding = nil
+	// PlaySessionId is optional on progress reports and clients omit it at
+	// times; an omitted id must not clear a conversion reference. A report
+	// that explicitly carries upstream playback identity positively ends the
+	// conversion, and so does a playing report with no conversion id, since
+	// playing starts a fresh playback session. A different conversion id
+	// replaces the reference and a stop removes the playback entirely.
 	if ev.PlaySessionID != "" {
 		p.Transcoding = &TranscodingReference{BootID: r.bootID, JobID: ev.PlaySessionID}
+	} else if ev.UpstreamPlayback || event == observe.PlaybackPlaying {
+		p.Transcoding = nil
 	}
 	p.LastSeen = at
 

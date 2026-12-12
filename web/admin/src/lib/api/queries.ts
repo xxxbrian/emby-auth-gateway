@@ -19,12 +19,23 @@ export const queryClient = new QueryClient({
   },
 });
 
-onSessionEnd(() => queryClient.clear());
+onSessionEnd(() => {
+  void queryClient.cancelQueries();
+  queryClient.clear();
+});
+
+/** Minute-aligned ISO bucket key so rolling ranges share cache entries cleanly. */
+export function minuteBucket(d: Date | null | undefined, round: 'floor' | 'ceil' = 'floor'): string {
+  if (!d) return '';
+  const ms = d.getTime();
+  const aligned = (round === 'ceil' ? Math.ceil(ms / 60_000) : Math.floor(ms / 60_000)) * 60_000;
+  return new Date(aligned).toISOString();
+}
 
 /** History metrics for an absolute window (minute-aligned for cache reuse). */
 export function metricsQuery(from: Date, to: Date) {
-  const f = new Date(Math.floor(from.getTime() / 60_000) * 60_000).toISOString();
-  const tt = new Date(Math.ceil(to.getTime() / 60_000) * 60_000).toISOString();
+  const f = minuteBucket(from, 'floor');
+  const tt = minuteBucket(to, 'ceil');
   return {
     queryKey: ['history', 'metrics', f, tt],
     queryFn: ({ signal }: { signal: AbortSignal }) => api<MetricsResult>('/history/metrics', { query: { from: f, to: tt }, signal }),

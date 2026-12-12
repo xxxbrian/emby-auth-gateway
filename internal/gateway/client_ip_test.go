@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestClientIPFromMirrorsPocketBaseRealIP(t *testing.T) {
@@ -59,7 +61,7 @@ func failLogin(t *testing.T, server *Server, configure func(*http.Request)) {
 	}
 }
 
-func lastLoginAudit(t *testing.T, store *MemoryStore) AuditLog {
+func lastLoginAudit(t *testing.T, store *MemoryStore) domain.AuditLog {
 	t.Helper()
 	store.mu.RLock()
 	defer store.mu.RUnlock()
