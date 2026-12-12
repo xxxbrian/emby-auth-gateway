@@ -443,6 +443,8 @@ export interface SubtitleJob {
 export interface SubtitleSnapshot {
   enabled: boolean;
   reason?: string;
+  pending_tracks: number;
+  ready_tracks: number;
   boot_id: string;
   workers: number;
   active: number;

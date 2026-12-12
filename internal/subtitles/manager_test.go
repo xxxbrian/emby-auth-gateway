@@ -272,7 +272,7 @@ func TestWorkerCapacityAndLastViewerCancellation(t *testing.T) {
 	peer := in
 	peer.Owner = "peer"
 	peer.PlaybackID = "peer-play"
-	_ = m.Prepare(context.Background(), peer, Selection{})
+	_ = m.Prepare(context.Background(), peer, selected(0))
 	m.End(in.Owner, in.PlaybackID)
 	select {
 	case <-canceled:
@@ -831,8 +831,7 @@ func TestActualPlaybackAdoptsPreviewAndLastStopCancelsWork(t *testing.T) {
 	preview, stopped := blockedPreview(t, m)
 	actual := preview
 	actual.PlaybackID = "actual-playback"
-	index := 0
-	_ = m.Prepare(context.Background(), actual, Selection{Playback: true, Index: &index})
+	_ = m.Prepare(context.Background(), actual, selected(0))
 	if s := m.Snapshot(); len(s.Jobs) != 1 || s.Jobs[0].Viewers != 1 {
 		t.Fatalf("preview lease remained independent: %#v", s)
 	}
@@ -849,6 +848,26 @@ func TestActualPlaybackAdoptsPreviewAndLastStopCancelsWork(t *testing.T) {
 		t.Fatal("last playback stop left preview extraction alive")
 	}
 	waitIdle(t, m)
+}
+
+func TestSelectedPlaybackReusesSuccessfulPreviewFetch(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	preview := input()
+	preview.PlaybackID = "preview:item:source"
+	release := blockedFetch(t, m, preview, Selection{Probe: true})
+	actual := input()
+	var refetches atomic.Int32
+	actual.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		refetches.Add(1)
+		return []byte(vtt), "vtt", nil
+	}
+	m.Prepare(t.Context(), actual, selected(0))
+	release()
+	waitIdle(t, m)
+	if refetches.Load() != 0 {
+		t.Fatal("the same track was fetched again after its preview succeeded")
+	}
+	readReady(t, m, actual, m.Prepare(t.Context(), actual, Selection{}))
 }
 
 func TestActualOffRetiresPreviewWithoutCancelingPeerRecovery(t *testing.T) {
@@ -946,5 +965,817 @@ func TestReadyTrackAuthorizationRunsOutsideLockAndAppliesToCachedGrants(t *testi
 	}
 	if _, _, err := m.Open(context.Background(), in.Owner, in.ItemID, ready[0].ID); err == nil {
 		t.Fatal("revoked track grant remained readable")
+	}
+}
+
+// blockedFetch starts a probing job whose first document fetch blocks until
+// released, so a second admission has to wait in the queue.
+func blockedFetch(t *testing.T, m *Manager, in Input, selection Selection) func() {
+	t.Helper()
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	in.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+			return []byte(vtt), "vtt", nil
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	go m.Prepare(context.Background(), in, selection)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("blocked fetch never started")
+	}
+	return func() { close(release) }
+}
+
+// Admin reports what preparation actually holds: a job deferred for worker
+// capacity is queued rather than idle, a finished artifact counts ready, and
+// the deferred job still runs once a worker frees up.
+func TestSnapshotReportsQueueAndArtifactTruthfully(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	first := input()
+	release := blockedFetch(t, m, first, selected(0))
+	deferred := input()
+	deferred.Owner, deferred.PlaybackID, deferred.SourceID, deferred.SourceKey = "b", "b-play", "b-source", "b-key"
+	var fetched atomic.Int32
+	deferred.Fetch = func(context.Context, Track) ([]byte, string, error) { fetched.Add(1); return []byte(vtt), "vtt", nil }
+	if got := m.Prepare(context.Background(), deferred, selected(0)); len(got) != 0 || fetched.Load() != 0 {
+		t.Fatalf("deferred job ran while the only worker was busy: %#v", got)
+	}
+	states := map[string]string{}
+	for _, view := range m.Snapshot().Jobs {
+		states[view.SourceID] = view.State
+	}
+	if states[deferred.SourceID] != "queued" || states[first.SourceID] != "preparing" {
+		t.Fatalf("job states = %v, want a preparing job and a queued one", states)
+	}
+	assertPrepared(t, m, deferred.SourceID, 0, 2, "unknown", "")
+
+	// Stopping the queued waiter leaves the queue, records why, and must not
+	// refresh the running job, which is unrelated to this stop.
+	m.mu.Lock()
+	otherAt := m.jobs[hash(first.SourceKey, first.SourceID)].updated
+	m.mu.Unlock()
+	m.End(deferred.Owner, deferred.PlaybackID)
+	m.mu.Lock()
+	remaining, running := len(m.queue), m.jobs[hash(first.SourceKey, first.SourceID)].updated
+	m.mu.Unlock()
+	if remaining != 0 || !running.Equal(otherAt) {
+		t.Fatalf("stopped waiter: queued=%d, unrelated timestamp moved=%v", remaining, !running.Equal(otherAt))
+	}
+	assertPrepared(t, m, deferred.SourceID, 0, 2, "unavailable", reasonViewerLeft)
+
+	// Re-admit the waiter and release the worker: both prepare.
+	deferred.PlaybackID = "b-play-2"
+	_ = m.Prepare(context.Background(), deferred, selected(0))
+	release()
+	waitIdle(t, m)
+	assertPrepared(t, m, deferred.SourceID, 2, 0, "ready", "")
+
+	// The cache drops one artifact while the job keeps its recorded result: the
+	// totals and the track detail both stop calling it prepared.
+	m.mu.Lock()
+	evicted := m.jobs[hash(first.SourceKey, first.SourceID)].tracks[0].artifact
+	m.mu.Unlock()
+	if evicted == "" {
+		t.Fatal("prepared track recorded no artifact to evict")
+	}
+	m.store.Delete(evicted)
+	assertPrepared(t, m, first.SourceID, 1, 1, "unavailable", reasonCacheUnusable)
+	assertPrepared(t, m, deferred.SourceID, 1, 1, "ready", "")
+	// A later projection observes the same loss and must keep the cache reason
+	// rather than rewriting the track as merely not prepared yet.
+	projection := first
+	projection.PlaybackID = "projection"
+	if got := m.Prepare(context.Background(), projection, Selection{}); len(got) != 0 {
+		t.Fatalf("lost artifact was projected: %#v", got)
+	}
+	assertPrepared(t, m, first.SourceID, 1, 1, "unavailable", reasonCacheUnusable)
+
+	// A retained artifact that stops being current keeps its bytes on disk but is
+	// no longer prepared, so only the reason distinguishes it from an eviction.
+	m.mu.Lock()
+	retained := m.jobs[hash(deferred.SourceKey, deferred.SourceID)].tracks[0]
+	file := retained.artifact
+	retained.state, retained.reason = phaseUnavailable, reasonSourceChanged
+	m.mu.Unlock()
+	assertPrepared(t, m, deferred.SourceID, 0, 2, "unavailable", reasonSourceChanged)
+	if lease, err := m.store.Open(file); err != nil {
+		t.Fatalf("retained artifact is unreadable: %v", err)
+	} else {
+		_ = lease.Close()
+	}
+}
+
+// assertPrepared checks one snapshot: the exact totals, and one source's single
+// track state and reason, so the counters and the rows cannot drift apart.
+func assertPrepared(t *testing.T, m *Manager, sourceID string, ready, pending int, state, reason string) {
+	t.Helper()
+	s := m.Snapshot()
+	if s.ReadyTracks != ready || s.PendingTracks != pending {
+		t.Fatalf("pending=%d ready=%d, want pending=%d ready=%d", s.PendingTracks, s.ReadyTracks, pending, ready)
+	}
+	for _, job := range s.Jobs {
+		if job.SourceID != sourceID {
+			continue
+		}
+		if len(job.Tracks) != 1 || job.Tracks[0].State != state || job.Tracks[0].Reason != reason {
+			t.Fatalf("%s tracks = %+v, want one %q/%q", sourceID, job.Tracks, state, reason)
+		}
+		return
+	}
+	t.Fatalf("%s is missing from the snapshot", sourceID)
+}
+
+// A ready-only projection must neither displace a preparation owner nor demote
+// an active playback admission to passive, which would stop dispatch, the dirty
+// requeue and End from treating real playback as preparation work. A peer that
+// does project keeps its own grant, and a stop releases only its own.
+func TestReadyOnlyProjectionKeepsTheOwnerAndThePlaybackAdmission(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	index := 0
+	release := blockedFetch(t, m, input(), Selection{Playback: true, Probe: true, Index: &index})
+	in := input()
+	if got := m.Prepare(context.Background(), in, Selection{}); len(got) != 0 {
+		t.Fatalf("ready-only projection returned %#v", got)
+	}
+	m.mu.Lock()
+	j := m.jobs[hash(in.SourceKey, in.SourceID)]
+	v := j.viewers[viewerKey(in.Owner, in.PlaybackID)]
+	admission := hasAdmissionLocked(j)
+	worker, ok := m.inputLocked(j, 0, false)
+	m.mu.Unlock()
+	if v == nil || v.passive || !v.playback || !admission {
+		t.Fatalf("playback admission became passive: %+v admits=%v", v, admission)
+	}
+	if !ok || !hasTrack(worker, 0) {
+		t.Fatalf("worker input came from an input without the track: %+v", worker)
+	}
+	release()
+	waitIdle(t, m)
+	// A different viewer holds an independent lease, and a stop releases only
+	// the stopping viewer's own grant.
+	peer := in
+	peer.Owner, peer.PlaybackID = "peer", "peer-play"
+	peerReady := m.Prepare(context.Background(), peer, Selection{})
+	if len(peerReady) != 1 {
+		t.Fatalf("peer did not project the prepared artifact: %#v", m.Snapshot())
+	}
+	grants := m.Snapshot().Grants
+	m.End(in.Owner, in.PlaybackID)
+	if left := m.Snapshot().Grants; left != grants-1 {
+		t.Fatalf("stop released %d grants, want one: %d -> %d", grants-left, grants, left)
+	}
+	if body := readReady(t, m, peer, peerReady); body != vtt {
+		t.Fatalf("peer lost its artifact with the owner's stop: %q", body)
+	}
+	m.End(peer.Owner, peer.PlaybackID)
+	if left := m.Snapshot().Grants; left != 0 {
+		t.Fatalf("peer stop left %d grants", left)
+	}
+}
+
+// Off retires the obsolete preview but a peer already admitted with Probe=true
+// and no explicit selection still gets its own document prepared.
+func TestOffKeepsPeerProbeWithoutSelection(t *testing.T) {
+	m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+	preview := input()
+	preview.PlaybackID = "preview:item"
+	release := blockedFetch(t, m, preview, Selection{Probe: true})
+	// The peer joins the same source without selecting a track.
+	peer := preview
+	peer.Owner, peer.PlaybackID = "peer", "peer-play"
+	if got := m.Prepare(context.Background(), peer, Selection{Probe: true}); len(got) != 0 {
+		t.Fatalf("peer probe returned %#v while the only worker was busy", got)
+	}
+	m.mu.Lock()
+	admitted := m.jobs[hash(preview.SourceKey, preview.SourceID)].viewers[viewerKey(peer.Owner, peer.PlaybackID)]
+	m.mu.Unlock()
+	if admitted == nil || admitted.passive {
+		t.Fatalf("peer admission = %+v, want an active admission", admitted)
+	}
+	off := -1
+	actual := preview
+	actual.PlaybackID = "actual-play"
+	_ = m.Prepare(context.Background(), actual, Selection{Playback: true, Index: &off})
+	// Releasing the preview's fetch lets the worker continue; the peer's own
+	// document must still be prepared, which a canceled run cannot do.
+	release()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if ready := m.Prepare(context.Background(), peer, Selection{}); len(ready) == 1 {
+			if body := readReady(t, m, peer, ready); body != vtt {
+				t.Fatalf("peer caption = %q", body)
+			}
+			m.End(peer.Owner, peer.PlaybackID)
+			return
+		}
+	}
+	t.Fatalf("Off canceled the peer's independent probe: %#v", m.Snapshot())
+}
+
+// A track selected while a fetch is running is retried by a follow-up that
+// waits behind a peer already in the queue, even when the running fetch returns
+// a retryable failure.
+func TestLateSelectionSurvivesRetryableFailureBehindQueuedPeer(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	first := input()
+	firstAttempt := make(chan struct{})
+	release := make(chan struct{})
+	var order []string
+	var mu sync.Mutex
+	var attempts atomic.Int32
+	first.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+		n := attempts.Add(1)
+		mu.Lock()
+		order = append(order, "first")
+		mu.Unlock()
+		if n == 1 {
+			close(firstAttempt)
+			<-release
+			return nil, "", ErrUnavailable
+		}
+		return []byte(vtt), "vtt", nil
+	}
+	go m.Prepare(context.Background(), first, selected(0))
+	<-firstAttempt
+	// A peer queues behind the busy worker.
+	peer := input()
+	peer.Owner, peer.PlaybackID, peer.SourceID, peer.SourceKey = "peer", "peer-play", "peer-source", "peer-key"
+	peer.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		mu.Lock()
+		order = append(order, "peer")
+		mu.Unlock()
+		return []byte(vtt), "vtt", nil
+	}
+	if got := m.Prepare(context.Background(), peer, selected(0)); len(got) != 0 {
+		t.Fatalf("peer ran without a worker: %#v", got)
+	}
+	// The owner opens a second playback and selects the track while the first
+	// playback's failing fetch is in flight: that is fresh demand for the source.
+	late := first
+	late.PlaybackID = "late-play"
+	if got := m.Prepare(context.Background(), late, selected(0)); len(got) != 0 {
+		t.Fatalf("late selection returned %#v", got)
+	}
+	m.mu.Lock()
+	queued := len(m.queue)
+	m.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queue holds %d jobs, want the peer", queued)
+	}
+	close(release)
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if !m.HasActiveWork() {
+			if s := m.Snapshot(); len(s.Jobs) > 0 && s.Jobs[0].Tracks[0].State == "ready" {
+				break
+			}
+		}
+	}
+	mu.Lock()
+	got := append([]string(nil), order...)
+	mu.Unlock()
+	if len(got) != 3 || got[0] != "first" || got[1] != "peer" || got[2] != "first" {
+		t.Fatalf("order = %v, want the peer between the first pass and its retry", got)
+	}
+	// Both sources ended prepared: the retry was not dropped by the failure.
+	for _, view := range m.Snapshot().Jobs {
+		if len(view.Tracks) != 1 || view.Tracks[0].State != "ready" {
+			t.Fatalf("job %s = %+v, want one ready track", view.SourceID, view.Tracks)
+		}
+	}
+}
+
+// A selection made while the viewer's own fetch is running must retry that
+// track after a retryable failure, instead of waiting out the retry delay.
+func TestSelectionRetriesAfterItsOwnRetryableFailure(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	in := input()
+	in.Tracks = append(in.Tracks, Track{Index: 1, Codec: "subrip", Language: "chi"})
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var attempts atomic.Int32
+	in.Fetch = func(_ context.Context, track Track) ([]byte, string, error) {
+		if track.Index != 0 {
+			return []byte(vtt), "vtt", nil
+		}
+		if attempts.Add(1) == 1 {
+			once.Do(func() { close(started) })
+			<-release
+			return nil, "", ErrUnavailable
+		}
+		return []byte(vtt), "vtt", nil
+	}
+	go m.Prepare(context.Background(), in, selected(0))
+	<-started
+	// The viewer selects another track and then this one again while the failing
+	// fetch is still running.
+	one := 1
+	_ = m.Prepare(context.Background(), in, Selection{Playback: true, Probe: true, Index: &one})
+	zero := 0
+	_ = m.Prepare(context.Background(), in, Selection{Playback: true, Probe: true, Index: &zero})
+	close(release)
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if !m.HasActiveWork() {
+			if view := m.Snapshot().Jobs[0].Tracks[0]; view.State == "ready" {
+				return
+			}
+		}
+	}
+	t.Fatalf("selection did not retry after its own failure: %#v", m.Snapshot().Jobs[0].Tracks)
+}
+
+// The last admission leaving keeps completed results and cancels only unfinished
+// work, so an established failure keeps its own reason instead of becoming a
+// viewer-left cancellation.
+func TestStopKeepsCompletedAndFailedResults(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	in.Tracks = append(in.Tracks, Track{Index: 1, Codec: "subrip", Language: "chi"})
+	in.Fetch = func(_ context.Context, track Track) ([]byte, string, error) {
+		if track.Index == 0 {
+			return []byte(vtt), "vtt", nil
+		}
+		return nil, "", ErrUnavailable
+	}
+	_ = m.Prepare(context.Background(), in, selected(0))
+	waitIdle(t, m)
+	m.End(in.Owner, in.PlaybackID)
+	states := map[int]TrackView{}
+	for _, track := range m.Snapshot().Jobs[0].Tracks {
+		states[track.Index] = track
+	}
+	if states[0].State != "ready" {
+		t.Fatalf("completed result was dropped on stop: %#v", states[0])
+	}
+	if states[1].Reason == reasonViewerLeft {
+		t.Fatalf("established failure became a cancellation: %#v", states[1])
+	}
+}
+
+// A fetch that is still in flight when its last owner stops or disconnects is
+// not an upstream observation. The canceled error or publish it returns must
+// keep the release's viewer-left outcome instead of rewriting the reason, also
+// while an independent passive lease remains registered on the job.
+func TestCanceledFetchKeepsViewerLeftOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		disconnect, data, lease bool
+	}{
+		{name: "stop keeps viewer left", lease: true},
+		{name: "stop cancels publish", data: true, lease: true},
+		{name: "disconnect keeps viewer left", disconnect: true},
+		{name: "disconnect cancels publish", disconnect: true, data: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+			in := input()
+			started, stopped := make(chan struct{}), make(chan struct{})
+			var once, stopOnce sync.Once
+			in.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+				once.Do(func() { close(started) })
+				<-ctx.Done()
+				stopOnce.Do(func() { close(stopped) })
+				if tc.data {
+					return []byte(vtt), "vtt", nil
+				}
+				return nil, "", ctx.Err()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() { defer close(done); m.Prepare(ctx, in, selected(0)) }()
+			<-started
+			viewers := 0
+			if tc.lease {
+				lease := in
+				lease.Owner, lease.PlaybackID = "lease", "lease-play"
+				if got := m.Prepare(context.Background(), lease, Selection{}); len(got) != 0 {
+					t.Fatalf("passive lease projected %#v", got)
+				}
+				viewers = 1
+			}
+			if tc.disconnect {
+				cancel()
+			} else {
+				m.End(in.Owner, in.PlaybackID)
+			}
+			<-stopped
+			<-done
+			waitSettled(t, m, hash(in.SourceKey, in.SourceID))
+			job := m.Snapshot().Jobs[0]
+			if job.Viewers != viewers {
+				t.Fatalf("viewers = %d, want %d: %+v", job.Viewers, viewers, job)
+			}
+			if len(job.Tracks) != 1 || job.Tracks[0].State != "unavailable" || job.Tracks[0].Reason != reasonViewerLeft {
+				t.Fatalf("canceled fetch wrote %+v, want the release's viewer-left outcome", job.Tracks)
+			}
+		})
+	}
+}
+
+// waitSettled waits for one job's run to finish its own bookkeeping so a
+// serialized state read cannot race the worker that just left its fetch.
+func waitSettled(t *testing.T, m *Manager, key string) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		m.mu.Lock()
+		j := m.jobs[key]
+		running := j != nil && j.running
+		m.mu.Unlock()
+		if !running {
+			return
+		}
+	}
+	t.Fatal("worker did not settle")
+}
+
+// A scoped authority without a track callback must not disable delivery-policy
+// enforcement, and an authority cannot admit a projection whose input carries no
+// fresh callback at all.
+func TestScopedAuthorityNeverBypassesDeliveryPolicy(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	var allowed atomic.Bool
+	allowed.Store(true)
+	var checks atomic.Int32
+	in.ValidTrack = func(context.Context, Track) bool { checks.Add(1); return allowed.Load() }
+	ready := m.Prepare(context.Background(), in, selected(0))
+	_ = readReady(t, m, in, ready)
+	waitIdle(t, m)
+	denyTrack := &Authority{Valid: func(context.Context) bool { return true }}
+	allowed.Store(false)
+	if got := m.Prepare(context.Background(), in, Selection{Authority: denyTrack}); len(got) != 0 {
+		t.Fatalf("authority without a track callback bypassed policy: %#v", got)
+	}
+	if checks.Load() == 0 {
+		t.Fatal("the input's own track policy was never consulted")
+	}
+	// A cold scoped denial admits no work at all: no job, no worker, no fetch.
+	denied := input()
+	denied.SourceID, denied.SourceKey = "denied-source", "denied-key"
+	var deniedCalls atomic.Int32
+	denied.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		deniedCalls.Add(1)
+		return []byte(vtt), "vtt", nil
+	}
+	denyAll := &Authority{Valid: func(context.Context) bool { return false }, ValidTrack: func(context.Context, Track) bool { return true }}
+	if got := m.Prepare(context.Background(), denied, Selection{Probe: true, Authority: denyAll}); got != nil {
+		t.Fatalf("cold scoped denial projected %#v", got)
+	}
+	if _, ok := m.jobs[hash(denied.SourceKey, denied.SourceID)]; ok || deniedCalls.Load() != 0 {
+		t.Fatalf("cold scoped denial admitted work: %d fetches", deniedCalls.Load())
+	}
+	// An authority that admits still needs the input's fresh worker callback.
+	noWorker := input()
+	noWorker.Valid = nil
+	allow := &Authority{Valid: func(context.Context) bool { return true }, ValidTrack: func(context.Context, Track) bool { return true }}
+	if got := m.Prepare(context.Background(), noWorker, Selection{Probe: true, Authority: allow}); len(got) != 0 {
+		t.Fatalf("authority admitted an input with no fresh callback: %#v", got)
+	}
+}
+
+// A track whose owner has gone is skipped so a later track with its own
+// eligible owner is still prepared. Without the skip the pass ends at the
+// ownerless track and the peer's track only completes on a later re-dispatch.
+func TestOwnerlessTrackIsSkippedForLaterOwners(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	owner := input()
+	owner.Tracks = []Track{{Index: 0, Codec: "subrip", Language: "eng"}}
+	peer := input()
+	peer.Owner, peer.PlaybackID = "peer", "peer-play"
+	peer.Tracks = []Track{{Index: 1, Codec: "subrip", Language: "chi"}}
+	block := make(chan struct{})
+	var once sync.Once
+	owner.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+		once.Do(func() { close(block) })
+		<-ctx.Done()
+		return nil, "", ctx.Err()
+	}
+	go m.Prepare(context.Background(), owner, selected(0))
+	<-block
+	// The peer joins the same job with a divergent track list and queues behind.
+	if got := m.Prepare(context.Background(), peer, selected(1)); len(got) != 0 {
+		t.Fatalf("peer ran without a worker: %#v", got)
+	}
+	// The owner leaves: track 0 loses its only eligible owner while track 1 keeps
+	// one. The follow-up must skip track 0 and still prepare track 1.
+	m.End(owner.Owner, owner.PlaybackID)
+	// Wait for the single pass that follows the stop: track 0 is skipped and
+	// track 1 is prepared within it, so no extra request is needed.
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		m.mu.Lock()
+		j := m.jobs[hash(owner.SourceKey, owner.SourceID)]
+		ready := j.tracks[1].state == phaseReady && j.tracks[0].state != phaseProbing && !j.running
+		m.mu.Unlock()
+		if ready {
+			break
+		}
+	}
+	states := map[int]TrackView{}
+	for _, track := range m.Snapshot().Jobs[0].Tracks {
+		states[track.Index] = track
+	}
+	if states[1].State != "ready" {
+		t.Fatalf("the later owner's track was not prepared: %#v", states)
+	}
+	if body := readReady(t, m, peer, m.Prepare(context.Background(), peer, Selection{})); body != vtt {
+		t.Fatalf("peer caption = %q", body)
+	}
+}
+
+// An ownerless track that sorts before a peer's eligible track must not end the
+// pass: the peer's own track is still prepared in that same run.
+func TestOwnerlessTrackBeforeOwnedPeerInOnePass(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	// Another source holds the only worker, so the target job cannot start
+	// before its first owner has gone.
+	release := blockedFetch(t, m, blockingInput("busy"), selected(0))
+	owner := input()
+	owner.Tracks = []Track{
+		{Index: 0, Codec: "subrip", External: true, Language: "eng"},
+		{Index: 1, Codec: "subrip", Language: "chi"},
+	}
+	if got := m.Prepare(context.Background(), owner, Selection{Probe: true}); len(got) != 0 {
+		t.Fatalf("owner prepared behind a busy worker: %#v", got)
+	}
+	// The peer carries only the second track and joins while the owner is still
+	// admitted, so the owner's departure leaves a job that still has an owner.
+	peer := owner
+	peer.Owner, peer.PlaybackID = "peer", "peer-play"
+	peer.Tracks = []Track{owner.Tracks[1]}
+	var stale atomic.Int32
+	peer.Fetch = func(_ context.Context, track Track) ([]byte, string, error) {
+		if track.Index != 1 {
+			stale.Add(1)
+		}
+		return []byte(vtt), "vtt", nil
+	}
+	if got := m.Prepare(context.Background(), peer, Selection{Probe: true}); len(got) != 0 {
+		t.Fatalf("peer prepared behind a busy worker: %#v", got)
+	}
+	m.End(owner.Owner, owner.PlaybackID)
+	if stale.Load() != 0 {
+		t.Fatal("work ran for the departed owner")
+	}
+	release()
+	waitIdle(t, m)
+	states := map[int]TrackView{}
+	for _, job := range m.Snapshot().Jobs {
+		if job.SourceID == owner.SourceID {
+			for _, track := range job.Tracks {
+				states[track.Index] = track
+			}
+		}
+	}
+	// The external track sorts first and has no eligible owner; the peer's track
+	// must still be prepared by the same pass.
+	if states[0].State != "unknown" || states[1].State != "ready" || stale.Load() != 0 {
+		t.Fatalf("ownerless track ended the pass: %#v", states)
+	}
+	if body := readReady(t, m, peer, m.Prepare(context.Background(), peer, Selection{})); body != vtt {
+		t.Fatalf("peer caption = %q", body)
+	}
+}
+
+// The adopting Off playback is not its own peer: with no independent viewer the
+// retired preview is cancelled, and with one the run survives.
+func TestOffRetiresQueuedPreviewBeforeDispatch(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: 10 * time.Millisecond})
+	release := blockedFetch(t, m, input(), selected(0))
+	preview := input()
+	preview.SourceID, preview.PlaybackID = "queued", "preview:queued"
+	var calls atomic.Int32
+	preview.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		calls.Add(1)
+		return []byte(vtt), "vtt", nil
+	}
+	m.Prepare(t.Context(), preview, Selection{Probe: true})
+	actual := preview
+	actual.PlaybackID = "actual"
+	m.Prepare(t.Context(), actual, selected(-1))
+	assertPrepared(t, m, preview.SourceID, 0, 2, "unavailable", reasonViewerLeft)
+	release()
+	waitIdle(t, m)
+	if calls.Load() != 0 {
+		t.Fatal("a retired preview started after the worker became free")
+	}
+}
+
+func TestOffIsNotItsOwnPeer(t *testing.T) {
+	for _, withPeer := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no peer", true: "independent peer"}[withPeer], func(t *testing.T) {
+			m := newManager(t, Config{PrepareTimeout: 10 * time.Millisecond})
+			preview := input()
+			preview.PlaybackID = "preview:item"
+			stopped := make(chan struct{})
+			var once sync.Once
+			started := make(chan struct{})
+			release := make(chan struct{})
+			preview.Fetch = func(ctx context.Context, _ Track) ([]byte, string, error) {
+				once.Do(func() { close(started) })
+				select {
+				case <-release:
+					return []byte(vtt), "vtt", nil
+				case <-ctx.Done():
+					close(stopped)
+					return nil, "", ctx.Err()
+				}
+			}
+			go m.Prepare(context.Background(), preview, Selection{Probe: true})
+			<-started
+			peer := preview
+			peer.Owner, peer.PlaybackID = "peer", "peer-play"
+			if withPeer {
+				if got := m.Prepare(context.Background(), peer, Selection{Probe: true}); len(got) != 0 {
+					t.Fatalf("peer ran without a worker: %#v", got)
+				}
+			}
+			// The gateway negotiates PlaybackInfo with Probe=true; Off is index -1.
+			off := -1
+			actual := preview
+			actual.PlaybackID = "actual-play"
+			_ = m.Prepare(context.Background(), actual, Selection{Playback: true, Probe: true, Index: &off})
+			if !withPeer {
+				select {
+				case <-stopped:
+				case <-time.After(time.Second):
+					t.Fatal("Off kept its own retired preview alive")
+				}
+			} else {
+				select {
+				case <-stopped:
+					t.Fatal("Off canceled an independent peer")
+				default:
+				}
+			}
+			close(release)
+			waitIdle(t, m)
+			if withPeer {
+				// The same run finished the peer's document while the gateway flags
+				// kept it alive; the adopting Off playback cannot be its own peer.
+				if body := readReady(t, m, peer, m.Prepare(context.Background(), peer, Selection{})); body != vtt {
+					t.Fatalf("peer caption = %q", body)
+				}
+			}
+		})
+	}
+}
+
+// A stop and a request cancellation both settle through the same ownership-aware
+// path: established outcomes survive, an independent admission keeps working,
+// and a disconnected queued request leaves no queued entry behind.
+func TestCancellationSettlesByOwnership(t *testing.T) {
+	m := newManager(t, Config{Workers: 1, PrepareTimeout: time.Second})
+	owner := input()
+	owner.Tracks = []Track{{Index: 0, Codec: "subrip", Language: "eng"}, {Index: 1, Codec: "subrip", Language: "chi"}}
+	owner.Fetch = func(_ context.Context, track Track) ([]byte, string, error) {
+		if track.Index == 0 {
+			return []byte(vtt), "vtt", nil
+		}
+		return nil, "", ErrUnavailable
+	}
+	_ = m.Prepare(context.Background(), owner, selected(0))
+	waitIdle(t, m)
+	// A passive projection of another viewer is a lease, not an admission.
+	passive := owner
+	passive.Owner, passive.PlaybackID = "passive", "passive-play"
+	_ = m.Prepare(context.Background(), passive, Selection{})
+	tracks := map[int]TrackView{}
+	for _, track := range m.Snapshot().Jobs[0].Tracks {
+		tracks[track.Index] = track
+	}
+	if tracks[0].State != "ready" || tracks[1].Reason != "upstream_unavailable" {
+		t.Fatalf("fixture did not establish both outcomes: %#v", tracks)
+	}
+	m.End(owner.Owner, owner.PlaybackID)
+	tracks = map[int]TrackView{}
+	for _, track := range m.Snapshot().Jobs[0].Tracks {
+		tracks[track.Index] = track
+	}
+	if tracks[0].State != "ready" {
+		t.Fatalf("stop dropped the completed result: %#v", tracks[0])
+	}
+	if tracks[1].Reason == reasonViewerLeft {
+		t.Fatalf("stop overwrote an established failure: %#v", tracks[1])
+	}
+	// The passive projection is an independent lease: it outlives the owner's
+	// stop without becoming preparation ownership again.
+	m.mu.Lock()
+	pj := m.jobs[hash(owner.SourceKey, owner.SourceID)]
+	lease, admitted := pj.viewers[viewerKey(passive.Owner, passive.PlaybackID)], hasAdmissionLocked(pj)
+	m.mu.Unlock()
+	if lease == nil || !lease.passive || admitted {
+		t.Fatalf("owner stop dropped the independent passive lease: viewer=%+v admits=%v", lease, admitted)
+	}
+	// A queued request that disconnects while the only worker is blocked retires
+	// its entry immediately: no dispatch, no fetch, and a viewer-left outcome.
+	release := blockedFetch(t, m, blockingInput("blocked"), selected(0))
+	queued := blockingInput("queued")
+	var queuedFetches atomic.Int32
+	queued.Fetch = func(context.Context, Track) ([]byte, string, error) {
+		queuedFetches.Add(1)
+		return []byte(vtt), "vtt", nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); m.Prepare(ctx, queued, selected(0)) }()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if m.jobState(queued.SourceID) == "queued" {
+			break
+		}
+	}
+	if state := m.jobState(queued.SourceID); state != "queued" {
+		t.Fatalf("request never queued: %q", state)
+	}
+	cancel()
+	<-done
+	// The disconnect is honored while the worker that blocks the queue stays
+	// blocked: the entry is already gone instead of waiting for a free worker.
+	if n := m.queueLen(); n != 0 {
+		t.Fatalf("a disconnected request left %d queue entries while the worker stayed busy", n)
+	}
+	if state := m.jobState(queued.SourceID); state != "idle" {
+		t.Fatalf("a disconnected queued request is %q", state)
+	}
+	for _, job := range m.Snapshot().Jobs {
+		if job.SourceID != queued.SourceID {
+			continue
+		}
+		if job.Viewers != 0 || len(job.Tracks) != 1 || job.Tracks[0].State != "unavailable" || job.Tracks[0].Reason != reasonViewerLeft {
+			t.Fatalf("disconnected queued job = %+v, want no viewers and one viewer-left track", job)
+		}
+	}
+	if queuedFetches.Load() != 0 {
+		t.Fatalf("a disconnected queued request fetched %d documents", queuedFetches.Load())
+	}
+	// Freeing the worker then dispatches nothing for that request.
+	release()
+	waitIdle(t, m)
+	if n := m.queueLen(); n != 0 {
+		t.Fatalf("a disconnected request left %d queue entries after the worker moved", n)
+	}
+	if state := m.jobState(queued.SourceID); state == "queued" || state == "preparing" {
+		t.Fatalf("a disconnected request stayed %q", state)
+	}
+	if queuedFetches.Load() != 0 {
+		t.Fatalf("a disconnected queued request fetched after the worker moved: %d", queuedFetches.Load())
+	}
+}
+
+// blockingInput is a distinct source whose fetch blocks until released.
+func blockingInput(source string) Input {
+	in := input()
+	in.Owner, in.PlaybackID = source, source+"-play"
+	in.SourceID, in.SourceKey = source+"-source", source+"-key"
+	return in
+}
+
+// jobState reports one source's serialized job state.
+func (m *Manager) jobState(sourceID string) string {
+	for _, view := range m.Snapshot().Jobs {
+		if view.SourceID == sourceID {
+			return view.State
+		}
+	}
+	return ""
+}
+
+// queueLen reports how many jobs are waiting for a worker.
+func (m *Manager) queueLen() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.queue)
+}
+
+// A warm no-wait projection takes the scoped admission decision once, and an
+// input track denial survives a scoped callback that allows the same track.
+func TestScopedDecisionCountedOnceAndCannotWiden(t *testing.T) {
+	m := newManager(t, Config{})
+	in := input()
+	var scoped atomic.Int32
+	in.ValidTrack = func(context.Context, Track) bool { return true }
+	ready := m.Prepare(context.Background(), in, selected(0))
+	_ = readReady(t, m, in, ready)
+	waitIdle(t, m)
+	allow := &Authority{
+		Valid:      func(context.Context) bool { scoped.Add(1); return true },
+		ValidTrack: func(context.Context, Track) bool { return true },
+	}
+	if got := m.Prepare(context.Background(), in, Selection{Authority: allow}); len(got) != 1 {
+		t.Fatalf("warm projection = %#v", got)
+	}
+	if n := scoped.Load(); n != 1 {
+		t.Fatalf("a warm no-wait projection asked the scoped decision %d times", n)
+	}
+	// The input's own denial still wins over a scoped allowance.
+	deny := in
+	deny.PlaybackID = "denied"
+	deny.ValidTrack = func(context.Context, Track) bool { return false }
+	if got := m.Prepare(context.Background(), deny, Selection{Authority: allow}); len(got) != 0 {
+		t.Fatalf("scoped allowance overturned the input denial: %#v", got)
 	}
 }

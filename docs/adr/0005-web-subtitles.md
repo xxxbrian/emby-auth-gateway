@@ -48,10 +48,11 @@ unbounded work or destabilize established playback.
 cache budgets. The gateway supplies an authenticated subtitle-document reader
 using its existing credential, redirect, route-policy, and media-source checks.
 
-Library listings project existing ready artifacts and do not probe the upstream.
-Explicit item detail or PlaybackInfo requests may probe subtitle delivery for a
-bounded number of sources. Healthy ASS, SRT, or WebVTT is validated and saved as
-a complete document. A nonempty invalid document does not become available.
+Only a PlaybackInfo negotiation admits preparation, and it bounds the sources it
+probes. Every other response, including library listings and an authenticated
+item detail, projects existing ready artifacts without starting or widening work.
+Healthy ASS, SRT, or WebVTT is validated and saved as a complete document. A
+nonempty invalid document does not become available.
 
 Each supported track is prepared from its own upstream document; an empty or
 invalid delivery stays hidden behind a preview budget.
@@ -78,7 +79,10 @@ cue settings. WebVTT and ASS/SSA documents pass through unchanged.
 HTTP delivery authenticates both the gateway session and a bounded opaque grant
 scoped to its owner, playback, item, source, and track. Even a cached upstream
 document rechecks the original delivery path policy and current upstream binding
-without a new origin request. Saved documents also validate source identity
+without a new origin request. Route the subtitle document and PlaybackInfo to
+the same Emby endpoint. A broad `GET /Videos/*` rule can also match subtitle
+documents. If it selects another endpoint, preparation skips the request and
+Admin reports `route_mismatch`. Saved documents also validate source identity
 before reuse. Actual playback takes over earlier preview
 admissions for the same viewer, item, and source, so stopping it also releases
 their work and grants. Selecting Off cancels obsolete preview preparation unless
@@ -122,8 +126,10 @@ Composition occurs in `cmd/gateway`. Telemetry exposes only an in-memory snapsho
 through a provider; observations cannot schedule source access or preparation.
 The superuser-only `GET /admin/api/v1/subtitles` uses bounded pagination and a
 100 KiB response limit. Admin shows enablement/failure reason, source size,
-workers, managed cache bytes, grants, per-track output bytes/cues, and why a Web
-choice is hidden. It does not expose source URLs,
+workers, managed cache bytes, grants, per-track output bytes/cues, whether a
+source is queued or preparing, and the pending/ready track totals derived from
+the cached artifacts themselves. It describes local preparation, not any one
+request's delivery authority. It does not expose source URLs,
 credentials, subtitle text, or cache keys as capabilities.
 
 The service still ships as one Go process and the existing Docker image. The

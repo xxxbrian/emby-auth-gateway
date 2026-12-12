@@ -169,7 +169,7 @@ func decodeSRTEntity(entity string) string {
 }
 
 func textCodec(codec string) bool {
-	switch strings.ToLower(codec) {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
 	case "srt", "subrip", "vtt", "webvtt", "ass", "ssa":
 		return true
 	}
