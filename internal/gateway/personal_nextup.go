@@ -356,7 +356,7 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 		ids = append(ids, id)
 	}
 	setIDResolutionBatch(projection, ids)
-	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, userItemsPath(ex.session.SyntheticUserID), projection.Encode())
+	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, userItemsPath(ex.session.SyntheticUserID), encodeIDQuery(projection))
 	if upstream != ex.upstream {
 		return nil, upstream
 	}

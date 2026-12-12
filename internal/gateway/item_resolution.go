@@ -75,7 +75,7 @@ func (s *Server) fetchIDResolutionBatch(ctx context.Context, ex *proxyExchange, 
 			return itemResolutionBatch{}, fmt.Errorf("%w: %w", errPersonalUpstream, err)
 		}
 	}
-	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, upstream, userItemsPath(ex.session.SyntheticUserID), query.Encode())
+	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, upstream, userItemsPath(ex.session.SyntheticUserID), encodeIDQuery(query))
 	batch := itemResolutionBatch{upstream: upstream}
 	if err != nil {
 		return batch, fmt.Errorf("%w: %w", errPersonalUpstream, err)
@@ -428,6 +428,14 @@ func isIDResolutionProjectionParam(name string) bool {
 	default:
 		return false
 	}
+}
+
+func encodeIDQuery(query url.Values) string {
+	if !hasRestrictiveScope(query) && hasLibraryScope(query) {
+		query = cloneQuery(query)
+		takeQueryValuesFold(query, "Recursive")
+	}
+	return query.Encode()
 }
 
 func setIDResolutionBatch(q url.Values, ids []string) map[string]bool {

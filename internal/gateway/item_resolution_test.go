@@ -76,6 +76,41 @@ func newPersonalPagingTestServer(t *testing.T, catalog func() []map[string]any, 
 	}
 }
 
+func TestFullLibraryPersonalListsResolveByID(t *testing.T) {
+	t.Parallel()
+	upstream := func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if query.Get("Ids") != "film" || query.Has("Filters") || query.Has("IsFavorite") || query.Has("IsPlayed") {
+			t.Errorf("unexpected upstream query %v", query)
+		}
+		items := []map[string]any{{"Id": "film", "Type": "Movie", "Name": "film"}}
+		// The observed origin returns an empty page for untyped recursive ID lookups.
+		if strings.EqualFold(firstQueryValueFold(query, "Recursive"), "true") &&
+			firstQueryValueFold(query, "IncludeItemTypes") == "" {
+			items = items[:0]
+		}
+		writeTestJSON(w, map[string]any{"Items": items, "TotalRecordCount": len(items)})
+	}
+	for _, tc := range []struct {
+		path  string
+		state domain.PlaybackState
+	}{
+		{"Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie&SortBy=SortName&Fields=Overview&Limit=24", domain.PlaybackState{IsFavorite: true}},
+		{"Items?IsFavorite=true&recursive=True&SearchTerm=film", domain.PlaybackState{IsFavorite: true}},
+		{"Items?IsPlayed=true&IncludeItemTypes=Movie&Recursive=true", domain.PlaybackState{Played: true}},
+		{"Items/Resume?Recursive=true", domain.PlaybackState{PlaybackPositionTicks: 200000000}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			tc.state.ItemID, tc.state.ItemType = "film", "Movie"
+			server := newPersonalTestServer(t, upstream, tc.state)
+			items, total, _ := getPersonalPage(t, server, "/Users/gateway-user/"+tc.path)
+			if total != 1 || !slices.Equal(itemIDsFromResponse(items), []string{"film"}) {
+				t.Errorf("returned %v, total %d", items, total)
+			}
+		})
+	}
+}
+
 func TestPositiveBackendFilterPreservesProjectionAndDateCreatedSort(t *testing.T) {
 	t.Parallel()
 

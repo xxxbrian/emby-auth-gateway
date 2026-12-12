@@ -850,7 +850,7 @@ func (s *Server) filterResolvedPersonalItemsWithBackend(ctx context.Context, ex 
 		q := cloneQuery(baseQuery)
 		q.Set("Ids", strings.Join(batchIDs, ","))
 		q.Set("Limit", strconv.Itoa(len(batchIDs)))
-		value, status, _, err := s.fetchBackendJSON(ctx, ex, userItemsPath(session.SyntheticUserID), q.Encode())
+		value, status, _, err := s.fetchBackendJSON(ctx, ex, userItemsPath(session.SyntheticUserID), encodeIDQuery(q))
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", errPersonalUpstream, err)
 		}
