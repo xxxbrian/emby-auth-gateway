@@ -91,6 +91,9 @@ type imageEntry struct {
 type Service struct {
 	reader                    Reader
 	mu                        sync.Mutex
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	work                      sync.WaitGroup
 	cache                     map[string]cacheEntry
 	pending                   map[string]chan struct{}
 	images                    map[string]imageEntry
@@ -103,7 +106,16 @@ type Service struct {
 }
 
 func New(reader Reader) *Service {
-	return &Service{reader: reader, cache: map[string]cacheEntry{}, pending: map[string]chan struct{}{}, images: map[string]imageEntry{}, metadataSlots: make(chan struct{}, 4), imageSlots: make(chan struct{}, 4), imageAdmissions: make(chan struct{}, 32), now: func() time.Time { return time.Now().UTC() }}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Service{reader: reader, ctx: ctx, cancel: cancel, cache: map[string]cacheEntry{}, pending: map[string]chan struct{}{}, images: map[string]imageEntry{}, metadataSlots: make(chan struct{}, 4), imageSlots: make(chan struct{}, 4), imageAdmissions: make(chan struct{}, 32), now: func() time.Time { return time.Now().UTC() }}
+}
+
+// Close cancels detached metadata and image fetches and joins their workers.
+func (s *Service) Close() {
+	s.mu.Lock()
+	s.cancel()
+	s.mu.Unlock()
+	s.work.Wait()
 }
 
 func (s *Service) SourceRef(ctx context.Context) (string, error) {
@@ -174,6 +186,10 @@ func (s *Service) Items(ctx context.Context, source string, ids []string, detail
 	waits := make([]chan struct{}, 0, len(ids)+1)
 	now := s.now()
 	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return statuses(ids, source, "unavailable"), nil
+	}
 	for i, id := range ids {
 		key := fmt.Sprintf("%s:%t:%s", source, detail, id)
 		keys[i] = key
@@ -193,17 +209,17 @@ func (s *Service) Items(ctx context.Context, source string, ids []string, detail
 		s.pending[key] = make(chan struct{})
 		needed = append(needed, id)
 	}
-	s.mu.Unlock()
 	if len(needed) > 0 {
 		done := make(chan struct{})
 		waits = append(waits, done)
-		fetchCtx, fetchCancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
-		go func() {
+		s.work.Go(func() {
+			fetchCtx, fetchCancel := context.WithTimeout(s.ctx, fetchTimeout)
 			defer close(done)
 			defer fetchCancel()
 			s.fetch(fetchCtx, source, needed, detail)
-		}()
+		})
 	}
+	s.mu.Unlock()
 	for _, wait := range waits {
 		select {
 		case <-wait:
@@ -333,17 +349,20 @@ func (s *Service) Image(ctx context.Context, source, id, kind, size string) ([]b
 		s.mu.Unlock()
 		return cached.data, cached.contentType, 200
 	}
-	s.mu.Unlock()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || s.ctx.Err() != nil {
+		s.mu.Unlock()
 		return nil, "", http.StatusServiceUnavailable
 	}
 	select {
 	case s.imageAdmissions <- struct{}{}:
+		s.work.Add(1)
 	default:
+		s.mu.Unlock()
 		return nil, "", http.StatusServiceUnavailable
 	}
+	s.mu.Unlock()
 	ch := s.imageFlights.DoChan(key, func() (any, error) {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+		ctx, cancel := context.WithTimeout(s.ctx, fetchTimeout)
 		defer cancel()
 		select {
 		case s.imageSlots <- struct{}{}:
@@ -403,10 +422,12 @@ func (s *Service) Image(ctx context.Context, source, id, kind, size string) ([]b
 		go func() {
 			<-ch
 			<-s.imageAdmissions
+			s.work.Done()
 		}()
 		return nil, "", 503
 	case result := <-ch:
 		<-s.imageAdmissions
+		s.work.Done()
 		if result.Err != nil || ctx.Err() != nil {
 			return nil, "", 503
 		}

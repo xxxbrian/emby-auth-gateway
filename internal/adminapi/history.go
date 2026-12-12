@@ -2,7 +2,6 @@ package adminapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -24,92 +23,7 @@ type HistoryReader interface {
 	Streams(ctx context.Context, q history.StreamQuery) (history.StreamPage, error)
 }
 
-const (
-	liveInterval        = 2 * time.Second
-	liveRevalidateEvery = time.Minute
-	maxFilterLength     = 255
-)
-
-// liveFrame is the single real-time feed of the admin UI: current health and
-// capacity plus everything currently playing. It carries no chart series;
-// charts come from /history/metrics.
-type liveFrame struct {
-	Overview  adminSnapshot        `json:"overview"`
-	Playbacks []telemetry.Playback `json:"playbacks"`
-	Transfers []adminTransfer      `json:"transfers"`
-}
-
-func (s *Server) liveFrame() liveFrame {
-	frame := liveFrame{Playbacks: []telemetry.Playback{}, Transfers: s.activeTransfers()}
-	if s.cfg.Telemetry != nil {
-		frame.Overview = adminSnapshot{Snapshot: s.cfg.Telemetry.LiveSnapshot(), MediaBuffer: s.mediaBufferAggregate()}
-		if items := s.cfg.Telemetry.ActivePlaybacks(); items != nil {
-			frame.Playbacks = items
-		}
-	} else {
-		frame.Overview = adminSnapshot{MediaBuffer: s.mediaBufferAggregate()}
-	}
-	return frame
-}
-
-// handleLive streams liveFrame every two seconds. Each frame keeps the admin
-// session alive (an open dashboard is in use); the superuser token is
-// re-validated every minute and the stream ends when the session does.
-func (s *Server) handleLive(e *core.RequestEvent) error {
-	sess := sessionFromEvent(e)
-	if sess == nil {
-		return e.UnauthorizedError("not authenticated", nil)
-	}
-	w, r := e.Response, e.Request
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		return e.InternalServerError("streaming unsupported", nil)
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	write := func() bool {
-		b, err := json.Marshal(s.liveFrame())
-		if err != nil {
-			return false
-		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
-			return false
-		}
-		flusher.Flush()
-		return true
-	}
-	if !write() {
-		return nil
-	}
-	ticker := time.NewTicker(liveInterval)
-	defer ticker.Stop()
-	lastCheck := time.Now()
-	for {
-		select {
-		case <-r.Context().Done():
-			return nil
-		case <-ticker.C:
-			_, err := s.cfg.Sessions.Touch(sess.ID)
-			if err == nil && time.Since(lastCheck) >= liveRevalidateEvery {
-				lastCheck = time.Now()
-				_, err = s.loadSession(e)
-				if err != nil && !errors.Is(err, errInvalidSuperuserToken) {
-					return err
-				}
-			}
-			if err != nil {
-				_, _ = fmt.Fprint(w, "event: session\ndata: expired\n\n")
-				flusher.Flush()
-				return nil
-			}
-			if !write() {
-				return nil
-			}
-		}
-	}
-}
+const maxFilterLength = 255
 
 func parseTimeParam(v string) (time.Time, error) {
 	if v == "" {

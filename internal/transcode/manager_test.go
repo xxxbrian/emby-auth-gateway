@@ -317,40 +317,151 @@ func TestCanceledGenerationCannotPublish(t *testing.T) {
 	}
 }
 
-func TestOpenAudioCacheIgnoresLegacySegments(t *testing.T) {
+func TestOpenAudioCacheCleansLegacySegments(t *testing.T) {
+	// The 0.13.x writer staged os.CreateTemp("part-") and renamed the file to
+	// part-*.m4s on commit, so part-<digits> and part-<digits>.m4s are the only
+	// owned artifacts. Everything else named here is an operator file that
+	// merely resembles one.
+	for _, test := range []struct {
+		name           string
+		legacy, remove []string
+		kept, dirs     []string
+		gone           bool
+	}{
+		{name: "owned", legacy: []string{"part-1", "part-2.m4s"}, remove: []string{"part-1", "part-2.m4s"}, gone: true},
+		{
+			name:   "mixed",
+			legacy: []string{"part-1", "part-1234.m4s.tmp", "part-1a", "part-1a.m4s", "part-x", "part-12a34", "notes.txt", "segments", "import.m4s"},
+			remove: []string{"part-1"},
+			kept:   []string{"part-1234.m4s.tmp", "part-1a", "part-1a.m4s", "part-x", "part-12a34", "notes.txt", "segments", "import.m4s"},
+			dirs:   []string{"job", "part-7"},
+		},
+		{name: "unknown", legacy: []string{"import.m4s", "part-.m4s", "PART-1.m4s"}, kept: []string{"import.m4s", "part-.m4s", "PART-1.m4s"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			legacy := filepath.Join(dir, "segments")
+			requireError(t, os.MkdirAll(legacy, 0700), nil)
+			for _, name := range test.legacy {
+				requireError(t, os.WriteFile(filepath.Join(legacy, name), []byte(name), 0600), nil)
+			}
+			for _, name := range test.dirs {
+				requireError(t, os.MkdirAll(filepath.Join(legacy, name), 0700), nil)
+				requireError(t, os.WriteFile(filepath.Join(legacy, name, "keep"), []byte("keep"), 0600), nil)
+			}
+			// A link named like an artifact must not remove its target, and an
+			// unrelated one must survive. Only the cases that keep content carry
+			// them, so the owned case still proves the child itself goes.
+			target, linked := filepath.Join(t.TempDir(), "target.m4s"), !test.gone
+			if linked {
+				requireError(t, os.WriteFile(target, []byte("target"), 0600), nil)
+				for _, name := range []string{"part-9999.m4s", "latest.m4s"} {
+					requireError(t, os.Symlink(target, filepath.Join(legacy, name)), nil)
+				}
+			}
+			for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock"} {
+				requireError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0600), nil)
+			}
+			lock, err := os.Stat(filepath.Join(dir, ".lock"))
+			requireError(t, err, nil)
+
+			c, err := openAudioCache(dir, 1<<20)
+			requireError(t, err, nil)
+			if used, reserved, pinned, _, _, _ := c.stats(); used != 0 || reserved != 0 || pinned != 0 {
+				t.Fatalf("legacy bytes charged: used=%d reserved=%d pinned=%d", used, reserved, pinned)
+			}
+			for _, name := range test.remove {
+				if _, err := os.Lstat(filepath.Join(legacy, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("owned %s survived cleanup: %v", name, err)
+				}
+			}
+			for _, name := range test.kept {
+				got, err := os.ReadFile(filepath.Join(legacy, name))
+				if err != nil || string(got) != name {
+					t.Fatalf("kept %s = %q, %v", name, got, err)
+				}
+			}
+			for _, name := range test.dirs {
+				if got, err := os.ReadFile(filepath.Join(legacy, name, "keep")); err != nil || string(got) != "keep" {
+					t.Fatalf("nested %s contents = %q, %v", name, got, err)
+				}
+			}
+			if linked {
+				if got, err := os.ReadFile(target); err != nil || string(got) != "target" {
+					t.Fatalf("link target modified: %q %v", got, err)
+				}
+				for _, name := range []string{"part-9999.m4s", "latest.m4s"} {
+					if got, err := os.ReadFile(filepath.Join(legacy, name)); err != nil || string(got) != "target" {
+						t.Fatalf("link %s target modified: %q %v", name, got, err)
+					}
+				}
+			}
+			if _, err := os.Stat(legacy); errors.Is(err, os.ErrNotExist) != test.gone {
+				t.Fatalf("legacy child gone = %v, want %v", !test.gone, test.gone)
+			}
+			// The active cache is independent of the legacy child, and a restart
+			// repeats nothing.
+			if _, err := os.Stat(filepath.Join(dir, "segments-v2", ".cache-data")); err != nil {
+				t.Fatalf("active cache missing: %v", err)
+			}
+			requireError(t, c.store("job/0", []byte("fresh")), nil)
+			requireError(t, c.Close(), nil)
+			before, _ := os.ReadDir(legacy)
+			again, err := openAudioCache(dir, 1<<20)
+			requireError(t, err, nil)
+			if after, _ := os.ReadDir(legacy); len(after) != len(before) {
+				t.Fatalf("restart removed %d further entries", len(before)-len(after))
+			}
+			requireError(t, again.Close(), nil)
+			if after, err := os.Stat(filepath.Join(dir, ".lock")); err != nil || !os.SameFile(lock, after) {
+				t.Fatalf("lock inode not preserved: %v", err)
+			}
+		})
+	}
+}
+
+func TestOpenAudioCacheDoesNotFollowLegacyChildLink(t *testing.T) {
+	// A link where the retired child belongs must not be followed even when it
+	// resolves inside the root, which an *os.Root will happily traverse: its
+	// target is not cache data, so every file there has to survive.
+	for name, link := range map[string]string{"relative": "sibling", "absolute": filepath.Join(t.TempDir(), "sibling")} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "sibling")
+			if name == "absolute" {
+				target = link
+			}
+			requireError(t, os.MkdirAll(target, 0700), nil)
+			requireError(t, os.WriteFile(filepath.Join(target, "part-1"), []byte("keep"), 0600), nil)
+			requireError(t, os.Symlink(link, filepath.Join(dir, "segments")), nil)
+			for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock"} {
+				requireError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0600), nil)
+			}
+			c, err := openAudioCache(dir, 1<<20)
+			requireError(t, err, nil)
+			requireError(t, c.Close(), nil)
+			if got, err := os.ReadFile(filepath.Join(target, "part-1")); err != nil || string(got) != "keep" {
+				t.Fatalf("link target modified: %q %v", got, err)
+			}
+			if info, err := os.Lstat(filepath.Join(dir, "segments")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("link removed or replaced: %v %v", info, err)
+			}
+		})
+	}
+}
+
+func TestManagerUpgradeClearsLegacySegments(t *testing.T) {
 	dir := t.TempDir()
-	legacy := map[string]string{"part-1.m4s": "finalized", "part-2": "staging"}
-	for name, body := range map[string]string{".gateway-audio-cache": "gateway-audio-cache-v1\n", ".lock": "lock", "segments/part-1.m4s": "finalized", "segments/part-2": "staging"} {
-		requireError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0700), nil)
-		requireError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0600), nil)
+	requireError(t, os.WriteFile(filepath.Join(dir, ".gateway-audio-cache"), []byte("gateway-audio-cache-v1\n"), 0600), nil)
+	legacy := filepath.Join(dir, "segments")
+	requireError(t, os.MkdirAll(legacy, 0700), nil)
+	for _, name := range []string{"part-1", "part-2.m4s"} {
+		requireError(t, os.WriteFile(filepath.Join(legacy, name), []byte(name), 0600), nil)
 	}
-	lock, err := os.Stat(filepath.Join(dir, ".lock"))
+	m, err := New(t.Context(), Config{CacheDir: dir, Workers: 1, CacheBytes: 32 << 20})
 	requireError(t, err, nil)
-	c, err := openAudioCache(dir, 1<<20)
-	requireError(t, err, nil)
-	defer func() { _ = c.Close() }()
-	if used, _, _, _, _, _ := c.stats(); used != 0 || c.has("segments/part-1.m4s") || c.has("segments/part-2") {
-		t.Fatalf("legacy entries counted or addressable: used=%d", used)
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy segments remained after start: %v", err)
 	}
-	requireError(t, c.store("job/0", []byte("fresh")), nil)
-	lease, err := c.open("job/0")
-	requireError(t, err, nil)
-	body, _ := io.ReadAll(lease)
-	requireError(t, lease.Close(), nil)
-	if string(body) != "fresh" {
-		t.Fatalf("served %q", body)
-	}
-	fresh, err := os.ReadDir(filepath.Join(dir, "segments-v2"))
-	requireError(t, err, nil)
-	if retired, err := os.ReadDir(filepath.Join(dir, "segments")); err != nil || len(fresh) < 2 || len(retired) != len(legacy) {
-		t.Fatalf("fresh=%v retired=%v, want 2/%d", len(fresh), len(retired), len(legacy))
-	}
-	for name, want := range legacy {
-		if got, err := os.ReadFile(filepath.Join(dir, "segments", name)); err != nil || string(got) != want {
-			t.Fatalf("legacy %s modified: %q %v", name, got, err)
-		}
-	}
-	if after, err := os.Stat(filepath.Join(dir, ".lock")); err != nil || !os.SameFile(lock, after) {
-		t.Fatalf("lock inode not preserved: %v", err)
-	}
+	requireError(t, m.Close(), nil)
 }

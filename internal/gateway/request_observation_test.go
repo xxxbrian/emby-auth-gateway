@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 )
 
@@ -133,7 +134,7 @@ func TestUserDataSaveFailureEmitsReliabilityAndAudit(t *testing.T) {
 			t.Fatalf("%s: request events = %+v", req.URL.Path, reqs)
 		}
 	}
-	var audits []AuditLog
+	var audits []domain.AuditLog
 	for _, a := range store.AuditLogs {
 		if a.Event == "userdata_write_failure" {
 			audits = append(audits, a)
@@ -149,8 +150,8 @@ type failingOverlayStore struct {
 	*MemoryStore
 }
 
-func (f *failingOverlayStore) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*PlaybackState, error) {
-	return nil, ErrStoreUnavailable
+func (f *failingOverlayStore) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*domain.PlaybackState, error) {
+	return nil, domain.ErrStoreUnavailable
 }
 
 func TestOverlayFailureEmitsReliabilityAndThrottledAudit(t *testing.T) {

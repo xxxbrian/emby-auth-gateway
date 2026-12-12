@@ -1,6 +1,10 @@
 package gateway
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
+)
 
 // upstreamRequestSnapshot is an immutable projection of one authoritative
 // singleton upstream runtime, consumed by one request attempt. endpointKey
@@ -14,36 +18,36 @@ type upstreamRequestSnapshot struct {
 	serverID     string
 	userID       string
 	token        string
-	identity     BackendClientIdentity
+	identity     domain.BackendClientIdentity
 }
 
 // upstreamRequestSnapshotFromRuntime projects the runtime with the default
 // (fallback) endpoint. It is used for ordinary requests and by callers that
 // operate on the runtime before per-request endpoint selection.
-func upstreamRequestSnapshotFromRuntime(runtime *UpstreamRuntime) (upstreamRequestSnapshot, error) {
+func upstreamRequestSnapshotFromRuntime(runtime *domain.UpstreamRuntime) (upstreamRequestSnapshot, error) {
 	return upstreamRequestSnapshotFromRuntimeEndpoint(runtime, "")
 }
 
 // upstreamRequestSnapshotFromRuntimeEndpoint projects the runtime with the
 // given endpoint key. An empty key selects the default endpoint.
-func upstreamRequestSnapshotFromRuntimeEndpoint(runtime *UpstreamRuntime, endpointKey string) (upstreamRequestSnapshot, error) {
+func upstreamRequestSnapshotFromRuntimeEndpoint(runtime *domain.UpstreamRuntime, endpointKey string) (upstreamRequestSnapshot, error) {
 	if runtime == nil {
-		return upstreamRequestSnapshot{}, invalidUpstreamTopology("missing runtime")
+		return upstreamRequestSnapshot{}, fmt.Errorf("%w: missing runtime", domain.ErrInvalidUpstreamTopology)
 	}
-	if err := ValidateUpstreamRuntime(*runtime); err != nil {
+	if err := domain.ValidateUpstreamRuntime(*runtime); err != nil {
 		return upstreamRequestSnapshot{}, err
 	}
-	if err := validatePersistedUpstreamAuth(runtime.Source); err != nil {
+	if err := domain.ValidatePersistedUpstreamAuth(runtime.Source); err != nil {
 		return upstreamRequestSnapshot{}, err
 	}
-	var endpoint *UpstreamEndpoint
+	var endpoint *domain.UpstreamEndpoint
 	if endpointKey == "" {
 		endpoint, _ = runtime.DefaultEndpoint()
 	} else {
 		endpoint = runtime.Endpoints.EnabledByKey(endpointKey)
 	}
 	if endpoint == nil {
-		return upstreamRequestSnapshot{}, invalidUpstreamTopology(fmt.Sprintf("endpoint %q unavailable", endpointKey))
+		return upstreamRequestSnapshot{}, fmt.Errorf("%w: endpoint %q unavailable", domain.ErrInvalidUpstreamTopology, endpointKey)
 	}
 	return upstreamRequestSnapshot{
 		baseURL: endpoint.BaseURL, endpointKey: endpoint.Key,

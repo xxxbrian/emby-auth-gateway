@@ -1,4 +1,4 @@
-package gateway
+package domain
 
 import "errors"
 
@@ -14,3 +14,11 @@ var (
 	ErrUpstreamServerInfoConflict = errors.New("upstream server info conflict")
 	ErrStoreUnavailable           = errors.New("store unavailable")
 )
+
+// IsError reports whether err matches one of the shared domain sentinels.
+func IsError(err error) bool {
+	return errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrDisabled) ||
+		errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrBadRequest) || errors.Is(err, ErrUpstreamNotFound) ||
+		errors.Is(err, ErrInvalidUpstreamTopology) || errors.Is(err, ErrUpstreamAuthConflict) ||
+		errors.Is(err, ErrUpstreamServerInfoConflict) || errors.Is(err, ErrStoreUnavailable)
+}

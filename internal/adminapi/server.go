@@ -66,7 +66,8 @@ type Config struct {
 
 // Server is the admin API handler set.
 type Server struct {
-	cfg Config
+	cfg  Config
+	live liveHub
 }
 
 // New creates an admin API server.
@@ -943,7 +944,6 @@ func (s *Server) handleUpstreamReconfigure(e *core.RequestEvent) error {
 		BackendAuthorizationDevice:  body.BackendAuthorizationDevice,
 		BackendAuthorizationVersion: body.BackendAuthorizationVersion,
 		AllowCreate:                 false,
-		Force:                       body.Force,
 		Gate:                        gate,
 	})
 	var busy *reconfigureBusy

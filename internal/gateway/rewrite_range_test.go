@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 // rangeBackend serves a JSON body and a video with http.ServeContent, so it
@@ -53,7 +55,7 @@ func newRangeGateway(t *testing.T) (*rangeBackend, string, string) {
 	t.Cleanup(backend.Close)
 
 	store := testStore(backend.URL + "/emby")
-	store.Users["u1"] = MemoryUser{GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: "gateway-user", Enabled: true}, Password: "alice-pass"}
+	store.Users["u1"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: "gateway-user", Enabled: true}, Password: "alice-pass"}
 	source := store.UpstreamSources["source"]
 	source.BackendToken, source.BackendUserID = "backend-token", "backend-user"
 	store.UpstreamSources["source"] = source

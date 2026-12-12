@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestClassifyProxyFailurePrecedence(t *testing.T) {
@@ -60,7 +62,7 @@ func TestPreHeaderProxyFailureAuditsSafely(t *testing.T) {
 			server := NewServer(Config{}, store)
 			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items", nil).WithContext(tt.ctx)
 			writer := httptest.NewRecorder()
-			ex := server.testExchange(writer, req, "/Items", &Session{})
+			ex := server.testExchange(writer, req, "/Items", &domain.Session{})
 			if !tt.wantAudit {
 				requireAbortHandler(t, func() {
 					server.handlePreHeaderProxyFailure(ex, tt.err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Millisecond})
@@ -195,7 +197,7 @@ func TestUpgradeProxyFailureUsesStructuredHandler(t *testing.T) {
 			}
 			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/socket", nil).WithContext(ctx)
 			writer := httptest.NewRecorder()
-			ex := server.testExchange(writer, req, "/socket", &Session{})
+			ex := server.testExchange(writer, req, "/socket", &domain.Session{})
 			if tt.canceled {
 				requireAbortHandler(t, func() {
 					server.handleUpgradeProxy(ex, target)
@@ -233,7 +235,7 @@ func TestUpgradeProxySuppressesFailureAfterSuccessfulHijack(t *testing.T) {
 	writer := &hijackFailureWriter{header: http.Header{}}
 	wrappedWriter := &unwrapOnlyResponseWriter{ResponseWriter: writer}
 
-	server.handleUpgradeProxy(server.testExchange(wrappedWriter, req, "/socket", &Session{}), target)
+	server.handleUpgradeProxy(server.testExchange(wrappedWriter, req, "/socket", &domain.Session{}), target)
 	if len(store.AuditLogs) != 0 || writer.writeHeaders != 0 || writer.writes != 0 || !writer.hijacked {
 		t.Fatal("post-hijack upgrade failure produced an audit or fallback response")
 	}
@@ -271,7 +273,7 @@ func TestUpgradeProxyRejectsNonSwitchingResponses(t *testing.T) {
 			writer.Header().Set("X-Gateway-Fixture", "gateway")
 			target := &url.URL{Scheme: "http", Host: "backend.test", Path: "/emby/socket"}
 			upstream := upstreamRequestSnapshot{baseURL: "http://backend.test/emby"}
-			ex := server.testExchange(writer, req, "/socket", &Session{})
+			ex := server.testExchange(writer, req, "/socket", &domain.Session{})
 			ex.setUpstream(upstream)
 			server.handleUpgradeProxy(ex, target)
 
@@ -340,14 +342,14 @@ func TestBufferedPreHeaderReadFailureMatrix(t *testing.T) {
 				resp := &http.Response{StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Type": []string{family.contentType}}, Body: io.NopCloser(errorMediaReader{err: failure.err}), ContentLength: -1, Request: req}
 				if failure.canceled {
 					requireAbortHandler(t, func() {
-						server.writeProxyResponseWithSnapshot(writer, req, family.path, resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+						server.writeProxyResponseWithSnapshot(writer, req, family.path, resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 					})
 					if len(store.AuditLogs) != 0 || len(writer.Header()) != 0 || writer.Body.Len() != 0 {
 						t.Fatal("canceled read produced an audit, headers, or body")
 					}
 					return
 				}
-				server.writeProxyResponseWithSnapshot(writer, req, family.path, resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+				server.writeProxyResponseWithSnapshot(writer, req, family.path, resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 				if writer.Code != failure.wantStatus || len(store.AuditLogs) != 1 {
 					t.Fatal("buffered read failure response or audit was incorrect")
 				}
@@ -377,7 +379,7 @@ func TestCookieMediaBufferedPreHeaderReadFailureCachePolicy(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby"+tt.path, nil)
 			writer := httptest.NewRecorder()
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{tt.contentType}, "Cache-Control": []string{"public"}, "ETag": []string{`"stale"`}, "Vary": []string{"Origin"}}, Body: io.NopCloser(errorMediaReader{err: tt.err}), ContentLength: -1, Request: req}
-			server.writeProxyResponse(server.testExchange(writer, req, tt.path, &Session{}), resp, classifyProxyResponse(req, tt.path, resp))
+			server.writeProxyResponse(server.testExchange(writer, req, tt.path, &domain.Session{}), resp, classifyProxyResponse(req, tt.path, resp))
 			if writer.Code != tt.want || writer.Header().Get("Cache-Control") != "private, no-store" || writer.Header().Get("Vary") != "Cookie" || writer.Header().Get("ETag") != "" {
 				t.Fatalf("status/cache/vary/etag = %d/%q/%q/%q", writer.Code, writer.Header().Get("Cache-Control"), writer.Header().Get("Vary"), writer.Header().Get("ETag"))
 			}
@@ -418,14 +420,14 @@ func TestImageInitialReadFailureMatrix(t *testing.T) {
 				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/gif"}, "ETag": []string{"etag"}, "Last-Modified": []string{"date"}}, Body: io.NopCloser(reader), ContentLength: -1, Request: req}
 				if failure.canceled {
 					requireAbortHandler(t, func() {
-						server.writeProxyResponseWithSnapshot(writer, req, "/Items/item/Images/Primary", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+						server.writeProxyResponseWithSnapshot(writer, req, "/Items/item/Images/Primary", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 					})
 					if len(store.AuditLogs) != 0 || len(writer.Header()) != 0 || writer.Body.Len() != 0 {
 						t.Fatal("canceled image read produced an audit, headers, or body")
 					}
 					return
 				}
-				server.writeProxyResponseWithSnapshot(writer, req, "/Items/item/Images/Primary", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+				server.writeProxyResponseWithSnapshot(writer, req, "/Items/item/Images/Primary", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 				if writer.Code != failure.wantStatus || len(store.AuditLogs) != 1 || writer.Body.Len() != len("invalid image response\n") {
 					t.Fatal("image read failure response or audit was incorrect")
 				}
@@ -447,7 +449,7 @@ func TestImagePartialReadEOFRemainsValid(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Items/item/Images/Primary", nil)
 	writer := httptest.NewRecorder()
 	resp := &http.Response{StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Type": []string{"image/gif"}, "Content-Range": []string{"bytes 6-6/14"}}, Body: io.NopCloser(partialEOFReader{}), ContentLength: 1, Request: req}
-	server.writeProxyResponseWithSnapshot(writer, req, "/Items/item/Images/Primary", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+	server.writeProxyResponseWithSnapshot(writer, req, "/Items/item/Images/Primary", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	if writer.Code != http.StatusPartialContent || writer.Body.String() != "x" || len(store.AuditLogs) != 0 {
 		t.Fatal("partial image read ending in EOF was not preserved")
 	}

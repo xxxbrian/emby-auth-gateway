@@ -21,16 +21,6 @@ type mediaCopyGate struct {
 	exclusive  chan struct{}
 }
 
-// ActiveMediaCopies returns the number of admitted copies still in progress or cleanup.
-func (s *Server) ActiveMediaCopies() int {
-	if s == nil {
-		return 0
-	}
-	s.mediaGate.mu.Lock()
-	defer s.mediaGate.mu.Unlock()
-	return len(s.mediaGate.copies)
-}
-
 // begin checks the generation captured before upstream selection or source open.
 // The caller must release the registration after all copy cleanup.
 func (g *mediaCopyGate) begin(ctx context.Context, generation uint64) (context.Context, func()) {

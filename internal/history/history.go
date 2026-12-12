@@ -2,8 +2,8 @@
 // and per-hour metric rollups, playback sessions, and problem media streams.
 //
 // The Recorder only reads telemetry snapshots on its own goroutine and writes
-// to PocketBase. It never feeds back into telemetry, buffering, or proxying,
-// and write failures are logged and dropped (ADR 0006).
+// to PocketBase. Rollbacks retain bounded telemetry for retry, independently
+// of buffering and proxying (ADR 0006).
 package history
 
 import (
@@ -26,6 +26,7 @@ const (
 type Source interface {
 	BootID() string
 	MinuteSample(time.Time) (telemetry.MinuteSample, bool)
+	FinalMinuteSample(time.Time) (telemetry.MinuteSample, bool)
 	ActivePlaybacks() []telemetry.Playback
 	ActiveTransfers() []telemetry.Transfer
 	// DrainStoppedPlaybacks and DrainEndedTransfers hand over final records

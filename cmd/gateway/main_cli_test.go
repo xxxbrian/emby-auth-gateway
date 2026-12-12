@@ -27,7 +27,7 @@ func TestGatewayCLIProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Args = append([]string{os.Args[0]}, args...)
-	os.Exit(runGateway(args))
+	os.Exit(runGateway(args, newCLIApp))
 }
 
 func TestClassifiesDirectExecution(t *testing.T) {
@@ -242,19 +242,19 @@ func TestInvalidMediaBufferEnvDoesNotAffectUnrelatedCommands(t *testing.T) {
 	}
 }
 
-func TestTerminateRunsHookAndClearsBootstrap(t *testing.T) {
+func TestTerminateClearsBootstrapAfterHookError(t *testing.T) {
 	t.Chdir(t.TempDir())
 	app := newCLIApp()
 	terminated := 0
-	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
+	app.OnTerminate().BindFunc(func(*core.TerminateEvent) error {
 		terminated++
-		return e.Next()
+		return context.DeadlineExceeded
 	})
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)
 	}
-	if err := terminate(app); err != nil {
-		t.Fatal(err)
+	if err := terminate(app); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("terminate = %v, want hook error", err)
 	}
 	if terminated != 1 || app.IsBootstrapped() {
 		t.Fatalf("terminated=%d bootstrapped=%v", terminated, app.IsBootstrapped())
@@ -262,10 +262,8 @@ func TestTerminateRunsHookAndClearsBootstrap(t *testing.T) {
 }
 
 func TestTerminationFailureResetsAndFailsRun(t *testing.T) {
-	original := newCLIAppForRun
-	defer func() { newCLIAppForRun = original }()
 	var execution *pocketbase.PocketBase
-	newCLIAppForRun = func() *pocketbase.PocketBase {
+	newApp := func() *pocketbase.PocketBase {
 		app := newCLIApp()
 		app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
 			return errors.New("terminate failure")
@@ -273,7 +271,7 @@ func TestTerminationFailureResetsAndFailsRun(t *testing.T) {
 		execution = app
 		return app
 	}
-	if code := runGateway([]string{"version"}); code != 1 {
+	if code := runGateway([]string{"version"}, newApp); code != 1 {
 		t.Fatalf("runGateway exit code = %d", code)
 	}
 	if execution == nil || execution.IsBootstrapped() {
@@ -508,6 +506,55 @@ func gatewayCLIOutput(t *testing.T, args ...string) ([]byte, error) {
 		t.Fatalf("gateway CLI timed out after 10s: args=%v\n%s", args, output)
 	}
 	return output, err
+}
+
+func TestDirectCommandsIgnoreInvalidServiceEnvironment(t *testing.T) {
+	// Service settings parse when serve starts, never for direct commands:
+	// an environment that would fail startup must not affect setup, version,
+	// or superuser argument validation, and still must not bootstrap.
+	t.Setenv("GATEWAY_MEDIA_BUFFER_ENABLED", "not-a-boolean")
+	t.Setenv("GATEWAY_AUDIO_TRANSCODING_ENABLED", "not-a-boolean")
+	dataDir := filepath.Join(t.TempDir(), "data")
+	assertGatewayCLIExitCode(t, 0, "version")
+	assertGatewayCLIExitCode(t, 1, "setup", "unknown")
+	assertGatewayCLIExitCode(t, 0, "--dir", filepath.Join(t.TempDir(), "su"), "superuser", "create", "admin@example.test", "test-password")
+	assertGatewayCLIExitCode(t, 1, "--dir", dataDir, "retired-command")
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("invalid service environment caused a bootstrap: %v", err)
+	}
+}
+
+func TestServeAudioStartupFailureNamesKeysWithoutEchoingPaths(t *testing.T) {
+	// Audio startup failures print at the CLI: they must name the configuring
+	// key and a safe reason, never the configured path value.
+	ffmpeg, lookErr := exec.LookPath("ffmpeg")
+	if lookErr != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	marker := "secretish-marker-value"
+	// LookPath succeeds, but the executable fails during the version check.
+	broken := filepath.Join(t.TempDir(), marker)
+	if err := os.WriteFile(broken, []byte("#!/missing/ffmpeg/interpreter\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cacheFile := filepath.Join(t.TempDir(), marker)
+	if err := os.WriteFile(cacheFile, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEWAY_AUDIO_TRANSCODING_ENABLED", "true")
+	for _, tc := range []struct{ key, value string }{
+		{audioFFmpegPathEnv, filepath.Join(t.TempDir(), marker)},
+		{audioFFmpegPathEnv, broken},
+		{audioCacheDirEnv, cacheFile},
+	} {
+		t.Setenv(audioFFmpegPathEnv, ffmpeg)
+		t.Setenv(tc.key, tc.value)
+		output, err := gatewayCLIOutput(t, "--dir", t.TempDir(), "serve", "--http=127.0.0.1:0")
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 1 || !strings.Contains(string(output), tc.key) || strings.Contains(string(output), marker) {
+			t.Fatalf("%s: unsafe startup output: exit=%v %q", tc.key, err, output)
+		}
+	}
 }
 
 func assertGatewayUserInDataDir(t *testing.T, dataDir, username string, want bool) {

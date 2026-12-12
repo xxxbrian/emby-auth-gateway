@@ -14,6 +14,7 @@ import (
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/search"
 	"github.com/pocketbase/pocketbase/tools/types"
 )
 
@@ -54,37 +55,50 @@ func decodeRecordCursor(raw, scope string) (recordCursor, error) {
 	return c, nil
 }
 
-// queryRecords keeps its concurrency slot until PocketBase finishes, even if
-// the caller's deadline expires. No abandoned query can free a slot early.
-func (q *Querier) queryRecords(ctx context.Context, collection, filter, sort string, limit int, params dbx.Params) ([]*core.Record, error) {
+func (q *Querier) queryRecords(ctx context.Context, name, filter, sort string, limit int, params dbx.Params) ([]*core.Record, error) {
 	ctx, cancel := context.WithTimeout(ctx, AuditQueryTimeout)
 	defer cancel()
 	if err := q.acquire(ctx); err != nil {
 		return nil, err
 	}
-	type result struct {
-		records []*core.Record
-		err     error
+	defer q.release()
+	collection, err := q.app.FindCachedCollectionByNameOrId(name)
+	if err != nil {
+		return nil, err
 	}
-	ch := make(chan result, 1)
-	go func() {
-		defer q.release()
-		records, err := q.app.FindRecordsByFilter(collection, filter, sort, limit, 0, params)
-		ch <- result{records, err}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-ch:
-		return r.records, r.err
+	resolver := core.NewRecordFieldResolver(q.app, collection, nil, true)
+	expression, err := search.FilterData(filter).BuildExpr(resolver, params)
+	if err != nil {
+		return nil, err
 	}
+	query := q.app.RecordQuery(collection).Where(expression).Limit(int64(limit)).WithContext(ctx)
+	if sort != "" {
+		for _, field := range search.ParseSortFromString(sort) {
+			order, err := field.BuildExpr(resolver)
+			if err != nil {
+				return nil, err
+			}
+			if order != "" {
+				query.AndOrderBy(order)
+			}
+		}
+	}
+	if err := resolver.UpdateQuery(query); err != nil {
+		return nil, err
+	}
+	var records []*core.Record
+	err = query.All(&records)
+	return records, err
 }
 
+// auditFailureEvents lists gateway audit events that mark a failed operation
+// even when their HTTP status is below 400. Every value is emitted by
+// internal/gateway today; do not add speculative spellings here.
 var auditFailureEvents = []string{
 	"login_failure", "logout_failure", "session_save_failure", "backend_auth_failure",
-	"backend_token_refresh_failed", "backend_token_refresh_failure", "proxy_backend_unavailable",
+	"backend_token_refresh_failure", "proxy_backend_unavailable",
 	"proxy_read_failed", "proxy_invalid_image", "proxy_media_upstream_failed", "proxy_media_downstream_timeout",
-	"userdata_write_failed", "userdata_write_failure", "overlay_failed", "overlay_failure",
+	"userdata_write_failure", "overlay_failure",
 }
 
 func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, error) {
@@ -126,22 +140,12 @@ func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, 
 		}
 	}
 	if raw := strings.TrimSpace(f.Cursor); raw != "" {
-		// Legacy timestamp cursors retain their previous strictly-before behavior.
-		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			cursorOperator := "<"
-			if t.Nanosecond()%int(time.Millisecond) != 0 {
-				cursorOperator = "<="
-			}
-			filter += " && created " + cursorOperator + " {:cursor_time}"
-			params["cursor_time"] = t.UTC().Format(types.DefaultDateLayout)
-		} else {
-			c, err := decodeRecordCursor(raw, "audit")
-			if err != nil {
-				return p, err
-			}
-			filter += " && (created < {:cursor_time} || (created = {:cursor_time} && id < {:cursor_id}))"
-			params["cursor_time"], params["cursor_id"] = c.Time, c.ID
+		c, err := decodeRecordCursor(raw, "audit")
+		if err != nil {
+			return p, err
 		}
+		filter += " && (created < {:cursor_time} || (created = {:cursor_time} && id < {:cursor_id}))"
+		params["cursor_time"], params["cursor_id"] = c.Time, c.ID
 	}
 	records, err := q.queryRecords(ctx, "audit_logs", filter, "-created,-id", f.Limit+1, params)
 	if err != nil {

@@ -190,7 +190,12 @@ func (q *Reader) Metrics(ctx context.Context, from, to time.Time, requested time
 		BootID string `db:"boot_id"`
 		First  string `db:"first"`
 	}
-	if err := db.NewQuery("SELECT boot_id, min(bucket) AS first FROM " + collectionRollups + " WHERE resolution = '1m' AND bucket >= {:from} AND bucket < {:to} GROUP BY boot_id ORDER BY first").
+	if err := db.NewQuery(`SELECT boot_id, min(bucket) AS first FROM (
+		SELECT boot_id, bucket FROM metric_rollups WHERE resolution = '1m' AND bucket >= {:from} AND bucket < {:to}
+		UNION ALL
+		SELECT boot_id, bucket FROM metric_rollups WHERE resolution = '1h' AND bucket >= {:from} AND bucket < {:to}
+		AND bucket < coalesce((SELECT strftime('%Y-%m-%d %H:00:00.000Z', min(bucket)) FROM metric_rollups WHERE resolution = '1m'), {:to})
+	) GROUP BY boot_id ORDER BY first, boot_id`).
 		Bind(dbx.Params{"from": dateString(from), "to": dateString(to)}).All(&boots); err != nil {
 		return MetricsResult{}, err
 	}

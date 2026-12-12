@@ -14,13 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/subtitles"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
 // This predicate is deliberately narrower than browser detection. Neither a
 // DeviceProfile nor a VTT request opts a native session into subtitle work.
-func (s *Server) isSubtitleWebRequest(r *http.Request, session *Session) bool {
+func (s *Server) isSubtitleWebRequest(r *http.Request, session *domain.Session) bool {
 	if s.cfg.Subtitles == nil && !s.cfg.WebSubtitlesEnabled || s.cfg.WebContext == nil || session == nil || r == nil || !strings.EqualFold(session.Client, "Emby Web") || !s.cfg.WebContext.Valid(r) {
 		return false
 	}
@@ -427,6 +428,12 @@ func filterSubtitleStreams(streams []any, ready map[int]map[string]any) []any {
 		}
 		index, _ := int64Field(stream, "Index")
 		if visible := ready[int(index)]; visible != nil {
+			// The delivered metadata carries the normalized tag, so a client
+			// sees one spelling regardless of which alias Emby reported. Non-string
+			// metadata carries no tag to normalize and is left as it arrived.
+			if raw, ok := visible["Language"].(string); ok {
+				visible["Language"] = subtitles.NormalizeLanguage(raw)
+			}
 			out = append(out, visible)
 		}
 	}
@@ -449,7 +456,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		if !access.valid(ctx) {
 			return false
 		}
-		runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+		runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 		if err != nil {
 			return false
 		}
@@ -468,6 +475,7 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 		}
 		codec, _ := stream["Codec"].(string)
 		language, _ := stream["Language"].(string)
+		language = subtitles.NormalizeLanguage(language)
 		name, _ := stream["DisplayTitle"].(string)
 		external, _ := stream["IsExternal"].(bool)
 		input.Tracks = append(input.Tracks, subtitles.Track{Index: int(index), Codec: codec, Language: language, Name: name, External: external})
@@ -479,11 +487,11 @@ func (s *Server) webSubtitleInput(rw proxyRewriter, obj map[string]any, media tr
 			return false
 		}
 		path := delivery.Path
-		decision, err := s.store.CheckPathPolicy(ctx, http.MethodGet, path)
+		decision, err := s.policy.CheckPathPolicy(ctx, http.MethodGet, path)
 		if err != nil || !decision.Allowed {
 			return false
 		}
-		runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+		runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 		if err != nil {
 			return false
 		}
@@ -520,7 +528,7 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, rw proxyRewriter, itemID,
 	if !ok {
 		return nil, "", subtitles.ErrUnavailable
 	}
-	decision, err := s.store.CheckPathPolicy(ctx, http.MethodGet, u.Path)
+	decision, err := s.policy.CheckPathPolicy(ctx, http.MethodGet, u.Path)
 	if err != nil || !decision.Allowed {
 		return nil, "", subtitles.ErrUnavailable
 	}

@@ -67,11 +67,29 @@ everything else, whose details stay in the server log.
 
 ### Isolation
 
-- Gateway emits only through concrete `observe.Emitter.TryEmit` (non-blocking).
+- Request, auth, and playback events use `observe.Event` and the non-blocking
+  `observe.Emitter.TryEmit`. The telemetry registry consumes this queue and
+  owns the live projections and samples.
 - Full queue increments drop counters and never changes proxy responses.
-- No global ResponseWriter wrapper for metrics.
-- Admin reads use bounded SQL via `adminquery`, not `gateway.Store` expansion.
-- Dependency direction: `observe` ← `gateway`/`telemetry`; composition only in `cmd/gateway`.
+- Request counts are recorded at the `/emby` handler boundary.
+- Gateway media adapters use telemetry's byte meter, transfer handles and
+  bounded media-buffer providers under ADR 0003. The controller and media
+  admission decide from their own state under ADRs 0002 and 0004.
+- Admin record reads use bounded queries owned by `adminquery`.
+- Shared domain vocabulary, validation, errors and playback predicates live in
+  `internal/domain` (no gateway, PocketBase, media or Admin runtime imports),
+  depended on by `gateway`, `pbstore`, `controlplane` and `pbsetup`.
+- `cmd/gateway` composes these dependencies and owns the server runtime.
+  It stops request and background admission and cancels their work
+  before PocketBase's HTTP shutdown hook. It joins requests, the shared live
+  frame producer, and admin and media workers, drains audits and telemetry, and
+  flushes history before PocketBase closes the DB. A missed join returns an
+  error and leaves PocketBase open.
+  The same owner releases the Emby Web directory and any other resources
+  acquired during failed startup. The CLI reports the startup cause alongside
+  any missed join. The first termination trigger owns the hook chain through
+  bootstrap cleanup or restart, and other triggers wait for that result.
+  Compose allows 30 seconds for the aggregate shutdown waits and cleanup.
 
 ### Metrics
 
@@ -119,17 +137,21 @@ media streams, and charts read them from `/history/metrics`. Session liveness
   cookie and CSRF token). An empty backend password reuses the stored secret
   for the exact configured base URL after normalization. Retrying at an
   appended `/emby` base requires an explicit password.
-  Order: bind body → validate →
-  probe the new upstream → take the media gate → consume the ticket → swap; a
-  refused or failed request leaves the ticket usable for the retry. The media
-  gate is held during copy drain and the stored-configuration swap. The
-  upstream login and probe run before acquisition. Active copies, audio jobs,
-  or subtitle jobs return 409 unless force is set. Force closes admission,
-  interrupts in-flight copies, and waits up to 30 seconds for copy cleanup.
-  The wait ends early if the admin request is canceled. A successful swap
-  advances the media generation and stale selections abort before sending
-  headers. Playback observation is informational. Reuse setup
-  probe/ownership/CAS/cleanup.
+  Admin checks the ticket and preflights media admission for non-forced
+  requests. The shared operation prepares the stored configuration snapshot,
+  probes the candidate against the pinned server, and takes the media gate.
+  Admin consumes the ticket while holding the gate, just before the
+  compare-and-swap transaction. Probe and admission failures leave the ticket
+  usable. A conflict after consumption requires a fresh ticket. An exact
+  no-op checks public server identity and spends the ticket on success.
+  Active copies, audio jobs, or subtitle jobs return 409 for non-forced changes.
+  Force closes admission and interrupts in-flight copies, then waits up to
+  30 seconds for copy cleanup and ends the wait early on request cancellation.
+  A successful swap advances the media generation, and stale selections abort
+  before sending headers. The gate releases before logout. A failed change
+  attempts logout only for an invocation-owned probe token. After a successful
+  swap, logout failure for the replaced managed token surfaces as a cleanup
+  warning. Logout gets a two-second grace period even after caller cancellation.
 - Audit: mutation success is not rolled back solely because `audit_logs` write
   fails; failures are logged. Force reconfigure returns `audit_warning` in JSON
   when audit write fails after a successful mutation.
@@ -138,7 +160,9 @@ media streams, and charts read them from `/history/metrics`. Session liveness
 ### Retention
 
 - `GATEWAY_ADMIN_AUDIT_RETENTION_DAYS` default 30.
-- Cron DELETE on `audit_logs` (no new indexes in 0.7).
+- The runtime schedules hourly session pruning and daily audit pruning.
+  `pbstore` deletes expired or revoked sessions older than seven days and
+  audit logs older than the configured retention.
 - Audit browsing is bounded by time window, page size, and query deadline.
 
 ### Frontend

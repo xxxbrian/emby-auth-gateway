@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -51,6 +52,7 @@ func finishRegularFD(fd int, name string) (*os.File, error) {
 // anchoredDir is a retained directory file descriptor. All descendant access is
 // openat/fstatat-relative with O_NOFOLLOW; the original path is never re-resolved.
 type anchoredDir struct {
+	mu   sync.RWMutex
 	fd   int
 	name string
 }
@@ -74,7 +76,12 @@ func openAnchoredDir(path string) (*anchoredDir, error) {
 }
 
 func (d *anchoredDir) Close() error {
-	if d == nil || d.fd < 0 {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.fd < 0 {
 		return nil
 	}
 	err := unix.Close(d.fd)
@@ -87,8 +94,13 @@ func (d *anchoredDir) Name() string { return d.name }
 // Lstat returns info for a path relative to the anchored directory without
 // following any final-component symlink.
 func (d *anchoredDir) Lstat(rel string) (fs.FileInfo, error) {
-	if d == nil || d.fd < 0 {
-		return nil, errors.New("anchoredDir closed")
+	if d == nil {
+		return nil, fs.ErrClosed
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.fd < 0 {
+		return nil, fs.ErrClosed
 	}
 	if rel == "." || rel == "" {
 		var st unix.Stat_t
@@ -117,8 +129,13 @@ func (d *anchoredDir) Lstat(rel string) (fs.FileInfo, error) {
 // nonblock after fstat confirms a regular file. Every path component is opened
 // with O_NOFOLLOW so intermediate symlinks cannot escape the root.
 func (d *anchoredDir) Open(rel string) (*os.File, error) {
-	if d == nil || d.fd < 0 {
-		return nil, errors.New("anchoredDir closed")
+	if d == nil {
+		return nil, fs.ErrClosed
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.fd < 0 {
+		return nil, fs.ErrClosed
 	}
 	if rel == "." || rel == "" {
 		fd, err := unix.Openat(d.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)

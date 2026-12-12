@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
@@ -39,7 +40,7 @@ func TestMediaBufferServerEnabledAndDisabledResponses(t *testing.T) {
 			resp := mediaBufferServerResponse(req, tt.status, tt.contentLength, body)
 			owner := wrapResponseBodyOnce(resp)
 			writer := httptest.NewRecorder()
-			server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+			server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 			if writer.Code != tt.status || writer.Body.String() != "media" || server.ActiveMediaCopies() != 0 {
 				t.Fatalf("status=%d body=%q inflight=%d", writer.Code, writer.Body.String(), server.ActiveMediaCopies())
 			}
@@ -67,13 +68,13 @@ func TestMediaBufferServerPlainReaderPathsRemainSynchronous(t *testing.T) {
 	body := newMediaBufferServerBody(bytes.NewBufferString("media"))
 	resp := mediaBufferServerResponse(req, http.StatusOK, 5, body)
 	writer := httptest.NewRecorder()
-	server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+	server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	if writer.Body.String() != "media" || body.closeCount != 0 {
 		t.Fatalf("plain response body=%q closes=%d", writer.Body.String(), body.closeCount)
 	}
 
 	second := httptest.NewRecorder()
-	server.copyMediaReaderOrAbort(server.testExchange(second, req, "/Videos/item/stream", &Session{}), bytes.NewBufferString("plain"), 5, http.StatusOK)
+	server.copyMediaReaderOrAbort(server.testExchange(second, req, "/Videos/item/stream", &domain.Session{}), bytes.NewBufferString("plain"), 5, http.StatusOK)
 	if second.Body.String() != "plain" {
 		t.Fatalf("plain-reader output=%q", second.Body.String())
 	}
@@ -92,7 +93,7 @@ func TestMediaBufferServerDeadlineAndCountedTelemetry(t *testing.T) {
 	resp := mediaBufferServerResponse(req, http.StatusOK, int64(len(payload)), body)
 	wrapResponseBodyOnce(resp)
 	writer := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
-	server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+	server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	if len(writer.calls) < 2 || writer.calls[0] != "deadline" || writer.calls[1] != "header" {
 		t.Fatalf("deadline/header order=%v", writer.calls)
 	}
@@ -124,7 +125,7 @@ func testMediaBufferServerCancellation(t *testing.T, useHTTP2 bool) {
 		protocol <- r.ProtoMajor
 		resp := mediaBufferServerResponse(r, http.StatusOK, -1, body)
 		wrapResponseBodyOnce(resp)
-		server.writeProxyResponseWithSnapshot(w, r, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(w, r, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	}))
 	httpServer.EnableHTTP2 = useHTTP2
 	if useHTTP2 {
@@ -197,7 +198,7 @@ func TestMediaBufferServerGateHeldThroughJoinAuditAndAbort(t *testing.T) {
 	done := make(chan any, 1)
 	go func() {
 		defer func() { done <- recover() }()
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	}()
 	awaitMediaBufferSignal(t, headerCommitted)
 	assertMediaBufferServerPhase(t, server, controller, meter, 1, 1, 1, 0)
@@ -239,7 +240,7 @@ func TestMediaBufferServerProducerPanicRetiresResources(t *testing.T) {
 				t.Fatalf("panic = %v, want %v", got, http.ErrAbortHandler)
 			}
 		}()
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	}()
 	assertMediaBufferServerIdle(t, controller)
 	completion, ok := registry.TryCompletion()
@@ -263,7 +264,7 @@ func assertMediaBufferServerPhase(t *testing.T, server *Server, controller *medi
 	if meter.ActiveTransferCount() != activeTransfers {
 		t.Fatalf("active transfers=%d want %d", meter.ActiveTransferCount(), activeTransfers)
 	}
-	if got := len(server.store.(*MemoryStore).AuditLogs); got != audits {
+	if got := len(server.audits.(*MemoryStore).AuditLogs); got != audits {
 		t.Fatalf("audits=%d want %d", got, audits)
 	}
 	if _, err := server.TryAcquireReconfigure(context.Background(), false); !errors.Is(err, ErrActiveMedia) {

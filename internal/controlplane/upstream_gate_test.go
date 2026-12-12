@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // gateUpstream is a fake Emby that issues a new token per login and records
@@ -140,6 +142,55 @@ func TestReconfigureGateRefusalLeavesConfigAndLogsOutProbeToken(t *testing.T) {
 	}
 	if source.GetString("backend_token") != "token-1" || source.GetString("backend_username") != "backend" {
 		t.Fatalf("config changed: token=%q username=%q", source.GetString("backend_token"), source.GetString("backend_username"))
+	}
+}
+
+func TestReconfigureCanceledGateBoundsProbeLogout(t *testing.T) {
+	t.Parallel()
+	unblock := make(chan struct{})
+	var logouts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/System/Info/Public":
+			_, _ = w.Write([]byte(`{"Id":"server"}`))
+		case "/Users/AuthenticateByName":
+			_, _ = w.Write([]byte(`{"AccessToken":"candidate","ServerId":"server","User":{"Id":"user"}}`))
+		case "/Sessions/Logout":
+			logouts.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}
+	}))
+	defer upstream.Close()
+	app := newTestApp(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan struct{})
+	defer func() {
+		cancel()
+		close(unblock)
+		<-finished
+	}()
+	var err error
+	go func() {
+		defer close(finished)
+		_, err = ReconfigureUpstream(ctx, app, UpstreamReconfigureInput{
+			EmbyBaseURL: upstream.URL, BackendUsername: "backend", BackendPassword: "secret", AllowCreate: true,
+			Gate: func(context.Context) (func(bool), error) {
+				cancel()
+				return nil, context.Canceled
+			},
+		})
+	}()
+	select {
+	case <-finished:
+		if !errors.Is(err, context.Canceled) || logouts.Load() != 1 {
+			t.Fatalf("error = %v, logout attempts = %d, want cancellation and one detached attempt", err, logouts.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rollback exceeded the logout grace period")
 	}
 }
 

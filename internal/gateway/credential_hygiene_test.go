@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
 
 func TestGatewayBaseUsesConfiguredProxy(t *testing.T) {
@@ -318,7 +320,7 @@ func TestDownloadFallbackChecksDerivedPathPolicies(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
 			store := NewMemoryStore()
-			store.PathPolicies = []PathPolicy{{Method: test.policyMethod, Path: test.policyPath, Action: "deny", Enabled: true}}
+			store.PathPolicies = []pathpolicy.Policy{{Method: test.policyMethod, Path: test.policyPath, Action: "deny", Enabled: true}}
 			srv := NewServer(Config{HTTPClient: client}, store)
 			req := httptest.NewRequest(test.clientMethod, "https://gateway.test/emby/Items/fixture/Download", nil)
 			ex := srv.testExchange(httptest.NewRecorder(), req, "/Items/fixture/Download", testSession())

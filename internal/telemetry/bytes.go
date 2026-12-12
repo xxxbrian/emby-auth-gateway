@@ -57,11 +57,8 @@ const endedTransferCapacity = 4096
 
 // ByteMeter holds monotonic ingress/egress totals and active transfer handles.
 type ByteMeter struct {
-	ingress          atomic.Uint64
-	egress           atomic.Uint64
-	completedEgress  atomic.Uint64
-	completedIngress atomic.Uint64
-	errors           atomic.Uint64 // media/proxy body errors for sampler
+	ingress atomic.Uint64
+	egress  atomic.Uint64
 
 	nextID atomic.Uint64
 
@@ -109,36 +106,12 @@ func (m *ByteMeter) AddIngress(n int64) {
 	m.ingress.Add(uint64(n))
 }
 
-// NoteError increments the live error counter (sampled into traffic error rings).
-func (m *ByteMeter) NoteError() {
-	if m == nil {
-		return
-	}
-	m.errors.Add(1)
-}
-
 // Totals returns monotonic cumulative ingress and egress byte counts.
 func (m *ByteMeter) Totals() (ingress, egress uint64) {
 	if m == nil {
 		return 0, 0
 	}
 	return m.ingress.Load(), m.egress.Load()
-}
-
-// ErrorTotal returns monotonic proxy/media body error count.
-func (m *ByteMeter) ErrorTotal() uint64 {
-	if m == nil {
-		return 0
-	}
-	return m.errors.Load()
-}
-
-// CompletedEgress returns bytes from transfers that have ended.
-func (m *ByteMeter) CompletedEgress() uint64 {
-	if m == nil {
-		return 0
-	}
-	return m.completedEgress.Load()
 }
 
 // BeginTransfer registers an active transfer and returns a handle for atomics-only I/O.
@@ -200,16 +173,14 @@ func (h *TransferHandle) Bytes() (ingress, egress int64) {
 	return h.tr.ingress.Load(), h.tr.egress.Load()
 }
 
-// End removes the transfer from the active set. Idempotent.
+// End removes the transfer from the active set. Idempotent. The err argument
+// only marks a failed transfer; the caller already audits that failure.
 func (h *TransferHandle) End(err error) {
 	if h == nil || h.meter == nil || h.tr == nil {
 		return
 	}
 	if !h.ended.CompareAndSwap(false, true) {
 		return
-	}
-	if err != nil {
-		h.meter.errors.Add(1)
 	}
 	id := h.tr.id
 	h.meter.mu.Lock()
@@ -221,15 +192,6 @@ func (h *TransferHandle) End(err error) {
 		h.meter.ended.Push(TransferEnd{ID: id, SessionID: tr.meta.SessionID, UserID: tr.meta.UserID, ItemID: tr.meta.ItemID, StartedAt: tr.startedAt, EndedAt: time.Now().UTC(), BytesOut: tr.egress.Load()})
 	}
 	h.meter.mu.Unlock()
-	if tr == nil {
-		return
-	}
-	if e := tr.egress.Load(); e > 0 {
-		h.meter.completedEgress.Add(uint64(e))
-	}
-	if i := tr.ingress.Load(); i > 0 {
-		h.meter.completedIngress.Add(uint64(i))
-	}
 }
 
 // ActiveTransferCount returns the number of open transfer handles.

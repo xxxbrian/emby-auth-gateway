@@ -259,11 +259,14 @@ func TestMediaBufferSamplerCompactsTerminalAndSanitizesDTO(t *testing.T) {
 	r := New(nil)
 	base := time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return base.Add(3 * time.Second) }
-	state := &testMediaBufferLiveState{id: 1, snapshot: MediaBufferLiveSnapshot{StartedAt: base, AgeMS: 3000, TransferID: 42, SourceRef: " source-proof\x00 ", UserID: "  user\x00\x01 ", Username: strings.Repeat("x", 300), MediaMode: "arbitrary", TargetBytes: -1, Producer: MediaBufferTimedValue{Value: uint8(MediaBufferProducerWaitingForBuffer)}}}
+	state := &testMediaBufferLiveState{id: 1, snapshot: MediaBufferLiveSnapshot{StartedAt: base, AgeMS: 3000, TransferID: 42, SourceRef: " source-proof\x00 ", UserID: "  user\x00\x01 ", Device: " device\tname ", Username: strings.Repeat("x", 300), MediaMode: "arbitrary", TargetBytes: -1, Producer: MediaBufferTimedValue{Value: uint8(MediaBufferProducerWaitingForBuffer)}}}
 	r.mediaBufferLive.Register(state)
 	detail, ok := r.MediaBufferStreamDetail(1)
 	if !ok || detail.StreamID != "1" || detail.TransferID == nil || *detail.TransferID != "42" || detail.MediaMode != "unknown" || detail.TargetBytes != 0 || detail.SourceRef == nil || *detail.SourceRef != "source-proof" || detail.UserID == nil || strings.ContainsRune(*detail.UserID, '\x00') || len(*detail.Username) > 256 {
 		t.Fatalf("detail=%+v ok=%v", detail, ok)
+	}
+	if detail.Device == nil || *detail.Device != "device name" {
+		t.Fatalf("device = %v, want capture-time whitespace normalization", detail.Device)
 	}
 	state.snapshot.Terminal = true
 	r.SetMediaBufferProvider(func() MediaBufferControllerSnapshot {
@@ -284,10 +287,19 @@ func TestMediaBufferSamplerLifecycleStops(t *testing.T) {
 		return MediaBufferControllerSnapshot{Available: true, Enabled: true}
 	})
 	ctx, cancel := context.WithCancel(context.Background())
-	r.Start(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.Start(ctx)
+	}()
 	cancel()
 	select {
-	case <-stopped:
+	case <-done:
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("registry returned before sampler stopped")
+		}
 	case <-time.After(time.Second):
 		t.Fatal("sampler did not stop")
 	}

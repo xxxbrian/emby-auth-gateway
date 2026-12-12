@@ -12,6 +12,7 @@ import (
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 )
@@ -287,7 +288,7 @@ func TestGatewayReenableAndRepeatDisableRevokeLegacySessions(t *testing.T) {
 				if err != nil || session == nil || session.Active(time.Now()) {
 					t.Errorf("legacy session after re-enable = (%v, %v), want an inactive session", session, err)
 				}
-			} else if session != nil || !errors.Is(err, gateway.ErrNotFound) {
+			} else if session != nil || !errors.Is(err, domain.ErrNotFound) {
 				t.Errorf("disabled user's legacy session = (%v, %v), want (nil, ErrNotFound)", session, err)
 			}
 		})
@@ -530,7 +531,7 @@ type pausedGatewayAuthentication struct {
 	resume        chan struct{}
 }
 
-func (s *pausedGatewayAuthentication) AuthenticateGatewayUser(ctx context.Context, username, password string) (*gateway.GatewayUser, error) {
+func (s *pausedGatewayAuthentication) AuthenticateGatewayUser(ctx context.Context, username, password string) (*domain.GatewayUser, error) {
 	user, err := s.Store.AuthenticateGatewayUser(ctx, username, password)
 	s.authenticated <- err
 	<-s.resume

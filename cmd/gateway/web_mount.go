@@ -2,7 +2,6 @@ package main
 
 import (
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/embyweb"
@@ -129,11 +128,6 @@ func newEmbyWebServer(assetsRoot, publicBaseURL string) (*embyweb.Server, error)
 		AssetsRoot:      strings.TrimSpace(assetsRoot),
 		PublicBaseURL:   strings.TrimSpace(publicBaseURL),
 	})
-}
-
-// webAssetsDirFromEnv reads GATEWAY_WEB_ASSETS_DIR (sole Web configuration env).
-func webAssetsDirFromEnv() string {
-	return strings.TrimSpace(os.Getenv("GATEWAY_WEB_ASSETS_DIR"))
 }
 
 // wrapServerHandler applies embyweb.GuardHandler after the ServeMux is built.

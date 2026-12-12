@@ -7,12 +7,15 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 )
 
 func TestRejectedRequestsSkipAuditLookups(t *testing.T) {
 	t.Parallel()
 	store := &auditLookupStore{countingOpsStore: countingOpsStore{MemoryStore: testStore("http://backend.invalid/emby")}}
-	store.PathPolicies = []PathPolicy{{Method: http.MethodGet, Path: "/Items/*", Action: "deny", Enabled: true}}
+	store.PathPolicies = []pathpolicy.Policy{{Method: http.MethodGet, Path: "/Items/*", Action: "deny", Enabled: true}}
 	server := NewServer(Config{}, store)
 	login := func(body, peer string, want int) {
 		t.Helper()
@@ -80,12 +83,12 @@ type auditLookupStore struct {
 	authentications int
 }
 
-func (s *auditLookupStore) FindGatewayUserByUsername(ctx context.Context, username string) (*GatewayUser, error) {
+func (s *auditLookupStore) FindGatewayUserByUsername(ctx context.Context, username string) (*domain.GatewayUser, error) {
 	s.userLookups++
 	return s.MemoryStore.FindGatewayUserByUsername(ctx, username)
 }
 
-func (s *auditLookupStore) AuthenticateGatewayUser(ctx context.Context, username, password string) (*GatewayUser, error) {
+func (s *auditLookupStore) AuthenticateGatewayUser(ctx context.Context, username, password string) (*domain.GatewayUser, error) {
 	s.authentications++
 	return s.MemoryStore.AuthenticateGatewayUser(ctx, username, password)
 }

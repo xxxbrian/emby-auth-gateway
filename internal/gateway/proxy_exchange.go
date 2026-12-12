@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 // proxyExchange owns per-request state for one gateway request across routing,
@@ -16,7 +18,7 @@ type proxyExchange struct {
 	r      *http.Request
 	route  proxyRoute
 
-	session             *Session
+	session             *domain.Session
 	clientToken         string
 	cookieAuthenticated bool
 	upstream            upstreamRequestSnapshot
@@ -31,7 +33,7 @@ type proxyExchange struct {
 // proxyRewriter carries the immutable identity projection used to rewrite one
 // upstream response, header, playlist, or derived media reference.
 type proxyRewriter struct {
-	session     *Session
+	session     *domain.Session
 	upstream    upstreamRequestSnapshot
 	clientToken string
 	publicBase  string
@@ -120,8 +122,8 @@ func (ex *proxyExchange) refreshAudit(when, pathOverride string) *refreshAudit {
 	return &refreshAudit{ex: ex, when: when, path: pathOverride}
 }
 
-func (ex *proxyExchange) auditEntry(event, message string, status int) AuditLog {
-	entry := AuditLog{
+func (ex *proxyExchange) auditEntry(event, message string, status int) domain.AuditLog {
+	entry := domain.AuditLog{
 		GatewayUserID: sessionGatewayUserID(ex.session), SyntheticUserID: sessionSyntheticUserID(ex.session),
 		Event: event, Message: message, Path: ex.redactAuditPath(ex.route.rel), Status: status,
 	}

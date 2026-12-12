@@ -5,12 +5,14 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 type latestListFailureStore struct{ *MemoryStore }
 
-func (*latestListFailureStore) ListPlaybackStates(context.Context, string, PlaybackStateFilter) ([]PlaybackState, error) {
-	return nil, ErrStoreUnavailable
+func (*latestListFailureStore) ListPlaybackStates(context.Context, string, domain.PlaybackStateFilter) ([]domain.PlaybackState, error) {
+	return nil, domain.ErrStoreUnavailable
 }
 
 func TestLatestDistinguishesReadFailuresFromEmptyResult(t *testing.T) {
