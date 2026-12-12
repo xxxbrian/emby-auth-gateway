@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
@@ -636,14 +637,14 @@ func TestMediaBufferObservedRegistrationPreservesControllerOrder(t *testing.T) {
 	}
 	results := make(chan registration, 2)
 	go func() {
-		request, live := server.registerMediaBufferRequest("/Videos/one/stream", &Session{}, "direct")
+		request, live := server.registerMediaBufferRequest("/Videos/one/stream", &domain.Session{}, "direct")
 		results <- registration{request: request, live: live}
 	}()
 	awaitMediaBufferSignal(t, firstPaused)
 	secondStarted := make(chan struct{})
 	go func() {
 		close(secondStarted)
-		request, live := server.registerMediaBufferRequest("/Videos/two/stream", &Session{}, "direct")
+		request, live := server.registerMediaBufferRequest("/Videos/two/stream", &domain.Session{}, "direct")
 		results <- registration{request: request, live: live}
 	}()
 	awaitMediaBufferSignal(t, secondStarted)
@@ -680,7 +681,7 @@ func TestMediaBufferBeginTransferRunsAfterRegistrationLocksReleased(t *testing.T
 	writer := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/one/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/one/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 		close(done)
 	}()
 	meta := <-meter.entered
@@ -716,7 +717,7 @@ func TestMediaBufferBeginTransferRunsAfterRegistrationLocksReleased(t *testing.T
 	}
 	registered := make(chan registration, 1)
 	go func() {
-		request, live := server.registerMediaBufferRequest("/Videos/two/stream", &Session{}, "direct")
+		request, live := server.registerMediaBufferRequest("/Videos/two/stream", &domain.Session{}, "direct")
 		registered <- registration{request: request, live: live}
 	}()
 	var second registration
@@ -770,7 +771,6 @@ func newBlockingBeginTrafficMeter() *blockingBeginTrafficMeter {
 
 func (m *blockingBeginTrafficMeter) AddEgress(n int64)  { m.delegate.AddEgress(n) }
 func (m *blockingBeginTrafficMeter) AddIngress(n int64) { m.delegate.AddIngress(n) }
-func (m *blockingBeginTrafficMeter) NoteError()         { m.delegate.NoteError() }
 func (m *blockingBeginTrafficMeter) BeginTransfer(meta telemetry.TransferMeta) *telemetry.TransferHandle {
 	m.entered <- meta
 	<-m.release
@@ -797,7 +797,7 @@ func TestMediaBufferServerRegistrationOverlapsCompaction(t *testing.T) {
 	writer := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 		close(done)
 	}()
 	awaitMediaBufferSignal(t, registering)
@@ -971,7 +971,7 @@ func TestMediaBufferServerIdentityAndCompletionBeforeAudit(t *testing.T) {
 				t.Fatalf("panic=%v", recovered)
 			}
 		}()
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/movie-1/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/movie-1/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	}()
 	if !headerChecked || !completionChecked || meter.ActiveTransferCount() != 0 || registry.CompactTerminal() != 1 {
 		t.Fatalf("header=%v completion=%v transfers=%d", headerChecked, completionChecked, meter.ActiveTransferCount())
@@ -999,7 +999,7 @@ func TestMediaBufferServerObservationDropHasNoTransferLink(t *testing.T) {
 	resp := mediaBufferServerResponse(req, http.StatusOK, 5, body)
 	wrapResponseBodyOnce(resp)
 	writer := httptest.NewRecorder()
-	server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+	server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	if writer.Body.String() != "media" || registry.RegistrationDrops() != 1 {
 		t.Fatalf("body=%q drops=%d", writer.Body.String(), registry.RegistrationDrops())
 	}
@@ -1029,7 +1029,7 @@ func TestMediaBufferBytesUseTransferAndCompletionBoundaries(t *testing.T) {
 	writer := newMediaBufferSecondWriteBlockingWriter()
 	done := make(chan struct{})
 	go func() {
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 		close(done)
 	}()
 	awaitMediaBufferSignal(t, writer.second)
@@ -1072,7 +1072,7 @@ func TestMediaBufferBytesNilMeterFallback(t *testing.T) {
 	writer := newMediaBufferSecondWriteBlockingWriter()
 	done := make(chan struct{})
 	go func() {
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 		close(done)
 	}()
 	awaitMediaBufferSignal(t, writer.second)
@@ -1108,7 +1108,7 @@ func TestMediaBufferNilTransferHandleFallsBackAndDoesNotLeakObservation(t *testi
 	writer := newMediaBufferSecondWriteBlockingWriter()
 	done := make(chan struct{})
 	go func() {
-		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 		close(done)
 	}()
 	awaitMediaBufferSignal(t, writer.second)
@@ -1140,7 +1140,6 @@ func TestMediaBufferNilTransferHandleFallsBackAndDoesNotLeakObservation(t *testi
 type nilHandleTrafficMeter struct {
 	ingress atomic.Uint64
 	egress  atomic.Uint64
-	errors  atomic.Uint64
 	begins  atomic.Uint64
 }
 
@@ -1154,7 +1153,6 @@ func (m *nilHandleTrafficMeter) AddIngress(n int64) {
 		m.ingress.Add(uint64(n))
 	}
 }
-func (m *nilHandleTrafficMeter) NoteError() { m.errors.Add(1) }
 func (m *nilHandleTrafficMeter) BeginTransfer(telemetry.TransferMeta) *telemetry.TransferHandle {
 	m.begins.Add(1)
 	return nil
@@ -1175,7 +1173,7 @@ func TestMediaBufferCompletionDropDoesNotChangeCopyOrOwnership(t *testing.T) {
 	resp := mediaBufferServerResponse(req, http.StatusOK, 5, body)
 	wrapResponseBodyOnce(resp)
 	writer := httptest.NewRecorder()
-	server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+	server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 	if writer.Body.String() != "media" || registry.CompletionDrops() != 1 || meter.ActiveTransferCount() != 0 {
 		t.Fatalf("body=%q drops=%d transfers=%d", writer.Body.String(), registry.CompletionDrops(), meter.ActiveTransferCount())
 	}
@@ -1283,7 +1281,7 @@ func BenchmarkMediaBufferCopyDuringRegistryMaintenance(b *testing.B) {
 				done := make(chan struct{})
 				b.StartTimer()
 				go func() {
-					server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+					server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 					close(done)
 				}()
 				<-registering
@@ -1362,7 +1360,7 @@ func BenchmarkMediaBufferResponseObservation(b *testing.B) {
 				wrapResponseBodyOnce(resp)
 				writer := httptest.NewRecorder()
 				b.StartTimer()
-				server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+				server.writeProxyResponseWithSnapshot(writer, req, "/Videos/item/stream", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 				b.StopTimer()
 				if writer.Body.Len() != len(payload) || config.Meter.(*telemetry.ByteMeter).ActiveTransferCount() != 0 {
 					b.Fatalf("body=%d active=%d", writer.Body.Len(), config.Meter.(*telemetry.ByteMeter).ActiveTransferCount())

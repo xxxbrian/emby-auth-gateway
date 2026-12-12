@@ -84,16 +84,6 @@ type mediaBufferSnapshot struct {
 	RequestDebtBytes int64
 }
 
-type mediaBufferRequestSnapshot struct {
-	ID         uint64
-	Target     int64
-	Owned      int64
-	Debt       int64
-	Requesting bool
-	Pending    bool
-	Closed     bool
-}
-
 func newMediaBuffer(hardBudget int64) (*mediaBuffer, error) {
 	if hardBudget < mediaBufferChunkSize || hardBudget%mediaBufferChunkSize != 0 {
 		return nil, fmt.Errorf("%w: must be a positive multiple of %d bytes", errMediaBufferBudget, mediaBufferChunkSize)
@@ -256,11 +246,6 @@ func (r *mediaBufferRequest) releaseOptional(lease mediaBufferLease) error {
 	return b.accountingErrorLocked()
 }
 
-func (r *mediaBufferRequest) close() error {
-	_, _, err := r.closeAndCaptureTerminal(nil)
-	return err
-}
-
 func (r *mediaBufferRequest) closeAndCaptureTerminal(live *mediaBufferLiveState) (terminal telemetry.MediaBufferLiveSnapshot, completedAt time.Time, err error) {
 	b := r.buffer
 	b.mu.Lock()
@@ -307,21 +292,6 @@ func (b *mediaBuffer) unregisterLocked(r *mediaBufferRequest) error {
 	b.recomputeTargetsLocked()
 	b.scheduleLocked()
 	return err
-}
-
-func (r *mediaBufferRequest) snapshot() mediaBufferRequestSnapshot {
-	b := r.buffer
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return mediaBufferRequestSnapshot{
-		ID:         r.id,
-		Target:     r.target,
-		Owned:      r.owned,
-		Debt:       r.debt,
-		Requesting: r.waiting || r.pending != nil,
-		Pending:    r.pending != nil,
-		Closed:     r.closed,
-	}
 }
 
 func (l mediaBufferLease) bytes() []byte {

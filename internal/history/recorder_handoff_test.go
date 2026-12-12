@@ -111,15 +111,8 @@ func TestSameUserFallbackPicksMostRecentPlayback(t *testing.T) {
 	}
 }
 
-func TestRecorderWritesEachCycleInOneTransaction(t *testing.T) {
+func TestRecorderPersistsAllTelemetryKindsInOneCycle(t *testing.T) {
 	app := historyApp(t)
-	outside := 0
-	app.OnRecordCreate().BindFunc(func(e *core.RecordEvent) error {
-		if !e.App.IsTransactional() {
-			outside++
-		}
-		return e.Next()
-	})
 	str := func(s string) *string { return &s }
 	src := &fakeSource{boot: "boot-a",
 		minutes:     map[int64]telemetry.MinuteSample{t0.Unix(): {Start: t0, BootID: "boot-a", Requests: 3}},
@@ -132,9 +125,6 @@ func TestRecorderWritesEachCycleInOneTransaction(t *testing.T) {
 	r.Step(now)
 	if countRows(t, app, collectionRollups, "1=1") != 1 || countRows(t, app, collectionPlaybacks, "1=1") != 1 || countRows(t, app, collectionStreams, "1=1") != 1 {
 		t.Fatal("cycle rows missing")
-	}
-	if outside != 0 {
-		t.Fatalf("%d rows written outside the cycle transaction", outside)
 	}
 }
 

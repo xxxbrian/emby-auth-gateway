@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
-	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
 func (ex *proxyExchange) redactAuditPath(path string) string {
@@ -31,7 +31,7 @@ func redactAuditPath(path, token string) string {
 	return path
 }
 
-func (s *Server) audit(ctx context.Context, entry AuditLog) {
+func (s *Server) audit(ctx context.Context, entry domain.AuditLog) {
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = time.Now().UTC()
 	}
@@ -39,7 +39,7 @@ func (s *Server) audit(ctx context.Context, entry AuditLog) {
 	entry.Method = boundedAuditText(entry.Method, 32)
 	entry.Path = boundedAuditText(entry.Path, 512)
 	entry.Message = boundedAuditText(entry.Message, 1024)
-	_ = s.store.RecordAudit(ctx, entry)
+	_ = s.audits.RecordAudit(ctx, entry)
 }
 
 func boundedAuditText(value string, limit int) string {
@@ -76,7 +76,7 @@ func (s *Server) auditBackendTokenRefreshFailure(ctx context.Context, ex *proxyE
 }
 
 func shouldReportBackendAuthRefreshFailure(ctx context.Context, confirmed bool, err error) bool {
-	if !confirmed || err == nil || errors.Is(err, ErrUnauthorized) {
+	if !confirmed || err == nil || errors.Is(err, domain.ErrUnauthorized) {
 		return false
 	}
 	return ctx == nil || ctx.Err() == nil
@@ -84,7 +84,7 @@ func shouldReportBackendAuthRefreshFailure(ctx context.Context, confirmed bool, 
 
 // emitBackendAuthRefresh observes explicit managed-backend token refresh outcomes.
 // Success marks telemetry auth healthy; confirmed failure marks failing with refresh_failed.
-func (s *Server) emitBackendAuthRefresh(session *Session, event string, status int) {
+func (s *Server) emitBackendAuthRefresh(session *domain.Session, event string, status int) {
 	ev := observe.Event{
 		Kind:        observe.KindUpstreamAuthRefresh,
 		StatusClass: observe.StatusClassOf(status),
@@ -98,7 +98,7 @@ func (s *Server) emitBackendAuthRefresh(session *Session, event string, status i
 		ev.Outcome = observe.OutcomeOK
 	case "backend_token_refresh_failure":
 		ev.Outcome = observe.OutcomeError
-		ev.ErrorKind = telemetry.AuthErrorRefreshFailed
+		ev.ErrorKind = observe.AuthErrorRefreshFailed
 	default:
 		return
 	}
@@ -106,11 +106,11 @@ func (s *Server) emitBackendAuthRefresh(session *Session, event string, status i
 }
 
 // emitAuthUnavailable records a confirmed Ensure failure (not request cancellation).
-func (s *Server) emitAuthUnavailable(session *Session) {
+func (s *Server) emitAuthUnavailable(session *domain.Session) {
 	s.emit(observe.Event{
 		Kind:      observe.KindUpstreamAuthRefresh,
 		Outcome:   observe.OutcomeError,
-		ErrorKind: telemetry.AuthErrorAuthUnavailable,
+		ErrorKind: observe.AuthErrorAuthUnavailable,
 		UserID:    sessionGatewayUserID(session),
 		Username:  sessionUsername(session),
 		SessionID: sessionTokenHash(session),
@@ -118,35 +118,35 @@ func (s *Server) emitAuthUnavailable(session *Session) {
 	})
 }
 
-func sessionGatewayUserID(session *Session) string {
+func sessionGatewayUserID(session *domain.Session) string {
 	if session == nil {
 		return ""
 	}
 	return session.GatewayUserID
 }
 
-func sessionSyntheticUserID(session *Session) string {
+func sessionSyntheticUserID(session *domain.Session) string {
 	if session == nil {
 		return ""
 	}
 	return session.SyntheticUserID
 }
 
-func sessionUsername(session *Session) string {
+func sessionUsername(session *domain.Session) string {
 	if session == nil {
 		return ""
 	}
 	return session.GatewayUsername
 }
 
-func sessionTokenHash(session *Session) string {
+func sessionTokenHash(session *domain.Session) string {
 	if session == nil {
 		return ""
 	}
 	return session.GatewayTokenHash
 }
 
-func sessionDevice(session *Session) string {
+func sessionDevice(session *domain.Session) string {
 	if session == nil {
 		return ""
 	}

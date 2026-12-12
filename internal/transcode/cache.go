@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"errors"
+	"os"
 	"strings"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/blobstore"
@@ -15,8 +16,10 @@ type cacheWriter struct{ *blobstore.Writer }
 func openAudioCache(dir string, budget int64) (*catalog, error) {
 	store, err := blobstore.New(blobstore.Config{
 		Dir: dir, MarkerFile: ".gateway-audio-cache", MarkerContent: "gateway-audio-cache-v1\n",
-		// A new sibling leaves pre-P35 segments/ files untouched and unbudgeted.
+		// The pre-P35 segments/ child is retired: new segments go to the marked
+		// segments-v2 sibling, and its recognizable artifacts are removed here.
 		Subdir: "segments-v2", BudgetBytes: budget, MaxEntries: maxCacheArtifacts,
+		CleanupLegacyDir: "segments", CleanupLegacyEntry: isLegacySegment,
 	})
 	if err != nil {
 		return nil, err
@@ -83,4 +86,27 @@ func (c *catalog) sizesByJob() map[string]map[string]int64 {
 		}
 	})
 	return grouped
+}
+
+// isLegacySegment recognizes the names the pre-v0.13.5 audio writer produced
+// under GATEWAY_AUDIO_CACHE_DIR/segments: os.CreateTemp("part-") staging files
+// and the part-*.m4s each commit renamed them to. The suffix is decimal.
+func isLegacySegment(entry os.DirEntry) bool {
+	name := entry.Name()
+	if entry.IsDir() || !strings.HasPrefix(name, "part-") {
+		return false
+	}
+	digits, ok := strings.CutSuffix(name, ".m4s")
+	if !ok {
+		digits = name
+	}
+	if digits = strings.TrimPrefix(digits, "part-"); digits == "" {
+		return false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }

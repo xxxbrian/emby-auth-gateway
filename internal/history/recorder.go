@@ -30,6 +30,7 @@ const (
 	maintenanceInterval = 10 * time.Minute
 	hourRollupGrace     = 2 * time.Minute
 	maxHoursPerRollup   = 24 * 400
+	flushTimeout        = 10 * time.Second
 )
 
 // Status is the recorder's self-report for the admin System page.
@@ -54,18 +55,16 @@ type Status struct {
 	} `json:"retention"`
 }
 
-// Recorder samples telemetry every 10 seconds and persists closed minutes,
-// playback sessions, and problem media streams. Each cycle's rows are written
-// in one transaction. All state below mu is owned by the single Run goroutine
-// except status.
+// Recorder writes one transaction per cycle. Run owns all mutable state except status.
 type Recorder struct {
-	app core.App
-	src Source
-	ret Retention
-	now func() time.Time
-	log *slog.Logger
+	db          *dbx.DB
+	collections map[string]*core.Collection
+	src         Source
+	ret         Retention
+	now         func() time.Time
+	log         *slog.Logger
 
-	mu     sync.Mutex
+	mu     sync.Mutex // protects status
 	status Status
 
 	gauges         map[int64]*gaugePeaks
@@ -74,10 +73,11 @@ type Recorder struct {
 	playbacks      map[string]*trackedPlayback
 	// transferBytes is the BytesOut of each live transfer (by meter id)
 	// already added to a playback.
-	transferBytes map[uint64]int64
-	streamCursor  uint64
-	nextMaintain  time.Time
-	started       bool
+	transferBytes    map[uint64]int64
+	streamCursor     uint64
+	nextMaintain     time.Time
+	started          bool
+	closeInterrupted bool
 }
 
 type gaugePeaks struct{ sessions, transfers, transcodes int }
@@ -107,19 +107,16 @@ func (t *trackedPlayback) ended() bool { return !t.closedAt.IsZero() }
 
 // cycle collects one Step's writes so they commit in one transaction.
 type cycle struct {
-	minutes   []minuteRow
-	playbacks []*trackedPlayback
-	streams   []*core.Record
-}
-
-func (c *cycle) empty() bool {
-	return len(c.minutes) == 0 && len(c.playbacks) == 0 && len(c.streams) == 0
+	minutes      []minuteRow
+	playbacks    []*trackedPlayback
+	streams      []*core.Record
+	streamCursor uint64
+	streamGap    bool
 }
 
 // NewRecorder builds a recorder. Call Run on its own goroutine.
 func NewRecorder(app core.App, src Source, ret Retention) *Recorder {
 	r := &Recorder{
-		app:           app,
 		src:           src,
 		ret:           ret,
 		now:           func() time.Time { return time.Now().UTC() },
@@ -127,11 +124,24 @@ func NewRecorder(app core.App, src Source, ret Retention) *Recorder {
 		gauges:        map[int64]*gaugePeaks{},
 		playbacks:     map[string]*trackedPlayback{},
 		transferBytes: map[uint64]int64{},
+		nextMinute:    time.Now().UTC().Truncate(time.Minute),
 	}
 	r.status.Retention.MinuteDays = days(ret.Minute)
 	r.status.Retention.HourDays = days(ret.Hour)
 	r.status.Retention.PlaybackDays = days(ret.Playback)
 	r.status.Retention.StreamDays = days(ret.Stream)
+	if app.IsBootstrapped() {
+		r.collections = make(map[string]*core.Collection, 3)
+		for _, name := range []string{collectionRollups, collectionPlaybacks, collectionStreams} {
+			collection, err := app.FindCachedCollectionByNameOrId(name)
+			if err != nil {
+				r.noteError("load "+name, err)
+				return r
+			}
+			r.collections[name] = collection
+		}
+		r.db, _ = app.NonconcurrentDB().(*dbx.DB)
+	}
 	return r
 }
 
@@ -147,29 +157,41 @@ func (r *Recorder) Status() Status {
 	return r.status
 }
 
-// Run records until ctx is done.
+// Run flushes once with a fresh deadline when its owner cancels ctx after telemetry drains.
 func (r *Recorder) Run(ctx context.Context) {
-	r.Step(r.now())
+	if r.db == nil {
+		return
+	}
+	if ctx.Err() == nil {
+		r.step(ctx, r.now(), false)
+	}
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			flush, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
+			r.step(flush, r.now(), true)
+			cancel()
 			r.mu.Lock()
 			r.status.Running = false
 			r.mu.Unlock()
 			return
 		case <-ticker.C:
-			r.Step(r.now())
+			if ctx.Err() == nil {
+				r.step(ctx, r.now(), false)
+			}
 		}
 	}
 }
 
 // Step performs one sampling cycle at now. It is exported for tests.
 func (r *Recorder) Step(now time.Time) {
-	// History is best-effort: an unavailable database (startup or shutdown)
-	// skips the cycle, and a failure can never take the gateway down.
-	if !r.app.IsBootstrapped() {
+	r.step(context.Background(), now, false)
+}
+
+func (r *Recorder) step(ctx context.Context, now time.Time, final bool) {
+	if r.db == nil {
 		return
 	}
 	defer func() {
@@ -182,34 +204,30 @@ func (r *Recorder) Step(now time.Time) {
 		r.start(now)
 	}
 	r.sampleGauges(now)
-	c := &cycle{}
-	r.collectMinutes(now, c)
-	r.trackPlaybacks(now, c)
-	r.collectStreams(c)
-	r.commit(now, c)
+	batch := &cycle{}
+	r.collectMinutes(now, batch, final)
+	r.trackPlaybacks(now, batch, final)
+	limit := streamBatch
+	if final {
+		limit = telemetry.MediaBufferCompletionCapacity
+	}
+	r.collectStreams(batch, limit)
+	r.commit(ctx, now, batch, !final && !now.Before(r.nextMaintain))
 	r.pruneEnded(now)
 	drops := r.src.HandoffDrops()
 	r.mu.Lock()
 	r.status.HandoffDrops = drops
 	r.mu.Unlock()
-	if !now.Before(r.nextMaintain) {
-		r.nextMaintain = now.Add(maintenanceInterval)
-		r.maintain(now)
-	}
 }
 
 func (r *Recorder) start(now time.Time) {
 	r.started = true
-	r.nextMinute = now.Truncate(time.Minute)
 	r.nextMaintain = now
+	r.closeInterrupted = true
 	boot := r.src.BootID()
 	r.mu.Lock()
 	r.status.Running, r.status.BootID, r.status.StartedAt = true, boot, now
 	r.mu.Unlock()
-	// Playbacks that were open when a previous process stopped can never be
-	// observed again; close them at their last report.
-	_, err := r.app.DB().NewQuery("UPDATE " + collectionPlaybacks + " SET end_reason = 'interrupted', ended_at = last_seen_at WHERE end_reason = '' AND boot_id != {:boot}").Bind(dbx.Params{"boot": boot}).Execute()
-	r.noteError("close interrupted playbacks", err)
 }
 
 func (r *Recorder) noteError(op string, err error) {
@@ -237,14 +255,23 @@ func (r *Recorder) sampleGauges(now time.Time) {
 	g.transcodes = max(g.transcodes, r.src.ActiveTranscodes())
 }
 
-// collectMinutes queues every closed minute, after any minute rows whose
-// previous commit failed.
-func (r *Recorder) collectMinutes(now time.Time, c *cycle) {
+// collectMinutes queues retained minutes, including the current one on shutdown.
+func (r *Recorder) collectMinutes(now time.Time, c *cycle, final bool) {
 	c.minutes = append(c.minutes, r.pendingMinutes...)
 	r.pendingMinutes = nil
-	for i := 0; i < maxMinutesPerStep && !r.nextMinute.Add(time.Minute+minuteGrace).After(now); i++ {
+	through := now.Add(-minuteGrace).Truncate(time.Minute).Add(-time.Minute)
+	snapshot := r.src.MinuteSample
+	if final {
+		through = now.Truncate(time.Minute)
+		snapshot = r.src.FinalMinuteSample
+		oldest := through.Add(-(maxMinutesPerStep - 1) * time.Minute)
+		if r.nextMinute.Before(oldest) {
+			r.nextMinute = oldest
+		}
+	}
+	for i := 0; i < maxMinutesPerStep && !r.nextMinute.After(through); i++ {
 		minute := r.nextMinute
-		sample, ok := r.src.MinuteSample(minute)
+		sample, ok := snapshot(minute)
 		gauges := r.gauges[minute.Unix()]
 		delete(r.gauges, minute.Unix())
 		r.nextMinute = minute.Add(time.Minute)
@@ -261,68 +288,6 @@ func (r *Recorder) collectMinutes(now time.Time, c *cycle) {
 		if key < r.nextMinute.Unix() {
 			delete(r.gauges, key)
 		}
-	}
-}
-
-// commit writes the cycle in one transaction. A row that fails is logged and
-// skipped; a failed transaction leaves playbacks dirty and minute rows
-// pending so the next cycle retries them.
-func (r *Recorder) commit(now time.Time, c *cycle) {
-	if c.empty() {
-		return
-	}
-	wasNew := make([]bool, len(c.playbacks))
-	for i, t := range c.playbacks {
-		wasNew[i] = t.record.IsNew()
-	}
-	saved := make([]bool, len(c.playbacks))
-	var lastMinute *time.Time
-	err := r.app.RunInTransaction(func(tx core.App) error {
-		for _, m := range c.minutes {
-			if err := upsertRollup(tx, resolutionMinute, m.bucket, m.row); err != nil {
-				r.noteError("write minute rollup", err)
-				continue
-			}
-			b := m.bucket
-			lastMinute = &b
-		}
-		for i, t := range c.playbacks {
-			if err := tx.Save(t.record); err != nil {
-				r.noteError("write playback", err)
-				continue
-			}
-			saved[i] = true
-		}
-		for _, rec := range c.streams {
-			if err := tx.Save(rec); err != nil && !strings.Contains(err.Error(), "UNIQUE") {
-				r.noteError("write media stream", err)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		r.noteError("write history cycle", err)
-		for i, t := range c.playbacks {
-			t.dirty = true
-			if wasNew[i] {
-				t.record.MarkAsNew()
-			}
-		}
-		r.pendingMinutes = append(c.minutes, r.pendingMinutes...)
-		if len(r.pendingMinutes) > maxMinutesPerStep {
-			r.pendingMinutes = r.pendingMinutes[len(r.pendingMinutes)-maxMinutesPerStep:]
-		}
-		return
-	}
-	for i, t := range c.playbacks {
-		if saved[i] {
-			t.dirty, t.urgent, t.lastWrite = false, false, now
-		}
-	}
-	if lastMinute != nil {
-		r.mu.Lock()
-		r.status.LastMinute = lastMinute
-		r.mu.Unlock()
 	}
 }
 
@@ -347,30 +312,30 @@ func rowFromSample(s telemetry.MinuteSample, g *gaugePeaks) rollupRow {
 	return row
 }
 
-// upsertRollup writes one bucket through app (the recorder's app or a
-// transaction). A bucket already written by another boot (two processes
-// inside one minute) is merged rather than overwritten.
-func upsertRollup(app core.App, resolution string, bucket time.Time, row rollupRow) error {
-	existing, err := app.FindFirstRecordByFilter(collectionRollups, "resolution = {:r} && bucket = {:b}", dbx.Params{"r": resolution, "b": dateString(bucket)})
+// upsertRollup merges minutes written by two boots in the same bucket.
+func (r *Recorder) upsertRollup(db ctxDB, resolution string, bucket time.Time, row rollupRow) error {
+	var existing dbx.NullStringMap
+	err := db.NewQuery("SELECT * FROM " + collectionRollups + " WHERE resolution = {:res} AND bucket = {:bucket}").
+		Bind(dbx.Params{"res": resolution, "bucket": dateString(bucket)}).One(&existing)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if existing != nil {
-		if resolution == resolutionMinute && existing.GetString("boot_id") != row.BootID {
-			row = mergeRows(rowFromRecord(existing), row)
+	record := core.NewRecord(r.collections[collectionRollups])
+	if err == nil {
+		if resolution == resolutionMinute && existing["boot_id"].String != row.BootID {
+			for name, value := range existing {
+				record.Set(name, value.String)
+			}
+			row = mergeRows(rowFromRecord(record), row)
 		}
-		row.apply(existing)
-		return app.Save(existing)
+		record.Id = existing["id"].String
+		record.MarkAsNotNew()
 	}
-	collection, err := app.FindCachedCollectionByNameOrId(collectionRollups)
-	if err != nil {
-		return err
-	}
-	record := core.NewRecord(collection)
 	record.Set("resolution", resolution)
 	record.Set("bucket", bucket)
 	row.apply(record)
-	return app.Save(record)
+	_, err = r.saveRecord(db, record)
+	return err
 }
 
 // trackPlaybacks follows active playbacks, finalizes the ones telemetry
@@ -381,7 +346,7 @@ func upsertRollup(app core.App, resolution string, bucket time.Time, row rollupR
 // stopped queue, and a transfer from the active set to the ended queue,
 // atomically, so reading each active set before draining its queue sees
 // every playback and transfer at least once.
-func (r *Recorder) trackPlaybacks(now time.Time, c *cycle) {
+func (r *Recorder) trackPlaybacks(now time.Time, c *cycle, final bool) {
 	boot := r.src.BootID()
 	seen := map[string]bool{}
 	for _, p := range r.src.ActivePlaybacks() {
@@ -412,7 +377,7 @@ func (r *Recorder) trackPlaybacks(now time.Time, c *cycle) {
 		switch {
 		case t.ended():
 		case seen[t.key]:
-			if !t.dirty || (!t.urgent && now.Sub(t.lastWrite) < playbackWriteEvery) {
+			if !t.dirty || (!final && !t.urgent && now.Sub(t.lastWrite) < playbackWriteEvery) {
 				continue
 			}
 		default:
@@ -431,11 +396,7 @@ func (r *Recorder) track(boot string, p telemetry.Playback) *trackedPlayback {
 	if t := r.playbacks[key]; t != nil {
 		return t
 	}
-	record, err := r.newPlaybackRecord(key, boot, p)
-	if err != nil {
-		r.noteError("create playback", err)
-		return nil
-	}
+	record := r.newPlaybackRecord(key, boot, p)
 	t := &trackedPlayback{key: key, record: record, sessionID: p.SessionID, userID: p.UserID, itemID: p.ItemID, startedAt: p.StartedAt, dirty: true}
 	r.playbacks[key] = t
 	return t
@@ -486,12 +447,8 @@ func (r *Recorder) pruneEnded(now time.Time) {
 	}
 }
 
-func (r *Recorder) newPlaybackRecord(key, boot string, p telemetry.Playback) (*core.Record, error) {
-	collection, err := r.app.FindCachedCollectionByNameOrId(collectionPlaybacks)
-	if err != nil {
-		return nil, err
-	}
-	rec := core.NewRecord(collection)
+func (r *Recorder) newPlaybackRecord(key, boot string, p telemetry.Playback) *core.Record {
+	rec := core.NewRecord(r.collections[collectionPlaybacks])
 	rec.Set("key", key)
 	rec.Set("boot_id", boot)
 	rec.Set("user_id", clip(p.UserID, 80))
@@ -501,7 +458,7 @@ func (r *Recorder) newPlaybackRecord(key, boot string, p telemetry.Playback) (*c
 	rec.Set("started_at", p.StartedAt)
 	rec.Set("last_seen_at", p.LastSeen)
 	rec.Set("start_position_ticks", max(0, p.StartPositionTicks))
-	return rec, nil
+	return rec
 }
 
 // attributeTransfers adds forwarded bytes to the playback a transfer served:
@@ -581,27 +538,14 @@ func (r *Recorder) addBytes(sessionID, userID, itemID string, delta int64) bool 
 // collectStreams queues completed media streams that are problems (see
 // problem.go). Normal streams are not stored; their bytes already reach the
 // playback through the transfer that carried them.
-func (r *Recorder) collectStreams(c *cycle) {
-	items, last, gap := r.src.MediaBufferCompletionsAfter(r.streamCursor, streamBatch)
-	if gap {
-		r.mu.Lock()
-		r.status.StreamGaps++
-		r.mu.Unlock()
-	}
-	r.streamCursor = last
-	var collection *core.Collection
+func (r *Recorder) collectStreams(c *cycle, limit int) {
+	items, last, gap := r.src.MediaBufferCompletionsAfter(r.streamCursor, limit)
+	c.streamCursor, c.streamGap = last, gap
 	for _, s := range items {
 		if !isProblemStream(s) {
 			continue
 		}
-		if collection == nil {
-			var err error
-			if collection, err = r.app.FindCachedCollectionByNameOrId(collectionStreams); err != nil {
-				r.noteError("load media_streams", err)
-				return
-			}
-		}
-		rec := core.NewRecord(collection)
+		rec := core.NewRecord(r.collections[collectionStreams])
 		rec.Set("boot_id", clip(s.BootID, 64))
 		rec.Set("stream_id", clip(s.StreamID, 32))
 		rec.Set("user_id", clip(deref(s.UserID), 80))
@@ -628,11 +572,8 @@ func (r *Recorder) collectStreams(c *cycle) {
 	}
 }
 
-func (r *Recorder) maintain(now time.Time) {
-	if err := r.rollupHours(now); err != nil {
-		r.noteError("hour rollup", err)
-	}
-	for _, d := range []struct {
+func (r *Recorder) pruneRows(db ctxDB, now time.Time) error {
+	for _, rule := range []struct {
 		age   time.Duration
 		query string
 	}{
@@ -641,67 +582,77 @@ func (r *Recorder) maintain(now time.Time) {
 		{r.ret.Playback, "DELETE FROM " + collectionPlaybacks + " WHERE started_at < {:cut} AND end_reason != ''"},
 		{r.ret.Stream, "DELETE FROM " + collectionStreams + " WHERE completed_at < {:cut}"},
 	} {
-		if d.age <= 0 {
+		if rule.age <= 0 {
 			continue
 		}
-		_, err := r.app.DB().NewQuery(d.query).Bind(dbx.Params{"cut": dateString(now.Add(-d.age))}).Execute()
-		r.noteError("retention", err)
-	}
-	r.mu.Lock()
-	r.status.LastMaintenanceAt = &now
-	r.mu.Unlock()
-}
-
-// rollupHours (re)computes hourly rows for every closed hour since the latest
-// hourly row, including that hour so late minute rows are folded in.
-func (r *Recorder) rollupHours(now time.Time) error {
-	var latest, earliest struct {
-		Bucket string `db:"bucket"`
-	}
-	_ = r.app.DB().NewQuery("SELECT coalesce(max(bucket), '') AS bucket FROM " + collectionRollups + " WHERE resolution = '1h'").One(&latest)
-	start, ok := parseDate(latest.Bucket)
-	if !ok {
-		if err := r.app.DB().NewQuery("SELECT coalesce(min(bucket), '') AS bucket FROM " + collectionRollups + " WHERE resolution = '1m'").One(&earliest); err != nil {
-			return err
-		}
-		if start, ok = parseDate(earliest.Bucket); !ok {
-			return nil
-		}
-	}
-	start = start.Truncate(time.Hour)
-	for i, hour := 0, start; i < maxHoursPerRollup && !hour.Add(time.Hour+hourRollupGrace).After(now); i, hour = i+1, hour.Add(time.Hour) {
-		row, found, err := r.aggregateMinutes(hour, hour.Add(time.Hour))
-		if err != nil {
-			return err
-		}
-		if !found {
-			continue
-		}
-		if err := upsertRollup(r.app, resolutionHour, hour, row); err != nil {
+		if _, err := db.NewQuery(rule.query).Bind(dbx.Params{"cut": dateString(now.Add(-rule.age))}).Execute(); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Recorder) aggregateMinutes(from, to time.Time) (rollupRow, bool, error) {
+// rollupHours refolds older hours touched by late writes and sweeps the newer
+// range on maintenance. Once the source minutes expire, keep the stored hour.
+func (r *Recorder) rollupHours(db ctxDB, now time.Time, minutes []minuteRow, maintain bool) error {
+	if !maintain && len(minutes) == 0 {
+		return nil
+	}
+	var bucket string
+	if err := db.NewQuery("SELECT coalesce(max(bucket), '') FROM " + collectionRollups + " WHERE resolution = '1h'").Row(&bucket); err != nil {
+		return err
+	}
+	start, hasHours := parseDate(bucket)
+	closedThrough := now.Add(-hourRollupGrace).Truncate(time.Hour).Add(-time.Hour)
+	if hasHours {
+		refolded := make(map[time.Time]bool)
+		for _, minute := range minutes {
+			hour := minute.bucket.Truncate(time.Hour)
+			if hour.After(start) || hour.After(closedThrough) || refolded[hour] || (maintain && hour.Equal(start)) ||
+				(r.ret.Minute > 0 && hour.Before(now.Add(-r.ret.Minute))) || (r.ret.Hour > 0 && hour.Before(now.Add(-r.ret.Hour))) {
+				continue
+			}
+			if err := r.rollupHour(db, hour); err != nil {
+				return err
+			}
+			refolded[hour] = true
+		}
+		if r.ret.Minute > 0 && start.Before(now.Add(-r.ret.Minute)) {
+			start = start.Add(time.Hour)
+		}
+	}
+	if !maintain {
+		return nil
+	}
+	var hours []string
+	if err := db.NewQuery(`SELECT DISTINCT strftime('%Y-%m-%d %H:00:00.000Z', bucket) AS hour
+		FROM metric_rollups WHERE resolution = '1m' AND bucket >= {:start} AND bucket < {:end}
+		ORDER BY hour LIMIT {:limit}`).
+		Bind(dbx.Params{"start": dateString(start), "end": dateString(closedThrough.Add(time.Hour)), "limit": maxHoursPerRollup}).Column(&hours); err != nil {
+		return err
+	}
+	for _, bucket := range hours {
+		if hour, ok := parseDate(bucket); ok {
+			if err := r.rollupHour(db, hour); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Recorder) rollupHour(db ctxDB, hour time.Time) error {
+	params := dbx.Params{"from": dateString(hour), "to": dateString(hour.Add(time.Hour))}
+	const minutes = " FROM " + collectionRollups + " WHERE resolution = '1m' AND bucket >= {:from} AND bucket < {:to}"
 	var agg aggregateRow
-	err := r.app.DB().NewQuery("SELECT " + aggregateColumns + " FROM " + collectionRollups + " WHERE resolution = '1m' AND bucket >= {:from} AND bucket < {:to}").
-		Bind(dbx.Params{"from": dateString(from), "to": dateString(to)}).One(&agg)
-	if err != nil {
-		return rollupRow{}, false, err
+	if err := db.NewQuery("SELECT " + aggregateColumns + minutes).Bind(params).One(&agg); err != nil || agg.Rows == 0 {
+		return err
 	}
-	if agg.Rows == 0 {
-		return rollupRow{}, false, nil
-	}
-	var boot struct {
-		BootID string `db:"boot_id"`
-	}
-	_ = r.app.DB().NewQuery("SELECT boot_id FROM " + collectionRollups + " WHERE resolution = '1m' AND bucket >= {:from} AND bucket < {:to} ORDER BY bucket DESC LIMIT 1").
-		Bind(dbx.Params{"from": dateString(from), "to": dateString(to)}).One(&boot)
 	row := agg.row()
-	row.BootID = boot.BootID
-	return row, true, nil
+	if err := db.NewQuery("SELECT boot_id" + minutes + " ORDER BY bucket DESC LIMIT 1").Bind(params).Row(&row.BootID); err != nil {
+		return err
+	}
+	return r.upsertRollup(db, resolutionHour, hour, row)
 }
 
 func playbackKey(boot string, p telemetry.Playback) string {

@@ -1,10 +1,11 @@
-package pbsetup
+package controlplane
 
 import (
-	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pocketbase/pocketbase/core"
@@ -13,49 +14,59 @@ import (
 var genDeviceAuthorizationField = regexp.MustCompile(`([A-Za-z]+)="([^"]*)"`)
 
 func TestCredentialAuthUsesFreshPersistedDevice(t *testing.T) {
-	var authDevices []string
-	authCount := 0
+	t.Parallel()
+	authDevices := make(chan string, 2)
+	var authCount atomic.Int32
 	server := genDeviceServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/Users/AuthenticateByName" {
-			authDevices = append(authDevices, genDeviceHeader(r, "DeviceId"))
-			authCount++
-			_, _ = w.Write([]byte(`{"AccessToken":"token-` + string(rune('0'+authCount)) + `","ServerId":"server","User":{"Id":"user"}}`))
+			authDevices <- genDeviceHeader(r, "DeviceId")
+			_, _ = fmt.Fprintf(w, `{"AccessToken":"token-%d","ServerId":"server","User":{"Id":"user"}}`, authCount.Add(1))
 		}
 	})
 	defer server.Close()
 	app := newTestApp(t)
-	opts := upstreamOptions{EmbyBaseURL: server.URL, BackendUsername: "user", BackendPassword: "first"}
-	if err := runUpstreamCreate(context.Background(), app, opts); err != nil {
+	opts := UpstreamReconfigureInput{EmbyBaseURL: server.URL, BackendUsername: "user", BackendPassword: "first", AllowCreate: true}
+	if _, err := ReconfigureUpstream(t.Context(), app, opts); err != nil {
 		t.Fatal(err)
 	}
 	source := genDeviceSource(t, app)
 	old := source.GetString("backend_authorization_device_id")
+	<-authDevices
 	opts.BackendPassword = "second"
-	if err := runUpstreamCreate(context.Background(), app, opts); err != nil {
+	if _, err := ReconfigureUpstream(t.Context(), app, opts); err != nil {
 		t.Fatal(err)
 	}
 	source = genDeviceSource(t, app)
-	genDeviceAssertAuthPersisted(t, authDevices[len(authDevices)-1], source.GetString("backend_authorization_device_id"), old)
+	select {
+	case device := <-authDevices:
+		genDeviceAssertAuthPersisted(t, device, source.GetString("backend_authorization_device_id"), old)
+	default:
+		t.Fatal("no fresh authentication request")
+	}
 }
 
 func TestManagedOldTokenRetirementUsesStoredSourceRequest(t *testing.T) {
-	var appSource string
-	logoutCount := 0
+	t.Parallel()
+	app := newTestApp(t)
+	var logoutCount atomic.Int32
 	server := genDeviceServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/Users/AuthenticateByName":
 			_, _ = w.Write([]byte(`{"AccessToken":"new-token","ServerId":"server","User":{"Id":"new-user"}}`))
 		case "/Sessions/Logout":
-			logoutCount++
-			if r.Header.Get("User-Agent") != "old-agent" || genDeviceHeader(r, "DeviceId") != "old-device" || genDeviceHeader(r, "Token") != "old-token" || appSource != "new-token" {
+			logoutCount.Add(1)
+			source, err := app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
+			if err != nil || source.GetString("backend_token") != "new-token" {
+				t.Errorf("old token logout ran before commit: %v", err)
+			}
+			if r.Header.Get("User-Agent") != "old-agent" || genDeviceHeader(r, "DeviceId") != "old-device" || genDeviceHeader(r, "Token") != "old-token" || genDeviceHeader(r, "UserId") != "old-user" {
 				t.Error("old token logout did not use committed source ownership")
 			}
 		}
 	})
 	defer server.Close()
-	app := newTestApp(t)
-	opts := upstreamOptions{EmbyBaseURL: server.URL, BackendUsername: "user", BackendPassword: "first"}
-	if err := runUpstreamCreate(context.Background(), app, opts); err != nil {
+	opts := UpstreamReconfigureInput{EmbyBaseURL: server.URL, BackendUsername: "user", BackendPassword: "first", AllowCreate: true}
+	if _, err := ReconfigureUpstream(t.Context(), app, opts); err != nil {
 		t.Fatal(err)
 	}
 	source := genDeviceSource(t, app)
@@ -65,12 +76,11 @@ func TestManagedOldTokenRetirementUsesStoredSourceRequest(t *testing.T) {
 	if err := app.Save(source); err != nil {
 		t.Fatal(err)
 	}
-	appSource = "new-token"
 	opts.BackendPassword = "second"
-	if err := runUpstreamCreate(context.Background(), app, opts); err != nil {
+	if _, err := ReconfigureUpstream(t.Context(), app, opts); err != nil {
 		t.Fatal(err)
 	}
-	if logoutCount != 1 {
+	if logoutCount := logoutCount.Load(); logoutCount != 1 {
 		t.Fatalf("old token logouts=%d", logoutCount)
 	}
 }
@@ -88,7 +98,7 @@ func genDeviceServer(t *testing.T, handler func(http.ResponseWriter, *http.Reque
 
 func genDeviceSource(t *testing.T, app core.App) *core.Record {
 	t.Helper()
-	source, err := app.FindFirstRecordByData(upstreamSources, "key", defaultUpstreamKey)
+	source, err := app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
 	if err != nil {
 		t.Fatal(err)
 	}

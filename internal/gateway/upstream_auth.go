@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 const (
@@ -24,9 +27,9 @@ const (
 )
 
 type upstreamAuthStore interface {
-	LoadDefaultUpstreamRuntime(context.Context) (*UpstreamRuntime, error)
-	CompareAndSwapUpstreamAuth(context.Context, UpstreamAuthUpdate) error
-	RecordUpstreamAuthFailure(context.Context, *UpstreamRuntime, time.Time, string) error
+	LoadDefaultUpstreamRuntime(context.Context) (*domain.UpstreamRuntime, error)
+	CompareAndSwapUpstreamAuth(context.Context, domain.UpstreamAuthUpdate) error
+	RecordUpstreamAuthFailure(context.Context, *domain.UpstreamRuntime, time.Time, string) error
 }
 
 type upstreamAuthenticator struct {
@@ -38,6 +41,8 @@ type upstreamAuthenticator struct {
 	authTimeout    time.Duration
 	cleanupTimeout time.Duration
 	mu             sync.Mutex
+	closed         bool
+	work           sync.WaitGroup
 	flight         *upstreamAuthFlight
 	failure        upstreamAuthFailure
 	retiring       sync.Mutex
@@ -45,13 +50,14 @@ type upstreamAuthenticator struct {
 
 type upstreamAuthFlight struct {
 	done      chan struct{}
-	attempted *UpstreamRuntime
-	runtime   *UpstreamRuntime
+	cancel    context.CancelFunc
+	attempted *domain.UpstreamRuntime
+	runtime   *domain.UpstreamRuntime
 	err       error
 }
 
 type upstreamAuthFailure struct {
-	runtime *UpstreamRuntime
+	runtime *domain.UpstreamRuntime
 	err     error
 	delay   time.Duration
 	retryAt time.Time
@@ -72,18 +78,18 @@ func newUpstreamAuthenticator(store upstreamAuthStore, client *http.Client) *ups
 	}
 }
 
-func (a *upstreamAuthenticator) Ensure(ctx context.Context) (*UpstreamRuntime, error) {
+func (a *upstreamAuthenticator) Ensure(ctx context.Context) (*domain.UpstreamRuntime, error) {
 	return a.run(ctx, "", false)
 }
 
-func (a *upstreamAuthenticator) Refresh(ctx context.Context, failedToken string) (*UpstreamRuntime, error) {
+func (a *upstreamAuthenticator) Refresh(ctx context.Context, failedToken string) (*domain.UpstreamRuntime, error) {
 	if !isTrimmed(failedToken) {
-		return nil, fmt.Errorf("%w: invalid failed upstream token", ErrBadRequest)
+		return nil, fmt.Errorf("%w: invalid failed upstream token", domain.ErrBadRequest)
 	}
 	return a.run(ctx, failedToken, true)
 }
 
-func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, refresh bool) (*UpstreamRuntime, error) {
+func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, refresh bool) (*domain.UpstreamRuntime, error) {
 	for range 2 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -96,6 +102,9 @@ func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, ref
 			return runtime, nil
 		}
 		flight := a.startFlight(ctx, failedToken, refresh)
+		if flight == nil {
+			return nil, context.Canceled
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -113,18 +122,23 @@ func (a *upstreamAuthenticator) run(ctx context.Context, failedToken string, ref
 			// storage and start one new flight only when this caller still needs it.
 		}
 	}
-	return nil, ErrUpstreamAuthConflict
+	return nil, domain.ErrUpstreamAuthConflict
 }
 
 func (a *upstreamAuthenticator) startFlight(ctx context.Context, failedToken string, refresh bool) *upstreamAuthFlight {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
 	if a.flight != nil {
 		return a.flight
 	}
-	flight := &upstreamAuthFlight{done: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.authTimeout)
+	flight := &upstreamAuthFlight{done: make(chan struct{}), cancel: cancel}
 	a.flight = flight
-	go func() {
+	a.work.Go(func() {
+		defer cancel()
 		flight.runtime, flight.err = a.lead(ctx, flight, failedToken, refresh)
 		a.mu.Lock()
 		if flight.runtime != nil && !flight.runtime.MatchesAuthConfiguration(flight.attempted) {
@@ -133,11 +147,21 @@ func (a *upstreamAuthenticator) startFlight(ctx context.Context, failedToken str
 		a.flight = nil
 		close(flight.done)
 		a.mu.Unlock()
-	}()
+	})
 	return flight
 }
 
-func upstreamAuthSatisfied(runtime *UpstreamRuntime, failedToken string, refresh bool) bool {
+func (a *upstreamAuthenticator) close() {
+	a.mu.Lock()
+	a.closed = true
+	if a.flight != nil {
+		a.flight.cancel()
+	}
+	a.mu.Unlock()
+	a.work.Wait()
+}
+
+func upstreamAuthSatisfied(runtime *domain.UpstreamRuntime, failedToken string, refresh bool) bool {
 	if runtime == nil || runtime.Source.AuthGenerationID == "" {
 		return false
 	}
@@ -147,9 +171,7 @@ func upstreamAuthSatisfied(runtime *UpstreamRuntime, failedToken string, refresh
 	return runtime.Source.BackendToken != failedToken
 }
 
-func (a *upstreamAuthenticator) lead(ctx context.Context, flight *upstreamAuthFlight, failedToken string, refresh bool) (*UpstreamRuntime, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.authTimeout)
-	defer cancel()
+func (a *upstreamAuthenticator) lead(ctx context.Context, flight *upstreamAuthFlight, failedToken string, refresh bool) (*domain.UpstreamRuntime, error) {
 	runtime, err := a.store.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return nil, a.leaderError(ctx, err)
@@ -181,7 +203,7 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, flight *upstreamAuthFl
 		a.cleanupInvocation(result, runtime, deviceID)
 		return nil, err
 	}
-	update := UpstreamAuthUpdate{SourceID: runtime.Source.ID, ExpectedGenerationID: runtime.Source.AuthGenerationID, GenerationID: generation, DeviceID: deviceID, BackendUserID: result.UserID, BackendToken: result.Token, AuthenticatedAt: a.clock().UTC()}
+	update := domain.UpstreamAuthUpdate{SourceID: runtime.Source.ID, ExpectedGenerationID: runtime.Source.AuthGenerationID, GenerationID: generation, DeviceID: deviceID, BackendUserID: result.UserID, BackendToken: result.Token, AuthenticatedAt: a.clock().UTC()}
 	update.ExpectedRuntime = runtime
 	if err := a.store.CompareAndSwapUpstreamAuth(ctx, update); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), a.cleanupTimeout)
@@ -192,7 +214,7 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, flight *upstreamAuthFl
 		}
 		if reloadErr == nil {
 			a.cleanupInvocationWithCurrent(cleanupCtx, result, runtime, deviceID, current)
-			if errors.Is(err, ErrUpstreamAuthConflict) &&
+			if errors.Is(err, domain.ErrUpstreamAuthConflict) &&
 				(upstreamAuthSatisfied(current, failedToken, refresh) || current.MatchesAuthConfiguration(runtime)) {
 				return current, nil
 			}
@@ -205,10 +227,10 @@ func (a *upstreamAuthenticator) lead(ctx context.Context, flight *upstreamAuthFl
 	}
 	if upstreamAuthOwnershipMatches(authoritative, update) {
 		if a.retiring.TryLock() {
-			go func() {
+			a.work.Go(func() {
 				defer a.retiring.Unlock()
 				a.retireOld(runtime)
-			}()
+			})
 		} else {
 			a.retireOld(runtime)
 		}
@@ -227,7 +249,7 @@ func (a *upstreamAuthenticator) leaderError(ctx context.Context, err error) erro
 	return err
 }
 
-func (a *upstreamAuthenticator) backoffError(runtime *UpstreamRuntime) error {
+func (a *upstreamAuthenticator) backoffError(runtime *domain.UpstreamRuntime) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	fail := a.failure
@@ -237,7 +259,7 @@ func (a *upstreamAuthenticator) backoffError(runtime *UpstreamRuntime) error {
 	return nil
 }
 
-func (a *upstreamAuthenticator) recordFailure(runtime *UpstreamRuntime, at time.Time, loginErr error) {
+func (a *upstreamAuthenticator) recordFailure(runtime *domain.UpstreamRuntime, at time.Time, loginErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), a.cleanupTimeout)
 	defer cancel()
 	_ = a.store.RecordUpstreamAuthFailure(ctx, runtime, at, loginErr.Error())
@@ -250,7 +272,7 @@ func (a *upstreamAuthenticator) recordFailure(runtime *UpstreamRuntime, at time.
 	a.failure = upstreamAuthFailure{runtime: runtime, err: loginErr, delay: delay, retryAt: a.clock().Add(delay)}
 }
 
-func (a *upstreamAuthenticator) freshIdentifiers(source UpstreamSource) (string, string, error) {
+func (a *upstreamAuthenticator) freshIdentifiers(source domain.UpstreamSource) (string, string, error) {
 	for range upstreamGeneratorAttempts {
 		deviceID, err := a.deviceID()
 		if err != nil {
@@ -272,7 +294,7 @@ type upstreamLoginResult struct {
 	UserID string
 }
 
-func (a *upstreamAuthenticator) login(ctx context.Context, runtime *UpstreamRuntime, deviceID string) (upstreamLoginResult, error) {
+func (a *upstreamAuthenticator) login(ctx context.Context, runtime *domain.UpstreamRuntime, deviceID string) (upstreamLoginResult, error) {
 	var result upstreamLoginResult
 	endpoint, err := runtime.DefaultEndpoint()
 	if err != nil {
@@ -367,11 +389,11 @@ func extractUpstreamAccessToken(data []byte) string {
 	return ""
 }
 
-func upstreamAuthOwnershipMatches(runtime *UpstreamRuntime, update UpstreamAuthUpdate) bool {
+func upstreamAuthOwnershipMatches(runtime *domain.UpstreamRuntime, update domain.UpstreamAuthUpdate) bool {
 	return runtime != nil && runtime.Source.ID == update.SourceID && runtime.Source.AuthGenerationID == update.GenerationID && runtime.Source.ClientIdentity.DeviceID == update.DeviceID && runtime.Source.BackendUserID == update.BackendUserID && runtime.Source.BackendToken == update.BackendToken
 }
 
-func (a *upstreamAuthenticator) cleanupInvocation(result upstreamLoginResult, runtime *UpstreamRuntime, deviceID string) {
+func (a *upstreamAuthenticator) cleanupInvocation(result upstreamLoginResult, runtime *domain.UpstreamRuntime, deviceID string) {
 	if result.Token == "" || runtime == nil || result.Token == runtime.Source.BackendToken {
 		return
 	}
@@ -384,7 +406,7 @@ func (a *upstreamAuthenticator) cleanupInvocation(result upstreamLoginResult, ru
 	a.cleanupInvocationWithCurrent(ctx, result, runtime, deviceID, current)
 }
 
-func (a *upstreamAuthenticator) cleanupInvocationWithCurrent(ctx context.Context, result upstreamLoginResult, runtime *UpstreamRuntime, deviceID string, current *UpstreamRuntime) {
+func (a *upstreamAuthenticator) cleanupInvocationWithCurrent(ctx context.Context, result upstreamLoginResult, runtime *domain.UpstreamRuntime, deviceID string, current *domain.UpstreamRuntime) {
 	if result.Token == "" || runtime == nil || current == nil || result.Token == runtime.Source.BackendToken || current.Source.BackendToken == result.Token {
 		return
 	}
@@ -395,7 +417,7 @@ func (a *upstreamAuthenticator) cleanupInvocationWithCurrent(ctx context.Context
 	a.logout(ctx, *endpoint, runtime.Source.ClientIdentity, deviceID, result.UserID, result.Token)
 }
 
-func (a *upstreamAuthenticator) retireOld(runtime *UpstreamRuntime) {
+func (a *upstreamAuthenticator) retireOld(runtime *domain.UpstreamRuntime) {
 	if runtime == nil || runtime.Source.AuthGenerationID == "" || !isTrimmed(runtime.Source.BackendToken) || !isTrimmed(runtime.Source.BackendUserID) || !isTrimmed(runtime.Source.ClientIdentity.DeviceID) {
 		return
 	}
@@ -412,7 +434,7 @@ func (a *upstreamAuthenticator) retireOld(runtime *UpstreamRuntime) {
 	a.logout(ctx, *endpoint, runtime.Source.ClientIdentity, runtime.Source.ClientIdentity.DeviceID, runtime.Source.BackendUserID, runtime.Source.BackendToken)
 }
 
-func (a *upstreamAuthenticator) logout(ctx context.Context, endpoint UpstreamEndpoint, identity BackendClientIdentity, deviceID, userID, token string) {
+func (a *upstreamAuthenticator) logout(ctx context.Context, endpoint domain.UpstreamEndpoint, identity domain.BackendClientIdentity, deviceID, userID, token string) {
 	if !isTrimmed(token) {
 		return
 	}
@@ -450,4 +472,8 @@ func newUpstreamGeneration() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(value[:]), nil
+}
+
+func isTrimmed(value string) bool {
+	return value != "" && strings.TrimSpace(value) == value
 }

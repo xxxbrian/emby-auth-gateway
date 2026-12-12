@@ -11,7 +11,7 @@ import (
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/types"
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 const (
@@ -35,7 +35,7 @@ type auditQueue struct {
 	done          chan struct{}
 	cancel        context.CancelFunc
 
-	write  func(context.Context, []gateway.AuditLog) error
+	write  func(context.Context, []domain.AuditLog) error
 	report func(auditDrops)
 }
 
@@ -53,12 +53,12 @@ type auditKey struct {
 }
 
 type queuedAudit struct {
-	entry gateway.AuditLog
+	entry domain.AuditLog
 	count uint64
 }
 
 // RecordAudit hands a gateway audit event to the background writer.
-func (s *Store) RecordAudit(_ context.Context, entry gateway.AuditLog) error {
+func (s *Store) RecordAudit(_ context.Context, entry domain.AuditLog) error {
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = time.Now().UTC()
 	}
@@ -66,12 +66,13 @@ func (s *Store) RecordAudit(_ context.Context, entry gateway.AuditLog) error {
 	return nil
 }
 
-// CloseAudits stops admission and drains the gateway audit queue until ctx expires.
-func (s *Store) CloseAudits(ctx context.Context) {
-	s.audits.close(ctx)
+// CloseAudits stops admission and drains the gateway audit queue.
+// It returns ctx.Err() if the drain is interrupted before the writer stops.
+func (s *Store) CloseAudits(ctx context.Context) error {
+	return s.audits.close(ctx)
 }
 
-func (q *auditQueue) enqueue(entry gateway.AuditLog) {
+func (q *auditQueue) enqueue(entry domain.AuditLog) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -138,7 +139,7 @@ func (q *auditQueue) flush(ctx context.Context) {
 
 	var err error
 	if len(pending) != 0 {
-		entries := make([]gateway.AuditLog, 0, len(pending))
+		entries := make([]domain.AuditLog, 0, len(pending))
 		for _, item := range pending {
 			entry := item.entry
 			if item.count > 1 {
@@ -166,7 +167,7 @@ func (q *auditQueue) flush(ctx context.Context) {
 	q.mu.Unlock()
 }
 
-func (q *auditQueue) close(ctx context.Context) {
+func (q *auditQueue) close(ctx context.Context) error {
 	q.mu.Lock()
 	if !q.closed {
 		q.closed = true
@@ -177,17 +178,19 @@ func (q *auditQueue) close(ctx context.Context) {
 	done, cancel := q.done, q.cancel
 	q.mu.Unlock()
 
+	var err error
 	if done != nil {
 		select {
 		case <-done:
 		case <-ctx.Done():
+			err = ctx.Err()
 		}
 	}
 
 	q.mu.Lock()
 	if q.drainFinished {
 		q.mu.Unlock()
-		return
+		return err
 	}
 	q.drainFinished = true
 	q.unreported.add(auditDrops{rejected: q.rejected, abandoned: q.inFlight + q.pendingEvents})
@@ -198,6 +201,7 @@ func (q *auditQueue) close(ctx context.Context) {
 	if cancel != nil {
 		cancel()
 	}
+	return err
 }
 
 // scheduleDropReportLocked allows one report in flight while new drops accumulate.
@@ -221,12 +225,12 @@ func (q *auditQueue) deliverDropReport() {
 	q.scheduleDropReportLocked(auditFlushInterval)
 }
 
-func writeAuditBatch(ctx context.Context, db dbx.Builder, entries []gateway.AuditLog) error {
+func writeAuditBatch(ctx context.Context, db dbx.Builder, entries []domain.AuditLog) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if db == nil {
-		return gateway.ErrStoreUnavailable
+		return domain.ErrStoreUnavailable
 	}
 	const insert = `INSERT INTO audit_logs (id, gateway_user, synthetic_user_id, event, message, remote_ip, method, path,
 		status, error_kind, direction, bytes_transferred, duration_ms, upstream_status, response_committed, created) VALUES `

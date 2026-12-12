@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestGatewayJSONPreservesWireNumbers(t *testing.T) {
@@ -56,7 +58,7 @@ func TestGatewayJSONPreservesWireNumbers(t *testing.T) {
 			store := NewMemoryStore()
 			configureTestUpstream(store, upstream.URL+"/emby")
 			store.Sessions[HashToken("gateway-token")] = testSession()
-			if err := store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "0007", ItemType: "Movie", PlaybackPositionTicks: 9007199254740997, IsFavorite: true}); err != nil {
+			if err := store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "0007", ItemType: "Movie", PlaybackPositionTicks: 9007199254740997, IsFavorite: true}); err != nil {
 				t.Fatal(err)
 			}
 			server := NewServer(Config{GatewayBasePath: "/emby"}, store)
@@ -101,7 +103,7 @@ func TestProxyJSONWithTrailingDataUsesRawFallback(t *testing.T) {
 		response := missingContentTypeResponse(request, strings.NewReader(data), int64(len(data)))
 		response.Header.Set("Content-Type", contentType)
 		writer := &deadlineRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
-		server.writeProxyResponseWithSnapshot(writer, request, "/Items/item", response, &Session{}, upstreamRequestSnapshot{}, "", "")
+		server.writeProxyResponseWithSnapshot(writer, request, "/Items/item", response, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 		if writer.Code != http.StatusOK || writer.Body.String() != data {
 			t.Fatalf("raw fallback for %q changed invalid JSON: %d %s", contentType, writer.Code, writer.Body)
 		}

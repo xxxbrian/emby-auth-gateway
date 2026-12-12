@@ -27,7 +27,7 @@ func TestGatewayCLIProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Args = append([]string{os.Args[0]}, args...)
-	os.Exit(runGateway(args))
+	os.Exit(runGateway(args, newCLIApp))
 }
 
 func TestClassifiesDirectExecution(t *testing.T) {
@@ -242,19 +242,19 @@ func TestInvalidMediaBufferEnvDoesNotAffectUnrelatedCommands(t *testing.T) {
 	}
 }
 
-func TestTerminateRunsHookAndClearsBootstrap(t *testing.T) {
+func TestTerminateClearsBootstrapAfterHookError(t *testing.T) {
 	t.Chdir(t.TempDir())
 	app := newCLIApp()
 	terminated := 0
-	app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
+	app.OnTerminate().BindFunc(func(*core.TerminateEvent) error {
 		terminated++
-		return e.Next()
+		return context.DeadlineExceeded
 	})
 	if err := app.Bootstrap(); err != nil {
 		t.Fatal(err)
 	}
-	if err := terminate(app); err != nil {
-		t.Fatal(err)
+	if err := terminate(app); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("terminate = %v, want hook error", err)
 	}
 	if terminated != 1 || app.IsBootstrapped() {
 		t.Fatalf("terminated=%d bootstrapped=%v", terminated, app.IsBootstrapped())
@@ -262,10 +262,8 @@ func TestTerminateRunsHookAndClearsBootstrap(t *testing.T) {
 }
 
 func TestTerminationFailureResetsAndFailsRun(t *testing.T) {
-	original := newCLIAppForRun
-	defer func() { newCLIAppForRun = original }()
 	var execution *pocketbase.PocketBase
-	newCLIAppForRun = func() *pocketbase.PocketBase {
+	newApp := func() *pocketbase.PocketBase {
 		app := newCLIApp()
 		app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
 			return errors.New("terminate failure")
@@ -273,7 +271,7 @@ func TestTerminationFailureResetsAndFailsRun(t *testing.T) {
 		execution = app
 		return app
 	}
-	if code := runGateway([]string{"version"}); code != 1 {
+	if code := runGateway([]string{"version"}, newApp); code != 1 {
 		t.Fatalf("runGateway exit code = %d", code)
 	}
 	if execution == nil || execution.IsBootstrapped() {

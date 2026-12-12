@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 )
 
@@ -48,15 +49,14 @@ func (s *Server) noteOverlayFailure(ctx context.Context, ex *proxyExchange) {
 	s.audit(context.WithoutCancel(ctx), entry)
 }
 
-func (s *Server) emitReliability(kind string, session *Session) {
+func (s *Server) emitReliability(kind string, session *domain.Session) {
 	s.emit(observe.Event{
-		Kind:       observe.KindReliability,
-		Outcome:    observe.OutcomeError,
-		ErrorKind:  kind,
-		RouteClass: observe.RouteUserdata,
-		UserID:     sessionGatewayUserID(session),
-		Username:   sessionUsername(session),
-		SessionID:  sessionTokenHash(session),
-		Device:     sessionDevice(session),
+		Kind:      observe.KindReliability,
+		Outcome:   observe.OutcomeError,
+		ErrorKind: kind,
+		UserID:    sessionGatewayUserID(session),
+		Username:  sessionUsername(session),
+		SessionID: sessionTokenHash(session),
+		Device:    sessionDevice(session),
 	})
 }

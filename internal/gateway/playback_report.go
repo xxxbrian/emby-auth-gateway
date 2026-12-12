@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 )
 
@@ -22,7 +23,7 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 		data, err = io.ReadAll(http.MaxBytesReader(nilResponseWriter{}, r.Body, 10<<20))
 		r.Body = io.NopCloser(bytes.NewReader(data))
 		if err != nil {
-			return fmt.Errorf("%w: read playback body: %w", ErrBadRequest, err)
+			return fmt.Errorf("%w: read playback body: %w", domain.ErrBadRequest, err)
 		}
 	}
 	details := playbackDetailsFromRequest(r, data)
@@ -50,7 +51,6 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 	s.emit(observe.Event{
 		Kind:          observe.KindPlayback,
 		Outcome:       observe.OutcomeOK,
-		RouteClass:    observe.RoutePlayback,
 		UserID:        session.GatewayUserID,
 		Username:      session.GatewayUsername,
 		SessionID:     session.GatewayTokenHash,
@@ -76,7 +76,7 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 			metadata = s.fetchPlaybackStateMetadata(ex, details.ItemID)
 		}
 	}
-	_, err := s.store.UpdatePlaybackState(r.Context(), session.GatewayUserID, details.ItemID, func(state *PlaybackState) {
+	_, err := s.personal.UpdatePlaybackState(r.Context(), session.GatewayUserID, details.ItemID, func(state *domain.PlaybackState) {
 		if applyPlaybackReportMetadata(state, details, now) {
 			state.SyntheticUserID = session.SyntheticUserID
 			s.applyPlaybackReportState(state, details, eventName, metadata, time.Now().UTC())
@@ -85,7 +85,7 @@ func (s *Server) recordPlaybackRequest(ex *proxyExchange) error {
 	return err
 }
 
-func applyPlaybackReportMetadata(state *PlaybackState, details playbackDetails, now time.Time) bool {
+func applyPlaybackReportMetadata(state *domain.PlaybackState, details playbackDetails, now time.Time) bool {
 	compatible, confirmed := reconcileFingerprint(state, details.Fingerprint)
 	if !compatible {
 		return false
@@ -121,7 +121,7 @@ func applyPlaybackReportMetadata(state *PlaybackState, details playbackDetails, 
 	return true
 }
 
-func (s *Server) applyPlaybackReportState(state *PlaybackState, details playbackDetails, eventName string, metadata map[string]any, now time.Time) {
+func (s *Server) applyPlaybackReportState(state *domain.PlaybackState, details playbackDetails, eventName string, metadata map[string]any, now time.Time) {
 	if details.HasPositionTicks {
 		state.PlaybackPositionTicks = max(0, details.PositionTicks)
 	}
@@ -134,7 +134,7 @@ func (s *Server) applyPlaybackReportState(state *PlaybackState, details playback
 		state.LastPlayedDate = &now
 		state.HideFromResume = false
 		if details.HasPositionTicks || (details.HasRunTimeTicks && state.PlaybackPositionTicks > 0) {
-			state.recomputePlayedPercentage()
+			recomputePlayedPercentage(state)
 		} else if details.PlayedPercentage != nil {
 			state.PlayedPercentage = details.PlayedPercentage
 		}
@@ -142,7 +142,7 @@ func (s *Server) applyPlaybackReportState(state *PlaybackState, details playback
 	state.UpdatedAt = now
 }
 
-func playbackStateNeedsMetadata(state *PlaybackState) bool {
+func playbackStateNeedsMetadata(state *domain.PlaybackState) bool {
 	if state == nil {
 		return false
 	}
@@ -366,7 +366,7 @@ type resumePolicy struct {
 	MinDurationSeconds float64
 }
 
-func (s *Server) resumePolicyForState(state *PlaybackState) resumePolicy {
+func (s *Server) resumePolicyForState(state *domain.PlaybackState) resumePolicy {
 	policy := resumePolicy{MinPct: s.cfg.MinResumePct, MaxPct: s.cfg.MaxResumePct, MinDurationSeconds: s.cfg.MinResumeDurationSeconds}
 	if state != nil && (strings.EqualFold(state.ItemType, "AudioBook") || strings.EqualFold(state.ItemType, "Book")) {
 		policy.MinDurationSeconds = 0
@@ -374,16 +374,16 @@ func (s *Server) resumePolicyForState(state *PlaybackState) resumePolicy {
 	return policy
 }
 
-func (state *PlaybackState) recomputePlayedPercentage() {
+func recomputePlayedPercentage(state *domain.PlaybackState) {
 	state.PlayedPercentage = nil
 	if percentage, ok := playedPercentageForItem(state, nil); ok {
 		state.PlayedPercentage = &percentage
 	}
 }
 
-func applyStoppedPlaybackState(state *PlaybackState, now time.Time, policy resumePolicy) {
+func applyStoppedPlaybackState(state *domain.PlaybackState, now time.Time, policy resumePolicy) {
 	state.PlaybackPositionTicks = max(0, state.PlaybackPositionTicks)
-	state.recomputePlayedPercentage()
+	recomputePlayedPercentage(state)
 	if state.PlayedPercentage == nil {
 		return
 	}

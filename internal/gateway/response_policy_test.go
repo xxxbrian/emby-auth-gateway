@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestLocalDisplayPreferencesUsePersonalizedCachePolicy(t *testing.T) {
@@ -426,11 +428,11 @@ func gzipFixture(t *testing.T, data string) string {
 	return body.String()
 }
 
-func (s *Server) testExchange(w http.ResponseWriter, r *http.Request, rel string, session *Session) *proxyExchange {
+func (s *Server) testExchange(w http.ResponseWriter, r *http.Request, rel string, session *domain.Session) *proxyExchange {
 	return &proxyExchange{server: s, w: w, r: r, route: resolveRoute(r, rel, rel), session: session}
 }
 
-func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
+func (s *Server) writeProxyResponseWithSnapshot(w http.ResponseWriter, r *http.Request, rel string, resp *http.Response, session *domain.Session, upstream upstreamRequestSnapshot, gatewayToken, publicGatewayBase string) {
 	ex := s.testExchange(w, r, rel, session)
 	ex.route.cookieRoute = resourceRouteNone
 	ex.upstream, ex.clientToken, ex.publicBase = upstream, gatewayToken, publicGatewayBase

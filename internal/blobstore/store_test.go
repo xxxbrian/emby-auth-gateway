@@ -2,12 +2,27 @@ package blobstore
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// dirNames is the sorted comma-joined listing of dir.
+func dirNames(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return strings.Join(names, ",")
+}
 
 func testConfig(dir string) Config {
 	return Config{Dir: dir, TempPrefix: "eag-blobstore-test-", MarkerFile: ".owner", MarkerContent: "test-cache-v1\n", Subdir: "blobs", BudgetBytes: 16, MaxEntries: 4}
@@ -24,17 +39,20 @@ func TestOwnershipLockForeignAndLegacyCleanup(t *testing.T) {
 		t.Fatal("duplicate lock succeeded")
 	}
 	_ = s.Close()
-	legacy := filepath.Join(dir, "legacy.vtt")
-	if err := os.WriteFile(legacy, []byte("old"), 0600); err != nil {
-		t.Fatal(err)
+	// More entries than any single bounded listing returns, so the cleanup has to
+	// scan the whole owned root rather than a first page of it.
+	for i := range 40 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("legacy-%02d.vtt", i)), []byte("old"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cfg := testConfig(dir)
 	cfg.CleanupLegacy = func(name string) bool { return strings.HasSuffix(name, ".vtt") }
 	if s, err = New(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy file remained: %v", err)
+	if names := dirNames(t, dir); names != ".lock,.owner,blobs" {
+		t.Fatalf("owned root after cleanup = %s, want .lock,.owner,blobs", names)
 	}
 	_ = s.Close()
 
@@ -193,5 +211,41 @@ func TestUnreadableEntryIsRetiredAndRetiredBytesStayCharged(t *testing.T) {
 	}
 	if err := s.Put("b", []byte("12345678")); err != nil {
 		t.Fatalf("released bytes unusable: %v", err)
+	}
+}
+
+func TestLegacyChildReplacementSurvivesCleanup(t *testing.T) {
+	// The predicate runs while the child is being scanned, which is where an
+	// operator can rename it. Whatever is at the retired name afterwards is
+	// theirs: it is not unlinked and its contents are never touched.
+	for name, replace := range map[string]func(dir string){
+		"symlink": func(dir string) { _ = os.Symlink("keep", filepath.Join(dir, "blobs-old")) },
+		"file":    func(dir string) { _ = os.WriteFile(filepath.Join(dir, "blobs-old"), []byte("keep"), 0600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig(t.TempDir())
+			cfg.CleanupLegacyDir, cfg.CleanupLegacyEntry = "blobs-old", func(entry os.DirEntry) bool {
+				_ = os.RemoveAll(filepath.Join(cfg.Dir, cfg.CleanupLegacyDir))
+				replace(cfg.Dir)
+				return strings.HasPrefix(entry.Name(), "part-")
+			}
+			keep := filepath.Join(cfg.Dir, "keep")
+			_ = os.MkdirAll(keep, 0700)
+			_ = os.WriteFile(filepath.Join(keep, "part-1"), []byte("keep"), 0600)
+			_ = os.WriteFile(filepath.Join(cfg.Dir, cfg.MarkerFile), []byte(cfg.MarkerContent), 0600)
+			_ = os.MkdirAll(filepath.Join(cfg.Dir, cfg.CleanupLegacyDir), 0700)
+			_ = os.WriteFile(filepath.Join(cfg.Dir, cfg.CleanupLegacyDir, "part-1"), []byte("old"), 0600)
+			s, err := New(cfg)
+			if err != nil {
+				t.Fatalf("replacement refused startup: %v", err)
+			}
+			defer func() { _ = s.Close() }()
+			if got, err := os.ReadFile(filepath.Join(keep, "part-1")); err != nil || string(got) != "keep" {
+				t.Fatalf("replacement target modified: %q %v", got, err)
+			}
+			if _, err := os.Lstat(filepath.Join(cfg.Dir, cfg.CleanupLegacyDir)); err != nil {
+				t.Fatalf("replacement removed: %v", err)
+			}
+		})
 	}
 }

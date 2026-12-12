@@ -9,17 +9,35 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 type faultInjectPlaybackStore struct {
 	*MemoryStore
 	findErr   error
+	listErr   error
 	saveErr   error
 	findCalls int
 	saveCalls int
 }
 
-func (f *faultInjectPlaybackStore) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error) {
+func (f *faultInjectPlaybackStore) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter domain.PlaybackStateFilter) ([]domain.PlaybackState, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.MemoryStore.ListPlaybackStates(ctx, gatewayUserID, filter)
+}
+
+func (f *faultInjectPlaybackStore) UpdatePlaybackResolutions(ctx context.Context, gatewayUserID string, ids []string, resolve func(*domain.PlaybackState)) error {
+	f.saveCalls += len(ids)
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	return f.MemoryStore.UpdatePlaybackResolutions(ctx, gatewayUserID, ids, resolve)
+}
+
+func (f *faultInjectPlaybackStore) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*domain.PlaybackState, error) {
 	f.findCalls++
 	if f.findErr != nil {
 		return nil, f.findErr
@@ -27,8 +45,8 @@ func (f *faultInjectPlaybackStore) FindPlaybackState(ctx context.Context, gatewa
 	return f.MemoryStore.FindPlaybackState(ctx, gatewayUserID, itemID)
 }
 
-func (f *faultInjectPlaybackStore) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*PlaybackState)) (*PlaybackState, error) {
-	if f.findErr != nil && !errors.Is(f.findErr, ErrNotFound) {
+func (f *faultInjectPlaybackStore) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*domain.PlaybackState)) (*domain.PlaybackState, error) {
+	if f.findErr != nil && !errors.Is(f.findErr, domain.ErrNotFound) {
 		return nil, f.findErr
 	}
 	f.saveCalls++
@@ -39,7 +57,7 @@ func (f *faultInjectPlaybackStore) UpdatePlaybackState(ctx context.Context, gate
 }
 
 func TestPersonalStateWriteDoesNotBlankOnFindStoreOutage(t *testing.T) {
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: ErrStoreUnavailable}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: domain.ErrStoreUnavailable}
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
@@ -57,7 +75,7 @@ func TestPersonalStateWriteDoesNotBlankOnFindStoreOutage(t *testing.T) {
 }
 
 func TestPersonalStateWriteCreatesStateOnNotFound(t *testing.T) {
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: ErrNotFound}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: domain.ErrNotFound}
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
@@ -88,13 +106,13 @@ func TestPlaybackReportSaveFailureReturns500(t *testing.T) {
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status = %d body=%s, want 500", resp.StatusCode, body)
 	}
-	if _, err := store.MemoryStore.FindPlaybackState(context.Background(), "u1", "item-1"); !errors.Is(err, ErrNotFound) {
+	if _, err := store.MemoryStore.FindPlaybackState(context.Background(), "u1", "item-1"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected no persisted state, err=%v", err)
 	}
 }
 
 func TestPlaybackReportFindStoreOutageReturns500WithoutBlankState(t *testing.T) {
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: ErrStoreUnavailable}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: domain.ErrStoreUnavailable}
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
@@ -115,7 +133,7 @@ func TestPlaybackReportFindStoreOutageReturns500WithoutBlankState(t *testing.T) 
 func TestUpdatePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 	store := NewMemoryStore()
 	orphanedAt := time.Date(2026, 7, 17, 1, 0, 0, 0, time.UTC)
-	if err := store.SavePlaybackState(context.Background(), PlaybackState{
+	if err := store.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID:         "u1",
 		SyntheticUserID:       "gateway-user",
 		ItemID:                "item-1",
@@ -131,7 +149,7 @@ func TestUpdatePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 		t.Fatalf("seed state: %v", err)
 	}
 
-	if _, err := store.UpdatePlaybackState(context.Background(), "u1", "item-1", func(state *PlaybackState) {
+	if _, err := store.UpdatePlaybackState(context.Background(), "u1", "item-1", func(state *domain.PlaybackState) {
 		state.ItemName = "New Name"
 		state.SeriesID = "series-1"
 		state.SeriesName = "Show"
@@ -162,7 +180,7 @@ func TestUpdatePlaybackResolutionDoesNotClobberUserData(t *testing.T) {
 
 func TestUpdatePlaybackResolutionCreatesMissingRow(t *testing.T) {
 	store := NewMemoryStore()
-	if _, err := store.UpdatePlaybackState(context.Background(), "u1", "item-new", func(state *PlaybackState) {
+	if _, err := store.UpdatePlaybackState(context.Background(), "u1", "item-new", func(state *domain.PlaybackState) {
 		state.SyntheticUserID = "gateway-user"
 		state.ItemName = "Fresh"
 		state.ItemType = "Movie"
@@ -180,7 +198,7 @@ func TestReconcileResolvedItem(t *testing.T) {
 	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
 
 	t.Run("missing", func(t *testing.T) {
-		state := &PlaybackState{ItemID: "item-1", PlaybackPositionTicks: 100, IsFavorite: true}
+		state := &domain.PlaybackState{ItemID: "item-1", PlaybackPositionTicks: 100, IsFavorite: true}
 		outcome := reconcileResolvedItem(state, nil, false, now)
 		if outcome != resolutionMissing {
 			t.Fatalf("outcome = %v, want missing", outcome)
@@ -194,7 +212,7 @@ func TestReconcileResolvedItem(t *testing.T) {
 	})
 
 	t.Run("fingerprint mismatch", func(t *testing.T) {
-		state := &PlaybackState{ItemID: "item-1", Fingerprint: "type=Episode|name=A|seriesid=s1", PlaybackPositionTicks: 50}
+		state := &domain.PlaybackState{ItemID: "item-1", Fingerprint: "type=Episode|name=A|seriesid=s1", PlaybackPositionTicks: 50}
 		item := map[string]any{"Id": "item-1", "Type": "Movie", "Name": "B"}
 		outcome := reconcileResolvedItem(state, item, true, now)
 		if outcome != resolutionFingerprintMismatch {
@@ -209,7 +227,7 @@ func TestReconcileResolvedItem(t *testing.T) {
 	})
 
 	t.Run("keep merges metadata", func(t *testing.T) {
-		state := &PlaybackState{ItemID: "item-1", Fingerprint: "type=Episode", PlaybackPositionTicks: 77, IsFavorite: true}
+		state := &domain.PlaybackState{ItemID: "item-1", Fingerprint: "type=Episode", PlaybackPositionTicks: 77, IsFavorite: true}
 		item := map[string]any{
 			"Id": "item-1", "Type": "Episode", "Name": "Ep 1", "SeriesId": "show-1", "SeriesName": "Show",
 			"SeasonId": "season-1", "IndexNumber": float64(3), "ParentIndexNumber": float64(1), "RunTimeTicks": float64(9000),
@@ -233,7 +251,7 @@ func TestReconcileResolvedItem(t *testing.T) {
 	})
 
 	t.Run("partial fingerprint compatible", func(t *testing.T) {
-		state := &PlaybackState{ItemID: "item-1", Fingerprint: "type=Episode"}
+		state := &domain.PlaybackState{ItemID: "item-1", Fingerprint: "type=Episode"}
 		item := map[string]any{"Id": "item-1", "Type": "Episode", "Name": "Ep 2", "SeriesId": "show-2"}
 		outcome := reconcileResolvedItem(state, item, true, now)
 		if outcome != resolutionKeep {
@@ -245,7 +263,7 @@ func TestReconcileResolvedItem(t *testing.T) {
 	})
 
 	t.Run("series marker belongs to legacy title", func(t *testing.T) {
-		state := &PlaybackState{
+		state := &domain.PlaybackState{
 			ItemID: "episode", ItemType: "Episode", ItemName: "Pilot|seriesid=restored",
 			Fingerprint: "type=Episode|name=Pilot|seriesid=restored", OrphanedAt: &now,
 		}
@@ -257,7 +275,7 @@ func TestReconcileResolvedItem(t *testing.T) {
 
 	t.Run("an omitted path cannot clear a conflict", func(t *testing.T) {
 		original := map[string]any{"Id": "movie", "Type": "Movie", "Path": "/library/original.mkv"}
-		state := &PlaybackState{ItemID: "movie", Fingerprint: itemFingerprint(original)}
+		state := &domain.PlaybackState{ItemID: "movie", Fingerprint: itemFingerprint(original)}
 		replacement := map[string]any{"Id": "movie", "Type": "Movie", "Path": "/library/replacement.mkv"}
 		if outcome := reconcileResolvedItem(state, replacement, true, now); outcome != resolutionFingerprintMismatch {
 			t.Fatalf("replacement resolution = %v, want mismatch", outcome)
@@ -295,7 +313,7 @@ func TestItemIdentityUsesSharedStableMetadata(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			state := PlaybackState{ItemType: "Episode", SeriesID: "show-1", Fingerprint: fingerprint}
+			state := domain.PlaybackState{ItemType: "Episode", SeriesID: "show-1", Fingerprint: fingerprint}
 			if got := reconcileResolvedItem(&state, test.item, true, now); got != test.want {
 				t.Fatalf("resolution = %v, want %v", got, test.want)
 			}
@@ -320,7 +338,7 @@ func TestItemIdentityRecoversCorroboratedMetadataChanges(t *testing.T) {
 		{"partial with same provider", "", "23", "/library/old.mkv", "23"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			state := &PlaybackState{ItemID: "episode", Fingerprint: itemFingerprint(original), OrphanedAt: &now}
+			state := &domain.PlaybackState{ItemID: "episode", Fingerprint: itemFingerprint(original), OrphanedAt: &now}
 			item := map[string]any{
 				"Type": "Episode", "SeriesId": "show", "Path": test.path, "ProviderIds": map[string]any{"Tvdb": test.provider},
 			}
@@ -359,7 +377,7 @@ func TestPersonalIDResolutionRequiresCompleteResultToOrphan(t *testing.T) {
 				store.Sessions[HashToken("gateway-token")] = testSession()
 				seenAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
 				for _, id := range []string{"found", "absent"} {
-					if err := store.SavePlaybackState(t.Context(), PlaybackState{
+					if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 						GatewayUserID: "u1", ItemID: id, ItemType: "Movie", IsFavorite: true,
 						PlaybackPositionTicks: 1200, LastSeenAt: &seenAt,
 					}); err != nil {
@@ -407,7 +425,7 @@ func TestCatalogReadsRestoreRenamedPlaybackState(t *testing.T) {
 			configureTestUpstream(store, backend.URL+"/emby")
 			store.Sessions[HashToken("gateway-token")] = testSession()
 			orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID: "u1", ItemID: "movie", ItemType: "Movie", ItemName: "Old title", Played: true,
 				PlayCount: 2, Fingerprint: "type=Movie|name=Old title", OrphanedAt: &orphanedAt,
 			}); err != nil {
@@ -460,7 +478,7 @@ func TestNameOnlyPlaybackReportPreservesLegacyIdentity(t *testing.T) {
 			store := NewMemoryStore()
 			configureTestUpstream(store, backend.URL+"/emby")
 			store.Sessions[HashToken("gateway-token")] = testSession()
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", ItemName: "Old title|seriesid=subtitle",
 				Fingerprint: "type=Episode|name=Old title|seriesid=subtitle", OrphanedAt: test.orphanedAt,
 			}); err != nil {
@@ -489,7 +507,7 @@ func TestNameOnlyPlaybackReportPreservesLegacyIdentity(t *testing.T) {
 	}
 }
 
-func TestResumeFindStoreOutageReturns500(t *testing.T) {
+func TestResumeListStoreOutageReturns500(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "item-1", "Name": "Movie", "Type": "Movie", "UserData": map[string]any{}},
@@ -497,10 +515,10 @@ func TestResumeFindStoreOutageReturns500(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: ErrStoreUnavailable}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), listErr: domain.ErrStoreUnavailable}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.MemoryStore.SavePlaybackState(context.Background(), PlaybackState{
+	_ = store.MemoryStore.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-1", PlaybackPositionTicks: 1200,
 	})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -514,7 +532,7 @@ func TestResumeFindStoreOutageReturns500(t *testing.T) {
 	}
 }
 
-func TestPersonalFilterFindStoreOutageReturns500(t *testing.T) {
+func TestPersonalFilterListStoreOutageReturns500(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, map[string]any{"Items": []any{
 			map[string]any{"Id": "fav-1", "Name": "Favorite", "Type": "Movie", "UserData": map[string]any{}},
@@ -522,10 +540,10 @@ func TestPersonalFilterFindStoreOutageReturns500(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), findErr: ErrStoreUnavailable}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), listErr: domain.ErrStoreUnavailable}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.MemoryStore.SavePlaybackState(context.Background(), PlaybackState{
+	_ = store.MemoryStore.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-1", IsFavorite: true, ItemType: "Movie",
 	})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -553,7 +571,7 @@ func TestPlaybackResolutionFailureFailsClosedOnResume(t *testing.T) {
 	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: errors.New("resolution write failed")}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.MemoryStore.SavePlaybackState(context.Background(), PlaybackState{
+	_ = store.MemoryStore.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-1", PlaybackPositionTicks: 1200,
 	})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -581,7 +599,7 @@ func TestPlaybackResolutionFailureFailsClosedOnPersonalFavorite(t *testing.T) {
 	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: errors.New("resolution write failed")}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.MemoryStore.SavePlaybackState(context.Background(), PlaybackState{
+	_ = store.MemoryStore.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-1", IsFavorite: true, ItemType: "Movie",
 	})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -606,13 +624,13 @@ func TestPlaybackReportPartialItemKeepsFullFingerprint(t *testing.T) {
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	const full = "type=Episode|name=Pilot|seriesid=series-1"
 	orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
-	if err := store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-1", ItemName: "Pilot", ItemType: "Episode", SeriesID: "series-1", Fingerprint: full, OrphanedAt: &orphanedAt}); err != nil {
+	if err := store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", ItemID: "item-1", ItemName: "Pilot", ItemType: "Episode", SeriesID: "series-1", Fingerprint: full, OrphanedAt: &orphanedAt}); err != nil {
 		t.Fatal(err)
 	}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
-	report := func(body string) *PlaybackState {
+	report := func(body string) *domain.PlaybackState {
 		t.Helper()
 		req := mustRequest(t, http.MethodPost, gw.URL+"/emby/Sessions/Playing/Progress?api_key=gateway-token", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")

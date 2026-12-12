@@ -1,18 +1,23 @@
 package pbstore
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
+	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
@@ -31,7 +36,7 @@ const nextUpstreamUpdated = `max(strftime('%Y-%m-%d %H:%M:%fZ', 'now'), coalesce
 func New(app core.App) *Store {
 	store := &Store{app: app}
 	db := app.NonconcurrentDB()
-	store.audits.write = func(ctx context.Context, entries []gateway.AuditLog) error {
+	store.audits.write = func(ctx context.Context, entries []domain.AuditLog) error {
 		return writeAuditBatch(ctx, db, entries)
 	}
 	store.audits.report = func(drops auditDrops) {
@@ -40,11 +45,11 @@ func New(app core.App) *Store {
 	return store
 }
 
-func (s *Store) LoadDefaultUpstreamRuntime(ctx context.Context) (*gateway.UpstreamRuntime, error) {
+func (s *Store) LoadDefaultUpstreamRuntime(ctx context.Context) (*domain.UpstreamRuntime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var runtime *gateway.UpstreamRuntime
+	var runtime *domain.UpstreamRuntime
 	load := func(tx *dbx.Tx) error {
 		var err error
 		runtime, err = loadDefaultUpstreamRuntime(ctx, s.app, tx)
@@ -57,7 +62,7 @@ func (s *Store) LoadDefaultUpstreamRuntime(ctx context.Context) (*gateway.Upstre
 	case *dbx.Tx:
 		err = load(db)
 	default:
-		return nil, fmt.Errorf("%w: upstream read pool unavailable", gateway.ErrStoreUnavailable)
+		return nil, fmt.Errorf("%w: upstream read pool unavailable", domain.ErrStoreUnavailable)
 	}
 	if err != nil {
 		return nil, classifyUpstreamStoreError(ctx, err)
@@ -68,14 +73,14 @@ func (s *Store) LoadDefaultUpstreamRuntime(ctx context.Context) (*gateway.Upstre
 	return runtime, nil
 }
 
-func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.UpstreamAuthUpdate) error {
+func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update domain.UpstreamAuthUpdate) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := gateway.ValidateUpstreamAuthUpdate(update); err != nil {
+	if err := domain.ValidateUpstreamAuthUpdate(update); err != nil {
 		return err
 	}
-	return s.writeUpstreamAuth(ctx, update.ExpectedRuntime, func(tx core.App, _ *gateway.UpstreamRuntime) error {
+	return s.writeUpstreamAuth(ctx, update.ExpectedRuntime, func(tx core.App, _ *domain.UpstreamRuntime) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -90,11 +95,11 @@ func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.U
 				"expectedGenerationID": update.ExpectedGenerationID,
 			}).Execute()
 		if err != nil {
-			return fmt.Errorf("%w: update upstream authentication: %w", gateway.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: update upstream authentication: %w", domain.ErrStoreUnavailable, err)
 		}
 		affected, err := result.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("%w: inspect upstream authentication update: %w", gateway.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: inspect upstream authentication update: %w", domain.ErrStoreUnavailable, err)
 		}
 		if affected == 1 {
 			return ctx.Err()
@@ -104,17 +109,17 @@ func (s *Store) CompareAndSwapUpstreamAuth(ctx context.Context, update gateway.U
 			return loadErr
 		}
 		if runtime.Source.ID != update.SourceID {
-			return gateway.ErrUpstreamNotFound
+			return domain.ErrUpstreamNotFound
 		}
-		return gateway.ErrUpstreamAuthConflict
+		return domain.ErrUpstreamAuthConflict
 	})
 }
 
-func (s *Store) UpdateUpstreamServerInfo(ctx context.Context, update gateway.UpstreamServerInfoUpdate) error {
+func (s *Store) UpdateUpstreamServerInfo(ctx context.Context, update domain.UpstreamServerInfoUpdate) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := gateway.ValidateUpstreamServerInfoUpdate(update); err != nil {
+	if err := domain.ValidateUpstreamServerInfoUpdate(update); err != nil {
 		return err
 	}
 	err := s.app.RunInTransaction(func(tx core.App) error {
@@ -134,11 +139,11 @@ func (s *Store) UpdateUpstreamServerInfo(ctx context.Context, update gateway.Ups
 				"serverVersion": update.ServerVersion, "checkedAt": checkedAt,
 			}).Execute()
 		if err != nil {
-			return fmt.Errorf("%w: update upstream server info: %w", gateway.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: update upstream server info: %w", domain.ErrStoreUnavailable, err)
 		}
 		affected, err := result.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("%w: inspect upstream server info update: %w", gateway.ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: inspect upstream server info update: %w", domain.ErrStoreUnavailable, err)
 		}
 		if affected == 1 {
 			return ctx.Err()
@@ -148,25 +153,25 @@ func (s *Store) UpdateUpstreamServerInfo(ctx context.Context, update gateway.Ups
 			return loadErr
 		}
 		if runtime.Source.ID != update.SourceID {
-			return gateway.ErrUpstreamNotFound
+			return domain.ErrUpstreamNotFound
 		}
-		return gateway.ErrUpstreamServerInfoConflict
+		return domain.ErrUpstreamServerInfoConflict
 	})
 	return classifyUpstreamStoreError(ctx, err)
 }
 
 // RecordUpstreamAuthFailure writes a redacted status for the attempted configuration.
-func (s *Store) RecordUpstreamAuthFailure(ctx context.Context, expected *gateway.UpstreamRuntime, attemptedAt time.Time, message string) error {
+func (s *Store) RecordUpstreamAuthFailure(ctx context.Context, expected *domain.UpstreamRuntime, attemptedAt time.Time, message string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if expected == nil || attemptedAt.IsZero() || message == "" {
-		return gateway.ErrBadRequest
+		return domain.ErrBadRequest
 	}
-	return s.writeUpstreamAuth(ctx, expected, func(tx core.App, current *gateway.UpstreamRuntime) error {
+	return s.writeUpstreamAuth(ctx, expected, func(tx core.App, current *domain.UpstreamRuntime) error {
 		at := attemptedAt.UTC().Truncate(time.Millisecond)
 		if current.Source.LastLoginAt != nil && current.Source.LastLoginAt.After(at) {
-			return gateway.ErrUpstreamAuthConflict
+			return domain.ErrUpstreamAuthConflict
 		}
 		_, err := tx.DB().Update("upstream_sources", dbx.Params{
 			"last_login_at": at.Format(types.DefaultDateLayout), "last_login_error": message,
@@ -179,7 +184,7 @@ func (s *Store) RecordUpstreamAuthFailure(ctx context.Context, expected *gateway
 	})
 }
 
-func (s *Store) writeUpstreamAuth(ctx context.Context, expected *gateway.UpstreamRuntime, write func(core.App, *gateway.UpstreamRuntime) error) error {
+func (s *Store) writeUpstreamAuth(ctx context.Context, expected *domain.UpstreamRuntime, write func(core.App, *domain.UpstreamRuntime) error) error {
 	err := s.app.RunInTransaction(func(tx core.App) error {
 		if expected == nil {
 			return write(tx, nil)
@@ -189,10 +194,10 @@ func (s *Store) writeUpstreamAuth(ctx context.Context, expected *gateway.Upstrea
 			return err
 		}
 		if current.Source.ID != expected.Source.ID {
-			return gateway.ErrUpstreamNotFound
+			return domain.ErrUpstreamNotFound
 		}
 		if !current.MatchesAuthConfiguration(expected) {
-			return gateway.ErrUpstreamAuthConflict
+			return domain.ErrUpstreamAuthConflict
 		}
 		return write(tx, current)
 	})
@@ -206,49 +211,50 @@ func classifyUpstreamStoreError(ctx context.Context, err error) error {
 	if contextErr := ctx.Err(); contextErr != nil {
 		return contextErr
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isGatewayDomainError(err) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || domain.IsError(err) {
 		return err
 	}
-	return fmt.Errorf("%w: %w", gateway.ErrStoreUnavailable, err)
+	return fmt.Errorf("%w: %w", domain.ErrStoreUnavailable, err)
 }
 
-func isGatewayDomainError(err error) bool {
-	return errors.Is(err, gateway.ErrInvalidCredentials) || errors.Is(err, gateway.ErrNotFound) || errors.Is(err, gateway.ErrDisabled) || errors.Is(err, gateway.ErrUnauthorized) || errors.Is(err, gateway.ErrBadRequest) || errors.Is(err, gateway.ErrUpstreamNotFound) || errors.Is(err, gateway.ErrInvalidUpstreamTopology) || errors.Is(err, gateway.ErrUpstreamAuthConflict) || errors.Is(err, gateway.ErrUpstreamServerInfoConflict) || errors.Is(err, gateway.ErrStoreUnavailable)
+func hashAuthFingerprint(tokenKey string) string {
+	sum := sha256.Sum256([]byte(tokenKey))
+	return hex.EncodeToString(sum[:])
 }
 
-func loadDefaultUpstreamRuntime(ctx context.Context, app core.App, db dbx.Builder) (*gateway.UpstreamRuntime, error) {
+func loadDefaultUpstreamRuntime(ctx context.Context, app core.App, db dbx.Builder) (*domain.UpstreamRuntime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	sourceCollection, err := app.FindCachedCollectionByNameOrId("upstream_sources")
 	if err != nil {
-		return nil, fmt.Errorf("%w: upstream_sources: %w", gateway.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: upstream_sources: %w", domain.ErrStoreUnavailable, err)
 	}
 	endpointCollection, err := app.FindCachedCollectionByNameOrId("upstream_endpoints")
 	if err != nil {
-		return nil, fmt.Errorf("%w: upstream_endpoints: %w", gateway.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: upstream_endpoints: %w", domain.ErrStoreUnavailable, err)
 	}
 	sources, err := loadUpstreamRecords(ctx, db, sourceCollection)
 	if err != nil {
-		return nil, fmt.Errorf("%w: load upstream sources: %w", gateway.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: load upstream sources: %w", domain.ErrStoreUnavailable, err)
 	}
 	endpointRecords, err := loadUpstreamRecords(ctx, db, endpointCollection)
 	if err != nil {
-		return nil, fmt.Errorf("%w: load upstream endpoints: %w", gateway.ErrStoreUnavailable, err)
+		return nil, fmt.Errorf("%w: load upstream endpoints: %w", domain.ErrStoreUnavailable, err)
 	}
 	if len(sources) == 0 && len(endpointRecords) == 0 {
-		return nil, gateway.ErrUpstreamNotFound
+		return nil, domain.ErrUpstreamNotFound
 	}
 	if len(sources) == 0 {
-		return nil, fmt.Errorf("%w: endpoints without source", gateway.ErrInvalidUpstreamTopology)
+		return nil, fmt.Errorf("%w: endpoints without source", domain.ErrInvalidUpstreamTopology)
 	}
 	if len(sources) != 1 {
-		return nil, fmt.Errorf("%w: expected one source", gateway.ErrInvalidUpstreamTopology)
+		return nil, fmt.Errorf("%w: expected one source", domain.ErrInvalidUpstreamTopology)
 	}
 	source := upstreamSourceFromRecord(sources[0])
-	endpoints := make(gateway.UpstreamEndpoints, 0, len(endpointRecords))
+	endpoints := make(domain.UpstreamEndpoints, 0, len(endpointRecords))
 	for _, record := range endpointRecords {
-		endpoint := gateway.UpstreamEndpoint{
+		endpoint := domain.UpstreamEndpoint{
 			ID:                  record.Id,
 			SourceID:            record.GetString("source"),
 			Key:                 record.GetString("key"),
@@ -262,16 +268,16 @@ func loadDefaultUpstreamRuntime(ctx context.Context, app core.App, db dbx.Builde
 			t := probedAt.Time()
 			endpoint.WebSocketProbedAt = &t
 		}
-		if err := gateway.ValidateUpstreamEndpoint(source.ID, endpoint); err != nil {
+		if err := domain.ValidateUpstreamEndpoint(source.ID, endpoint); err != nil {
 			return nil, err
 		}
 		endpoints = append(endpoints, endpoint)
 	}
-	if err := gateway.ValidateUpstreamEndpoints(source.ID, endpoints); err != nil {
+	if err := domain.ValidateUpstreamEndpoints(source.ID, endpoints); err != nil {
 		return nil, err
 	}
-	runtime := &gateway.UpstreamRuntime{Source: source, Endpoints: endpoints}
-	if err := gateway.ValidateUpstreamRuntime(*runtime); err != nil {
+	runtime := &domain.UpstreamRuntime{Source: source, Endpoints: endpoints}
+	if err := domain.ValidateUpstreamRuntime(*runtime); err != nil {
 		return nil, err
 	}
 	return runtime, nil
@@ -300,7 +306,7 @@ func loadUpstreamRecords(ctx context.Context, db dbx.Builder, collection *core.C
 	return records, nil
 }
 
-func upstreamSourceFromRecord(record *core.Record) gateway.UpstreamSource {
+func upstreamSourceFromRecord(record *core.Record) domain.UpstreamSource {
 	var versionCheckedAt, tokenUpdatedAt, lastLoginAt *time.Time
 	if !record.GetDateTime("version_checked_at").IsZero() {
 		t := record.GetDateTime("version_checked_at").Time()
@@ -314,14 +320,14 @@ func upstreamSourceFromRecord(record *core.Record) gateway.UpstreamSource {
 		t := record.GetDateTime("last_login_at").Time()
 		lastLoginAt = &t
 	}
-	return gateway.UpstreamSource{
+	return domain.UpstreamSource{
 		ID: record.Id, Key: record.GetString("key"), ServerID: record.GetString("server_id"), ServerName: record.GetString("server_name"), ServerVersion: record.GetString("server_version"), VersionCheckedAt: versionCheckedAt,
 		BackendUsername: record.GetString("backend_username"), BackendPassword: record.GetString("backend_password"), BackendUserID: record.GetString("backend_user_id"), BackendToken: record.GetString("backend_token"), AuthGenerationID: record.GetString("auth_generation_id"), TokenUpdatedAt: tokenUpdatedAt, LastLoginAt: lastLoginAt, LastLoginError: record.GetString("last_login_error"),
-		ClientIdentity: gateway.BackendClientIdentity{UserAgent: record.GetString("backend_user_agent"), Client: record.GetString("backend_authorization_client"), Device: record.GetString("backend_authorization_device"), DeviceID: record.GetString("backend_authorization_device_id"), Version: record.GetString("backend_authorization_version")},
+		ClientIdentity: domain.BackendClientIdentity{UserAgent: record.GetString("backend_user_agent"), Client: record.GetString("backend_authorization_client"), Device: record.GetString("backend_authorization_device"), DeviceID: record.GetString("backend_authorization_device_id"), Version: record.GetString("backend_authorization_version")},
 	}
 }
 
-func (s *Store) AuthenticateGatewayUser(ctx context.Context, username, password string) (*gateway.GatewayUser, error) {
+func (s *Store) AuthenticateGatewayUser(ctx context.Context, username, password string) (*domain.GatewayUser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -332,60 +338,49 @@ func (s *Store) AuthenticateGatewayUser(ctx context.Context, username, password 
 	record := &core.Record{}
 	err = s.app.RecordQuery(collection).Where(dbx.HashExp{"username": username}).Limit(1).WithContext(ctx).One(record)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, gateway.ErrInvalidCredentials
+		return nil, domain.ErrInvalidCredentials
 	}
 	if err != nil {
 		return nil, err
 	}
 	if !record.GetBool("enabled") || !record.ValidatePassword(password) {
-		return nil, gateway.ErrInvalidCredentials
+		return nil, domain.ErrInvalidCredentials
 	}
 	user := userFromRecord(record)
-	user.AuthFingerprint = gateway.HashToken(record.TokenKey())
+	user.AuthFingerprint = hashAuthFingerprint(record.TokenKey())
 	return user, nil
 }
 
-func (s *Store) FindGatewayUserByUsername(ctx context.Context, username string) (*gateway.GatewayUser, error) {
+func (s *Store) FindGatewayUserByUsername(ctx context.Context, username string) (*domain.GatewayUser, error) {
 	record, err := s.app.FindFirstRecordByData("users", "username", username)
 	if err != nil {
-		return nil, gateway.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	return userFromRecord(record), nil
 }
 
-func (s *Store) ListPublicUsers(ctx context.Context) ([]gateway.GatewayUser, error) {
+func (s *Store) ListPublicUsers(ctx context.Context) ([]domain.GatewayUser, error) {
 	records, err := s.app.FindAllRecords("users", dbx.HashExp{"enabled": true})
 	if err != nil {
 		return nil, err
 	}
-	users := make([]gateway.GatewayUser, 0, len(records))
+	users := make([]domain.GatewayUser, 0, len(records))
 	for _, record := range records {
 		users = append(users, *userFromRecord(record))
 	}
 	return users, nil
 }
 
-func (s *Store) FindUserBySyntheticID(ctx context.Context, syntheticID string) (*gateway.GatewayUser, error) {
-	record, err := s.app.FindFirstRecordByData("users", "synthetic_user_id", syntheticID)
-	if err != nil {
-		return nil, gateway.ErrNotFound
-	}
-	if !record.GetBool("enabled") {
-		return nil, gateway.ErrDisabled
-	}
-	return userFromRecord(record), nil
-}
-
-func (s *Store) CheckPathPolicy(ctx context.Context, method, relativePath string) (gateway.PathPolicyDecision, error) {
+func (s *Store) CheckPathPolicy(ctx context.Context, method, relativePath string) (pathpolicy.Decision, error) {
 	policies, err := s.enabledPathPolicies()
 	if err != nil {
-		return gateway.PathPolicyDecision{}, err
+		return pathpolicy.Decision{}, err
 	}
 	return pathpolicy.Decide(policies, method, relativePath), nil
 }
 
 // ListRouteRules returns enabled upstream routing rules.
-func (s *Store) ListRouteRules(ctx context.Context) ([]gateway.RouteRule, error) {
+func (s *Store) ListRouteRules(ctx context.Context) ([]routepolicy.Rule, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -393,9 +388,9 @@ func (s *Store) ListRouteRules(ctx context.Context) ([]gateway.RouteRule, error)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]gateway.RouteRule, 0, len(records))
+	out := make([]routepolicy.Rule, 0, len(records))
 	for _, record := range records {
-		out = append(out, gateway.RouteRule{
+		out = append(out, routepolicy.Rule{
 			ID:        record.Id,
 			Method:    record.GetString("method"),
 			Path:      record.GetString("path"),
@@ -409,7 +404,7 @@ func (s *Store) ListRouteRules(ctx context.Context) ([]gateway.RouteRule, error)
 	return out, nil
 }
 
-func (s *Store) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*gateway.PlaybackState, error) {
+func (s *Store) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*domain.PlaybackState, error) {
 	records, err := s.app.FindRecordsByFilter(
 		"user_item_data",
 		"gateway_user = {:gatewayUserID} && item_id = {:itemID}",
@@ -422,73 +417,61 @@ func (s *Store) FindPlaybackState(ctx context.Context, gatewayUserID, itemID str
 		return nil, err
 	}
 	if len(records) == 0 {
-		return nil, gateway.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	return playbackStateFromRecord(records[0]), nil
 }
 
-func (s *Store) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*gateway.PlaybackState, error) {
-	if len(itemIDs) == 0 {
-		return map[string]*gateway.PlaybackState{}, nil
-	}
-	states := map[string]*gateway.PlaybackState{}
-	for start := 0; start < len(itemIDs); start += playbackStateItemIDBatchLimit {
-		end := start + playbackStateItemIDBatchLimit
-		if end > len(itemIDs) {
-			end = len(itemIDs)
-		}
-		batchStates, err := s.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, itemIDs[start:end])
+func (s *Store) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*domain.PlaybackState, error) {
+	states := map[string]*domain.PlaybackState{}
+	for ids := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
+		query := s.playbackStatesQuery(ctx, gatewayUserID).AndWhere(stringIDsIn("item_id", ids))
+		rows, err := readPlaybackStates(query)
 		if err != nil {
 			return nil, err
 		}
-		for id, state := range batchStates {
-			states[id] = state
+		for index := range rows {
+			states[rows[index].ItemID] = &rows[index]
 		}
 	}
 	return states, nil
 }
 
-func (s *Store) listPlaybackStatesByItemIDBatch(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*gateway.PlaybackState, error) {
-	filterParts := make([]string, 0, len(itemIDs))
-	params := dbx.Params{"gatewayUserID": gatewayUserID}
-	for i, itemID := range itemIDs {
-		if itemID == "" {
-			continue
+func (s *Store) UpdatePlaybackResolutions(ctx context.Context, gatewayUserID string, itemIDs []string, resolve func(*domain.PlaybackState)) error {
+	if err := ctx.Err(); err != nil || len(itemIDs) == 0 {
+		return err
+	}
+	return s.app.RunInTransaction(func(tx core.App) error {
+		store := New(tx)
+		states, err := store.ListPlaybackStatesByItemIDs(ctx, gatewayUserID, itemIDs)
+		if err != nil {
+			return err
 		}
-		name := fmt.Sprintf("itemID%d", i)
-		filterParts = append(filterParts, "item_id = {:"+name+"}")
-		params[name] = itemID
-	}
-	if len(filterParts) == 0 {
-		return map[string]*gateway.PlaybackState{}, nil
-	}
-	records, err := s.app.FindRecordsByFilter(
-		"user_item_data",
-		"gateway_user = {:gatewayUserID} && ("+strings.Join(filterParts, " || ")+")",
-		"",
-		0,
-		0,
-		params,
-	)
-	if err != nil {
-		return nil, err
-	}
-	states := make(map[string]*gateway.PlaybackState, len(records))
-	for _, record := range records {
-		state := playbackStateFromRecord(record)
-		states[state.ItemID] = state
-	}
-	return states, nil
+		for _, id := range itemIDs {
+			if state := states[id]; state != nil {
+				before := *state
+				resolve(state)
+				if !state.ItemResolutionChangedFrom(before) {
+					continue
+				}
+				state.BoundDisplayNames(before)
+				if err := store.updatePlaybackResolution(ctx, playbackResolutionParams(*state)); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	})
 }
 
-func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*gateway.PlaybackState) error) error {
+func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, itemIDs []string, played bool, resolve func(*domain.PlaybackState) error) error {
 	for batch := range slices.Chunk(itemIDs, playbackStateItemIDBatchLimit) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := s.app.RunInTransaction(func(tx core.App) error {
 			store := New(tx)
-			states, err := store.listPlaybackStatesByItemIDBatch(ctx, gatewayUserID, batch)
+			states, err := store.ListPlaybackStatesByItemIDs(ctx, gatewayUserID, batch)
 			if err != nil {
 				return err
 			}
@@ -496,7 +479,7 @@ func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, ite
 			for _, id := range batch {
 				state := states[id]
 				if state == nil {
-					state = &gateway.PlaybackState{GatewayUserID: gatewayUserID, ItemID: id}
+					state = &domain.PlaybackState{GatewayUserID: gatewayUserID, ItemID: id}
 				}
 				before := *state
 				if err := resolve(state); err != nil {
@@ -543,8 +526,8 @@ func (s *Store) SetEpisodesPlayed(ctx context.Context, gatewayUserID string, ite
 	return nil
 }
 
-func (s *Store) ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (gateway.PlaybackAggregates, error) {
-	aggregates := gateway.PlaybackAggregates{Series: map[string]gateway.PlaybackAggregate{}, Seasons: map[string]gateway.PlaybackAggregate{}}
+func (s *Store) ListPlaybackAggregates(ctx context.Context, gatewayUserID string, seriesIDs, seasonIDs []string) (domain.PlaybackAggregates, error) {
+	aggregates := domain.PlaybackAggregates{Series: map[string]domain.PlaybackAggregate{}, Seasons: map[string]domain.PlaybackAggregate{}}
 	if err := s.addPlaybackAggregatesBy(ctx, gatewayUserID, "series_id", seriesIDs, aggregates.Series); err != nil {
 		return aggregates, err
 	}
@@ -554,113 +537,55 @@ func (s *Store) ListPlaybackAggregates(ctx context.Context, gatewayUserID string
 	return aggregates, nil
 }
 
-// addPlaybackAggregatesBy aggregates the user's non-orphaned rows whose
-// field (series_id or season_id) is one of ids. It queries in batches so the
-// (gateway_user, field) index serves each lookup and the filter stays within
-// SQLite expression limits.
-func (s *Store) addPlaybackAggregatesBy(ctx context.Context, gatewayUserID, field string, ids []string, into map[string]gateway.PlaybackAggregate) error {
-	set := stringSet(ids)
-	unique := make([]string, 0, len(set))
-	for id := range set {
-		unique = append(unique, id)
-	}
-	sort.Strings(unique)
-	for start := 0; start < len(unique); start += playbackStateItemIDBatchLimit {
-		if err := ctx.Err(); err != nil {
+func (s *Store) addPlaybackAggregatesBy(ctx context.Context, gatewayUserID, field string, ids []string, into map[string]domain.PlaybackAggregate) error {
+	for batch := range slices.Chunk(slices.Sorted(maps.Keys(stringSet(ids))), playbackStateItemIDBatchLimit) {
+		var rows []struct {
+			ItemID       string
+			KnownCount   int
+			PlayedCount  int
+			LastPlayed   types.DateTime
+			LastActivity types.DateTime
+		}
+		query := s.app.ConcurrentDB().Select(field+" AS item_id", "COUNT(*) AS known_count",
+			"SUM(CASE WHEN played THEN 1 ELSE 0 END) AS played_count", "MAX(last_played_date) AS last_played",
+			"MAX(MAX(updated, last_played_date)) AS last_activity").From("user_item_data").
+			Where(dbx.HashExp{"gateway_user": gatewayUserID, "orphaned_at": ""}).
+			AndWhere(dbx.NewExp("LOWER(item_type) IN ('', 'episode')")).
+			AndWhere(stringIDsIn(field, batch)).GroupBy(field).WithContext(ctx)
+		if err := query.All(&rows); err != nil {
 			return err
 		}
-		batch := unique[start:min(start+playbackStateItemIDBatchLimit, len(unique))]
-		filterParts := make([]string, 0, len(batch))
-		params := dbx.Params{"gatewayUserID": gatewayUserID}
-		for i, id := range batch {
-			name := fmt.Sprintf("id%d", i)
-			filterParts = append(filterParts, field+" = {:"+name+"}")
-			params[name] = id
-		}
-		records, err := s.app.FindRecordsByFilter(
-			"user_item_data",
-			"gateway_user = {:gatewayUserID} && ("+strings.Join(filterParts, " || ")+")",
-			"",
-			0,
-			0,
-			params,
-		)
-		if err != nil {
-			return err
-		}
-		for _, record := range records {
-			state := playbackStateFromRecord(record)
-			if state.OrphanedAt != nil {
-				continue
+		for _, row := range rows {
+			into[row.ItemID] = domain.PlaybackAggregate{
+				KnownItemCount: row.KnownCount, PlayedCount: row.PlayedCount,
+				LastPlayedDate: optionalDate(row.LastPlayed), LastActivityDate: optionalDate(row.LastActivity),
 			}
-			key := record.GetString(field)
-			into[key] = gateway.AddPlaybackAggregate(into[key], *state)
 		}
 	}
 	return nil
 }
 
-func (s *Store) ListItemChildCounts(ctx context.Context, itemIDs []string) (map[string]gateway.ItemChildCount, error) {
-	counts := map[string]gateway.ItemChildCount{}
-	if len(itemIDs) == 0 {
-		return counts, nil
-	}
+func (s *Store) ListItemChildCounts(ctx context.Context, itemIDs []string) (map[string]domain.ItemChildCount, error) {
+	counts := map[string]domain.ItemChildCount{}
 	for start := 0; start < len(itemIDs); start += playbackStateItemIDBatchLimit {
 		end := start + playbackStateItemIDBatchLimit
 		if end > len(itemIDs) {
 			end = len(itemIDs)
 		}
-		batch, err := s.listItemChildCountBatch(ctx, itemIDs[start:end])
-		if err != nil {
+		var records []*core.Record
+		if err := s.app.RecordQuery("item_child_counts").Where(stringIDsIn("item_id", itemIDs[start:end])).WithContext(ctx).All(&records); err != nil {
 			return nil, err
 		}
-		for itemID, count := range batch {
-			counts[itemID] = count
+		for _, record := range records {
+			count := itemChildCountFromRecord(record)
+			counts[count.ItemID] = count
 		}
 	}
 	return counts, nil
 }
 
-func (s *Store) listItemChildCountBatch(ctx context.Context, itemIDs []string) (map[string]gateway.ItemChildCount, error) {
-	filterParts := make([]string, 0, len(itemIDs))
-	params := dbx.Params{}
-	for i, itemID := range itemIDs {
-		if itemID == "" {
-			continue
-		}
-		name := fmt.Sprintf("itemID%d", i)
-		filterParts = append(filterParts, "item_id = {:"+name+"}")
-		params[name] = itemID
-	}
-	if len(filterParts) == 0 {
-		return map[string]gateway.ItemChildCount{}, nil
-	}
-	records, err := s.app.FindRecordsByFilter(
-		"item_child_counts",
-		strings.Join(filterParts, " || "),
-		"",
-		0,
-		0,
-		params,
-	)
-	if err != nil {
-		return nil, err
-	}
-	counts := make(map[string]gateway.ItemChildCount, len(records))
-	for _, record := range records {
-		count := itemChildCountFromRecord(record)
-		counts[count.ItemID] = count
-	}
-	return counts, nil
-}
-
-func (s *Store) SaveItemChildCount(ctx context.Context, count gateway.ItemChildCount) error {
-	return s.SaveItemChildCounts(ctx, []gateway.ItemChildCount{count})
-}
-
-func (s *Store) SaveItemChildCounts(ctx context.Context, counts []gateway.ItemChildCount) error {
-	// Dedupe by ItemID (last wins) while filtering invalid entries.
-	deduped := make([]gateway.ItemChildCount, 0, len(counts))
+func (s *Store) SaveItemChildCounts(ctx context.Context, counts []domain.ItemChildCount) error {
+	deduped := make([]domain.ItemChildCount, 0, len(counts))
 	indexByItemID := map[string]int{}
 	for _, count := range counts {
 		if count.ItemID == "" || count.ChildCount <= 0 {
@@ -673,158 +598,130 @@ func (s *Store) SaveItemChildCounts(ctx context.Context, counts []gateway.ItemCh
 		indexByItemID[count.ItemID] = len(deduped)
 		deduped = append(deduped, count)
 	}
-	if len(deduped) == 0 {
-		return nil
-	}
-
-	itemIDs := make([]string, len(deduped))
-	for i, count := range deduped {
-		itemIDs[i] = count.ItemID
-	}
-	existing, err := s.findItemChildCountRecords(ctx, itemIDs)
-	if err != nil {
+	if err := ctx.Err(); err != nil || len(deduped) == 0 {
 		return err
 	}
 
 	// Best-effort per entry: one failure must not prevent later valid counts
 	// from being written (matches pre-batch independent SaveItemChildCount calls).
-	var collection *core.Collection
 	var firstErr error
-	for _, count := range deduped {
-		if err := s.upsertItemChildCount(ctx, count, existing, &collection); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
-}
-
-func (s *Store) upsertItemChildCount(ctx context.Context, count gateway.ItemChildCount, existing map[string]*core.Record, collection **core.Collection) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	record := existing[count.ItemID]
-	if record == nil {
-		if *collection == nil {
-			c, err := s.app.FindCollectionByNameOrId("item_child_counts")
-			if err != nil {
+	transactionErr := s.app.RunInTransaction(func(tx core.App) error {
+		now := time.Now().UTC().Format(types.DefaultDateLayout)
+		query := tx.DB().NewQuery(`INSERT INTO item_child_counts (id, item_id, child_count, created, updated)
+			VALUES ({:id}, {:itemID}, {:count}, {:now}, {:now})
+			ON CONFLICT (item_id) DO UPDATE SET child_count = excluded.child_count, updated = excluded.updated
+			WHERE item_child_counts.child_count <> excluded.child_count`).WithContext(ctx)
+		for _, count := range deduped {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			*collection = c
-		}
-		record = core.NewRecord(*collection)
-		record.Set("item_id", count.ItemID)
-	}
-	record.Set("child_count", count.ChildCount)
-	if err := s.app.Save(record); err != nil {
-		if record.IsNew() && isUniqueConstraintError(err) {
-			// Concurrent create: reload and update the winner row.
-			records, loadErr := s.app.FindRecordsByFilter(
-				"item_child_counts",
-				"item_id = {:itemID}",
-				"",
-				1,
-				0,
-				dbx.Params{"itemID": count.ItemID},
-			)
-			if loadErr != nil {
-				return loadErr
+			var err error
+			if utf8.RuneCountInString(count.ItemID) > domain.ItemChildCountItemIDMaxLength {
+				err = errors.New("item_child_counts.item_id exceeds 80 characters")
+			} else {
+				_, err = query.Bind(dbx.Params{"id": core.GenerateDefaultRandomId(), "itemID": count.ItemID, "count": count.ChildCount, "now": now}).Execute()
 			}
-			if len(records) == 0 {
-				return err
+			if err != nil && firstErr == nil {
+				firstErr = err
 			}
-			record = records[0]
-			record.Set("child_count", count.ChildCount)
-			return s.app.Save(record)
 		}
-		return err
-	}
-	existing[count.ItemID] = record
-	return nil
+		return ctx.Err()
+	})
+	return cmp.Or(transactionErr, firstErr)
 }
 
-func (s *Store) findItemChildCountRecords(ctx context.Context, itemIDs []string) (map[string]*core.Record, error) {
-	recordsByItemID := map[string]*core.Record{}
-	if len(itemIDs) == 0 {
-		return recordsByItemID, nil
+func stringIDsIn(field string, ids []string) dbx.Expression {
+	values := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			values = append(values, id)
+		}
 	}
-	for start := 0; start < len(itemIDs); start += playbackStateItemIDBatchLimit {
-		end := start + playbackStateItemIDBatchLimit
-		if end > len(itemIDs) {
-			end = len(itemIDs)
+	return dbx.In(field, values...)
+}
+
+func (s *Store) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter domain.PlaybackStateFilter) ([]domain.PlaybackState, error) {
+	query := s.playbackStatesQuery(ctx, gatewayUserID)
+	if !filter.IncludeOrphaned {
+		query.AndWhere(dbx.HashExp{"orphaned_at": ""})
+	}
+	if filter.Played != nil {
+		var played dbx.Expression = dbx.HashExp{"played": *filter.Played}
+		if filter.IncludeContainerCandidates {
+			played = dbx.Or(played, dbx.NewExp("LOWER(item_type) IN ('', 'series', 'season')"))
 		}
-		filterParts := make([]string, 0, end-start)
-		params := dbx.Params{}
-		for i, itemID := range itemIDs[start:end] {
-			if itemID == "" {
-				continue
-			}
-			name := fmt.Sprintf("itemID%d", i)
-			filterParts = append(filterParts, "item_id = {:"+name+"}")
-			params[name] = itemID
-		}
-		if len(filterParts) == 0 {
+		query.AndWhere(played)
+	}
+	if filter.Favorite != nil {
+		query.AndWhere(dbx.HashExp{"is_favorite": *filter.Favorite})
+	}
+	if filter.Resumable != nil {
+		query.AndWhere(dbx.NewExp(`(playback_position_ticks > 0 AND NOT hide_from_resume
+			AND NOT (played AND LOWER(item_type) IN ('series', 'season'))) = {:resumable}`, dbx.Params{"resumable": *filter.Resumable}))
+	}
+	for _, scope := range [...]struct{ field, id string }{{"series_id", filter.SeriesID}, {"season_id", filter.SeasonID}} {
+		if scope.id == "" {
 			continue
 		}
-		records, err := s.app.FindRecordsByFilter(
-			"item_child_counts",
-			strings.Join(filterParts, " || "),
-			"",
-			0,
-			0,
-			params,
-		)
-		if err != nil {
-			return nil, err
+		ids := []any{scope.id}
+		if filter.IncludeUnscoped {
+			ids = append(ids, "")
 		}
-		for _, record := range records {
-			recordsByItemID[record.GetString("item_id")] = record
-		}
+		query.AndWhere(dbx.In(scope.field, ids...))
 	}
-	return recordsByItemID, nil
+	return readPlaybackStates(query.OrderBy("updated DESC", "id DESC"))
 }
 
-func (s *Store) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter gateway.PlaybackStateFilter) ([]gateway.PlaybackState, error) {
-	records, err := s.app.FindRecordsByFilter(
-		"user_item_data",
-		"gateway_user = {:gatewayUserID}",
-		"-updated",
-		0,
-		0,
-		dbx.Params{"gatewayUserID": gatewayUserID},
-	)
-	if err != nil {
+func (s *Store) playbackStatesQuery(ctx context.Context, gatewayUserID string) *dbx.SelectQuery {
+	return s.app.ConcurrentDB().Select(
+		"id", "gateway_user AS gateway_user_id", "synthetic_user_id", "item_id", "item_name", "item_type",
+		"series_id", "series_name", "season_id", "index_number", "parent_index_number", "run_time_ticks",
+		"playback_position_ticks", "played", "played_percentage", "played_percentage_set", "last_played_date",
+		"play_count", "is_favorite", "likes", "likes_set", "hide_from_resume", "fingerprint", "orphaned_at", "last_seen_at", "updated",
+	).From("user_item_data").Where(dbx.HashExp{"gateway_user": gatewayUserID}).WithContext(ctx)
+}
+
+func readPlaybackStates(query *dbx.SelectQuery) ([]domain.PlaybackState, error) {
+	var rows []struct {
+		domain.PlaybackState
+		PlayedPercentage    float64
+		PlayedPercentageSet bool
+		Likes               bool
+		LikesSet            bool
+		LastPlayedDate      types.DateTime
+		OrphanedAt          types.DateTime
+		LastSeenAt          types.DateTime
+		Updated             types.DateTime
+	}
+	if err := query.All(&rows); err != nil {
 		return nil, err
 	}
-	states := make([]gateway.PlaybackState, 0, len(records))
-	for _, record := range records {
-		state := playbackStateFromRecord(record)
-		if !filter.IncludeOrphaned && state.OrphanedAt != nil {
-			continue
+	states := make([]domain.PlaybackState, 0, len(rows))
+	for _, row := range rows {
+		state := row.PlaybackState
+		if row.PlayedPercentageSet {
+			state.PlayedPercentage = &row.PlayedPercentage
 		}
-		if filter.Played != nil && state.Played != *filter.Played {
-			continue
+		if row.LikesSet {
+			state.Likes = &row.Likes
 		}
-		if filter.Favorite != nil && state.IsFavorite != *filter.Favorite {
-			continue
-		}
-		if filter.Resumable != nil {
-			resumable := state.IsResumable()
-			if resumable != *filter.Resumable {
-				continue
-			}
-		}
-		if filter.SeriesID != "" && state.SeriesID != filter.SeriesID {
-			continue
-		}
-		if filter.SeasonID != "" && state.SeasonID != filter.SeasonID {
-			continue
-		}
-		states = append(states, *state)
+		state.LastPlayedDate = optionalDate(row.LastPlayedDate)
+		state.OrphanedAt = optionalDate(row.OrphanedAt)
+		state.LastSeenAt = optionalDate(row.LastSeenAt)
+		state.UpdatedAt = row.Updated.Time()
+		states = append(states, state)
 	}
 	return states, nil
 }
 
-func (s *Store) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*gateway.PlaybackState)) (*gateway.PlaybackState, error) {
+func optionalDate(date types.DateTime) *time.Time {
+	if date.IsZero() {
+		return nil
+	}
+	return new(date.Time())
+}
+
+func (s *Store) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID string, update func(*domain.PlaybackState)) (*domain.PlaybackState, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -848,8 +745,8 @@ func (s *Store) UpdatePlaybackState(ctx context.Context, gatewayUserID, itemID s
 	return playbackStateFromRecord(record), nil
 }
 
-func savePlaybackRecord(ctx context.Context, app core.App, record *core.Record, state *gateway.PlaybackState) error {
-	state.BoundDisplayNames(gateway.PlaybackState{ItemName: record.GetString("item_name"), SeriesName: record.GetString("series_name")})
+func savePlaybackRecord(ctx context.Context, app core.App, record *core.Record, state *domain.PlaybackState) error {
+	state.BoundDisplayNames(domain.PlaybackState{ItemName: record.GetString("item_name"), SeriesName: record.GetString("series_name")})
 	record.Set("synthetic_user_id", state.SyntheticUserID)
 	record.Set("item_name", state.ItemName)
 	record.Set("item_type", state.ItemType)
@@ -899,7 +796,7 @@ func savePlaybackRecord(ctx context.Context, app core.App, record *core.Record, 
 	return upsertPersonalRecord(ctx, app, record, "gateway_user", "item_id")
 }
 
-func playbackResolutionParams(state gateway.PlaybackState) dbx.Params {
+func playbackResolutionParams(state domain.PlaybackState) dbx.Params {
 	// PocketBase date columns are TEXT DEFAULT '' NOT NULL; empty string clears the value.
 	orphanedAt := ""
 	if state.OrphanedAt != nil {
@@ -1001,17 +898,7 @@ func upsertPersonalRecord(ctx context.Context, app core.App, record *core.Record
 	return db.NewQuery(query).WithContext(ctx).Bind(insert.Params()).Row(&record.Id)
 }
 
-func isUniqueConstraintError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique constraint failed") ||
-		strings.Contains(msg, "value must be unique") ||
-		(strings.Contains(msg, "constraint failed") && strings.Contains(msg, "unique"))
-}
-
-func (s *Store) FindDisplayPreference(ctx context.Context, gatewayUserID, preferenceID, client string) (*gateway.DisplayPreference, error) {
+func (s *Store) FindDisplayPreference(ctx context.Context, gatewayUserID, preferenceID, client string) (*domain.DisplayPreference, error) {
 	records, err := s.app.FindRecordsByFilter(
 		"display_preferences",
 		"gateway_user = {:gatewayUserID} && preference_id = {:preferenceID} && client = {:client}",
@@ -1024,12 +911,12 @@ func (s *Store) FindDisplayPreference(ctx context.Context, gatewayUserID, prefer
 		return nil, err
 	}
 	if len(records) == 0 {
-		return nil, gateway.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	return displayPreferenceFromRecord(records[0]), nil
 }
 
-func (s *Store) SaveDisplayPreference(ctx context.Context, preference gateway.DisplayPreference) error {
+func (s *Store) SaveDisplayPreference(ctx context.Context, preference domain.DisplayPreference) error {
 	collection, err := s.app.FindCollectionByNameOrId("display_preferences")
 	if err != nil {
 		return err
@@ -1053,7 +940,7 @@ func stringSet(values []string) map[string]bool {
 	return set
 }
 
-func (s *Store) SaveSession(ctx context.Context, session *gateway.Session, authFingerprint string) error {
+func (s *Store) SaveSession(ctx context.Context, session *domain.Session, authFingerprint string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1078,13 +965,13 @@ func (s *Store) SaveSession(ctx context.Context, session *gateway.Session, authF
 			Where(dbx.HashExp{"id": session.GatewayUserID, "enabled": true}).
 			WithContext(ctx).Row(&tokenKey)
 		if errors.Is(err, sql.ErrNoRows) {
-			return gateway.ErrInvalidCredentials
+			return domain.ErrInvalidCredentials
 		}
 		if err != nil {
 			return err
 		}
-		if tokenKey == "" || gateway.HashToken(tokenKey) != authFingerprint {
-			return gateway.ErrInvalidCredentials
+		if tokenKey == "" || hashAuthFingerprint(tokenKey) != authFingerprint {
+			return domain.ErrInvalidCredentials
 		}
 		if err := txApp.SaveWithContext(ctx, record); err != nil {
 			return err
@@ -1109,7 +996,7 @@ func (s *Store) SessionTokenExists(ctx context.Context, tokenHash string) (bool,
 	return true, nil
 }
 
-func (s *Store) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*gateway.Session, error) {
+func (s *Store) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*domain.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1123,7 +1010,7 @@ func (s *Store) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*
 		Where(dbx.HashExp{"gateway_sessions.gateway_token_hash": tokenHash, "users.enabled": true}).
 		Limit(1).WithContext(ctx).One(record)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, gateway.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -1135,7 +1022,7 @@ func (s *Store) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*
 		t := record.GetDateTime("revoked_at").Time()
 		revokedAt = &t
 	}
-	return &gateway.Session{
+	return &domain.Session{
 		GatewayTokenHash: record.GetString("gateway_token_hash"),
 		GatewayUserID:    record.GetString("gateway_user"),
 		GatewayUsername:  record.GetString("gateway_username"),
@@ -1154,20 +1041,20 @@ func (s *Store) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*
 func (s *Store) RevokeSession(ctx context.Context, tokenHash string) error {
 	record, err := s.app.FindFirstRecordByData("gateway_sessions", "gateway_token_hash", tokenHash)
 	if err != nil {
-		return gateway.ErrNotFound
+		return domain.ErrNotFound
 	}
 	record.Set("revoked_at", time.Now().UTC())
 	return s.app.Save(record)
 }
 
-func (s *Store) enabledPathPolicies() ([]gateway.PathPolicy, error) {
+func (s *Store) enabledPathPolicies() ([]pathpolicy.Policy, error) {
 	records, err := s.app.FindRecordsByFilter("path_policies", "enabled = true", "", 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	policies := make([]gateway.PathPolicy, 0, len(records))
+	policies := make([]pathpolicy.Policy, 0, len(records))
 	for _, record := range records {
-		policies = append(policies, gateway.PathPolicy{
+		policies = append(policies, pathpolicy.Policy{
 			ID:       record.Id,
 			Method:   record.GetString("method"),
 			Path:     record.GetString("path"),
@@ -1180,7 +1067,7 @@ func (s *Store) enabledPathPolicies() ([]gateway.PathPolicy, error) {
 	return policies, nil
 }
 
-func playbackStateFromRecord(record *core.Record) *gateway.PlaybackState {
+func playbackStateFromRecord(record *core.Record) *domain.PlaybackState {
 	updatedAt := record.GetDateTime("updated").Time()
 	var percentage *float64
 	if record.GetBool("played_percentage_set") {
@@ -1207,7 +1094,7 @@ func playbackStateFromRecord(record *core.Record) *gateway.PlaybackState {
 		t := record.GetDateTime("last_seen_at").Time()
 		lastSeenAt = &t
 	}
-	return &gateway.PlaybackState{
+	return &domain.PlaybackState{
 		ID:                    record.Id,
 		GatewayUserID:         record.GetString("gateway_user"),
 		SyntheticUserID:       record.GetString("synthetic_user_id"),
@@ -1235,8 +1122,8 @@ func playbackStateFromRecord(record *core.Record) *gateway.PlaybackState {
 	}
 }
 
-func displayPreferenceFromRecord(record *core.Record) *gateway.DisplayPreference {
-	return &gateway.DisplayPreference{
+func displayPreferenceFromRecord(record *core.Record) *domain.DisplayPreference {
+	return &domain.DisplayPreference{
 		ID:              record.Id,
 		GatewayUserID:   record.GetString("gateway_user"),
 		SyntheticUserID: record.GetString("synthetic_user_id"),
@@ -1247,16 +1134,16 @@ func displayPreferenceFromRecord(record *core.Record) *gateway.DisplayPreference
 	}
 }
 
-func itemChildCountFromRecord(record *core.Record) gateway.ItemChildCount {
-	return gateway.ItemChildCount{
+func itemChildCountFromRecord(record *core.Record) domain.ItemChildCount {
+	return domain.ItemChildCount{
 		ItemID:     record.GetString("item_id"),
 		ChildCount: record.GetInt("child_count"),
 		UpdatedAt:  record.GetDateTime("updated").Time(),
 	}
 }
 
-func userFromRecord(record *core.Record) *gateway.GatewayUser {
-	return &gateway.GatewayUser{
+func userFromRecord(record *core.Record) *domain.GatewayUser {
+	return &domain.GatewayUser{
 		ID:              record.Id,
 		Username:        record.GetString("username"),
 		SyntheticUserID: record.GetString("synthetic_user_id"),

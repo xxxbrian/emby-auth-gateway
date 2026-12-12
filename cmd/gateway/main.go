@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -27,26 +26,25 @@ import (
 	"github.com/pocketbase/pocketbase"
 	pbcmd "github.com/pocketbase/pocketbase/cmd"
 	"github.com/pocketbase/pocketbase/core"
-	"github.com/pocketbase/pocketbase/tools/types"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
 
 func main() {
-	if code := runGateway(os.Args[1:]); code != 0 {
+	if code := runGateway(os.Args[1:], newCLIApp); code != 0 {
 		os.Exit(code)
 	}
 }
 
-func runGateway(args []string) int {
-	validation := newCLIAppForRun()
+func runGateway(args []string, newApp func() *pocketbase.PocketBase) int {
+	validation := newApp()
 	mode, err := validateCommand(validation, args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 
-	app := newCLIAppForRun()
+	app := newApp()
 	app.RootCmd.SetArgs(args)
 	if err := executeCommand(app, mode); err != nil {
 		// PocketBase silences cobra's own error output and returns command
@@ -79,26 +77,6 @@ const (
 	commandDirect commandMode = iota
 	commandServe
 	commandSuperuser
-)
-
-var newCLIAppForRun = newCLIApp
-
-var (
-	mediaBufferStartupDepsForServe = productionMediaBufferStartupDeps
-	startTelemetryForServe         = func(registry *telemetry.Registry) { go registry.Start(context.Background()) }
-	// History recording is best-effort and stops with the app.
-	startHistoryForServe = func(app core.App, recorder *history.Recorder) {
-		ctx, cancel := context.WithCancel(context.Background())
-		app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
-			cancel()
-			return e.Next()
-		})
-		go recorder.Run(ctx)
-	}
-	newGatewayServerForServe       = gateway.NewServer
-	mountGatewayRoutesForServe     = mountGatewayRoutes
-	mountAdminForServe             = mountAdmin
-	startGatewayBackgroundForServe = startGatewayBackground
 )
 
 func newCLIApp() *pocketbase.PocketBase {
@@ -171,16 +149,24 @@ func commandFlagRequested(command *cobra.Command, name string) bool {
 	return flag != nil && flag.Changed
 }
 
-// terminate triggers OnTerminate and always releases the bootstrap state,
-// even when a terminate hook fails without calling Next.
+// terminate triggers OnTerminate and releases bootstrap state after runtime
+// users have stopped, including when a hook returns an ordinary error.
 func terminate(app *pocketbase.PocketBase) error {
 	event := &core.TerminateEvent{App: app}
 	terminateErr := app.OnTerminate().Trigger(event, func(*core.TerminateEvent) error { return nil })
+	if errors.Is(terminateErr, errShutdownIncomplete) {
+		return terminateErr
+	}
 	return errors.Join(terminateErr, app.ClearBootstrap())
 }
 
 func newGatewayApp() *pocketbase.PocketBase {
 	app := pocketbase.New()
+	bindGatewayApp(app)
+	return app
+}
+
+func bindGatewayApp(app *pocketbase.PocketBase) *gatewayRuntime {
 	app.RootCmd.Version = version.Version
 	app.RootCmd.AddCommand(pbsetup.NewCommand(app))
 	versionCommand := newVersionCommand()
@@ -197,45 +183,53 @@ func newGatewayApp() *pocketbase.PocketBase {
 		return pbschema.Ensure(e.App)
 	})
 
-	app.OnServe().BindFunc(func(e *core.ServeEvent) error {
-		var mediaBuffer *gateway.MediaBuffer
-		if err := injectMediaBufferStartup(mediaBufferStartupDepsForServe(), func(controller *gateway.MediaBuffer) {
-			mediaBuffer = controller
-		}); err != nil {
+	return bindGatewayRuntime(app)
+}
+
+func (runtime *gatewayRuntime) bindServe() {
+	runtime.app.OnServe().BindFunc(func(e *core.ServeEvent) (err error) {
+		if err := runtime.beginStartup(); err != nil {
+			return err
+		}
+		started := false
+		defer func() {
+			runtime.startupErr = err
+			close(runtime.startup)
+			if !started || runtime.ctx.Err() != nil {
+				err = errors.Join(err, runtime.close())
+			}
+		}()
+		runtime.server = e.Server
+
+		mediaBuffer, err := resolveMediaBufferStartup(productionMediaBufferStartupDeps())
+		if err != nil {
 			return err
 		}
 
 		startedAt := time.Now().UTC()
-		emitter := observe.NewEmitter(1024)
-		registry := telemetry.New(emitter)
+		runtime.emitter = observe.NewEmitter(1024)
+		registry := telemetry.New(runtime.emitter)
+		runtime.registry = registry
 		audioCfg, audioEnabled, err := audioTranscodeConfig(os.LookupEnv, registry.BootID())
 		if err != nil {
 			return err
 		}
 		var audio *transcode.Manager
 		if audioEnabled {
-			audio, err = transcode.New(context.Background(), audioCfg)
+			audio, err = transcode.New(runtime.ctx, audioCfg)
 			if err != nil {
 				return err
 			}
+			runtime.audio = audio
 			bindTranscodeSessionRetirement(e.App, audio)
 			registry.SetTranscodingProvider(audio.Snapshot)
-			e.App.OnTerminate().BindFunc(func(event *core.TerminateEvent) error { return errors.Join(audio.Close(), event.Next()) })
 		}
-		mounted := false
 		var captions *subtitles.Manager
-		defer func() {
-			if audio != nil && !mounted {
-				_ = audio.Close()
-			}
-			if captions != nil && !mounted {
-				_ = captions.Close()
-			}
-		}()
 		web, err := newEmbyWebServer(webAssetsDirFromEnv(), os.Getenv("GATEWAY_PUBLIC_URL"))
 		if err != nil {
 			return err
 		}
+		runtime.web = web
 		webReady := webReadyForRootRedirect(web)
 		trustedProxy := trustedProxyFromSettings(e.App)
 		captionCfg, captionEnabled, captionErr := subtitleConfig(os.LookupEnv, registry.BootID())
@@ -256,7 +250,7 @@ func newGatewayApp() *pocketbase.PocketBase {
 			if err != nil {
 				captionReason = "cache_unavailable"
 			} else {
-				e.App.OnTerminate().BindFunc(func(event *core.TerminateEvent) error { return errors.Join(captions.Close(), event.Next()) })
+				runtime.captions = captions
 				registry.SetSubtitlesProvider(captions.Snapshot)
 			}
 		}
@@ -267,30 +261,19 @@ func newGatewayApp() *pocketbase.PocketBase {
 			})
 		}
 
-		store := pbstore.New(e.App)
-		closeAudits := func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			store.CloseAudits(ctx)
+		if err := runtime.ctx.Err(); err != nil {
+			return err
 		}
-		e.App.OnTerminate().BindFunc(func(event *core.TerminateEvent) error {
-			closeAudits()
-			return event.Next()
-		})
-		defer func() {
-			if !mounted {
-				closeAudits()
-			}
-		}()
+		runtime.store = pbstore.New(e.App)
 
-		gw := newGatewayServerForServe(gateway.Config{
+		gw := gateway.NewServer(gateway.Config{
 			PublicBaseURL:            strings.TrimRight(os.Getenv("GATEWAY_PUBLIC_URL"), "/"),
 			GatewayBasePath:          fixedGatewayBasePath,
 			GatewayServerID:          envDefault("GATEWAY_SERVER_ID", "emby-auth-gateway"),
 			MinResumePct:             envFloatDefault("GATEWAY_MIN_RESUME_PCT", 0),
 			MaxResumePct:             envFloatDefault("GATEWAY_MAX_RESUME_PCT", 0),
 			MinResumeDurationSeconds: envFloatDefault("GATEWAY_MIN_RESUME_DURATION_SECONDS", 0),
-			Emitter:                  emitter,
+			Emitter:                  runtime.emitter,
 			Meter:                    registry.Meter(),
 			MediaBuffer:              mediaBuffer,
 			MediaBufferLive:          registry.MediaBufferLive(),
@@ -299,57 +282,29 @@ func newGatewayApp() *pocketbase.PocketBase {
 			WebContext:               webMarker,
 			WebSubtitlesEnabled:      captionEnabled,
 			TrustedProxy:             trustedProxy,
-		}, store)
+		}, runtime.store)
+		runtime.gateway = gw
 		registry.SetMediaBufferProvider(gw.MediaBufferControllerSnapshot)
-		// Telemetry consumer is best-effort; never block gateway start.
-		startTelemetryForServe(registry)
 		var webHandler http.Handler = web
 		if webMarker != nil {
 			webHandler = webMarker.Wrap(web)
 		}
-		mountGatewayRoutesForServe(e.Router, webHandler, gw, webReady)
+		mountGatewayRoutes(e.Router, webHandler, gw, webReady)
 
 		adminCfg := adminConfigFromEnv()
 		recorder := history.NewRecorder(e.App, registry, adminCfg.HistoryRetention)
 		adminCfg.History = history.NewReader(e.App, adminCfg.HistoryRetention)
 		adminCfg.HistoryStatus = recorder.Status
-		startHistoryForServe(e.App, recorder)
-		adminCfg.Media = adminmedia.New(gw)
+		runtime.adminMedia = adminmedia.New(gw)
+		adminCfg.Media = runtime.adminMedia
 		adminCfg.MatchMediaIdentity = gateway.MediaFingerprintMatches
 		adminCfg.MediaBufferEnabled = func() bool { return mediaBuffer != nil }
-		// Non-forced swaps refuse active jobs and media copies. Forced swaps
-		// interrupt admitted copies and wait for their cleanup.
-		acquireReconfigure := func(ctx context.Context, force bool) (func(bool), error) {
-			if !force && captions != nil && captions.HasActiveWork() {
-				return nil, gateway.ErrActiveMedia
-			}
-			if !force && audio != nil && audio.HasActiveWork() {
-				return nil, gateway.ErrActiveMedia
-			}
-			return gw.TryAcquireReconfigure(ctx, force)
-		}
-		if err := mountAdminForServe(e.Router, e.App, adminCfg, registry, acquireReconfigure, webReady, startedAt, registry.BootID()); err != nil {
+		runtime.adminAPI, err = mountAdmin(e.Router, e.App, adminCfg, registry, runtime.acquireReconfigure, webReady, startedAt)
+		if err != nil {
 			return err
 		}
 
-		startGatewayBackgroundForServe(e, gw)
-
-		if err := e.App.Cron().Add("gatewaySessionCleanup", "@hourly", func() {
-			if err := cleanupGatewaySessions(e.App, time.Now().UTC()); err != nil {
-				e.App.Logger().Warn("Failed to cleanup gateway sessions", "error", err)
-			}
-			if err := gw.RefreshUpstreamServerInfo(context.Background()); err != nil {
-				e.App.Logger().Warn("Failed to refresh backend server info", "error", err)
-			}
-		}); err != nil {
-			return err
-		}
-
-		if err := e.App.Cron().Add("gatewayAuditLogCleanup", "@daily", func() {
-			if err := cleanupAuditLogs(e.App, time.Now().UTC(), adminCfg.AuditRetentionDays); err != nil {
-				e.App.Logger().Warn("Failed to cleanup audit logs", "error", err)
-			}
-		}); err != nil {
+		if err := runtime.registerMaintenance(adminCfg.AuditRetentionDays); err != nil {
 			return err
 		}
 
@@ -358,23 +313,17 @@ func newGatewayApp() *pocketbase.PocketBase {
 		if err := e.Next(); err != nil {
 			return err
 		}
-		wrapServerHandler(e.Server)
-		mounted = true
+		if err := runtime.ctx.Err(); err != nil {
+			return err
+		}
+		runtime.wrapHTTP()
+		runtime.startObservability(recorder)
+		if e.App.IsBootstrapped() {
+			runtime.startGatewayBackground()
+		}
+		started = true
 		return nil
 	})
-
-	return app
-}
-
-func startGatewayBackground(e *core.ServeEvent, gw *gateway.Server) {
-	go func() {
-		if err := gw.ValidateAnonymousImageNamespace(context.Background()); err != nil {
-			e.App.Logger().Warn("Anonymous image namespace unavailable", "error", err)
-		}
-		if err := gw.RefreshUpstreamServerInfo(context.Background()); err != nil {
-			e.App.Logger().Warn("Failed to refresh backend server info", "error", err)
-		}
-	}()
 }
 
 // bindTranscodeSessionRetirement retires an owner's local audio conversion jobs
@@ -398,16 +347,6 @@ func bindTranscodeSessionRetirement(app core.App, audio *transcode.Manager) {
 		retire(e.Record)
 		return e.Next()
 	})
-}
-
-func cleanupGatewaySessions(app core.App, now time.Time) error {
-	cutoff := cleanupDateCeiling(now.Add(-7 * 24 * time.Hour))
-	_, err := app.DB().NewQuery("delete from gateway_sessions where expires_at < {:cutoff} or (revoked_at is not null and revoked_at != '' and revoked_at < {:cutoff})").Bind(map[string]any{"cutoff": cutoff}).Execute()
-	return err
-}
-
-func cleanupDateCeiling(at time.Time) string {
-	return at.UTC().Add(time.Millisecond - time.Nanosecond).Format(types.DefaultDateLayout)
 }
 
 func envDefault(name, fallback string) string {

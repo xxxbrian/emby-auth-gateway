@@ -3,9 +3,12 @@ package gateway
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 const lifecycleMovieRuntime = 30 * 60 * embyTicksPerSecond
@@ -44,7 +47,7 @@ func TestPlaybackLifecycleWatchedRewatchStaysResumable(t *testing.T) {
 			server, store := newPlaybackLifecycleServer()
 			configureTestUpstream(store, backend.URL+"/emby")
 			previousPlay := time.Now().UTC().Add(-time.Hour)
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID:    "u1",
 				ItemID:           "movie",
 				ItemName:         "Movie",
@@ -105,23 +108,25 @@ func TestPlaybackLifecycleWatchedRewatchStaysResumable(t *testing.T) {
 func TestPlaybackLifecycleResumeFiltersResolvedWatchedContainers(t *testing.T) {
 	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/emby/Users/backend-user/Items" || request.URL.Query().Get("Ids") != "series,season,movie" {
+		ids := strings.Split(request.URL.Query().Get("Ids"), ",")
+		if request.URL.Path != "/emby/Users/backend-user/Items" || len(ids) == 0 || ids[0] == "" {
 			t.Errorf("unexpected backend request %s", request.URL)
 			http.NotFound(writer, request)
 			return
 		}
-		writeTestJSON(writer, map[string]any{"TotalRecordCount": 3, "Items": []map[string]any{
+		items := slices.DeleteFunc([]map[string]any{
 			{"Id": "series", "Type": "Series", "RecursiveItemCount": 2},
 			{"Id": "season", "Type": "Season", "SeriesId": "series", "ChildCount": 2},
 			{"Id": "movie", "Type": "Movie"},
-		}})
+		}, func(item map[string]any) bool { return !slices.Contains(ids, item["Id"].(string)) })
+		writeTestJSON(writer, map[string]any{"TotalRecordCount": len(items), "Items": items})
 	}))
 	defer backend.Close()
 	server, store := newPlaybackLifecycleServer()
 	configureTestUpstream(store, backend.URL+"/emby")
 	now := time.Now().UTC()
 	for index, id := range []string{"series", "season", "movie"} {
-		if err := store.SavePlaybackState(t.Context(), PlaybackState{
+		if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 			GatewayUserID:         "u1",
 			ItemID:                id,
 			Played:                id != "movie",
@@ -149,7 +154,7 @@ func TestPlaybackLifecycleStartAndProgressRestoreHiddenResume(t *testing.T) {
 			t.Parallel()
 			server, store := newPlaybackLifecycleServer()
 			oldActivity := time.Now().UTC().Add(-time.Hour)
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID:         "u1",
 				ItemID:                "movie",
 				PlaybackPositionTicks: lifecycleMovieRuntime / 2,
@@ -261,7 +266,7 @@ func TestPlaybackLifecycleStopUsesEffectivePositionAndRuntime(t *testing.T) {
 			if test.missingItemName {
 				itemName = ""
 			}
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID:         "u1",
 				ItemID:                "movie",
 				ItemName:              itemName,
@@ -313,7 +318,7 @@ func TestPlaybackLifecycleFavoriteEditsPreserveLegacyRecency(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	olderActivity := time.Now().UTC().Add(-2 * time.Hour)
 	newerActivity := olderActivity.Add(time.Hour)
-	for _, state := range []PlaybackState{
+	for _, state := range []domain.PlaybackState{
 		{GatewayUserID: "u1", ItemID: "older", Played: true, PlaybackPositionTicks: 100, UpdatedAt: olderActivity},
 		{GatewayUserID: "u1", ItemID: "newer", PlaybackPositionTicks: 100, LastPlayedDate: &newerActivity},
 	} {
@@ -350,7 +355,7 @@ func TestPlaybackLifecycleFavoriteEditsPreserveLegacyRecency(t *testing.T) {
 func TestPlaybackLifecycleUserDataPositionReplacesStalePercentage(t *testing.T) {
 	t.Parallel()
 	server, store := newPlaybackLifecycleServer()
-	if err := store.SavePlaybackState(t.Context(), PlaybackState{
+	if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 		GatewayUserID:    "u1",
 		ItemID:           "movie",
 		RunTimeTicks:     lifecycleMovieRuntime,
@@ -391,7 +396,7 @@ func playbackLifecycleRequest(t *testing.T, server *Server, method, path, body s
 	return response
 }
 
-func playbackLifecycleState(t *testing.T, store *MemoryStore, itemID string) *PlaybackState {
+func playbackLifecycleState(t *testing.T, store *MemoryStore, itemID string) *domain.PlaybackState {
 	t.Helper()
 	state, err := store.FindPlaybackState(t.Context(), "u1", itemID)
 	if err != nil {

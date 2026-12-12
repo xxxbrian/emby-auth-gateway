@@ -41,6 +41,9 @@ func (f *fakeSource) MinuteSample(t time.Time) (telemetry.MinuteSample, bool) {
 	s, ok := f.minutes[t.Unix()]
 	return s, ok
 }
+func (f *fakeSource) FinalMinuteSample(t time.Time) (telemetry.MinuteSample, bool) {
+	return f.MinuteSample(t)
+}
 func (f *fakeSource) ActivePlaybacks() []telemetry.Playback { return f.playbacks }
 func (f *fakeSource) ActiveTransfers() []telemetry.Transfer { return f.transfers }
 func (f *fakeSource) ActiveSessionCount() int               { return f.sessions }
@@ -77,6 +80,7 @@ var t0 = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 func newTestRecorder(app core.App, src Source, now *time.Time) *Recorder {
 	r := NewRecorder(app, src, DefaultRetention())
 	r.now = func() time.Time { return *now }
+	r.nextMinute = now.Truncate(time.Minute)
 	return r
 }
 
@@ -144,7 +148,7 @@ func seedMinutes(t *testing.T, app core.App, from time.Time, n int, boot string,
 	r := NewRecorder(app, &fakeSource{boot: boot}, DefaultRetention())
 	for i := 0; i < n; i++ {
 		row := rollupRow{BootID: boot, Samples: 1, Requests: requests, Errors: 1, BytesOut: 60 * 1_000_000 / 8, MbpsOutPeak: float64(i), UpstreamRequests: 2, UpstreamLatencySumMS: 200, UpstreamLatencyMaxMS: 150, PlaybacksPeak: int64(i % 3)}
-		if err := upsertRollup(r.app, resolutionMinute, from.Add(time.Duration(i)*time.Minute), row); err != nil {
+		if err := r.upsertRollup(ctxDB{app.DB(), t.Context()}, resolutionMinute, from.Add(time.Duration(i)*time.Minute), row); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -156,9 +160,7 @@ func TestHourRollupAggregatesClosedHours(t *testing.T) {
 	seedMinutes(t, app, t0.Add(time.Hour), 10, "boot-b", 30)
 	now := t0.Add(time.Hour + 3*time.Minute)
 	r := newTestRecorder(app, &fakeSource{boot: "boot-b"}, &now)
-	if err := r.rollupHours(now); err != nil {
-		t.Fatal(err)
-	}
+	r.Step(now)
 	rec, err := app.FindFirstRecordByFilter(collectionRollups, "resolution = '1h'")
 	if err != nil {
 		t.Fatal(err)
@@ -223,14 +225,14 @@ func TestMetricsQueryUsesHourRowsBeyondMinuteRetention(t *testing.T) {
 	seedMinutes(t, app, t0, 60, "boot-a", 60)
 	now := t0.Add(time.Hour + 3*time.Minute)
 	r := newTestRecorder(app, &fakeSource{boot: "boot-a"}, &now)
-	if err := r.rollupHours(now); err != nil {
-		t.Fatal(err)
-	}
+	r.Step(now)
 	if _, err := app.DB().NewQuery("DELETE FROM metric_rollups WHERE resolution = '1m'").Execute(); err != nil {
 		t.Fatal(err)
 	}
+	recent := t0.Add(29*24*time.Hour + 7*time.Minute)
+	seedMinutes(t, app, recent, 1, "boot-b", 15)
 	q := NewReader(app, Retention{Minute: 24 * time.Hour})
-	q.now = func() time.Time { return t0.Add(40 * 24 * time.Hour) }
+	q.now = func() time.Time { return t0.Add(30 * 24 * time.Hour) }
 	res, err := q.Metrics(context.Background(), t0.Add(-24*time.Hour), t0.Add(30*24*time.Hour), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -238,8 +240,12 @@ func TestMetricsQueryUsesHourRowsBeyondMinuteRetention(t *testing.T) {
 	if res.Resolution != "1h" || res.StepSeconds < 3600 {
 		t.Fatalf("resolution = %s step = %d", res.Resolution, res.StepSeconds)
 	}
-	if res.Totals.Requests != 3600 || res.Totals.CoveredMinutes != 60 {
+	if res.Totals.Requests != 3615 || res.Totals.CoveredMinutes != 61 {
 		t.Fatalf("totals = %+v", res.Totals)
+	}
+	if len(res.Boots) != 2 || res.Boots[0] != (BootMarker{T: t0.Unix(), BootID: "boot-a"}) ||
+		res.Boots[1] != (BootMarker{T: recent.Unix(), BootID: "boot-b"}) {
+		t.Fatalf("boots after minute retention = %+v", res.Boots)
 	}
 }
 
@@ -355,7 +361,7 @@ func TestRetentionDeletesExpiredRows(t *testing.T) {
 	seedMinutes(t, app, t0, 2, "boot-a", 1)
 	now := t0.Add(31 * 24 * time.Hour)
 	r := newTestRecorder(app, &fakeSource{boot: "boot-a"}, &now)
-	r.maintain(now)
+	r.Step(now)
 	if n := countRows(t, app, collectionRollups, "resolution = '1m'"); n != 0 {
 		t.Fatalf("expired minute rows kept: %d", n)
 	}

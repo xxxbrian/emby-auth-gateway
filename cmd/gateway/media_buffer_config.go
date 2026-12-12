@@ -37,15 +37,6 @@ func productionMediaBufferStartupDeps() mediaBufferStartupDeps {
 	}
 }
 
-func injectMediaBufferStartup(deps mediaBufferStartupDeps, inject func(*gateway.MediaBuffer)) error {
-	controller, err := resolveMediaBufferStartup(deps)
-	if err != nil {
-		return err
-	}
-	inject(controller)
-	return nil
-}
-
 func resolveMediaBufferStartup(deps mediaBufferStartupDeps) (*gateway.MediaBuffer, error) {
 	rawEnabled, present := deps.LookupEnv(mediaBufferEnabledEnv)
 	if !present {

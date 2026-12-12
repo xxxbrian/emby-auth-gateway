@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 var errCrossOriginRedirectBody = errors.New("cross-origin redirect with request body rejected")
@@ -204,7 +206,7 @@ func redirectTokens(req *http.Request) map[string]struct{} {
 			continue
 		}
 		for _, value := range values {
-			auth := ParseEmbyAuthHeader(value)
+			auth := domain.ParseEmbyAuthHeader(value)
 			if (strings.EqualFold(auth.Scheme, "Emby") || strings.EqualFold(auth.Scheme, "MediaBrowser")) && auth.Token != "" {
 				tokens[auth.Token] = struct{}{}
 			}

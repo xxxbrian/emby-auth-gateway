@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestPersonalFiltersUseRecursiveLibraryMembership(t *testing.T) {
@@ -46,7 +48,7 @@ func TestPersonalFiltersUseRecursiveLibraryMembership(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
-	for _, state := range []PlaybackState{
+	for _, state := range []domain.PlaybackState{
 		{ItemID: "resume", SeriesID: "show-1", SeasonID: "season-1", IsFavorite: true, PlaybackPositionTicks: 1200},
 		{ItemID: "played", SeriesID: "show-1", SeasonID: "season-1", Played: true},
 		{ItemID: "other-show", SeriesID: "show-2", SeasonID: "season-2", IsFavorite: true,
@@ -161,7 +163,7 @@ func TestContainerEpisodeTotalsAndPlayedMembership(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	if err := store.SaveItemChildCount(t.Context(), ItemChildCount{ItemID: "show", ChildCount: 2}); err != nil {
+	if err := store.SaveItemChildCount(t.Context(), domain.ItemChildCount{ItemID: "show", ChildCount: 2}); err != nil {
 		t.Fatal(err)
 	}
 	gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -189,9 +191,17 @@ func TestContainerEpisodeTotalsAndPlayedMembership(t *testing.T) {
 
 	t.Run("episode totals with no history", func(t *testing.T) {
 		body := query(t, "&IncludeItemTypes=Series")
+		showData, _ := mapField(extractItems(body)[0], "UserData")
+		if showData["Played"] != false || showData["UnplayedItemCount"] != nil {
+			t.Errorf("show UserData with no trusted total = %#v", showData)
+		}
+		if err := store.SaveItemChildCount(t.Context(), domain.ItemChildCount{ItemID: episodeCountKey("Series", "show"), ChildCount: 3}); err != nil {
+			t.Fatal(err)
+		}
+		withTotals := extractItems(query(t, "&IncludeItemTypes=Series"))
 		for index, want := range []float64{3, 4} {
-			item := body["Items"].([]any)[index].(map[string]any)
-			userData := item["UserData"].(map[string]any)
+			item := withTotals[index]
+			userData, _ := mapField(item, "UserData")
 			if userData["Played"] != false || userData["UnplayedItemCount"] != want {
 				t.Errorf("%v UserData = %#v, want %v unwatched episodes", item["Id"], userData, want)
 			}
@@ -204,7 +214,7 @@ func TestContainerEpisodeTotalsAndPlayedMembership(t *testing.T) {
 			t.Fatalf("incomplete listing status = %d, want 502", resp.StatusCode)
 		}
 		for _, id := range []string{"unwatched", "ep-1"} {
-			if state, err := store.FindPlaybackState(t.Context(), "u1", id); !errors.Is(err, ErrNotFound) {
+			if state, err := store.FindPlaybackState(t.Context(), "u1", id); !errors.Is(err, domain.ErrNotFound) {
 				t.Errorf("incomplete listing changed %s: %#v, %v", id, state, err)
 			}
 		}
@@ -284,7 +294,7 @@ func TestContainerWatchRejectsUnconfirmedIdentityAndAncestry(t *testing.T) {
 			store := NewMemoryStore()
 			configureTestUpstream(store, backend.URL+"/emby")
 			store.Sessions[HashToken("gateway-token")] = testSession()
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID: "u1", ItemID: "container", ItemType: test.kind, Fingerprint: "type=" + test.kind,
 			}); err != nil {
 				t.Fatal(err)
@@ -297,7 +307,7 @@ func TestContainerWatchRejectsUnconfirmedIdentityAndAncestry(t *testing.T) {
 				t.Errorf("status = %d, want 502", resp.StatusCode)
 			}
 			for _, id := range []string{"ep-1", "ep-2"} {
-				if state, err := store.FindPlaybackState(t.Context(), "u1", id); !errors.Is(err, ErrNotFound) {
+				if state, err := store.FindPlaybackState(t.Context(), "u1", id); !errors.Is(err, domain.ErrNotFound) {
 					t.Errorf("failed validation wrote episode %s: %#v, %v", id, state, err)
 				}
 			}
@@ -314,7 +324,7 @@ type interleavedEpisodeStore struct {
 	once sync.Once
 }
 
-func (s *interleavedEpisodeStore) ListPlaybackStatesByItemIDs(ctx context.Context, userID string, itemIDs []string) (map[string]*PlaybackState, error) {
+func (s *interleavedEpisodeStore) ListPlaybackStatesByItemIDs(ctx context.Context, userID string, itemIDs []string) (map[string]*domain.PlaybackState, error) {
 	states, err := s.MemoryStore.ListPlaybackStatesByItemIDs(ctx, userID, itemIDs)
 	if state := states["episode"]; err == nil && state != nil {
 		s.once.Do(func() {
@@ -344,7 +354,7 @@ func TestContainerWatchKeepsConcurrentEpisodeUpdates(t *testing.T) {
 	store := &interleavedEpisodeStore{MemoryStore: NewMemoryStore()}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	if err := store.SavePlaybackState(t.Context(), PlaybackState{
+	if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 		GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", PlaybackPositionTicks: 1200, PlayCount: 2,
 	}); err != nil {
 		t.Fatal(err)
@@ -375,7 +385,7 @@ func TestLegacyContainerWatchSurvivesUntilEpisodeStateExists(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	if err := store.SavePlaybackState(t.Context(), PlaybackState{
+	if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 		GatewayUserID: "u1", ItemID: "show", ItemType: "Series", Played: true, PlayCount: 1,
 	}); err != nil {
 		t.Fatal(err)
@@ -404,7 +414,7 @@ func TestLegacyContainerWatchSurvivesUntilEpisodeStateExists(t *testing.T) {
 		}
 	}
 	check(true, 0)
-	if err := store.SavePlaybackState(t.Context(), PlaybackState{GatewayUserID: "u1", ItemID: "ep", ItemType: "Episode", SeriesID: "show"}); err != nil {
+	if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{GatewayUserID: "u1", ItemID: "ep", ItemType: "Episode", SeriesID: "show"}); err != nil {
 		t.Fatal(err)
 	}
 	check(false, 6)
@@ -431,7 +441,7 @@ func TestNegativeContainerMembershipUsesReconciledEpisodeState(t *testing.T) {
 			configureTestUpstream(store, backend.URL+"/emby")
 			store.Sessions[HashToken("gateway-token")] = testSession()
 			orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
-			for _, state := range []PlaybackState{
+			for _, state := range []domain.PlaybackState{
 				{GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", SeriesID: "show", ItemName: "Old title",
 					Fingerprint: "type=Episode|name=Old title|seriesid=show", Played: true, OrphanedAt: &orphanedAt},
 				{GatewayUserID: "u1", ItemID: "show", ItemType: "Series", PlaybackPositionTicks: 1200},
@@ -456,8 +466,8 @@ func TestNegativeContainerMembershipUsesReconciledEpisodeState(t *testing.T) {
 
 type failingAggregateStore struct{ *MemoryStore }
 
-func (*failingAggregateStore) ListPlaybackAggregates(context.Context, string, []string, []string) (PlaybackAggregates, error) {
-	return PlaybackAggregates{}, errors.New("aggregate lookup failed")
+func (*failingAggregateStore) ListPlaybackAggregates(context.Context, string, []string, []string) (domain.PlaybackAggregates, error) {
+	return domain.PlaybackAggregates{}, errors.New("aggregate lookup failed")
 }
 
 func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
@@ -488,7 +498,7 @@ func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
 			configureTestUpstream(store, backend.URL+"/emby")
 			store.Sessions[HashToken("gateway-token")] = testSession()
 			orphanedAt := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
-			for _, state := range []PlaybackState{
+			for _, state := range []domain.PlaybackState{
 				{GatewayUserID: "u1", ItemID: "show", ItemType: "Series", UpdatedAt: orphanedAt.Add(time.Hour)},
 				{GatewayUserID: "u1", ItemID: "episode", ItemType: "Episode", ItemName: "Old title", SeriesID: "show",
 					Played: true, OrphanedAt: &orphanedAt, UpdatedAt: orphanedAt, Fingerprint: "type=Episode|name=Old title|seriesid=show"},
@@ -510,9 +520,13 @@ func TestPlayedContainerMembershipWithSeriesFirst(t *testing.T) {
 			if got := requests.Load(); got != 1 {
 				t.Errorf("upstream requests = %d, want 1", got)
 			}
-			if test.filter == "IsPlayed=true" {
-				server := NewServer(Config{GatewayBasePath: "/emby"}, &failingAggregateStore{store})
-				playbackLifecycleRequest(t, server, http.MethodGet, "/Users/gateway-user/Items?"+test.filter, "", http.StatusInternalServerError)
+			server := NewServer(Config{GatewayBasePath: "/emby"}, &failingAggregateStore{store})
+			playbackLifecycleRequest(t, server, http.MethodGet, "/Users/gateway-user/Items?"+test.filter, "", http.StatusInternalServerError)
+			if test.requestedIDs == "" {
+				items, total, _ := getPersonalPage(t, server, "/Users/gateway-user/Items?IsFavorite=false")
+				if ids := itemIDsFromResponse(items); !slices.Equal(ids, []string{"show", "episode"}) || total != 2 {
+					t.Errorf("favorite filter with unavailable aggregates = %v, total = %d, want [show episode], 2", ids, total)
+				}
 			}
 		})
 	}
@@ -542,14 +556,14 @@ func checkNegativePlayedPageSkipsOffPageWrite(t *testing.T, orphanedAt *time.Tim
 		}, "TotalRecordCount": 3})
 	}))
 	defer backend.Close()
-	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: ErrStoreUnavailable}
+	store := &faultInjectPlaybackStore{MemoryStore: NewMemoryStore(), saveErr: domain.ErrStoreUnavailable}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	fingerprint := itemFingerprint(episode)
 	if orphanedAt != nil {
 		fingerprint = "type=Episode|name=Old title|seriesid=show"
 	}
-	if err := store.SavePlaybackState(t.Context(), PlaybackState{
+	if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 		GatewayUserID: "u1", ItemID: "episode", ItemName: "Old title", ItemType: "Episode", SeriesID: "show",
 		Played: true, Fingerprint: fingerprint, OrphanedAt: orphanedAt,
 	}); err != nil {
@@ -586,9 +600,19 @@ func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
 	}
 	for _, filter := range []string{"IsFavorite=false", "IsPlayed=false"} {
 		t.Run(filter, func(t *testing.T) {
-			var countLookups atomic.Int32
+			var countLookups, bulkLookups atomic.Int32
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Get("ParentId") != "" {
+				query := r.URL.Query()
+				if query.Has("Ids") {
+					bulkLookups.Add(1)
+					rows := []map[string]any{}
+					for id := range strings.SplitSeq(query.Get("Ids"), ",") {
+						rows = append(rows, map[string]any{"Id": id, "Type": "Series", "RecursiveItemCount": 2})
+					}
+					writeTestJSON(w, map[string]any{"TotalRecordCount": len(rows), "Items": rows})
+					return
+				}
+				if query.Get("ParentId") != "" {
 					countLookups.Add(1)
 					writeTestJSON(w, map[string]any{"TotalRecordCount": 2, "Items": []any{}})
 					return
@@ -600,18 +624,25 @@ func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
 			configureTestUpstream(store, backend.URL+"/emby")
 			store.Sessions[HashToken("gateway-token")] = testSession()
 			lastID := strconv.Itoa(total - 1)
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID: "u1", ItemID: lastID, ItemType: "Series", IsFavorite: true,
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.SavePlaybackState(t.Context(), PlaybackState{
+			if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
 				GatewayUserID: "u1", ItemID: "last-episode", ItemType: "Episode", SeriesID: lastID, Played: true,
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.SaveItemChildCount(t.Context(), ItemChildCount{ItemID: episodeCountKey("Series", lastID), ChildCount: 1}); err != nil {
+			if err := store.SaveItemChildCount(t.Context(), domain.ItemChildCount{ItemID: episodeCountKey("Series", lastID), ChildCount: 1}); err != nil {
 				t.Fatal(err)
+			}
+			for _, id := range []string{"2", "3", "4"} {
+				if err := store.SavePlaybackState(t.Context(), domain.PlaybackState{
+					GatewayUserID: "u1", ItemID: "episode-" + id, ItemType: "Episode", SeriesID: id, Played: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 			defer gateway.Close()
@@ -623,8 +654,12 @@ func TestNegativeContainerFiltersOnlyFetchCountsForVisibleItems(t *testing.T) {
 				!slices.Equal(itemIDsFromResponse(body["Items"].([]any)), []string{"2", "3", "4"}) {
 				t.Fatalf("filter %q status = %d, body = %#v, want requested page and full total", filter, resp.StatusCode, body)
 			}
-			if got := countLookups.Load(); got != 3 {
-				t.Fatalf("episode count lookups = %d, want one per visible container", got)
+			wantBulk, wantIndividual := int32(0), int32(3)
+			if filter == "IsPlayed=false" {
+				wantBulk, wantIndividual = 1, 0
+			}
+			if bulkLookups.Load() != wantBulk || countLookups.Load() != wantIndividual {
+				t.Fatalf("bulk lookups = %d, individual lookups = %d, want %d, %d", bulkLookups.Load(), countLookups.Load(), wantBulk, wantIndividual)
 			}
 		})
 	}
@@ -652,7 +687,7 @@ func TestContainerWatchRejectsOverLimitEpisodeList(t *testing.T) {
 	defer gateway.Close()
 	resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Users/gateway-user/PlayedItems/show?api_key=gateway-token", nil))
 	_ = resp.Body.Close()
-	states, err := store.ListPlaybackStates(t.Context(), "u1", PlaybackStateFilter{IncludeOrphaned: true})
+	states, err := store.ListPlaybackStates(t.Context(), "u1", domain.PlaybackStateFilter{IncludeOrphaned: true})
 	if resp.StatusCode != http.StatusBadGateway || err != nil || len(states) != 0 {
 		t.Fatalf("status = %d, saved rows = %d, err = %v, want 502 with no writes", resp.StatusCode, len(states), err)
 	}
@@ -697,7 +732,7 @@ func TestContainerWatchRejectsInconsistentEpisodePages(t *testing.T) {
 			defer gateway.Close()
 			resp := do(t, mustRequest(t, http.MethodPost, gateway.URL+"/emby/Users/gateway-user/PlayedItems/show?api_key=gateway-token", nil))
 			_ = resp.Body.Close()
-			states, err := store.ListPlaybackStates(t.Context(), "u1", PlaybackStateFilter{IncludeOrphaned: true})
+			states, err := store.ListPlaybackStates(t.Context(), "u1", domain.PlaybackStateFilter{IncludeOrphaned: true})
 			if resp.StatusCode != http.StatusBadGateway || err != nil || len(states) != 0 {
 				t.Fatalf("status = %d, saved rows = %d, err = %v, want 502 with no writes", resp.StatusCode, len(states), err)
 			}

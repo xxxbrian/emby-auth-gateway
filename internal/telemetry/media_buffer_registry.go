@@ -210,6 +210,7 @@ func (r *Registry) sampleMediaBuffer(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			r.SampleMediaBufferOnce(r.sampleTime(time.Now()))
 			return
 		case at, ok := <-ticks:
 			if !ok {

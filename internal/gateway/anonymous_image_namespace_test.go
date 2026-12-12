@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestRefreshUpstreamServerInfoInvalidatesAnonymousImageNamespace(t *testing.T) {
@@ -78,7 +80,7 @@ func TestAnonymousImageNamespaceUsesOnlyActiveEndpoint(t *testing.T) {
 	}))
 	defer active.Close()
 	store := anonymousImageTestStore(active.URL+"/emby", serverID)
-	store.UpstreamEndpoints["inactive"] = UpstreamEndpoint{ID: "inactive", SourceID: "source", Key: "secondary", BaseURL: inactive.URL + "/emby"}
+	store.UpstreamEndpoints["inactive"] = domain.UpstreamEndpoint{ID: "inactive", SourceID: "source", Key: "secondary", BaseURL: inactive.URL + "/emby"}
 	s := NewServer(Config{}, store)
 	if err := s.ValidateAnonymousImageNamespace(context.Background()); err != nil {
 		t.Fatal(err)
@@ -146,8 +148,8 @@ func TestAnonymousImageNamespaceRejectsMismatchAndDrift(t *testing.T) {
 
 func anonymousImageTestStore(baseURL, backendServerID string) *MemoryStore {
 	store := NewMemoryStore()
-	identity := BackendClientIdentity{DeviceID: "device"}.WithDefaults()
-	store.UpstreamSources["source"] = UpstreamSource{ID: "source", Key: "default", ServerID: backendServerID, BackendUsername: "backend", BackendPassword: "password", ClientIdentity: identity}
-	store.UpstreamEndpoints["endpoint"] = UpstreamEndpoint{ID: "endpoint", SourceID: "source", Key: "primary", BaseURL: baseURL, Enabled: true, Default: true}
+	identity := domain.BackendClientIdentity{DeviceID: "device"}.WithDefaults()
+	store.UpstreamSources["source"] = domain.UpstreamSource{ID: "source", Key: "default", ServerID: backendServerID, BackendUsername: "backend", BackendPassword: "password", ClientIdentity: identity}
+	store.UpstreamEndpoints["endpoint"] = domain.UpstreamEndpoint{ID: "endpoint", SourceID: "source", Key: "primary", BaseURL: baseURL, Enabled: true, Default: true}
 	return store
 }
