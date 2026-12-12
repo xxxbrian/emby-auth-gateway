@@ -19,8 +19,8 @@ func TestExplicitDatePlayedSortFollowsReportedContainerDate(t *testing.T) {
 	movieA := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	movieB := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
 	catalog := []map[string]any{
-		{"Id": "series-a", "Name": "Series A", "Type": "Series", "RecursiveItemCount": 1, "ChildCount": 1},
-		{"Id": "series-b", "Name": "Series B", "Type": "Series", "RecursiveItemCount": 1, "ChildCount": 1},
+		{"Id": "series-a", "Name": "Series A", "SortName": "Zulu", "Type": "Series", "RecursiveItemCount": 1, "ChildCount": 1},
+		{"Id": "series-b", "Name": "Series B", "SortName": "Alpha", "Type": "Series", "RecursiveItemCount": 1, "ChildCount": 1},
 		{"Id": "season-a1", "Name": "Season 1", "Type": "Season", "SeriesId": "series-a", "RecursiveItemCount": 1, "ChildCount": 1},
 		{"Id": "season-b1", "Name": "Season 1", "Type": "Season", "SeriesId": "series-b", "RecursiveItemCount": 1, "ChildCount": 1},
 		{"Id": "ep-a1", "Name": "Pilot", "Type": "Episode", "SeriesId": "series-a", "SeasonId": "season-a1"},
@@ -61,6 +61,12 @@ func TestExplicitDatePlayedSortFollowsReportedContainerDate(t *testing.T) {
 	t.Run("last played date alias", func(t *testing.T) {
 		assertPersonalOrder(t, server,
 			"/Users/gateway-user/Items?Filters=IsPlayed&SortBy=LastPlayedDate&SortOrder=Descending&IncludeItemTypes=Series"+scope,
+			[]string{"series-b", "series-a"}, descDates)
+	})
+
+	t.Run("Emby Web series date with secondary name sort", func(t *testing.T) {
+		assertPersonalOrder(t, server,
+			"/Users/gateway-user/Items?Filters=IsPlayed&SortBy=SeriesDatePlayed,SortName&SortOrder=Descending&IncludeItemTypes=Series"+scope,
 			[]string{"series-b", "series-a"}, descDates)
 	})
 

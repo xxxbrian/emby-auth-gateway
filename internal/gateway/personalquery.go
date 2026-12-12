@@ -234,9 +234,7 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 	}
 	counts := newPageChildCounts()
 	aggregateMembership := filterPlayed || slices.ContainsFunc(pq.filters, func(filter personalFilter) bool { return filter.name == "IsResumable" })
-	sortByPlayedDate := slices.ContainsFunc(pq.sortBy, func(field string) bool {
-		return strings.EqualFold(field, "DatePlayed") || strings.EqualFold(field, "LastPlayedDate")
-	})
+	sortByPlayedDate := slices.ContainsFunc(pq.sortBy, isPlayedDateSort)
 	var containers []map[string]any
 	var membership domain.PlaybackAggregates
 	paged, total, err := s.resolveCandidatePage(ex, pq.page, itemResolutionRequest{
@@ -1021,11 +1019,19 @@ func sortResolvedPersonalItems(items []resolvedItem, pq personalQuery) {
 	})
 }
 
-func compareResolvedPersonalItem(a, b resolvedItem, sortName string) int {
+func isPlayedDateSort(sortName string) bool {
 	switch strings.ToLower(sortName) {
-	case "dateplayed", "lastplayeddate":
+	case "dateplayed", "lastplayeddate", "seriesdateplayed":
+		return true
+	}
+	return false
+}
+
+func compareResolvedPersonalItem(a, b resolvedItem, sortName string) int {
+	if isPlayedDateSort(sortName) {
 		return compareTime(a.recency, b.recency)
-	case "playcount":
+	}
+	if strings.EqualFold(sortName, "PlayCount") {
 		return compareInt(a.state.PlayCount, b.state.PlayCount)
 	}
 	if av, ok := float64Field(a.item, sortName); ok {
