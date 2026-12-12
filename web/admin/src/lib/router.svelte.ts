@@ -20,54 +20,23 @@ const patterns: [RouteName, RegExp, string[]][] = [
   ['system', /^\/system$/, []],
 ];
 
-/** Old (pre-0.12.6) admin addresses keep working. */
-function legacy(path: string, query: URLSearchParams): { path: string; query: URLSearchParams } | null {
-  const q = new URLSearchParams(query);
-  switch (path) {
-    case '/activity': {
-      const tab = q.get('tab');
-      q.delete('tab');
-      if (tab === 'sessions') return { path: '/users', query: withParam(q, 'tab', 'sessions') };
-      return { path: '/playback', query: withParam(q, 'tab', 'now') };
-    }
-    case '/buffer':
-      return { path: '/performance', query: withParam(q, 'tab', 'buffer') };
-    case '/transcoding':
-      return { path: '/performance', query: withParam(q, 'tab', 'transcoding') };
-    case '/subtitles':
-      return { path: '/performance', query: withParam(q, 'tab', 'subtitles') };
-  }
-  if (path === '/users' && q.get('user_id')) {
-    const id = q.get('user_id')!;
-    q.delete('user_id');
-    q.delete('user_view');
-    return { path: `/users/${encodeURIComponent(id)}`, query: q };
-  }
-  return null;
-}
-
-function withParam(q: URLSearchParams, k: string, v: string) {
-  q.set(k, v);
-  return q;
-}
-
 function parse(hash: string): Route {
   let raw = hash.replace(/^#/, '') || '/';
   if (!raw.startsWith('/')) raw = '/' + raw;
-  const [p, qs = ''] = raw.split('?');
-  let path = p.length > 1 ? p.replace(/\/+$/, '') : p;
-  let query = new URLSearchParams(qs);
-  const moved = legacy(path, query);
-  if (moved) {
-    path = moved.path;
-    query = moved.query;
-    history.replaceState(history.state, '', `#${path}${query.size ? `?${query}` : ''}`);
-  }
+  const qIdx = raw.indexOf('?');
+  const p = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const qs = qIdx >= 0 ? raw.slice(qIdx + 1) : '';
+  const path = p.length > 1 ? p.replace(/\/+$/, '') : p;
+  const query = new URLSearchParams(qs);
   for (const [name, re, keys] of patterns) {
     const m = re.exec(path);
     if (m) {
       const params: Record<string, string> = {};
-      keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
+      try {
+        keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
+      } catch {
+        return { name: 'notfound', path, params: {}, query };
+      }
       return { name, path, params, query };
     }
   }

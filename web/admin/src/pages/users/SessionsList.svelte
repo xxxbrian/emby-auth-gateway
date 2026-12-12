@@ -5,7 +5,6 @@
   import Badge from '../../lib/components/ui/Badge.svelte';
   import Button from '../../lib/components/ui/Button.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
-  import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import Segmented from '../../lib/components/ui/Segmented.svelte';
   import { api } from '../../lib/api/client.svelte';

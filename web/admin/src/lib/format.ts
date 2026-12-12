@@ -130,10 +130,3 @@ export function humanize(code: string | null | undefined): string {
   if (!code) return '';
   return code.replace(/[_-]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
 }
-
-/** Width of one chart bucket, e.g. "5 min", "1 h", "1 d". */
-export function stepLabel(seconds: number): string {
-  if (seconds % 86400 === 0) return t('step.days', { n: seconds / 86400 });
-  if (seconds % 3600 === 0) return t('step.hours', { n: seconds / 3600 });
-  return t('step.minutes', { n: Math.round(seconds / 60) });
-}

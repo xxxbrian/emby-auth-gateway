@@ -3,6 +3,7 @@
   import { Languages } from '../lib/icons';
   import { ApiError, otpStep, passwordStep, requestOtp, signIn } from '../lib/api/client.svelte';
   import { i18n, setLocale, t } from '../lib/i18n/index.svelte';
+  import { toast } from '../lib/ui.svelte';
   import Button from '../lib/components/ui/Button.svelte';
 
   let identity = $state('');
@@ -71,6 +72,11 @@
     mfaId = otpId = null;
     otp = hint = error = '';
   }
+
+  async function toggleLocale() {
+    const ok = await setLocale(i18n.locale === 'zh' ? 'en' : 'zh');
+    if (!ok) toast('error', t('prefs.language_failed'));
+  }
 </script>
 
 <div class="flex min-h-dvh flex-col items-center justify-center px-4 py-10">
@@ -108,7 +114,7 @@
       {/if}
     </div>
     <div class="mt-6 flex justify-center">
-      <button type="button" class="inline-flex items-center gap-1.5 text-xs text-ink-3 hover:text-ink" onclick={() => setLocale(i18n.locale === 'zh' ? 'en' : 'zh')}>
+      <button type="button" class="inline-flex items-center gap-1.5 text-xs text-ink-3 hover:text-ink disabled:opacity-50" disabled={i18n.loading} onclick={() => void toggleLocale()}>
         <Languages class="size-3.5" />{i18n.locale === 'zh' ? 'English' : '中文'}
       </button>
     </div>

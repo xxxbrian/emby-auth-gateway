@@ -1,41 +1,96 @@
 import { en, type MessageKey } from './en';
-import { zh } from './zh';
 
 export type Locale = 'en' | 'zh';
 export type { MessageKey };
 
-const dictionaries: Record<Locale, Record<MessageKey, string>> = { en, zh };
 const STORAGE_KEY = 'gateway-admin.locale';
 
-function detect(): Locale {
+function readStoredLocale(): Locale | null {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved === 'en' || saved === 'zh') return saved;
   } catch {
     // storage unavailable
   }
-  return navigator.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  return null;
 }
 
-export const i18n = $state<{ locale: Locale }>({ locale: detect() });
+function detect(): Locale {
+  return readStoredLocale() ?? (navigator.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en');
+}
 
-export function setLocale(locale: Locale) {
-  i18n.locale = locale;
+const initialLocale = detect();
+let zhDict = $state<Record<MessageKey, string> | null>(null);
+let zhPromise: Promise<Record<MessageKey, string> | null> | null = null;
+let loadSeq = 0;
+
+/** Active locale (`locale`) and loaded Chinese status; falls back to English if zh fails to load. */
+export const i18n = $state<{ locale: Locale; loading: boolean; error: boolean }>({
+  locale: initialLocale === 'zh' ? 'en' : initialLocale,
+  loading: false,
+  error: false,
+});
+
+function loadZh(): Promise<Record<MessageKey, string> | null> {
+  if (zhDict) return Promise.resolve(zhDict);
+  if (!zhPromise) {
+    zhPromise = import('./zh')
+      .then((m) => {
+        zhDict = m.zh;
+        return m.zh;
+      })
+      .catch(() => {
+        zhPromise = null;
+        return null;
+      });
+  }
+  return zhPromise;
+}
+
+function persistLocale(locale: Locale) {
   try {
     localStorage.setItem(STORAGE_KEY, locale);
   } catch {
     // ignore
   }
+}
+
+export async function setLocale(locale: Locale, opts: { persist?: boolean } = {}): Promise<boolean> {
+  const persist = opts.persist ?? true;
+  const seq = ++loadSeq;
+  const finish = (active: Locale, error: boolean): boolean => {
+    i18n.locale = active;
+    i18n.loading = false;
+    i18n.error = error;
+    if (persist && !error) persistLocale(active);
+    applyLocale();
+    return !error;
+  };
+  if (locale === 'en' || zhDict) return finish(locale === 'zh' && zhDict ? 'zh' : 'en', false);
+  i18n.loading = true;
+  i18n.error = false;
+  const loaded = await loadZh();
+  if (seq !== loadSeq) return false;
+  return finish(loaded ? 'zh' : 'en', !loaded);
+}
+
+export function initLocale(): Promise<boolean> {
   applyLocale();
+  if (initialLocale === 'zh') return setLocale('zh', { persist: false });
+  return Promise.resolve(true);
 }
 
 export function applyLocale() {
   document.documentElement.lang = i18n.locale === 'zh' ? 'zh-CN' : 'en';
 }
 
+function activeDictionary(): Record<MessageKey, string> {
+  return i18n.locale === 'zh' && zhDict ? zhDict : en;
+}
+
 /** Translates key, replacing {name} placeholders. Reactive on locale. */
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {
-  let text = dictionaries[i18n.locale][key] ?? en[key] ?? key;
+  let text = activeDictionary()[key] ?? en[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) text = text.replaceAll(`{${k}}`, String(v));
   }
@@ -44,7 +99,7 @@ export function t(key: MessageKey, vars?: Record<string, string | number>): stri
 
 /** Translates a dynamic key, falling back to the given text when unknown. */
 export function tx(key: string, fallback: string): string {
-  const dict = dictionaries[i18n.locale] as Record<string, string>;
+  const dict = activeDictionary() as Record<string, string>;
   return dict[key] ?? (en as Record<string, string>)[key] ?? fallback;
 }
 

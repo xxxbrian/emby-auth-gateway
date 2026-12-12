@@ -9,7 +9,6 @@
   import Badge from '../lib/components/ui/Badge.svelte';
   import FormModal from '../lib/components/ui/FormModal.svelte';
   import EmptyState from '../lib/components/ui/EmptyState.svelte';
-  import ErrorState from '../lib/components/ui/ErrorState.svelte';
   import QueryState from '../lib/components/ui/QueryState.svelte';
   import SessionsList from './users/SessionsList.svelte';
   import PasswordModal from './users/PasswordModal.svelte';

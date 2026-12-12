@@ -6,10 +6,10 @@
   import Sheet from '../ui/Sheet.svelte';
   import KeyValue from '../ui/KeyValue.svelte';
   import Badge from '../ui/Badge.svelte';
-  import ErrorState from '../ui/ErrorState.svelte';
   import QueryState from '../ui/QueryState.svelte';
   import Skeleton from '../ui/Skeleton.svelte';
   import MediaTitle from './MediaTitle.svelte';
+  import { selectedMedia } from '../../media.svelte';
   import StreamOutcome from './StreamOutcome.svelte';
   import { api } from '../../api/client.svelte';
   import type { PlaybackDetail } from '../../api/types';
@@ -37,7 +37,7 @@
   let span = $derived(p ? (Date.parse(p.ended_at ?? p.last_seen_at) - Date.parse(p.started_at)) / 1000 : 0);
 </script>
 
-<Sheet open={!!id} onclose={close} title={t('history.detail_title')} subtitle={p?.item_name} width="lg">
+<Sheet open={!!id && !selectedMedia()} onclose={close} title={t('history.detail_title')} subtitle={p?.item_name} width="lg">
   {#if detail.error}
     <QueryState query={detail} />
   {:else if !p}

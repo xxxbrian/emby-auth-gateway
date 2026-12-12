@@ -15,11 +15,11 @@
   import EmptyState from '../lib/components/ui/EmptyState.svelte';
   import { pick, bootMarkers } from '../lib/components/charts/series';
   import { api } from '../lib/api/client.svelte';
-  import { metricsQuery } from '../lib/api/queries';
+  import { metricsQuery, minuteBucket } from '../lib/api/queries';
   import type { AuditPage, PlaybackSummary, SystemInfo } from '../lib/api/types';
   import { live } from '../lib/live.svelte';
   import { clockState, rollingRange, setAbsolute, syncRangeFromURL } from '../lib/time.svelte';
-  import { compact, duration, mbps, ms, num, pct, relative, bytes, humanize, stepLabel } from '../lib/format';
+  import { compact, duration, mbps, ms, num, pct, relative, bytes, humanize } from '../lib/format';
   import { t, tx } from '../lib/i18n/index.svelte';
   import { href, router } from '../lib/router.svelte';
 
@@ -31,9 +31,15 @@
   let range = $derived(rollingRange());
 
   const metrics = createQuery(() => ({ ...metricsQuery(range.from, range.to) }));
+  // Same rule as the other history reads: key and request share one bound
+  // pair, minute-aligned while rolling and exact for an absolute range.
+  let bounds = $derived.by(() => {
+    if (range.preset) return { from: minuteBucket(range.from), to: minuteBucket(range.to, 'ceil') };
+    return { from: range.from.toISOString(), to: range.to.toISOString() };
+  });
   const summary = createQuery(() => ({
-    queryKey: ['history', 'summary', range.from.toISOString().slice(0, 16), range.to.toISOString().slice(0, 16)],
-    queryFn: ({ signal }) => api<PlaybackSummary>('/history/summary', { query: { from: range.from.toISOString(), to: range.to.toISOString() }, signal }),
+    queryKey: ['history', 'summary', bounds.from, bounds.to],
+    queryFn: ({ signal }) => api<PlaybackSummary>('/history/summary', { query: { from: bounds.from, to: bounds.to }, signal }),
   }));
   const system = createQuery(() => ({ queryKey: ['system'], queryFn: ({ signal }) => api<SystemInfo>('/system', { signal }), staleTime: 300_000 }));
   let minute = $derived(Math.floor(clockState.now / 60_000) * 60_000);

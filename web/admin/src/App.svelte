@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { QueryClientProvider } from '@tanstack/svelte-query';
-  import { LoaderCircle } from './lib/icons';
+  import { LoaderCircle, RotateCw } from './lib/icons';
   import { auth, checkSession } from './lib/api/client.svelte';
   import { queryClient } from './lib/api/queries';
   import { router } from './lib/router.svelte';
@@ -9,6 +9,8 @@
   import { t } from './lib/i18n/index.svelte';
   import Shell from './lib/components/layout/Shell.svelte';
   import MediaSheet from './lib/components/media/MediaSheet.svelte';
+  import Button from './lib/components/ui/Button.svelte';
+  import ErrorState from './lib/components/ui/ErrorState.svelte';
   import ToastHost from './lib/components/ui/ToastHost.svelte';
   import ConfirmHost from './lib/components/ui/ConfirmHost.svelte';
   import Login from './pages/Login.svelte';
@@ -28,14 +30,25 @@
   };
   let Page = $state<Component<any> | null>(null);
   let pageName = $state<RouteName | null>(null);
+  let pageError = $state<unknown>(null);
+  let pageAttempt = $state(0);
   $effect(() => {
     const name = router.route.name;
+    void pageAttempt;
     let current = true;
-    void pages[name]().then((m) => {
-      if (!current) return;
-      Page = m.default;
-      pageName = name;
-    });
+    pageError = null;
+    void pages[name]()
+      .then((m) => {
+        if (!current) return;
+        Page = m.default;
+        pageName = name;
+      })
+      .catch((err: unknown) => {
+        if (!current) return;
+        Page = null;
+        pageName = name;
+        pageError = err;
+      });
     return () => {
       current = false;
     };
@@ -72,7 +85,16 @@
   <QueryClientProvider client={queryClient}>
     <Shell>
       {#key router.route.name === 'user' ? `user:${router.route.params.id}` : router.route.name}
-        {#if Page && pageName === router.route.name}
+        {#if pageError && pageName === router.route.name}
+          <div class="mx-auto max-w-lg py-16">
+            <ErrorState error={new Error(t('common.page_load_body'))} onretry={() => pageAttempt++} />
+            <div class="mt-4 flex justify-end gap-2">
+              <Button variant="primary" onclick={() => window.location.reload()}>
+                {#snippet icon()}<RotateCw class="size-3.5" />{/snippet}{t('common.reload')}
+              </Button>
+            </div>
+          </div>
+        {:else if Page && pageName === router.route.name}
           <Page id={router.route.params.id} />
         {:else}
           <div class="flex justify-center py-24 text-ink-3" role="status" aria-label={t('common.loading')}><LoaderCircle class="size-5 animate-spin" /></div>

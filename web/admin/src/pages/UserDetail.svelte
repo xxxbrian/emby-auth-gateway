@@ -10,7 +10,6 @@
   import Progress from '../lib/components/ui/Progress.svelte';
   import Segmented from '../lib/components/ui/Segmented.svelte';
   import EmptyState from '../lib/components/ui/EmptyState.svelte';
-  import ErrorState from '../lib/components/ui/ErrorState.svelte';
   import QueryState from '../lib/components/ui/QueryState.svelte';
   import NowPlaying from '../lib/components/media/NowPlaying.svelte';
   import MediaTitle from '../lib/components/media/MediaTitle.svelte';
@@ -41,6 +40,16 @@
     getNextPageParam: (last: Page<UserMediaRow>) => (last.has_more ? last.next_cursor : undefined),
   }));
   let mediaRows = $derived(library.data?.pages.flatMap((p) => p.items) ?? []);
+
+  function mediaWarning(row: UserMediaRow) {
+    if (row.orphaned) return t('user.orphaned');
+    switch (row.metadata_status) {
+      case 'identity_mismatch': return t('user.mismatch');
+      case 'missing': return t('media.status.missing');
+      case 'source_changed': return t('media.status.source_changed');
+      case 'unavailable': return t('user.metadata_unavailable');
+    }
+  }
 </script>
 
 <a href={href('/users')} class="mb-4 inline-flex items-center gap-1.5 text-sm text-ink-3 hover:text-ink"><ArrowLeft class="size-4" />{t('users.back')}</a>
@@ -95,7 +104,7 @@
     {:else if tab === 'devices'}
       <SessionsList userId={id} showUser={false} />
     {:else}
-      <div class="mb-3">
+      <div class="mb-3 flex flex-wrap items-center gap-3">
         <Segmented
           label={t('user.library')}
           value={view}
@@ -106,6 +115,9 @@
             { id: 'favorites', label: t('user.view.favorites') },
           ]}
         />
+        {#if mediaRows.some((row) => row.metadata_status === 'unavailable')}
+          <Button size="sm" loading={library.isFetching} onclick={() => library.refetch()}>{t('common.retry')}</Button>
+        {/if}
       </div>
       {#if library.error && !mediaRows.length}
         <QueryState query={library} />
@@ -116,10 +128,18 @@
       {:else}
         <ul class="card divide-y divide-line">
           {#each mediaRows as m (m.id)}
+            {@const warning = mediaWarning(m)}
             <li class="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 sm:px-5">
               <div class="min-w-0 flex-1 basis-56">
-                <MediaTitle id={m.item_id} source={m.source_ref} fallback={m.item_name} user={id} size="sm" sub={[m.series_name, episode(m.season_number, m.episode_number)].filter(Boolean).join(' · ') || undefined} />
-                {#if m.orphaned}<p class="mt-1 text-xs text-warning-ink">{t('user.orphaned')}</p>{:else if m.metadata_status === 'identity_mismatch'}<p class="mt-1 text-xs text-warning-ink">{t('user.mismatch')}</p>{/if}
+                <MediaTitle
+                  id={m.source_ref && !warning ? m.item_id : null}
+                  source={m.source_ref}
+                  fallback={m.item_name || `#${m.item_id}`}
+                  user={id}
+                  size="sm"
+                  sub={[m.series_name, episode(m.season_number, m.episode_number)].filter(Boolean).join(' · ') || undefined}
+                />
+                {#if warning}<p class="mt-1 text-xs text-warning-ink">{warning}</p>{/if}
               </div>
               <div class="w-40 shrink-0">
                 {#if m.played}

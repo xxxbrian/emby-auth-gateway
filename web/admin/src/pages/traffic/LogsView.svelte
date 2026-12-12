@@ -12,7 +12,6 @@
   import KeyValue from '../../lib/components/ui/KeyValue.svelte';
   import Badge from '../../lib/components/ui/Badge.svelte';
   import EmptyState from '../../lib/components/ui/EmptyState.svelte';
-  import ErrorState from '../../lib/components/ui/ErrorState.svelte';
   import QueryState from '../../lib/components/ui/QueryState.svelte';
   import { api } from '../../lib/api/client.svelte';
   import type { AuditPage, AuditRecord } from '../../lib/api/types';
@@ -159,7 +158,7 @@
 <Sheet open={!!recordId} onclose={() => setQuery({ record: null })} title={record.data ? label(record.data) : t('logs.record')}>
   <section aria-label={t('logs.record_details')}>
     {#if record.error}
-      <ErrorState error={record.error} />
+      <QueryState query={record} />
     {:else if record.data}
       {@const r = record.data}
       {#if r.message}<Notice tone="plain" class="mb-4 break-words">{r.message}</Notice>{/if}
