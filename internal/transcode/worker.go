@@ -225,14 +225,9 @@ func splitFragments(r io.Reader, spec runSpec) error {
 				}
 			}
 			moof = append(header, b...)
-			// Fragment sequence numbers count the segments the wrapper emits in
-			// one complete segment, in emission order. That count is free of
-			// indexed key positions, so rounding or a selective cue index cannot
-			// alias two fragments, and a complete segment emits the same fragment
-			// sequence from any preroll, which keeps the numbers stable when a
-			// window regenerates a segment it shares with another window. The
-			// mfhd field is fixed width; only the count inside one segment has to
-			// fit, which the duration cap leaves many orders of magnitude short.
+			// Number fragments from one within each segment. A sparse keyframe
+			// index can map several fragments to the same cut, but emission order
+			// stays stable when a different preroll regenerates the segment.
 			ordinal++
 			_ = walkBoxes(b, func(box mp4Box) error {
 				if box.kind == "mfhd" && len(box.data) >= 8 {
