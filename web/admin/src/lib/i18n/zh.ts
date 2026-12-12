@@ -460,6 +460,7 @@ export const zh: Record<MessageKey, string> = {
   'subtitles.state.stopped': '已停止',
   'subtitles.reason.upstream_empty': 'Emby 返回的字幕为空。',
   'subtitles.reason.upstream_unavailable': '无法从 Emby 获取字幕。',
+  'subtitles.reason.route_mismatch': '请检查路由规则，字幕和 PlaybackInfo 需使用同一个 Emby 端点。',
   'subtitles.reason.unsupported': '这种字幕格式无法用于 Web 播放。',
   'subtitles.reason.invalid_subtitle': 'Emby 返回的不是有效的字幕文件。',
   'subtitles.reason.canceled_or_timeout': '准备被中止或超时。',

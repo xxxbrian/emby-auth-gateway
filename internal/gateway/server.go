@@ -649,7 +649,7 @@ func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *domain.Ups
 // endpoint. The projection and the request path share it so they cannot drift.
 func upstreamRequestSnapshotForRoute(runtime *domain.UpstreamRuntime, rules []routepolicy.Rule, method, rel, transport string) (upstreamRequestSnapshot, error) {
 	endpointKey := ""
-	if len(rules) > 0 {
+	if runtime != nil && len(rules) > 0 {
 		endpointKey = routepolicy.Select(rules, routepolicy.Request{Method: method, Path: rel, Transport: transport})
 		if endpointKey != "" && runtime.Endpoints.EnabledByKey(endpointKey) == nil {
 			endpointKey = ""

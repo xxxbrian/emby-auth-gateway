@@ -9,9 +9,10 @@ import (
 )
 
 var (
-	ErrUnavailable = errors.New("subtitle unavailable")
-	ErrCapacity    = errors.New("subtitle capacity exhausted")
-	ErrClosed      = errors.New("subtitle manager closed")
+	ErrUnavailable   = errors.New("subtitle unavailable")
+	ErrRouteMismatch = errors.New("subtitle route differs from playback endpoint")
+	ErrCapacity      = errors.New("subtitle capacity exhausted")
+	ErrClosed        = errors.New("subtitle manager closed")
 )
 
 type Config struct {

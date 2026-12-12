@@ -667,7 +667,11 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		}
 		cancel()
 		if err != nil {
-			m.failed(j, t, "upstream_unavailable")
+			reason := reasonUpstreamDown
+			if errors.Is(err, ErrRouteMismatch) {
+				reason = "route_mismatch"
+			}
+			m.failed(j, t, reason)
 			continue
 		}
 		if len(data) == 0 {

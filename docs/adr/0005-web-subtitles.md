@@ -79,7 +79,10 @@ cue settings. WebVTT and ASS/SSA documents pass through unchanged.
 HTTP delivery authenticates both the gateway session and a bounded opaque grant
 scoped to its owner, playback, item, source, and track. Even a cached upstream
 document rechecks the original delivery path policy and current upstream binding
-without a new origin request. Saved documents also validate source identity
+without a new origin request. Route the subtitle document and PlaybackInfo to
+the same Emby endpoint. A broad `GET /Videos/*` rule can also match subtitle
+documents. If it selects another endpoint, preparation skips the request and
+Admin reports `route_mismatch`. Saved documents also validate source identity
 before reuse. Actual playback takes over earlier preview
 admissions for the same viewer, item, and source, so stopping it also releases
 their work and grants. Selecting Off cancels obsolete preview preparation unless

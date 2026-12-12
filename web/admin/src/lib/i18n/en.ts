@@ -459,6 +459,7 @@ export const en = {
   'subtitles.state.stopped': 'Stopped',
   'subtitles.reason.upstream_empty': 'The Emby subtitle response is empty.',
   'subtitles.reason.upstream_unavailable': 'The Emby subtitle could not be retrieved.',
+  'subtitles.reason.route_mismatch': 'Check routing rules. The subtitle and PlaybackInfo must use the same Emby endpoint.',
   'subtitles.reason.unsupported': 'This subtitle format cannot be prepared for Web playback.',
   'subtitles.reason.invalid_subtitle': 'The Emby response is not a valid subtitle document.',
   'subtitles.reason.canceled_or_timeout': 'Preparation stopped or exceeded its time limit.',

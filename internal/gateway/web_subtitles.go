@@ -502,7 +502,12 @@ func (rw proxyRewriter) webSubtitleDeliveryURL(itemID, raw string) (*url.URL, bo
 	}
 	ref := rw.rewriteMediaReference(raw, false)
 	u, err := url.Parse(ref)
-	if err != nil || u.IsAbs() || u.Host != "" || !strings.HasPrefix(strings.ToLower(u.Path), "/videos/"+strings.ToLower(itemID)+"/") || !strings.Contains(strings.ToLower(u.Path), "/subtitles/") {
+	if err != nil || u.IsAbs() || u.Host != "" {
+		return nil, false
+	}
+	// Policy checks and the upstream request must refer to the same path.
+	path, valid := validateEscapedRequestPath(u.EscapedPath())
+	if !valid || !strings.HasPrefix(strings.ToLower(path), "/videos/"+strings.ToLower(itemID)+"/") || !strings.Contains(strings.ToLower(path), "/subtitles/") {
 		return nil, false
 	}
 	return u, true
@@ -525,6 +530,9 @@ func (s *Server) fetchWebSubtitle(ctx context.Context, rw proxyRewriter, itemID,
 		return nil, "", err
 	}
 	upstream, err := s.selectUpstreamSnapshot(ctx, runtime, http.MethodGet, u.Path, false)
+	if err == nil && upstream.endpointKey != captured.endpointKey {
+		return nil, "", subtitles.ErrRouteMismatch
+	}
 	if err != nil || !sameSubtitleBinding(upstream, captured) {
 		return nil, "", subtitles.ErrUnavailable
 	}

@@ -427,6 +427,42 @@ func cachedSubtitleFixture(t *testing.T) (*subtitleHarness, *http.Request, subti
 	return h, req, in
 }
 
+func TestWebSubtitleDeliveryUsesValidatedPaths(t *testing.T) {
+	rw := proxyRewriter{}
+	const prefix = "/Videos/item/source/Subtitles/"
+	for _, suffix := range []string{"../3/0/Stream.vtt", "%2e/3/0/Stream.vtt", "3%2f0/Stream.vtt", "3//0/Stream.vtt"} {
+		if _, ok := rw.webSubtitleDeliveryURL("item", prefix+suffix); ok {
+			t.Errorf("accepted ambiguous subtitle path %q", suffix)
+		}
+	}
+	const path = prefix + "3/0/Stream.vtt"
+	if u, ok := rw.webSubtitleDeliveryURL("item", path+"?format=vtt"); !ok || u.Path != path || u.Query().Get("format") != "vtt" {
+		t.Fatalf("valid delivery URL changed: %v", u)
+	}
+}
+
+func TestWebSubtitleRouteMismatchIsReported(t *testing.T) {
+	h := newSubtitleHarness(t, true, false)
+	h.store.mu.Lock()
+	h.store.UpstreamEndpoints["alternate"] = domain.UpstreamEndpoint{ID: "alternate", SourceID: "source", Key: "alternate", BaseURL: "http://127.0.0.1:1/emby", Enabled: true}
+	h.store.RouteRules = []routepolicy.Rule{{Method: http.MethodGet, Path: "/Videos/*", Target: "alternate", Enabled: true}}
+	h.store.mu.Unlock()
+	media := h.info(t, "web-token", h.cookie, "")
+	waitHarnessIdle(t, h)
+	if len(h.multiCaptions(t, []map[string]any{media})) != 0 || h.probes.Load() != 0 {
+		t.Fatal("a caption crossed the negotiated endpoint boundary")
+	}
+	s := h.manager.Snapshot()
+	if len(s.Jobs) != 1 || len(s.Jobs[0].Tracks) != 2 {
+		t.Fatalf("missing subtitle tracks: %+v", s)
+	}
+	for _, track := range s.Jobs[0].Tracks {
+		if track.Reason != "route_mismatch" {
+			t.Errorf("subtitle route conflict reported as %q", track.Reason)
+		}
+	}
+}
+
 func TestCachedWebSubtitleRechecksOriginalPolicyAndUpstreamBinding(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

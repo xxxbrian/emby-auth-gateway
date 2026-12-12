@@ -150,7 +150,7 @@ async function mockAPI(page: Page, opts: Options & { secondSource?: string } = {
       if (!opts.subtitles) return json(route, { enabled: false, boot_id: 'boot-qa', jobs: [], total_jobs: 0, next_cursor: '' });
       return json(route, {
         enabled: true, boot_id: 'boot-qa', workers: 1, active: 1, cache_bytes: 4096, cache_budget: 1 << 20, grants: 2,
-        pending_tracks: 2, ready_tracks: 1, total_jobs: 1, next_cursor: '',
+        pending_tracks: 3, ready_tracks: 1, total_jobs: 1, next_cursor: '',
         jobs: [
           {
             id: 'job-1', item_id: 'episode-6', source_id: 'source-a', source_name: 'The Signal · S01E06', source_size: 2 ** 31,
@@ -159,6 +159,7 @@ async function mockAPI(page: Page, opts: Options & { secondSource?: string } = {
               { index: 0, language: 'zh', name: 'Chinese', state: 'ready', format: 'vtt', bytes: 2048, cues: 640, reason: '' },
               { index: 1, language: 'en', name: 'English', state: 'unknown', format: '', bytes: 0, cues: 0, reason: '' },
               { index: 2, language: 'und', name: 'Comments', state: 'unavailable', format: 'vtt', bytes: 0, cues: 0, reason: 'cache_capacity_or_storage' },
+              { index: 3, language: 'es', name: 'Spanish', state: 'unavailable', bytes: 0, cues: 0, reason: 'route_mismatch' },
             ],
           },
         ],
@@ -475,8 +476,8 @@ test('subtitle preparation reports pending, ready and invalidated state', async 
   await open(page, '#/performance?tab=subtitles');
   // One status line covers the whole snapshot, and the source row counts only
   // what is actually prepared.
-  await expect(page.getByText('Subtitle tracks · 2 unprepared · 1 cached')).toBeVisible();
-  await expect(page.getByText('1/3 ready')).toBeVisible();
+  await expect(page.getByText('Subtitle tracks · 3 unprepared · 1 cached')).toBeVisible();
+  await expect(page.getByText('1/4 ready')).toBeVisible();
   await expect(page.getByText('Queued').first()).toBeVisible();
   // The details panel presents the same preparation state per track.
   await page.getByRole('button', { name: 'Subtitle details for The Signal · S01E06' }).click();
@@ -485,6 +486,7 @@ test('subtitle preparation reports pending, ready and invalidated state', async 
   await expect(sheet.getByText('Prepared and cached for delivery.')).toBeVisible();
   await expect(sheet.getByText('Hidden until preparation succeeds.')).toBeVisible();
   await expect(sheet.getByText('The subtitle cache is full or storage is unavailable.')).toBeVisible();
+  await expect(sheet.getByText(/subtitle and PlaybackInfo must use the same Emby endpoint/)).toBeVisible();
   expect(api.calls.some((c) => c.startsWith('GET /subtitles'))).toBeTruthy();
   expect(errors).toEqual([]);
 });
