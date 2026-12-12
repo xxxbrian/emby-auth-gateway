@@ -234,6 +234,7 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 	}
 	counts := newPageChildCounts()
 	aggregateMembership := filterPlayed || slices.ContainsFunc(pq.filters, func(filter personalFilter) bool { return filter.name == "IsResumable" })
+	sortByPlayedDate := slices.ContainsFunc(pq.sortBy, isPlayedDateSort)
 	var containers []map[string]any
 	var membership domain.PlaybackAggregates
 	paged, total, err := s.resolveCandidatePage(ex, pq.page, itemResolutionRequest{
@@ -261,7 +262,7 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 		var countCandidates []map[string]any
 		for _, entry := range eligible {
 			itemType, _ := stringField(entry.item, "Type")
-			if !aggregateMembership || !isPlaybackContainer(itemType) {
+			if !(aggregateMembership || sortByPlayedDate) || !isPlaybackContainer(itemType) {
 				continue
 			}
 			containers = append(containers, entry.item)
@@ -287,6 +288,17 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 			}
 			return !pq.matchesState(state)
 		})
+		if sortByPlayedDate {
+			// Sort before paging using the same episode dates shown in UserData.
+			for i := range resolved {
+				entry := &resolved[i]
+				entry.recency = stateRecency(*entry.state)
+				aggregate := aggregateForItem(entry.item, entry.state.ItemID, membership)
+				if aggregate != nil && aggregate.LastPlayedDate != nil {
+					entry.recency = *aggregate.LastPlayedDate
+				}
+			}
+		}
 		sortResolvedPersonalItems(resolved, pq)
 		return resolved, nil
 	})
@@ -1007,11 +1019,19 @@ func sortResolvedPersonalItems(items []resolvedItem, pq personalQuery) {
 	})
 }
 
-func compareResolvedPersonalItem(a, b resolvedItem, sortName string) int {
+func isPlayedDateSort(sortName string) bool {
 	switch strings.ToLower(sortName) {
-	case "dateplayed", "lastplayeddate":
-		return compareTime(stateRecency(*a.state), stateRecency(*b.state))
-	case "playcount":
+	case "dateplayed", "lastplayeddate", "seriesdateplayed":
+		return true
+	}
+	return false
+}
+
+func compareResolvedPersonalItem(a, b resolvedItem, sortName string) int {
+	if isPlayedDateSort(sortName) {
+		return compareTime(a.recency, b.recency)
+	}
+	if strings.EqualFold(sortName, "PlayCount") {
 		return compareInt(a.state.PlayCount, b.state.PlayCount)
 	}
 	if av, ok := float64Field(a.item, sortName); ok {
