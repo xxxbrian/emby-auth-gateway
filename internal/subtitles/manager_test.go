@@ -454,6 +454,133 @@ func TestSRTMissingBlankSeparatorKeepsBothCues(t *testing.T) {
 	}
 }
 
+// A font tag is presentation the Web client cannot use, so it is dropped and its
+// text stays. Case, attribute count and quoting, nesting, and an unpaired open or
+// close tag all behave alike: a font tag carries no state between lines.
+func TestSRTFontTagsAreStrippedKeepingText(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"documented", `<font color="red">red</font> Fish &amp; Chips`, `red Fish &amp; Chips`},
+		{"upper case", `<FONT COLOR="RED">red</FONT>`, `red`},
+		{"many attributes", `<font face="Arial" size="3" color=#ff0000>multi</font>`, `multi`},
+		{"bracket in attribute", `<font title="a>b">quoted</font>`, `quoted`},
+		{"no attributes", `a <font>b</font> c`, `a b c`},
+		{"nested", `<font color="red"><font size="2">deep</font></font>`, `deep`},
+		{"open only", `<font color="red">open`, `open`},
+		{"close only", `close</font>`, `close`},
+		{"spaced close", `<font color="red" >x</font >`, `x`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// A font tag opened on one line and closed on another keeps both its text lines
+// inside the same cue. A line that held nothing but markup is dropped rather
+// than written as an empty line, which would end the cue block early.
+func TestSRTFontTagAcrossLinesKeepsOneCue(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\n" +
+		"<font color=\"red\">\nline one\nline two\n</font>\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n<font size=\"2\">three</font>\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	want := "WEBVTT\n\n1\n00:00:01.000 --> 00:00:03.000\nline one\nline two\n\n" +
+		"2\n00:00:05.000 --> 00:00:07.000\nthree\n"
+	if got := string(data); got != want {
+		t.Fatalf("normalized output = %q, want %q", got, want)
+	}
+}
+
+// An HTML character reference is decoded exactly once and then escaped again, so
+// a decoded character can never become markup: an entity that spells a tag stays
+// visible text, and a doubled reference still shows one literal entity.
+func TestSRTEntitiesDecodeOnceAndStayLiteral(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"ampersand", `Fish &amp; Chips`, `Fish &amp; Chips`},
+		{"doubled", `&amp;amp;`, `&amp;amp;`},
+		{"tag entity", `&lt;font color="red"&gt;`, `&lt;font color="red"&gt;`},
+		{"emphasis entity", `&lt;b&gt;bold&lt;/b&gt;`, `&lt;b&gt;bold&lt;/b&gt;`},
+		{"quotes", `&#39;q&#39; &quot;d&quot;`, `'q' "d"`},
+		{"numeric", `&#x2014;`, "\u2014"},
+		{"unknown entity", `&bogus; &`, `&amp;bogus; &amp;`},
+		{"unterminated entity", `a &amp b`, `a &amp; b`},
+		{"ordinary words after ampersand", `&ampx &notit;`, `&amp;ampx &amp;notit;`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// Only the i, b and u emphasis tags WebVTT shares survive. A comparison, a lone
+// markup character, and any other tag are cue text and must be displayed.
+func TestSRTShowsUnknownMarkupLiterally(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"comparison", `1 < 2 & 3 > 2`, `1 &lt; 2 &amp; 3 &gt; 2`},
+		{"script", `<script>x</script>`, `&lt;script&gt;x&lt;/script&gt;`},
+		{"font prefix", `<font-size>t</font-size>`, `&lt;font-size&gt;t&lt;/font-size&gt;`},
+		{"class tag", `<c.yellow>t</c.yellow>`, `&lt;c.yellow&gt;t&lt;/c.yellow&gt;`},
+		{"bold attributes", `<b class="x">t`, `&lt;b class="x"&gt;t`},
+		{"brackets", `< >`, `&lt; &gt;`},
+		{"unterminated tag", `<font color="red>t`, `&lt;font color="red&gt;t`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// Malformed markup stays inside its own cue. An unterminated tag or attribute
+// quote is escaped as text instead of swallowing the rest of the document, and a
+// reference to a control character cannot insert the blank line that separates
+// cues.
+func TestSRTMalformedMarkupKeepsCueSegmentation(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\n<font color=\"red\nbroken\ntext\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n&#10;gap&#10;\n\n" +
+		"3\n00:00:09,000 --> 00:00:10,000\n<i>ok</i> &\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 3 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		`&lt;font color="red`, // unterminated tag and quote stay text
+		"broken\ntext\n", " gap \n", "<i>ok</i> &amp;\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Contains(body, `<font`) || strings.Contains(body, "&#10;") {
+		t.Fatalf("markup or a reference survived: %q", body)
+	}
+	// Each cue is one block: a single timing line followed by its payload.
+	blocks := strings.Split(strings.TrimPrefix(body, "WEBVTT\n\n"), "\n\n")
+	if len(blocks) != 3 {
+		t.Fatalf("blocks = %d, want 3: %q", len(blocks), body)
+	}
+	for i, block := range blocks {
+		lines := strings.Split(strings.TrimSuffix(block, "\n"), "\n")
+		timing := -1
+		for j, line := range lines {
+			if timingLine.MatchString(line) {
+				timing = j
+			}
+		}
+		if timing < 0 || timing+1 >= len(lines) || strings.TrimSpace(lines[timing+1]) == "" {
+			t.Fatalf("block %d is not a cue with payload: %q", i, block)
+		}
+	}
+}
+
 // WebVTT and ASS/SSA payloads are delivered unchanged: only SRT needs escaping.
 func TestWebVTTAndASSAreNotRewritten(t *testing.T) {
 	vtt := "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<i>kept</i> 1 < 2 & 3\n"
