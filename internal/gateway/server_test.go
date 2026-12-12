@@ -2545,6 +2545,47 @@ func TestPersonalStateWritesAreTerminatedAtGateway(t *testing.T) {
 	}
 }
 
+func TestWebPersonalDeleteAliasesStayLocal(t *testing.T) {
+	t.Parallel()
+	backend := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/emby/Users/backend-user/Items/movie" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writeTestJSON(w, map[string]any{"Id": "movie", "Type": "Movie", "Name": "Film"})
+	}
+	for _, tc := range []struct {
+		path                                string
+		wantPlayed, wantFavorite, wantLikes bool
+	}{
+		{"FavoriteItems/movie/Delete", true, false, true},
+		{"PlayedItems/movie/Delete", false, true, true},
+		{"Items/movie/Rating/Delete?Likes=true", true, true, false},
+		{"favoriteitems/movie/delete/", true, false, true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			likes := true
+			store := newPersonalTestStore(t, backend, domain.PlaybackState{
+				ItemID: "movie", ItemType: "Movie", Played: true, IsFavorite: true, Likes: &likes,
+			})
+			server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+			for range 2 {
+				resp := playbackLifecycleRequest(t, server, http.MethodPost, "/Users/gateway-user/"+tc.path, "", http.StatusOK)
+				var data map[string]any
+				decodeJSON(t, resp.Body, &data)
+				if data["Played"] != tc.wantPlayed || data["IsFavorite"] != tc.wantFavorite || (data["Likes"] != nil) != tc.wantLikes {
+					t.Fatalf("unexpected response: %v", data)
+				}
+				state, err := store.FindPlaybackState(t.Context(), "u1", "movie")
+				if err != nil || state.Played != tc.wantPlayed || state.IsFavorite != tc.wantFavorite || (state.Likes != nil) != tc.wantLikes {
+					t.Fatalf("persisted state = %+v, err = %v", state, err)
+				}
+			}
+		})
+	}
+}
+
 func TestHideFromResumeExcludesItemFromResumeWithoutClearingProgress(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
