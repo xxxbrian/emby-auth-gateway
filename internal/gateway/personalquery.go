@@ -393,6 +393,7 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 	estimateFromStates := pq.canEstimateNegativeTotal()
 	var usedCursor, leadingRecorded, directSkip bool
 	cursorUpstreamKey, cursorUpstreamTotal, lastUpstreamKey := "", -1, ""
+	var pageUpstream upstreamRequestSnapshot
 	knownExcluded := 0
 	var points []negativeScanCheckpoint
 	if pq.page.start > 0 {
@@ -439,6 +440,7 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 			}
 		}
 		lastUpstreamKey = upKey
+		pageUpstream = upstream
 		if hasTotal && upstreamTotal < 0 {
 			upstreamTotal = gotTotal
 		}
@@ -554,6 +556,14 @@ func (s *Server) writeNegativePersonalItems(ex *proxyExchange, pq personalQuery)
 	total := len(items)
 	if upstreamTotal >= 0 {
 		knownExcluded = max(knownExcluded, excluded)
+		// A partial scan can miss both played containers and individual items.
+		// Count their union under the same upstream scope as the page.
+		if len(items) == limit && backendStart < upstreamTotal && pq.canCountContainerExclusions() {
+			if confirmed, ok := s.confirmPlayedExclusions(ctx, ex.forUpstream(pageUpstream), states, pq, counts); ok {
+				knownExcluded = max(knownExcluded, confirmed)
+				estimateFromStates = false
+			}
+		}
 		total = upstreamTotal - knownExcluded
 		if estimateFromStates {
 			total = min(total, estimateNegativeTotal(upstreamTotal, states, pq, filterPlayed || filterResumable))
@@ -981,6 +991,133 @@ func estimateNegativeTotal(upstreamTotal int, states []domain.PlaybackState, pq 
 		return 0
 	}
 	return total
+}
+
+func (pq personalQuery) canCountContainerExclusions() bool {
+	if len(pq.filters) == 0 || strings.TrimSpace(firstQueryValueFold(pq.backend, "Ids")) != "" {
+		return false
+	}
+	for _, filter := range pq.filters {
+		if filter.name != "IsPlayed" || filter.want {
+			return false
+		}
+	}
+	return true
+}
+
+type playedCandidate struct {
+	kind     string
+	row      *domain.PlaybackState
+	episodes domain.PlaybackAggregate
+}
+
+// Episodes decide container membership when present, even if the container
+// itself has an older played flag. Fold the states already read for this page.
+func (pq personalQuery) playedCandidates(states []domain.PlaybackState) map[string]playedCandidate {
+	const maxCandidates = personalNegativeMaxFetches * personalIDBatchLimit
+	candidates := make(map[string]playedCandidate)
+	for i := range states {
+		state := &states[i]
+		if state.OrphanedAt != nil || state.ItemID == "" {
+			continue
+		}
+		if len(candidates) > maxCandidates {
+			return nil
+		}
+		if state.Played && pq.matchesCompleteKnownStateStructure(*state) {
+			candidate := candidates[state.ItemID]
+			candidate.kind, candidate.row = state.ItemType, state
+			candidates[state.ItemID] = candidate
+		}
+		if state.ItemType != "" && !strings.EqualFold(state.ItemType, "Episode") {
+			continue
+		}
+		for _, container := range [...]struct{ kind, id string }{{"Series", state.SeriesID}, {"Season", state.SeasonID}} {
+			if container.id == "" {
+				continue
+			}
+			if !pq.matchesCompleteKnownStateStructure(domain.PlaybackState{ItemID: container.id, ItemType: container.kind, SeriesID: state.SeriesID}) {
+				continue
+			}
+			candidate := candidates[container.id]
+			candidate.kind = container.kind
+			candidate.episodes = domain.AddPlaybackAggregate(candidate.episodes, *state)
+			candidates[container.id] = candidate
+		}
+	}
+	hasContainer := false
+	for id, candidate := range candidates {
+		if candidate.episodes.KnownItemCount > 0 && candidate.episodes.PlayedCount == 0 {
+			delete(candidates, id)
+			continue
+		}
+		hasContainer = hasContainer || isPlaybackContainer(candidate.kind)
+	}
+	if !hasContainer || len(candidates) > maxCandidates {
+		return nil
+	}
+	return candidates
+}
+
+// Resolve only possible exclusions. Never persist repairs or fetch individual
+// episode counts for this optional pass. A failed lookup leaves the page usable.
+func (s *Server) confirmPlayedExclusions(ctx context.Context, ex *proxyExchange, states []domain.PlaybackState, pq personalQuery, counts *pageChildCounts) (int, bool) {
+	candidates := pq.playedCandidates(states)
+	if len(candidates) == 0 {
+		return 0, false
+	}
+	// Bound the entire optional pass, including origins that stall partway
+	// through. Only completed batches contribute to the exclusion count.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	query := queryForBackendMembership(pq.backend)
+	query.Set("Fields", itemResolutionEvidence)
+	upstream := ex.upstream
+	now := time.Now().UTC()
+	excluded := 0
+	for ids := range slices.Chunk(slices.Sorted(maps.Keys(candidates)), personalIDBatchLimit) {
+		if ctx.Err() != nil {
+			break
+		}
+		requested := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			requested[id] = true
+		}
+		batch, err := s.fetchIDResolutionBatch(ctx, ex, upstream, query, ids)
+		if err != nil || batch.upstream.baseURL != upstream.baseURL || batch.upstream.userID != upstream.userID {
+			break
+		}
+		upstream = batch.upstream
+		batchExcluded := 0
+		for _, item := range batch.items {
+			id, _ := stringField(item, "Id")
+			if !requested[id] {
+				// An origin that ignores Ids cannot confirm query scope.
+				return excluded, true
+			}
+			delete(requested, id)
+			candidate := candidates[id]
+			if !pq.matchesResolvedPath(item) || !itemMatchesResolutionQuery(item, pq.raw) {
+				continue
+			}
+			if kind, _ := stringField(item, "Type"); candidate.kind != "" && !strings.EqualFold(kind, candidate.kind) {
+				continue
+			}
+			if candidate.episodes.KnownItemCount > 0 {
+				total := counts.episodeTotal(item)
+				if total > 0 && candidate.episodes.PlayedCount >= total {
+					batchExcluded++
+				}
+			} else if candidate.row != nil {
+				row := *candidate.row
+				if reconcileResolvedItem(&row, item, true, now) == resolutionKeep {
+					batchExcluded++
+				}
+			}
+		}
+		excluded += batchExcluded
+	}
+	return excluded, true
 }
 
 func (pq personalQuery) matchesCompleteKnownStateStructure(state domain.PlaybackState) bool {
