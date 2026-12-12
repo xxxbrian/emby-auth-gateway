@@ -25,7 +25,10 @@
     try {
       await api(`/users/${encodeURIComponent(user!.id)}/password`, { method: 'POST', body: { password } });
       toast('success', t('users.password_done', { name: user!.username }));
+      // The reset ends every device session, so both the session lists and the
+      // device counts rendered from the users directory are stale.
       void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
       onclose();
     } catch (err) {
       error = errorText(err);

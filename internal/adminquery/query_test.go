@@ -29,12 +29,12 @@ func newTestApp(t *testing.T) core.App {
 func TestListUsersEmpty(t *testing.T) {
 	app := newTestApp(t)
 	q := New(app, 2)
-	users, err := q.ListUsers(context.Background())
+	page, err := q.ListUsersPage(context.Background(), UserListFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(users) != 0 {
-		t.Fatalf("len=%d", len(users))
+	if len(page.Items) != 0 || page.Total != 0 || page.UserCount != 0 || page.ActiveCount != 0 || page.HasMore {
+		t.Fatalf("page=%+v", page)
 	}
 }
 
@@ -91,13 +91,13 @@ func TestListUsersAndSessionsUseBoundedLimits(t *testing.T) {
 	}
 	app := newTestApp(t)
 	q := New(app, 2)
-	if _, err := q.ListUsers(context.Background()); err != nil {
+	if _, err := q.ListUsersPage(context.Background(), UserListFilter{Limit: MaxListLimit + 100}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.ListSessions(context.Background(), ""); err != nil {
+	if _, err := q.ListSessionsPage(context.Background(), SessionListFilter{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.ListSessions(context.Background(), "missing-user"); err != nil {
+	if _, err := q.ListSessionsPage(context.Background(), SessionListFilter{UserID: "missing-user"}); err != nil {
 		t.Fatal(err)
 	}
 }

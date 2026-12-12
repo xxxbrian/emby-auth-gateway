@@ -477,11 +477,18 @@ func (s *Server) handleSessionReauth(e *core.RequestEvent) error {
 // --- read handlers ---
 
 func (s *Server) handleListUsers(e *core.RequestEvent) error {
-	users, err := s.cfg.Query.ListUsers(e.Request.Context())
+	q := e.Request.URL.Query()
+	limit, err := limitParam(e)
 	if err != nil {
-		return e.InternalServerError("list users failed", err)
+		return badRequest("invalid_request", "limit must be a positive integer")
 	}
-	return e.JSON(http.StatusOK, map[string]any{"items": users})
+	page, err := s.cfg.Query.ListUsersPage(e.Request.Context(), adminquery.UserListFilter{
+		Limit: limit, Cursor: q.Get("cursor"), Query: q.Get("q"),
+	})
+	if err != nil {
+		return err
+	}
+	return e.JSON(http.StatusOK, page)
 }
 
 func (s *Server) handleGetUser(e *core.RequestEvent) error {
@@ -494,12 +501,24 @@ func (s *Server) handleGetUser(e *core.RequestEvent) error {
 }
 
 func (s *Server) handleListSessions(e *core.RequestEvent) error {
-	userID := e.Request.URL.Query().Get("user_id")
-	items, err := s.cfg.Query.ListSessions(e.Request.Context(), userID)
+	q := e.Request.URL.Query()
+	limit, err := limitParam(e)
 	if err != nil {
-		return e.InternalServerError("list sessions failed", err)
+		return badRequest("invalid_request", "limit must be a positive integer")
 	}
-	return e.JSON(http.StatusOK, map[string]any{"items": items})
+	filter := adminquery.SessionListFilter{Limit: limit, Cursor: q.Get("cursor"), UserID: q.Get("user_id")}
+	if raw := q.Get("active"); raw != "" {
+		active, err := strconv.ParseBool(raw)
+		if err != nil {
+			return badRequest("invalid_request", "active must be true or false")
+		}
+		filter.Active = &active
+	}
+	page, err := s.cfg.Query.ListSessionsPage(e.Request.Context(), filter)
+	if err != nil {
+		return err
+	}
+	return e.JSON(http.StatusOK, page)
 }
 
 func (s *Server) activeTransfers() []adminTransfer {
