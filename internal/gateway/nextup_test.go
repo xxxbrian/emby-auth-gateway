@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func testSeriesEpisodes(count int) []any {
@@ -31,10 +33,10 @@ func testSeriesEpisodes(count int) []any {
 	return items
 }
 
-func seedPlayedEpisode(t *testing.T, store *MemoryStore, n int, complete bool) PlaybackState {
+func seedPlayedEpisode(t *testing.T, store *MemoryStore, n int, complete bool) domain.PlaybackState {
 	t.Helper()
 	playedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC).Add(time.Duration(n) * time.Hour)
-	state := PlaybackState{
+	state := domain.PlaybackState{
 		GatewayUserID:   "u1",
 		SyntheticUserID: "gateway-user",
 		ItemID:          "ep-" + strconv.Itoa(n),
@@ -418,7 +420,7 @@ func TestNextUpExplicitZeroIndexIsValidOrdering(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	playedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	if err := store.SavePlaybackState(context.Background(), PlaybackState{
+	if err := store.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID:   "u1",
 		SyntheticUserID: "gateway-user",
 		ItemID:          "ep-special",
@@ -461,7 +463,7 @@ func TestNextUpGlobalResolutionUsesOneBoundedBatch(t *testing.T) {
 	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
 	for i := 0; i < personalIDBatchLimit+5; i++ {
 		playedAt := now.Add(-time.Duration(i) * time.Minute)
-		_ = store.SavePlaybackState(context.Background(), PlaybackState{
+		_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{
 			GatewayUserID:   "u1",
 			SyntheticUserID: "gateway-user",
 			ItemID:          "item-" + strconv.Itoa(i),
@@ -673,7 +675,7 @@ func TestNextUpPagesLongSeries(t *testing.T) {
 }
 
 func TestMergeItemMetadataDoesNotWeakenFingerprint(t *testing.T) {
-	state := &PlaybackState{
+	state := &domain.PlaybackState{
 		ItemID:      "ep-9",
 		ItemName:    "Episode 9",
 		ItemType:    "Episode",
@@ -689,7 +691,7 @@ func TestMergeItemMetadataDoesNotWeakenFingerprint(t *testing.T) {
 	}
 
 	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	kept := &PlaybackState{ItemID: "ep-9", Fingerprint: "type=Episode|name=Episode 9|seriesid=show-1", ItemName: "Episode 9", ItemType: "Episode", SeriesID: "show-1"}
+	kept := &domain.PlaybackState{ItemID: "ep-9", Fingerprint: "type=Episode|name=Episode 9|seriesid=show-1", ItemName: "Episode 9", ItemType: "Episode", SeriesID: "show-1"}
 	if outcome := reconcileResolvedItem(kept, map[string]any{"Id": "ep-9", "Type": "Episode"}, true, now); outcome != resolutionKeep {
 		t.Fatalf("outcome = %v, want keep", outcome)
 	}
@@ -850,7 +852,7 @@ func TestNextUpDoesNotLookupCompleteSpecialsEpisode(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	playedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	if err := store.SavePlaybackState(context.Background(), PlaybackState{
+	if err := store.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID:     "u1",
 		SyntheticUserID:   "gateway-user",
 		ItemID:            "ep-special",

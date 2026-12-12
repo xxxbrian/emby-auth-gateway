@@ -152,7 +152,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	cfg.FFmpegPath = path
 	version, decoders, err := checkFFmpeg(ctx, path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrExecutableUnavailable, err)
 	}
 	if cfg.CacheDir == "" {
 		return nil, fmt.Errorf("audio cache directory is required")

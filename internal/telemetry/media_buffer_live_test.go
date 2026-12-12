@@ -181,11 +181,10 @@ func TestMediaBufferRegistryMixedOperationsWaitForCompaction(t *testing.T) {
 			compacted := make(chan int, 1)
 			go func() { compacted <- r.CompactTerminal() }()
 			<-blocker.entered
-			started := make(chan struct{}, 4)
-			done := make(chan string, 4)
+			started := make(chan struct{}, 3)
+			done := make(chan string, 3)
 			go func() { started <- struct{}{}; _ = r.Page(0, 50); done <- "page" }()
 			go func() { started <- struct{}{}; _, _ = r.Detail(uint64(n)); done <- "detail" }()
-			go func() { started <- struct{}{}; _ = r.Aggregate(uint32(n)); done <- "aggregate" }()
 			go func() {
 				started <- struct{}{}
 				if !r.Register(&testMediaBufferLiveState{id: uint64(n + 1)}) {
@@ -194,7 +193,7 @@ func TestMediaBufferRegistryMixedOperationsWaitForCompaction(t *testing.T) {
 				}
 				done <- "registration"
 			}()
-			for i := 0; i < 4; i++ {
+			for i := 0; i < 3; i++ {
 				<-started
 			}
 			select {
@@ -206,57 +205,16 @@ func TestMediaBufferRegistryMixedOperationsWaitForCompaction(t *testing.T) {
 			if removed := <-compacted; removed != 1 {
 				t.Fatalf("removed=%d", removed)
 			}
-			seen := make(map[string]bool, 4)
-			for i := 0; i < 4; i++ {
+			seen := make(map[string]bool, 3)
+			for i := 0; i < 3; i++ {
 				seen[<-done] = true
 			}
-			for _, operation := range []string{"page", "detail", "aggregate", "registration"} {
+			for _, operation := range []string{"page", "detail", "registration"} {
 				if !seen[operation] {
 					t.Fatalf("missing completed operation %q: %v", operation, seen)
 				}
 			}
 		})
-	}
-}
-
-func TestMediaBufferLiveRegistryNAnchoredAggregateBarriers(t *testing.T) {
-	r := newMediaBufferLiveRegistry("boot")
-	first := &testMediaBufferLiveState{id: 1, snapshot: MediaBufferLiveSnapshot{QueuedBytes: 10, WritingBytes: 2}}
-	second := &testMediaBufferLiveState{id: 2, snapshot: MediaBufferLiveSnapshot{QueuedBytes: 20, WritingBytes: 4}}
-	if !r.Register(first) {
-		t.Fatal("register first")
-	}
-
-	// N=0 anchors before a newer registration; the row remains detail-visible.
-	zero := r.Aggregate(0)
-	if zero.ObservedActiveRequests != 0 || zero.UnobservedActiveRequests != 0 || zero.QueuedBytes != 0 {
-		t.Fatalf("N=0 aggregate=%+v", zero)
-	}
-	if _, ok := r.Detail(1); !ok {
-		t.Fatal("N=0 extra row not detail-visible")
-	}
-
-	if !r.Register(second) {
-		t.Fatal("register second")
-	}
-	one := r.Aggregate(1)
-	if one.ObservedActiveRequests != 1 || one.UnobservedActiveRequests != 0 || one.QueuedBytes != 10 {
-		t.Fatalf("first-N aggregate=%+v", one)
-	}
-	if _, ok := r.Detail(2); !ok {
-		t.Fatal("row beyond N not detail-visible")
-	}
-	two := r.Aggregate(2)
-	if two.ObservedActiveRequests != 2 || two.UnobservedActiveRequests != 0 || two.QueuedBytes != 30 {
-		t.Fatalf("next-cycle convergence=%+v", two)
-	}
-
-	// Completion between controller and live scans leaves an exact non-negative gap.
-	first.snapshot.Terminal = true
-	second.snapshot.Terminal = true
-	missing := r.Aggregate(2)
-	if missing.ObservedActiveRequests != 0 || missing.UnobservedActiveRequests != 2 || missing.Completeness != MediaBufferObservationLimited {
-		t.Fatalf("N>0 zero observed=%+v", missing)
 	}
 }
 
@@ -291,14 +249,6 @@ func BenchmarkMediaBufferLiveRegistry(b *testing.B) {
 				if !r.Register(state) {
 					b.Fatal("registration dropped")
 				}
-			}
-		})
-		b.Run(fmt.Sprintf("N=%d/Aggregate", n), func(b *testing.B) {
-			r := benchmarkMediaBufferRegistry(n)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				_ = r.Aggregate(uint32(n))
 			}
 		})
 		b.Run(fmt.Sprintf("N=%d/PageDetail", n), func(b *testing.B) {
@@ -353,18 +303,17 @@ func BenchmarkMediaBufferLiveRegistry(b *testing.B) {
 				compacted := make(chan int, 1)
 				go func() { compacted <- r.CompactTerminal() }()
 				<-blocker.entered
-				started := make(chan struct{}, 4)
-				done := make(chan struct{}, 4)
+				started := make(chan struct{}, 3)
+				done := make(chan struct{}, 3)
 				b.StartTimer()
 				go func() { started <- struct{}{}; _ = r.Page(0, 50); done <- struct{}{} }()
 				go func() { started <- struct{}{}; _, _ = r.Detail(uint64(n)); done <- struct{}{} }()
-				go func() { started <- struct{}{}; _ = r.Aggregate(uint32(n)); done <- struct{}{} }()
 				go func() {
 					started <- struct{}{}
 					_ = r.Register(&testMediaBufferLiveState{id: uint64(n + 1)})
 					done <- struct{}{}
 				}()
-				for operation := 0; operation < 4; operation++ {
+				for operation := 0; operation < 3; operation++ {
 					<-started
 				}
 				runtime.Gosched()

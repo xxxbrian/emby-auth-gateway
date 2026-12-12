@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/subtitles"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 	"github.com/xxxbrian/emby-auth-gateway/internal/webcontext"
@@ -23,7 +24,7 @@ type audioBindingStore struct {
 	loaded chan struct{}
 }
 
-func (s *audioBindingStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*UpstreamRuntime, error) {
+func (s *audioBindingStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*domain.UpstreamRuntime, error) {
 	select {
 	case s.loaded <- struct{}{}:
 	default:

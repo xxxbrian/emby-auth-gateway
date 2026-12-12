@@ -394,6 +394,205 @@ func TestSRTTimingLinesAreNormalizedOnEveryCue(t *testing.T) {
 	}
 }
 
+// SRT documents keep their emphasis tags and escape every other markup
+// character, across more than one cue, with timing and settings preserved.
+// WebVTT tag names are lowercase, so mixed-case SRT tags are rewritten in that
+// spelling: the Emby Web overlay parser and VTTCue.getCueAsHTML only build
+// emphasis for lowercase tags.
+func TestSRTNormalizationEscapesLiteralMarkup(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000 position:50%\n<I>Italic</I> <B>bold</B> <U>under</U> 1 < 2 & 3 > 2 <script>x</script>\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n<i>Up</i> A & B < C > D\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		"<i>Italic</i>", "<b>bold</b>", "<u>under</u>",
+		"1 &lt; 2 &amp; 3 &gt; 2", "&lt;script&gt;x&lt;/script&gt;",
+		"A &amp; B &lt; C &gt; D",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	for _, absent := range []string{"<script>", "1 < 2", "<I>", "</I>", "<B>", "</B>", "<U>", "</U>"} {
+		if strings.Contains(body, absent) {
+			t.Fatalf("unexpected %q in %q", absent, body)
+		}
+	}
+	// Timing converts to WebVTT decimals and keeps the cue settings verbatim.
+	if !strings.Contains(body, "00:00:01.000 --> 00:00:03.000 position:50%") {
+		t.Fatalf("timing or settings changed: %q", body)
+	}
+	if !strings.Contains(body, "00:00:05.000 --> 00:00:07.000") {
+		t.Fatalf("second cue timing changed: %q", body)
+	}
+}
+
+// A source that omits the blank separator between cues still yields both cues:
+// a recognizable timing line ends the payload instead of being escaped as text.
+func TestSRTMissingBlankSeparatorKeepsBothCues(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\nFirst cue <i>one</i>\n" +
+		"2\n00:00:05,000 --> 00:00:07,000 align:start position:10%\nSecond cue \u00e9\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		"00:00:01.000 --> 00:00:03.000", "First cue <i>one</i>",
+		// The second timing line survives intact, with its trailing settings.
+		"00:00:05.000 --> 00:00:07.000 align:start position:10%", "Second cue \u00e9",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Count(body, "-->") != 2 {
+		t.Fatalf("a timing arrow was rewritten: %q", body)
+	}
+}
+
+// A font tag is presentation the Web client cannot use, so it is dropped and its
+// text stays. Case, attribute count and quoting, nesting, and an unpaired open or
+// close tag all behave alike: a font tag carries no state between lines.
+func TestSRTFontTagsAreStrippedKeepingText(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"documented", `<font color="red">red</font> Fish &amp; Chips`, `red Fish &amp; Chips`},
+		{"upper case", `<FONT COLOR="RED">red</FONT>`, `red`},
+		{"many attributes", `<font face="Arial" size="3" color=#ff0000>multi</font>`, `multi`},
+		{"bracket in attribute", `<font title="a>b">quoted</font>`, `quoted`},
+		{"no attributes", `a <font>b</font> c`, `a b c`},
+		{"nested", `<font color="red"><font size="2">deep</font></font>`, `deep`},
+		{"open only", `<font color="red">open`, `open`},
+		{"close only", `close</font>`, `close`},
+		{"spaced close", `<font color="red" >x</font >`, `x`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// A font tag opened on one line and closed on another keeps both its text lines
+// inside the same cue. A line that held nothing but markup is dropped rather
+// than written as an empty line, which would end the cue block early.
+func TestSRTFontTagAcrossLinesKeepsOneCue(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\n" +
+		"<font color=\"red\">\nline one\nline two\n</font>\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n<font size=\"2\">three</font>\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 2 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	want := "WEBVTT\n\n1\n00:00:01.000 --> 00:00:03.000\nline one\nline two\n\n" +
+		"2\n00:00:05.000 --> 00:00:07.000\nthree\n"
+	if got := string(data); got != want {
+		t.Fatalf("normalized output = %q, want %q", got, want)
+	}
+}
+
+// An HTML character reference is decoded exactly once and then escaped again, so
+// a decoded character can never become markup: an entity that spells a tag stays
+// visible text, and a doubled reference still shows one literal entity.
+func TestSRTEntitiesDecodeOnceAndStayLiteral(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"ampersand", `Fish &amp; Chips`, `Fish &amp; Chips`},
+		{"doubled", `&amp;amp;`, `&amp;amp;`},
+		{"tag entity", `&lt;font color="red"&gt;`, `&lt;font color="red"&gt;`},
+		{"emphasis entity", `&lt;b&gt;bold&lt;/b&gt;`, `&lt;b&gt;bold&lt;/b&gt;`},
+		{"quotes", `&#39;q&#39; &quot;d&quot;`, `'q' "d"`},
+		{"numeric", `&#x2014;`, "\u2014"},
+		{"unknown entity", `&bogus; &`, `&amp;bogus; &amp;`},
+		{"unterminated entity", `a &amp b`, `a &amp; b`},
+		{"ordinary words after ampersand", `&ampx &notit;`, `&amp;ampx &amp;notit;`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// Only the i, b and u emphasis tags WebVTT shares survive. A comparison, a lone
+// markup character, and any other tag are cue text and must be displayed.
+func TestSRTShowsUnknownMarkupLiterally(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"comparison", `1 < 2 & 3 > 2`, `1 &lt; 2 &amp; 3 &gt; 2`},
+		{"script", `<script>x</script>`, `&lt;script&gt;x&lt;/script&gt;`},
+		{"font prefix", `<font-size>t</font-size>`, `&lt;font-size&gt;t&lt;/font-size&gt;`},
+		{"class tag", `<c.yellow>t</c.yellow>`, `&lt;c.yellow&gt;t&lt;/c.yellow&gt;`},
+		{"bold attributes", `<b class="x">t`, `&lt;b class="x"&gt;t`},
+		{"brackets", `< >`, `&lt; &gt;`},
+		{"unterminated tag", `<font color="red>t`, `&lt;font color="red&gt;t`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := escapeSRTCueText(tc.in); got != tc.want {
+				t.Fatalf("escape(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// Malformed markup stays inside its own cue. An unterminated tag or attribute
+// quote is escaped as text instead of swallowing the rest of the document, and a
+// reference to a control character cannot insert the blank line that separates
+// cues.
+func TestSRTMalformedMarkupKeepsCueSegmentation(t *testing.T) {
+	source := "1\n00:00:01,000 --> 00:00:03,000\n<font color=\"red\nbroken\ntext\n\n" +
+		"2\n00:00:05,000 --> 00:00:07,000\n&#10;gap&#10;\n\n" +
+		"3\n00:00:09,000 --> 00:00:10,000\n<i>ok</i> &\n"
+	data, format, cues, err := normalizeText([]byte(source), "srt")
+	if err != nil || format != "vtt" || cues != 3 {
+		t.Fatalf("normalized: format=%q cues=%d err=%v", format, cues, err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		`&lt;font color="red`, // unterminated tag and quote stay text
+		"broken\ntext\n", " gap \n", "<i>ok</i> &amp;\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Contains(body, `<font`) || strings.Contains(body, "&#10;") {
+		t.Fatalf("markup or a reference survived: %q", body)
+	}
+	// Each cue is one block: a single timing line followed by its payload.
+	blocks := strings.Split(strings.TrimPrefix(body, "WEBVTT\n\n"), "\n\n")
+	if len(blocks) != 3 {
+		t.Fatalf("blocks = %d, want 3: %q", len(blocks), body)
+	}
+	for i, block := range blocks {
+		lines := strings.Split(strings.TrimSuffix(block, "\n"), "\n")
+		timing := -1
+		for j, line := range lines {
+			if timingLine.MatchString(line) {
+				timing = j
+			}
+		}
+		if timing < 0 || timing+1 >= len(lines) || strings.TrimSpace(lines[timing+1]) == "" {
+			t.Fatalf("block %d is not a cue with payload: %q", i, block)
+		}
+	}
+}
+
+// WebVTT and ASS/SSA payloads are delivered unchanged: only SRT needs escaping.
+func TestWebVTTAndASSAreNotRewritten(t *testing.T) {
+	vtt := "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n<i>kept</i> 1 < 2 & 3\n"
+	if data, format, _, err := normalizeText([]byte(vtt), "vtt"); err != nil || format != "vtt" || !strings.Contains(string(data), "<i>kept</i> 1 < 2 & 3") {
+		t.Fatalf("vtt rewritten: %q err=%v", data, err)
+	}
+	ass := "[Script Info]\nTitle: T\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}x{\\i0}\n"
+	if data, format, _, err := normalizeText([]byte(ass), "ass"); err != nil || format != "ass" || !strings.Contains(string(data), "{\\i1}x{\\i0}") {
+		t.Fatalf("ass rewritten: %q err=%v", data, err)
+	}
+}
+
 func TestProbeBatchPrioritizesSelectedAndExternalTracks(t *testing.T) {
 	m := newManager(t, Config{})
 	in := input()

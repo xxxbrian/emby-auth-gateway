@@ -18,7 +18,7 @@ func TestTranscodingReferenceAcrossPlaybackReports(t *testing.T) {
 	const session, item = "token-hash", "item-1"
 	report := func(eventName, playSessionID string) {
 		r.handle(observe.Event{
-			Kind: observe.KindPlayback, Outcome: observe.OutcomeOK, RouteClass: observe.RoutePlayback, At: r.now(),
+			Kind: observe.KindPlayback, Outcome: observe.OutcomeOK, At: r.now(),
 			SessionID: session, UserID: "u1", Username: "alice", Device: "web", ItemID: item, PlaybackEvent: eventName, PlaySessionID: playSessionID,
 		})
 	}

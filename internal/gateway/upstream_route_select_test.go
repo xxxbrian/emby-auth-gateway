@@ -12,22 +12,25 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
+	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 )
 
 // testRuntimeWithEndpoints builds a managed runtime with a default endpoint
 // and an extra enabled endpoint.
-func testRuntimeWithEndpoints(defaultURL, extraURL string) *UpstreamRuntime {
+func testRuntimeWithEndpoints(defaultURL, extraURL string) *domain.UpstreamRuntime {
 	now := time.Now().UTC()
-	return &UpstreamRuntime{
-		Source: UpstreamSource{
+	return &domain.UpstreamRuntime{
+		Source: domain.UpstreamSource{
 			ID: "source", Key: "default", ServerID: "server",
 			BackendUsername: "backend", BackendPassword: "password",
 			BackendUserID: "user", BackendToken: "token",
 			AuthGenerationID: "generation",
-			ClientIdentity:   BackendClientIdentity{UserAgent: "agent", Client: "client", Device: "device", DeviceID: "device-id", Version: "1"},
+			ClientIdentity:   domain.BackendClientIdentity{UserAgent: "agent", Client: "client", Device: "device", DeviceID: "device-id", Version: "1"},
 			TokenUpdatedAt:   &now, LastLoginAt: &now,
 		},
-		Endpoints: UpstreamEndpoints{
+		Endpoints: domain.UpstreamEndpoints{
 			{ID: "ep-default", SourceID: "source", Key: "primary", BaseURL: defaultURL, Enabled: true, Default: true},
 			{ID: "ep-ws", SourceID: "source", Key: "cf", BaseURL: extraURL, Enabled: true},
 		},
@@ -40,7 +43,7 @@ func TestSelectUpstreamSnapshotRoutesWebSocketToEndpointKey(t *testing.T) {
 	store.UpstreamSources["source"] = runtime.Source
 	store.UpstreamEndpoints["primary"] = runtime.Endpoints[0]
 	store.UpstreamEndpoints["cf"] = runtime.Endpoints[1]
-	store.RouteRules = []RouteRule{
+	store.RouteRules = []routepolicy.Rule{
 		{ID: "r1", Method: "", Path: "/socket", Transport: "websocket", Target: "cf", Priority: 10, Enabled: true},
 	}
 	server := NewServer(Config{}, store)
@@ -71,7 +74,7 @@ func TestSelectUpstreamSnapshotDefaultsWhenNoRuleMatches(t *testing.T) {
 	store.UpstreamSources["source"] = runtime.Source
 	store.UpstreamEndpoints["primary"] = runtime.Endpoints[0]
 	store.UpstreamEndpoints["cf"] = runtime.Endpoints[1]
-	store.RouteRules = []RouteRule{
+	store.RouteRules = []routepolicy.Rule{
 		{ID: "r1", Method: "GET", Path: "/socket", Transport: "websocket", Target: "cf", Priority: 10, Enabled: true},
 	}
 	server := NewServer(Config{}, store)
@@ -94,8 +97,8 @@ func TestGatewayKeepsOrdinaryRequestsOnHTTP(t *testing.T) {
 	t.Parallel()
 	store := testStore("http://backend.test/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://socket.test/emby", Enabled: true}
-	store.RouteRules = []RouteRule{{ID: "r1", Path: "/*", Transport: "websocket", Target: "cf", Enabled: true}}
+	store.UpstreamEndpoints["cf"] = domain.UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://socket.test/emby", Enabled: true}
+	store.RouteRules = []routepolicy.Rule{{ID: "r1", Path: "/*", Transport: "websocket", Target: "cf", Enabled: true}}
 	for _, tt := range []struct{ method, path, upgrade string }{
 		{http.MethodGet, "/fixture", "websocket"},
 		{http.MethodPost, "/socket", "websocket"},
@@ -138,7 +141,7 @@ func TestSelectUpstreamSnapshotRuleTargetMissingFallsBackToDefault(t *testing.T)
 	store.UpstreamSources["source"] = runtime.Source
 	store.UpstreamEndpoints["primary"] = runtime.Endpoints[0]
 	// Drop the cf endpoint so the rule target is unavailable.
-	store.RouteRules = []RouteRule{
+	store.RouteRules = []routepolicy.Rule{
 		{ID: "r1", Method: "", Path: "/socket", Transport: "websocket", Target: "missing", Priority: 10, Enabled: true},
 	}
 	server := NewServer(Config{}, store)
@@ -209,15 +212,15 @@ func TestGatewayWebSocketRoutesToRuleEndpointEndToEnd(t *testing.T) {
 	defer cdn.Close()
 
 	store := NewMemoryStore()
-	store.Users["u1"] = MemoryUser{GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
+	store.Users["u1"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
 	configureTestUpstream(store, defaultBackend.URL+"/emby")
 	source := store.UpstreamSources["source"]
 	source.BackendToken = backendToken
 	source.BackendUserID = backendUserID
 	source.ServerID = "backend-server-id"
 	store.UpstreamSources["source"] = source
-	store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: cdn.URL + "/emby", Enabled: true, Default: false}
-	store.RouteRules = []RouteRule{
+	store.UpstreamEndpoints["cf"] = domain.UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: cdn.URL + "/emby", Enabled: true, Default: false}
+	store.RouteRules = []routepolicy.Rule{
 		{ID: "r-ws", Method: "", Path: "/embywebsocket", Transport: "websocket", Target: "cf", Priority: 100, Enabled: true},
 	}
 
@@ -308,7 +311,7 @@ func TestRefreshAfterUnauthorizedDoesNotRotateWhenOnlyRoutedEndpoint401s(t *test
 	defer cdn.Close()
 
 	store := NewMemoryStore()
-	store.Users["u1"] = MemoryUser{GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: "g1", Enabled: true}, Password: "alice-pass"}
+	store.Users["u1"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: "g1", Enabled: true}, Password: "alice-pass"}
 	configureTestUpstream(store, defaultBackend.URL+"/emby")
 	source := store.UpstreamSources["source"]
 	source.BackendToken = "original-token"
@@ -316,9 +319,9 @@ func TestRefreshAfterUnauthorizedDoesNotRotateWhenOnlyRoutedEndpoint401s(t *test
 	source.ServerID = "backend-server-id"
 	source.AuthGenerationID = "gen-1"
 	store.UpstreamSources["source"] = source
-	store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: cdn.URL + "/emby", Enabled: true, Default: false}
+	store.UpstreamEndpoints["cf"] = domain.UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: cdn.URL + "/emby", Enabled: true, Default: false}
 	// Wire the source client identity token used by rewriteRequestHeaders.
-	store.RouteRules = []RouteRule{
+	store.RouteRules = []routepolicy.Rule{
 		{ID: "r-ws", Method: "", Path: "/embywebsocket", Transport: "websocket", Target: "cf", Priority: 100, Enabled: true},
 	}
 
@@ -437,7 +440,7 @@ func TestRoutedWebSocketRetriesWithRefreshedToken(t *testing.T) {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	store := testStore("http://primary.test")
-	store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://routed.test", Enabled: true}
+	store.UpstreamEndpoints["cf"] = domain.UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://routed.test", Enabled: true}
 	server := NewServer(Config{HTTPClient: client}, store)
 	runtime, err := store.LoadDefaultUpstreamRuntime(t.Context())
 	if err != nil {
@@ -487,7 +490,7 @@ func TestRefreshAfterUnauthorizedValidatesReplacementOnRoutedEndpoint(t *testing
 				return &http.Response{StatusCode: code, Body: http.NoBody}, nil
 			})}
 			store := testStore("http://primary.test")
-			store.UpstreamEndpoints["cf"] = UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://routed.test", Enabled: true}
+			store.UpstreamEndpoints["cf"] = domain.UpstreamEndpoint{ID: "cf", SourceID: "source", Key: "cf", BaseURL: "http://routed.test", Enabled: true}
 			runtime, err := store.LoadDefaultUpstreamRuntime(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -496,7 +499,7 @@ func TestRefreshAfterUnauthorizedValidatesReplacementOnRoutedEndpoint(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.CompareAndSwapUpstreamAuth(t.Context(), UpstreamAuthUpdate{
+			if err := store.CompareAndSwapUpstreamAuth(t.Context(), domain.UpstreamAuthUpdate{
 				SourceID: "source", ExpectedGenerationID: runtime.Source.AuthGenerationID,
 				GenerationID: "replacement-generation", DeviceID: "replacement-device",
 				BackendUserID: "backend-user", BackendToken: "replacement", AuthenticatedAt: time.Now(),

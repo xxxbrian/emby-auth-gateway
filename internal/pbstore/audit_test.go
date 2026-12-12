@@ -9,15 +9,15 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestAuditQueueBatchesAndCoalescesUnderPressure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		batches, release := make(chan []gateway.AuditLog, 2), make(chan struct{})
+		batches, release := make(chan []domain.AuditLog, 2), make(chan struct{})
 		var reported auditDrops
 		queue := auditQueue{
-			write: func(_ context.Context, entries []gateway.AuditLog) error {
+			write: func(_ context.Context, entries []domain.AuditLog) error {
 				batches <- entries
 				if entries[0].Event == "login_success" {
 					<-release
@@ -27,10 +27,10 @@ func TestAuditQueueBatchesAndCoalescesUnderPressure(t *testing.T) {
 			},
 			report: reported.add,
 		}
-		queue.enqueue(gateway.AuditLog{Event: "login_success", GatewayUserID: "fixture"})
+		queue.enqueue(domain.AuditLog{Event: "login_success", GatewayUserID: "fixture"})
 		<-batches
-		denial := gateway.AuditLog{Event: "login_failure", RemoteIP: "192.0.2.1", Path: "/Fixture", Message: "fixture denied", Status: 401}
-		variants := []gateway.AuditLog{denial, denial, denial, denial, denial, denial, denial, denial}
+		denial := domain.AuditLog{Event: "login_failure", RemoteIP: "192.0.2.1", Path: "/Fixture", Message: "fixture denied", Status: 401}
+		variants := []domain.AuditLog{denial, denial, denial, denial, denial, denial, denial, denial}
 		variants[1].RemoteIP = "192.0.2.2"
 		variants[2].Event = "path_policy_error"
 		variants[3].Status = 500
@@ -41,10 +41,10 @@ func TestAuditQueueBatchesAndCoalescesUnderPressure(t *testing.T) {
 			queue.enqueue(entry)
 		}
 		for index := range auditQueueCapacity - len(variants) {
-			queue.enqueue(gateway.AuditLog{Event: denial.Event, RemoteIP: denial.RemoteIP, Path: fmt.Sprintf("/Fixture/%d", index)})
+			queue.enqueue(domain.AuditLog{Event: denial.Event, RemoteIP: denial.RemoteIP, Path: fmt.Sprintf("/Fixture/%d", index)})
 		}
 		queue.enqueue(denial)
-		queue.enqueue(gateway.AuditLog{Event: "overflow"})
+		queue.enqueue(domain.AuditLog{Event: "overflow"})
 		close(release)
 		queue.close(t.Context())
 		time.Sleep(auditFlushInterval)
@@ -65,7 +65,7 @@ func TestAuditQueueReportsDeadlineAndLateDrops(t *testing.T) {
 		started, releaseWrite, releaseReport := make(chan struct{}, 2), make(chan struct{}), make(chan struct{})
 		drops := make(chan auditDrops, 12)
 		queue := auditQueue{
-			write: func(ctx context.Context, _ []gateway.AuditLog) error {
+			write: func(ctx context.Context, _ []domain.AuditLog) error {
 				started <- struct{}{}
 				<-releaseWrite
 				return ctx.Err()
@@ -75,10 +75,10 @@ func TestAuditQueueReportsDeadlineAndLateDrops(t *testing.T) {
 				<-releaseReport
 			},
 		}
-		queue.enqueue(gateway.AuditLog{Event: "first batch"})
+		queue.enqueue(domain.AuditLog{Event: "first batch"})
 		<-started
 		for range 3 {
-			queue.enqueue(gateway.AuditLog{Event: "pending batch"})
+			queue.enqueue(domain.AuditLog{Event: "pending batch"})
 		}
 		closeCtx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 		defer cancel()
@@ -94,7 +94,7 @@ func TestAuditQueueReportsDeadlineAndLateDrops(t *testing.T) {
 		close(releaseWrite)
 		<-queue.done
 		for range 8 {
-			queue.enqueue(gateway.AuditLog{Event: "after close"})
+			queue.enqueue(domain.AuditLog{Event: "after close"})
 		}
 		time.Sleep(2 * auditFlushInterval)
 		synctest.Wait()

@@ -355,6 +355,23 @@ func TestUserMediaUnverifiedSourceReadsUnavailable(t *testing.T) {
 		t.Fatalf("failed initial lookup misclassified: %+v", row)
 	}
 
+	// An empty catalogue proves absence only while its source is verified.
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "missing"},
+		{context.DeadlineExceeded, "unavailable"},
+		{context.Canceled, "unavailable"},
+	} {
+		reader := &probeMediaReader{empty: true, at: 4, err: tc.err}
+		h, cookie, userID := mountUserMedia(t, reader)
+		row := readUserMediaRow(t, h, cookie, userID, "resume")
+		if reader.calls != 4 || row.SourceRef != "" || row.MetadataStatus != tc.want {
+			t.Fatalf("final lookup %v after %d reads: got %+v, want %s", tc.err, reader.calls, row, tc.want)
+		}
+	}
+
 	probe := &probeMediaReader{at: 3}
 	app := newTestApp(t)
 	h, cookie = mountUserMediaServer(t, app, probe)
@@ -372,21 +389,27 @@ func TestUserMediaUnverifiedSourceReadsUnavailable(t *testing.T) {
 	}
 }
 
-// probeMediaReader scripts source lookups: err fails every lookup, and the
-// lookup numbered at cancels the request context. The catalogue read itself
-// stays fetchable, so cancellation at call 3 — the lookup closing the
-// catalogue read — leaves only the final recheck inside the cancelled chain.
+// The handler checks the source around a catalogue read that also verifies
+// the source twice. Call 3 closes the catalogue read, call 4 closes the page.
 type probeMediaReader struct {
 	flipMediaReader
 	cancel context.CancelFunc
 	err    error
+	empty  bool
 	at     int
 	calls  int
 }
 
+func (p *probeMediaReader) AdminMediaItems(ctx context.Context, source string, ids []string, detail bool) ([]byte, int, error) {
+	if p.empty {
+		return []byte(`{"Items":[]}`), http.StatusOK, nil
+	}
+	return p.flipMediaReader.AdminMediaItems(ctx, source, ids, detail)
+}
+
 func (p *probeMediaReader) AdminMediaSourceRef(ctx context.Context) (string, error) {
 	p.calls++
-	if p.err != nil {
+	if p.err != nil && (p.at == 0 || p.calls == p.at) {
 		return "", p.err
 	}
 	if p.calls == p.at && p.cancel != nil {

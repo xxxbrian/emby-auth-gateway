@@ -68,6 +68,7 @@ type routeEntry struct {
 	pattern       string // "/"-separated: literal (case-insensitive), "=literal" (exact case), or "*"
 	public        bool
 	itemSeg       int8 // >0 copies segments[itemSeg] into route.itemID
+	deleteAlias   bool // Emby Web posts to a /Delete suffix in place of HTTP DELETE.
 	playbackEvent string
 	match         func(*http.Request, proxyRoute) bool
 	handle        func(*Server, *proxyExchange) bool
@@ -116,6 +117,9 @@ var gatewayRoutes = []routeEntry{
 	{kind: routePlayedItem, stage: routeStagePersonal, methods: "POST|DELETE", pattern: "Users/*/PlayedItems/*", itemSeg: 3, handle: (*Server).handlePersonalStateWrite},
 	{kind: routeFavoriteItem, stage: routeStagePersonal, methods: "POST|DELETE", pattern: "Users/*/FavoriteItems/*", itemSeg: 3, handle: (*Server).handlePersonalStateWrite},
 	{kind: routeItemRating, stage: routeStagePersonal, methods: "POST|DELETE", pattern: "Users/*/Items/*/Rating", itemSeg: 3, handle: (*Server).handlePersonalStateWrite},
+	{kind: routePlayedItem, stage: routeStagePersonal, methods: "POST", pattern: "Users/*/PlayedItems/*/Delete", itemSeg: 3, deleteAlias: true, handle: (*Server).handlePersonalStateWrite},
+	{kind: routeFavoriteItem, stage: routeStagePersonal, methods: "POST", pattern: "Users/*/FavoriteItems/*/Delete", itemSeg: 3, deleteAlias: true, handle: (*Server).handlePersonalStateWrite},
+	{kind: routeItemRating, stage: routeStagePersonal, methods: "POST", pattern: "Users/*/Items/*/Rating/Delete", itemSeg: 3, deleteAlias: true, handle: (*Server).handlePersonalStateWrite},
 	{kind: routeItemUserData, stage: routeStagePersonal, methods: "POST", pattern: "Users/*/Items/*/UserData", itemSeg: 3, handle: (*Server).handlePersonalStateWrite},
 	{kind: routeHideFromResume, stage: routeStagePersonal, methods: "POST", pattern: "Users/*/Items/*/HideFromResume", itemSeg: 3, handle: (*Server).handlePersonalStateWrite},
 

@@ -23,20 +23,20 @@ Gateway environment variables:
 | `GATEWAY_WEB_ASSETS_DIR` | No | unset (Web disabled) | Absolute or relative path to the Web assets root. Blank/unset disables Web: `/emby/web` returns 404 and never falls through to the authenticated API. |
 | `GATEWAY_MEDIA_BUFFER_ENABLED` | No | `false` | Enables adaptive media buffering. Invalid boolean values fail startup. |
 | `GATEWAY_MEDIA_BUFFER_BUDGET` | No | automatic when buffering is enabled | Optional hard budget as a positive integer immediately followed by `B`, `KiB`, `MiB`, or `GiB`; the parsed value is aligned down to 32 KiB and must remain at least 32 KiB. Leave unset for automatic memory-limit discovery. It is ignored while buffering is disabled; an explicitly empty value is invalid when enabled. |
-| `GATEWAY_ADMIN_HISTORY_MINUTE_DAYS` | No | `30` | Whole days to retain per-minute history rows; `0` keeps rows forever. |
-| `GATEWAY_ADMIN_HISTORY_HOUR_DAYS` | No | `0` (forever) | Whole days to retain per-hour history rows; `0` keeps rows forever. |
-| `GATEWAY_ADMIN_HISTORY_PLAYBACK_DAYS` | No | `0` (forever) | Whole days to retain playback history rows; `0` keeps rows forever. |
-| `GATEWAY_ADMIN_HISTORY_STREAM_DAYS` | No | `90` | Whole days to retain media stream rows; `0` keeps rows forever. |
+| `GATEWAY_ADMIN_HISTORY_MINUTE_DAYS` | No | `30` | Days to retain per-minute history. |
+| `GATEWAY_ADMIN_HISTORY_HOUR_DAYS` | No | `0` | Days to retain hourly history. |
+| `GATEWAY_ADMIN_HISTORY_PLAYBACK_DAYS` | No | `0` | Days to retain playback history. |
+| `GATEWAY_ADMIN_HISTORY_STREAM_DAYS` | No | `90` | Days to retain media stream history. |
 | `GATEWAY_MIN_RESUME_PCT` | No | `5` | Percent of an item's runtime at which resume progress starts being offered. |
 | `GATEWAY_MAX_RESUME_PCT` | No | `90` | Percent of an item's runtime beyond which progress counts as finished. |
 | `GATEWAY_MIN_RESUME_DURATION_SECONDS` | No | `300` | Minimum item runtime in seconds for resume tracking. |
 
-Every validated setting is parsed once at startup and applied to typed feature
-configuration. Invalid values are reported by key with a safe reason, never by
-echoing the configured value. Settings marked as failing startup keep doing so;
-everything else currently keeps the behavior existing deployments rely on
-(fallback or verbatim application) and logs a warning instead — out-of-range
-but previously tolerated values will be rejected in a future release.
+The four `GATEWAY_ADMIN_HISTORY_*_DAYS` settings accept whole numbers from
+0 to 36500. Zero keeps those rows forever. Audit log retention requires a
+positive number of days and defaults to 30 for invalid values.
+
+Startup diagnostics identify the setting and the reason for each failure or
+warning without printing the configured value.
 
 When adaptive media buffering is enabled without an explicit budget, the gateway chooses one eighth of the tightest finite cgroup, `GOMEMLIMIT`, or physical-memory limit, capped at 2 GiB and aligned down to 32 KiB.
 
@@ -84,8 +84,7 @@ Standalone binary deployments need `ffmpeg` on PATH, or an explicit
 `GATEWAY_FFMPEG_PATH`. The gateway validates the runtime when conversion is
 enabled and fails startup if required capabilities are unavailable. Invalid
 conversion settings (the enablement flag, worker count, cache budget, or an
-empty cache directory or FFmpeg path) also fail startup; they never apply
-silently.
+empty cache directory or FFmpeg path) also fail startup.
 
 The initial input contract is finite, seekable MKV/MP4 with a valid video seek
 index and client-compatible H.264/HEVC video. HLS output uses the negotiated

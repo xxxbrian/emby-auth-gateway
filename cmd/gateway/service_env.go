@@ -15,19 +15,12 @@ import (
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
 
-// The composition root parses every validated environment setting exactly
-// once, at startup, into typed values. Units are the documented ones:
-// GATEWAY_ADMIN_*_DAYS are whole days, the resume keys are percentages and
-// seconds, and byte budgets use the strict B/KiB/MiB/GiB quantity shape.
-//
-// Validation reports the key and a safe reason, never the configured value:
-// operators paste secrets into the wrong variable at times. Invalid values
-// keep the behavior deployments already rely on — parse-tolerated verbatim
-// values still apply, silent fallbacks still fall back, module-scoped
-// invalid tuning still disables only that module, and previously fatal keys
-// stay fatal — but every tolerance is now loud as a warning, ahead of the
-// fail-fast release.
+// serviceEnv holds a single snapshot of the settings used by serve.
+// Diagnostics use key names and fixed reasons to keep supplied values private.
 type serviceEnv struct {
+	PublicURL          string
+	WebAssetsDir       string
+	ServerID           string
 	MediaBuffer        mediaBufferEnv
 	Audio              audioEnv
 	Subtitles          subtitleEnv
@@ -73,10 +66,14 @@ func parseServiceEnv(lookup func(string) (string, bool)) (serviceEnv, []string, 
 		warnings = append(warnings, fmt.Sprintf(format, args...))
 	}
 
+	cfg.PublicURL = envValue(lookup, "GATEWAY_PUBLIC_URL")
+	cfg.WebAssetsDir = strings.TrimSpace(envValue(lookup, "GATEWAY_WEB_ASSETS_DIR"))
+	cfg.ServerID = strings.TrimSpace(envValue(lookup, "GATEWAY_SERVER_ID"))
+	if cfg.ServerID == "" {
+		cfg.ServerID = "emby-auth-gateway"
+	}
 	cfg.MediaBuffer = parseMediaBufferEnv(lookup, &fatal)
-
 	cfg.Audio = parseAudioEnv(lookup, &fatal)
-
 	cfg.Subtitles = parseSubtitleEnv(lookup, warn)
 
 	cfg.HistoryRetention = history.DefaultRetention()
@@ -278,18 +275,6 @@ func parseSubtitleEnv(lookup func(string) (string, bool), warn func(string, ...a
 	}
 	out.Invalid = invalid
 	return out
-}
-
-// serviceEnvDeps supplies the two inputs service configuration needs: the
-// process environment (parsed once) and the machine facts automatic media
-// buffer discovery reads.
-type serviceEnvDeps struct {
-	LookupEnv func(string) (string, bool)
-	Machine   mediaBufferMachineDeps
-}
-
-func productionServiceEnvDeps() serviceEnvDeps {
-	return serviceEnvDeps{LookupEnv: os.LookupEnv, Machine: productionMediaBufferMachineDeps()}
 }
 
 // transcodeConfig derives the audio conversion config. Zero values keep the

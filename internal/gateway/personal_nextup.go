@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 const (
@@ -24,16 +26,11 @@ type nextUpResult struct {
 	recency  time.Time
 }
 
-type nextUpIdentityChange struct {
-	before PlaybackState
-	item   map[string]any
-}
-
 type nextUpScan struct {
 	now     time.Time
-	states  map[string]*PlaybackState
-	changes []nextUpIdentityChange
-	counts  []ItemChildCount
+	states  map[string]*domain.PlaybackState
+	changes map[string][]map[string]any
+	counts  []domain.ItemChildCount
 }
 
 func (s *Server) writeNextUpItems(ex *proxyExchange) {
@@ -43,7 +40,7 @@ func (s *Server) writeNextUpItems(ex *proxyExchange) {
 		http.Error(w, "unsupported personal filter path", http.StatusBadRequest)
 		return
 	}
-	states, err := s.store.ListPlaybackStates(ctx, session.GatewayUserID, PlaybackStateFilter{IncludeOrphaned: true})
+	states, err := s.personal.ListPlaybackStates(ctx, session.GatewayUserID, domain.PlaybackStateFilter{IncludeOrphaned: true})
 	if ctx.Err() != nil {
 		return
 	}
@@ -59,10 +56,10 @@ func (s *Server) writeNextUpItems(ex *proxyExchange) {
 	}
 }
 
-func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, states []PlaybackState, page localPage) ([]map[string]any, int) {
+func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, states []domain.PlaybackState, page localPage) ([]map[string]any, int) {
 	empty := []map[string]any{}
 	seriesID := strings.TrimSpace(query.Get("SeriesId"))
-	if seriesID == "" && !slices.ContainsFunc(states, func(state PlaybackState) bool { return nextUpActive(&state) }) {
+	if seriesID == "" && !slices.ContainsFunc(states, func(state domain.PlaybackState) bool { return nextUpActive(&state) }) {
 		return empty, 0
 	}
 	upstream, err := s.personalUpstreamSnapshot(ctx, ex.session)
@@ -74,10 +71,9 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			break
 		}
 		ex = ex.forUpstream(upstream)
-		scan := nextUpScan{now: time.Now().UTC(), states: make(map[string]*PlaybackState, len(states))}
 		working := slices.Clone(states)
-		for index := range working {
-			scan.states[working[index].ItemID] = &working[index]
+		scan := nextUpScan{
+			now: time.Now().UTC(), states: playbackStatesByID(working), changes: map[string][]map[string]any{},
 		}
 		series := []string{seriesID}
 		if seriesID == "" {
@@ -98,20 +94,32 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			upstream = snapshot
 			continue
 		}
-		for _, change := range scan.changes {
+		var persisted map[string]*domain.PlaybackState
+		if len(scan.changes) != 0 {
+			ids := slices.Sorted(maps.Keys(scan.changes))
+			persisted = make(map[string]*domain.PlaybackState, len(ids))
+			if err := s.personal.UpdatePlaybackResolutions(ctx, ex.session.GatewayUserID, ids, func(current *domain.PlaybackState) {
+				for _, item := range scan.changes[current.ItemID] {
+					applyReadResolution(current, item, scan.now, ex.session.SyntheticUserID, domain.PlaybackState.ItemResolutionChangedFrom)
+				}
+				persisted[current.ItemID] = current
+			}); err != nil {
+				persisted = nil
+			}
+		}
+		for id := range scan.changes {
 			if ctx.Err() != nil {
 				return empty, 0
 			}
-			id := change.before.ItemID
-			if _, err := s.reconcileReadState(ctx, &change.before, change.item, change.item != nil, scan.now); err != nil {
+			if persisted == nil {
 				s.noteOverlayFailure(ctx, ex)
 				delete(scan.states, id)
 			} else {
-				scan.states[id] = &change.before
+				scan.states[id] = persisted[id]
 			}
 		}
 		if len(scan.counts) != 0 && ctx.Err() == nil {
-			_ = s.store.SaveItemChildCounts(ctx, scan.counts)
+			_ = s.personal.SaveItemChildCounts(ctx, scan.counts)
 		}
 		rewrite := ex.responseRewriter()
 		filterSubtitles := !ex.subtitlesFiltered && s.isSubtitleWebRequest(ex.r, ex.session)
@@ -121,7 +129,8 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			}
 			items[index] = rewrite.rewriteJSONValue(item).(map[string]any)
 			if isBaseItemJSON(item) {
-				s.overlayUserData(items[index:index+1], ex.session, scan.states, PlaybackAggregates{})
+				id, _ := stringField(items[index], "Id")
+				overlayItemUserData(items[index], scan.states[id], domain.PlaybackAggregates{})
 			}
 		}
 		return items, total
@@ -130,7 +139,7 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 }
 
 func (s *Server) repairNextUpStates(ctx context.Context, ex *proxyExchange, query url.Values, scan *nextUpScan) upstreamRequestSnapshot {
-	var enrich, orphans []*PlaybackState
+	var enrich, orphans []*domain.PlaybackState
 	for _, state := range scan.states {
 		if !nextUpActive(state) {
 			continue
@@ -141,11 +150,11 @@ func (s *Server) repairNextUpStates(ctx context.Context, ex *proxyExchange, quer
 			enrich = append(enrich, state)
 		}
 	}
-	for group, pending := range [][]*PlaybackState{enrich, orphans} {
+	for group, pending := range [][]*domain.PlaybackState{enrich, orphans} {
 		if len(pending) == 0 || ctx.Err() != nil {
 			continue
 		}
-		slices.SortFunc(pending, func(left, right *PlaybackState) int {
+		slices.SortFunc(pending, func(left, right *domain.PlaybackState) int {
 			if group == 0 && (left.SeriesID == "") != (right.SeriesID == "") {
 				return cmp.Compare(len(left.SeriesID), len(right.SeriesID))
 			}
@@ -174,15 +183,15 @@ func (s *Server) repairNextUpStates(ctx context.Context, ex *proxyExchange, quer
 	return ex.upstream
 }
 
-func (scan *nextUpScan) observe(state *PlaybackState, item map[string]any) {
+func (scan *nextUpScan) observe(state *domain.PlaybackState, item map[string]any) {
 	before := *state
 	reconcileResolvedItem(state, item, item != nil, scan.now)
 	if state.ItemResolutionChangedFrom(before) {
-		scan.changes = append(scan.changes, nextUpIdentityChange{before: before, item: item})
+		scan.changes[state.ItemID] = append(scan.changes[state.ItemID], item)
 	}
 }
 
-func activeNextUpSeries(states []PlaybackState) []string {
+func activeNextUpSeries(states []domain.PlaybackState) []string {
 	series := make(map[string]struct{})
 	for index := range states {
 		state := &states[index]
@@ -193,7 +202,7 @@ func activeNextUpSeries(states []PlaybackState) []string {
 	return slices.Sorted(maps.Keys(series))
 }
 
-func nextUpActive(state *PlaybackState) bool {
+func nextUpActive(state *domain.PlaybackState) bool {
 	kind := strings.TrimSpace(state.ItemType)
 	return state.ItemID != "" && (kind == "" || strings.EqualFold(kind, "Episode")) &&
 		(state.Played || state.IsResumable())
@@ -231,7 +240,7 @@ func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url
 				return nil, list.upstream
 			}
 			if unscoped && list.learnChildCount && len(list.items) > 0 {
-				scan.counts = append(scan.counts, ItemChildCount{ItemID: episodeCountKey("Series", seriesID), ChildCount: len(list.items)})
+				scan.counts = append(scan.counts, domain.ItemChildCount{ItemID: episodeCountKey("Series", seriesID), ChildCount: len(list.items)})
 			}
 			if item, recency := scan.chooseEpisode(seriesID, list, explicit); item != nil {
 				results = append(results, nextUpResult{item: item, seriesID: seriesID, recency: recency})
@@ -244,7 +253,7 @@ func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url
 	return results, ex.upstream
 }
 
-func (scan *nextUpScan) episodeState(seriesID string, episode map[string]any) *PlaybackState {
+func (scan *nextUpScan) episodeState(seriesID string, episode map[string]any) *domain.PlaybackState {
 	id, _ := stringField(episode, "Id")
 	if state := scan.states[id]; state != nil && (state.SeriesID == "" || state.SeriesID == seriesID) {
 		return state
@@ -347,7 +356,7 @@ func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query
 		ids = append(ids, id)
 	}
 	setIDResolutionBatch(projection, ids)
-	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, userItemsPath(ex.session.SyntheticUserID), projection.Encode())
+	value, status, upstream, err := s.fetchBackendJSONFrom(ctx, ex, ex.upstream, userItemsPath(ex.session.SyntheticUserID), encodeIDQuery(projection))
 	if upstream != ex.upstream {
 		return nil, upstream
 	}

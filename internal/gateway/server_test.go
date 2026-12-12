@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
-	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 )
 
 var testHTTPClient = &http.Client{Timeout: 5 * time.Second}
@@ -39,7 +39,7 @@ func TestWriteProxyResponseRejectsEmptyImage(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 
-	server.writeProxyResponseWithSnapshot(recorder, req, "/Items/item-1/Images/Primary", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+	server.writeProxyResponseWithSnapshot(recorder, req, "/Items/item-1/Images/Primary", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 
 	if recorder.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadGateway)
@@ -76,7 +76,7 @@ func TestWriteProxyResponseAbortsTruncatedImage(t *testing.T) {
 			t.Fatalf("Content-Length = %q, want 4", got)
 		}
 	}()
-	server.writeProxyResponseWithSnapshot(recorder, req, "/Items/item-1/Images/Primary", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+	server.writeProxyResponseWithSnapshot(recorder, req, "/Items/item-1/Images/Primary", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 }
 
 func TestWriteProxyResponseAllowsBodylessImageResponses(t *testing.T) {
@@ -104,7 +104,7 @@ func TestWriteProxyResponseAllowsBodylessImageResponses(t *testing.T) {
 			}
 			recorder := httptest.NewRecorder()
 
-			server.writeProxyResponseWithSnapshot(recorder, req, "/Items/item-1/Images/Primary", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+			server.writeProxyResponseWithSnapshot(recorder, req, "/Items/item-1/Images/Primary", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 
 			if recorder.Code != tt.status {
 				t.Fatalf("status = %d, want %d", recorder.Code, tt.status)
@@ -158,7 +158,7 @@ func TestWriteProxyResponseValidatesCompleteImage(t *testing.T) {
 						aborted = true
 					}
 				}()
-				server.writeProxyResponseWithSnapshot(recorder, req, "/Items/item-1/Images/Primary", resp, &Session{}, upstreamRequestSnapshot{}, "", "")
+				server.writeProxyResponseWithSnapshot(recorder, req, "/Items/item-1/Images/Primary", resp, &domain.Session{}, upstreamRequestSnapshot{}, "", "")
 			}()
 
 			if aborted != tt.wantAbort {
@@ -214,7 +214,7 @@ func TestGatewayMVPTokenMappingAndRewriting(t *testing.T) {
 			if r.UserAgent() == "SenPlayer/6.1.3" {
 				sawProxyUserAgent = true
 			}
-			auth := ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
+			auth := domain.ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
 			if auth.Client == "SenPlayer" && auth.Device == "Mac" && auth.DeviceID == backendDeviceID && auth.Version == "6.1.3" && auth.UserID == backendUserID && auth.Token == backendToken {
 				sawProxyIdentity = true
 			}
@@ -278,7 +278,7 @@ func TestGatewayMVPTokenMappingAndRewriting(t *testing.T) {
 
 	store := NewMemoryStore()
 	store.Users["u1"] = MemoryUser{
-		GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true},
+		GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true},
 		Password:    "alice-pass",
 	}
 	configureTestUpstream(store, backend.URL+"/emby")
@@ -435,7 +435,7 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 		case "/emby/System/Info":
 			w.WriteHeader(http.StatusOK)
 		case "/emby/embywebsocket":
-			auth := ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
+			auth := domain.ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
 			if r.URL.Query().Get("api_key") != backendToken || r.Header.Get("X-Emby-Token") != backendToken || auth.Token != backendToken || auth.UserID != backendUserID {
 				t.Error("backend handshake did not receive mapped credentials")
 			}
@@ -470,7 +470,7 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 
 	store := NewMemoryStore()
 	store.Users["u1"] = MemoryUser{
-		GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true},
+		GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true},
 		Password:    "alice-pass",
 	}
 	configureTestUpstream(store, backend.URL+"/emby")
@@ -774,7 +774,7 @@ func TestProxyRefreshesBackendTokenOnUnauthorized(t *testing.T) {
 	defer backend.Close()
 
 	store := testStore(backend.URL + "/emby")
-	store.Users["u1"] = MemoryUser{GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
+	store.Users["u1"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
 	source := store.UpstreamSources["source"]
 	source.BackendToken, source.BackendUserID = "backend-token-1", "backend-user"
 	store.UpstreamSources["source"] = source
@@ -846,7 +846,7 @@ func TestProxyDoesNotRefreshWhenUnauthorizedTokenStillWorks(t *testing.T) {
 	defer backend.Close()
 
 	store := testStore(backend.URL + "/emby")
-	store.Users["u1"] = MemoryUser{GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
+	store.Users["u1"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store))
 	defer gw.Close()
 
@@ -897,7 +897,7 @@ func TestProxyDoesNotRefreshRecentUnauthorizedToken(t *testing.T) {
 	defer backend.Close()
 
 	store := testStore(backend.URL + "/emby")
-	store.Users["u1"] = MemoryUser{GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
+	store.Users["u1"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store))
 	defer gw.Close()
 
@@ -948,7 +948,7 @@ func TestProxyDoesNotRetryWhenRefreshReturnsSameToken(t *testing.T) {
 	defer backend.Close()
 
 	store := testStore(backend.URL + "/emby")
-	store.Users["u1"] = MemoryUser{GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
+	store.Users["u1"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store))
 	defer gw.Close()
 
@@ -1035,7 +1035,7 @@ func TestProxyRetryRewritesBodyWithRefreshedToken(t *testing.T) {
 	defer backend.Close()
 
 	store := testStore(backend.URL + "/emby")
-	store.Users["u1"] = MemoryUser{GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
+	store.Users["u1"] = MemoryUser{GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: syntheticUserID, Enabled: true}, Password: "alice-pass"}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby", GatewayServerID: "gateway-server"}, store))
 	defer gw.Close()
 
@@ -1403,7 +1403,7 @@ func TestAuditLogsForAuthDependencyFailures(t *testing.T) {
 		if !hasAuditEvent(store, "backend_auth_failure") {
 			t.Fatalf("missing backend_auth_failure audit in %#v", store.AuditLogs)
 		}
-		if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorAuthUnavailable) {
+		if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorAuthUnavailable) {
 			t.Fatal("expected auth_unavailable observation on Ensure failure")
 		}
 	})
@@ -1476,7 +1476,7 @@ func TestPathPolicyDenyAndDefaultAllow(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	store.PathPolicies = []PathPolicy{{Method: http.MethodGet, Path: "/Items/Secret", Action: "deny", Enabled: true}}
+	store.PathPolicies = []pathpolicy.Policy{{Method: http.MethodGet, Path: "/Items/Secret", Action: "deny", Enabled: true}}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -1495,7 +1495,7 @@ func TestPathPolicyDenyAndDefaultAllow(t *testing.T) {
 		t.Fatalf("missing path_denied audit in %#v", store.AuditLogs)
 	}
 
-	store.PathPolicies = append(store.PathPolicies, PathPolicy{Method: http.MethodGet, Path: "/Users/Public", Action: "deny", Enabled: true})
+	store.PathPolicies = append(store.PathPolicies, pathpolicy.Policy{Method: http.MethodGet, Path: "/Users/Public", Action: "deny", Enabled: true})
 	usersResp := do(t, mustRequest(t, http.MethodGet, gw.URL+"/emby/Users/Public", nil))
 	_ = usersResp.Body.Close()
 	if usersResp.StatusCode != http.StatusForbidden {
@@ -1520,8 +1520,8 @@ func TestPathPolicyCanonicalBoundary(t *testing.T) {
 	configureTestUpstream(store, backend.URL)
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	store.PathPolicies = append(pathpolicy.Defaults(),
-		PathPolicy{ID: "fixture-deny", Method: http.MethodGet, Path: blockedPath, Action: "deny", Reason: "fixture rule", Enabled: true},
-		PathPolicy{Method: http.MethodGet, Path: "/Emby" + openPath, Action: "deny", Enabled: true},
+		pathpolicy.Policy{ID: "fixture-deny", Method: http.MethodGet, Path: blockedPath, Action: "deny", Reason: "fixture rule", Enabled: true},
+		pathpolicy.Policy{Method: http.MethodGet, Path: "/Emby" + openPath, Action: "deny", Enabled: true},
 	)
 	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
@@ -1693,7 +1693,7 @@ func TestBrandingShimsAnonymousExactResponses(t *testing.T) {
 
 func TestBrandingShimsPathPolicyDenial(t *testing.T) {
 	store := NewMemoryStore()
-	store.PathPolicies = []PathPolicy{
+	store.PathPolicies = []pathpolicy.Policy{
 		{Method: http.MethodGet, Path: "/Branding/Configuration", Action: "deny", Enabled: true},
 		{Method: http.MethodGet, Path: "/Branding/Css.css", Action: "deny", Enabled: true},
 	}
@@ -1875,7 +1875,7 @@ func TestRemoteControlPlaybackRequestStillForwards(t *testing.T) {
 
 func TestStoppedPlaybackUsesEmbyTicksForResumeThresholds(t *testing.T) {
 	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	state := &PlaybackState{
+	state := &domain.PlaybackState{
 		GatewayUserID:         "u1",
 		SyntheticUserID:       "gateway-user",
 		ItemID:                "movie-1",
@@ -1887,7 +1887,7 @@ func TestStoppedPlaybackUsesEmbyTicksForResumeThresholds(t *testing.T) {
 		t.Fatalf("10%% into a 30 minute video should remain resumable: %#v", state)
 	}
 
-	unknownRuntime := &PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "movie-2", PlaybackPositionTicks: 1000}
+	unknownRuntime := &domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "movie-2", PlaybackPositionTicks: 1000}
 	applyStoppedPlaybackState(unknownRuntime, now, resumePolicy{MinPct: defaultMinResumePct, MaxPct: defaultMaxResumePct, MinDurationSeconds: defaultMinResumeDurationSeconds})
 	if unknownRuntime.Played || unknownRuntime.PlaybackPositionTicks != 1000 || unknownRuntime.PlayCount != 0 {
 		t.Fatalf("unknown runtime should keep resume position instead of completing: %#v", unknownRuntime)
@@ -1939,8 +1939,8 @@ func TestUserDataVirtualizationIsGatewayUserScoped(t *testing.T) {
 	store.Sessions[u3Session.GatewayTokenHash] = &u3Session
 	pct2 := 88.25
 	lastPlayed := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-1", PlaybackPositionTicks: 4200, Played: false, PlayCount: 1})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u2", ItemID: "item-1", PlaybackPositionTicks: 8800, PlayedPercentage: &pct2, Played: true, LastPlayedDate: &lastPlayed, PlayCount: 3})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", ItemID: "item-1", PlaybackPositionTicks: 4200, Played: false, PlayCount: 1})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u2", ItemID: "item-1", PlaybackPositionTicks: 8800, PlayedPercentage: &pct2, Played: true, LastPlayedDate: &lastPlayed, PlayCount: 3})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -1984,7 +1984,7 @@ func TestCompressedJSONUserDataIsVirtualized(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", IsFavorite: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2025,8 +2025,8 @@ func TestProxyUserDataOverlayUsesBatchLookup(t *testing.T) {
 	configureTestUpstream(base, backend.URL+"/emby")
 	store := &countingPlaybackStore{MemoryStore: base}
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", PlaybackPositionTicks: 1200})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-2", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", PlaybackPositionTicks: 1200})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-2", IsFavorite: true})
 	gateway := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gateway.Close()
 
@@ -2055,7 +2055,7 @@ func TestProxyUserDataOverlaySelectsOnlyDirectBaseItems(t *testing.T) {
 	base := NewMemoryStore()
 	store := &countingPlaybackStore{MemoryStore: base}
 	session := testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "movie-1", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", ItemID: "movie-1", IsFavorite: true})
 	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
 
 	metadata := map[string]any{
@@ -2163,8 +2163,8 @@ func TestPlaybackInfoBareSignedDirectStreamURLRoundTrip(t *testing.T) {
 func TestProxyUserDataOverlaySelectsItemAndItemsWrappers(t *testing.T) {
 	store := &countingPlaybackStore{MemoryStore: NewMemoryStore()}
 	session := testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-1", IsFavorite: true})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "item-2", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", ItemID: "item-1", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", ItemID: "item-2", IsFavorite: true})
 	value := map[string]any{
 		"Item":  map[string]any{"Id": "item-1", "Type": "Movie", "UserData": map[string]any{}, "People": []any{map[string]any{"Id": "person-1", "Type": "Person", "UserData": map[string]any{"Played": true}}}},
 		"Items": []any{map[string]any{"Id": "item-2", "Type": "Episode", "UserData": map[string]any{}, "MediaSources": []any{map[string]any{"Id": "source-1", "Type": "Video", "UserData": map[string]any{"Played": true}}}}},
@@ -2186,7 +2186,7 @@ func TestProxyUserDataOverlaySelectsItemAndItemsWrappers(t *testing.T) {
 func TestProxyUserDataOverlaySelectsMediaRootArraysButNotSessions(t *testing.T) {
 	store := &countingPlaybackStore{MemoryStore: NewMemoryStore()}
 	session := testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", ItemID: "movie-1", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", ItemID: "movie-1", IsFavorite: true})
 	server := NewServer(Config{}, store)
 	ex := &proxyExchange{server: server, session: session, upstream: testUpstreamSnapshot("http://backend.invalid/emby"), clientToken: "token", publicBase: "http://gateway/emby"}
 	media := server.rewriteProxyJSON(context.Background(), ex, []any{map[string]any{"Id": "movie-1", "Type": "Movie", "UserData": map[string]any{}}}).([]any)
@@ -2202,7 +2202,7 @@ func TestProxyUserDataOverlaySelectsMediaRootArraysButNotSessions(t *testing.T) 
 
 func TestPlaybackStateOverlayOmitsUnavailableValuesAndPreservesKnownValues(t *testing.T) {
 	unknown := map[string]any{"PlayedPercentage": 12.0, "LastPlayedDate": "upstream", "Rating": 4.0, "UnplayedItemCount": 3.0, "Likes": true}
-	applyPlaybackStateToUserData(unknown, &PlaybackState{ItemID: "item-1"}, map[string]any{"Id": "item-1"}, nil)
+	applyPlaybackStateToUserData(unknown, &domain.PlaybackState{ItemID: "item-1"}, map[string]any{"Id": "item-1"}, nil)
 	for _, key := range []string{"PlayedPercentage", "LastPlayedDate", "Rating", "UnplayedItemCount", "Likes"} {
 		if _, ok := unknown[key]; ok {
 			t.Fatalf("unknown state %s should be omitted: %#v", key, unknown)
@@ -2211,21 +2211,21 @@ func TestPlaybackStateOverlayOmitsUnavailableValuesAndPreservesKnownValues(t *te
 	date := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
 	likes := false
 	known := map[string]any{}
-	applyPlaybackStateToUserData(known, &PlaybackState{ItemID: "item-1", Played: true, LastPlayedDate: &date, Likes: &likes}, map[string]any{"Id": "item-1"}, nil)
+	applyPlaybackStateToUserData(known, &domain.PlaybackState{ItemID: "item-1", Played: true, LastPlayedDate: &date, Likes: &likes}, map[string]any{"Id": "item-1"}, nil)
 	if known["PlayedPercentage"] != 100.0 || known["LastPlayedDate"] == nil || known["Likes"] != false || known["UnplayedItemCount"] != 0 {
 		t.Fatalf("known local values were not preserved: %#v", known)
 	}
 	percentage := 42.0
-	applyPlaybackStateToUserData(known, &PlaybackState{ItemID: "item-1", PlayedPercentage: &percentage, LastPlayedDate: &date, Likes: &likes}, map[string]any{"Id": "item-1"}, nil)
+	applyPlaybackStateToUserData(known, &domain.PlaybackState{ItemID: "item-1", PlayedPercentage: &percentage, LastPlayedDate: &date, Likes: &likes}, map[string]any{"Id": "item-1"}, nil)
 	if known["PlayedPercentage"] != percentage || known["LastPlayedDate"] == nil || known["Likes"] != false {
 		t.Fatalf("known resumable values were not preserved: %#v", known)
 	}
-	aggregate := PlaybackAggregate{PlayedCount: 1, TotalItemCount: 2, LastPlayedDate: &date}
-	applyPlaybackStateToUserData(known, &PlaybackState{ItemID: "series-1"}, map[string]any{"Id": "series-1", "Type": "Series", "ChildCount": 2}, &aggregate)
+	aggregate := domain.PlaybackAggregate{PlayedCount: 1, TotalItemCount: 2, LastPlayedDate: &date}
+	applyPlaybackStateToUserData(known, &domain.PlaybackState{ItemID: "series-1"}, map[string]any{"Id": "series-1", "Type": "Series", "ChildCount": 2}, &aggregate)
 	if known["PlayedPercentage"] != 50.0 || known["UnplayedItemCount"] != 1 || known["LastPlayedDate"] == nil {
 		t.Fatalf("aggregate values were not preserved: %#v", known)
 	}
-	applyAggregateUserData(known, map[string]any{"ChildCount": 2}, &PlaybackAggregate{TotalItemCount: 2})
+	applyAggregateUserData(known, map[string]any{"ChildCount": 2}, &domain.PlaybackAggregate{TotalItemCount: 2})
 	if _, ok := known["PlayedPercentage"]; ok {
 		t.Fatalf("zero-progress aggregate percentage should be omitted: %#v", known)
 	}
@@ -2242,7 +2242,7 @@ func TestProxyUserDataOverlayIgnoresOrphanedState(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	orphanedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", PlaybackPositionTicks: 1234, PlayedPercentage: floatPtr(12), OrphanedAt: &orphanedAt})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", PlaybackPositionTicks: 1234, PlayedPercentage: floatPtr(12), OrphanedAt: &orphanedAt})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2279,10 +2279,10 @@ func TestResumeUsesGatewayStateAndResolvesExistingItems(t *testing.T) {
 	u2.SyntheticUserID = "gateway-user-2"
 	store.Sessions[u2.GatewayTokenHash] = &u2
 	pct := 12.5
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-u1", SeriesID: "show-1", PlaybackPositionTicks: 1200, PlayedPercentage: &pct, Fingerprint: "type=Episode", UpdatedAt: time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-u1-older", SeriesID: "show-1", PlaybackPositionTicks: 1000, UpdatedAt: time.Date(2026, 7, 8, 10, 0, 0, 0, time.UTC)})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "missing-item", PlaybackPositionTicks: 800, UpdatedAt: time.Date(2026, 7, 8, 11, 0, 0, 0, time.UTC)})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u2", SyntheticUserID: "gateway-user-2", ItemID: "item-u2", PlaybackPositionTicks: 9999})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-u1", SeriesID: "show-1", PlaybackPositionTicks: 1200, PlayedPercentage: &pct, Fingerprint: "type=Episode", UpdatedAt: time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-u1-older", SeriesID: "show-1", PlaybackPositionTicks: 1000, UpdatedAt: time.Date(2026, 7, 8, 10, 0, 0, 0, time.UTC)})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "missing-item", PlaybackPositionTicks: 800, UpdatedAt: time.Date(2026, 7, 8, 11, 0, 0, 0, time.UTC)})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u2", SyntheticUserID: "gateway-user-2", ItemID: "item-u2", PlaybackPositionTicks: 9999})
 
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
@@ -2324,8 +2324,8 @@ func TestResumeMediaTypeFilterDoesNotOrphanFilteredItems(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "video-1", PlaybackPositionTicks: 1200})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "audio-1", PlaybackPositionTicks: 2200})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "video-1", PlaybackPositionTicks: 1200})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "audio-1", PlaybackPositionTicks: 2200})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2358,7 +2358,7 @@ func TestResumeRepairsPreviouslyOrphanedState(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	orphanedAt := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	if err := store.SavePlaybackState(context.Background(), PlaybackState{
+	if err := store.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "episode-1", ItemName: "Episode 1 | cut=old",
 		Fingerprint: "type=Episode|name=Episode 1 | cut=old|seriesid=show-1", PlaybackPositionTicks: 1200, IsFavorite: true, OrphanedAt: &orphanedAt,
 	}); err != nil {
@@ -2399,7 +2399,7 @@ func TestResumeResolutionIgnoresCollectionFiltersForOrphanDecision(t *testing.T)
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "movie-1", PlaybackPositionTicks: 1200})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "movie-1", PlaybackPositionTicks: 1200})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2440,7 +2440,7 @@ func TestResumeDoesNotOrphanItemsBeyondResolutionBatchLimit(t *testing.T) {
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
 	for i := 0; i < personalIDBatchLimit+1; i++ {
-		_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-" + strconv.Itoa(i), PlaybackPositionTicks: 1000, UpdatedAt: now.Add(-time.Duration(i) * time.Minute)})
+		_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-" + strconv.Itoa(i), PlaybackPositionTicks: 1000, UpdatedAt: now.Add(-time.Duration(i) * time.Minute)})
 	}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
@@ -2469,9 +2469,9 @@ func TestSeriesAndSeasonUserDataAreAggregatedFromGatewayState(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	lastPlayed := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-1", SeriesID: "show-1", SeasonID: "season-1", Played: true, LastPlayedDate: &lastPlayed})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-2", SeriesID: "show-1", SeasonID: "season-1", Played: false})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-3", SeriesID: "show-1", SeasonID: "season-2", Played: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-1", SeriesID: "show-1", SeasonID: "season-1", Played: true, LastPlayedDate: &lastPlayed})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-2", SeriesID: "show-1", SeasonID: "season-1", Played: false})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-3", SeriesID: "show-1", SeasonID: "season-2", Played: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2545,6 +2545,47 @@ func TestPersonalStateWritesAreTerminatedAtGateway(t *testing.T) {
 	}
 }
 
+func TestWebPersonalDeleteAliasesStayLocal(t *testing.T) {
+	t.Parallel()
+	backend := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/emby/Users/backend-user/Items/movie" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writeTestJSON(w, map[string]any{"Id": "movie", "Type": "Movie", "Name": "Film"})
+	}
+	for _, tc := range []struct {
+		path                                string
+		wantPlayed, wantFavorite, wantLikes bool
+	}{
+		{"FavoriteItems/movie/Delete", true, false, true},
+		{"PlayedItems/movie/Delete", false, true, true},
+		{"Items/movie/Rating/Delete?Likes=true", true, true, false},
+		{"favoriteitems/movie/delete/", true, false, true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			likes := true
+			store := newPersonalTestStore(t, backend, domain.PlaybackState{
+				ItemID: "movie", ItemType: "Movie", Played: true, IsFavorite: true, Likes: &likes,
+			})
+			server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+			for range 2 {
+				resp := playbackLifecycleRequest(t, server, http.MethodPost, "/Users/gateway-user/"+tc.path, "", http.StatusOK)
+				var data map[string]any
+				decodeJSON(t, resp.Body, &data)
+				if data["Played"] != tc.wantPlayed || data["IsFavorite"] != tc.wantFavorite || (data["Likes"] != nil) != tc.wantLikes {
+					t.Fatalf("unexpected response: %v", data)
+				}
+				state, err := store.FindPlaybackState(t.Context(), "u1", "movie")
+				if err != nil || state.Played != tc.wantPlayed || state.IsFavorite != tc.wantFavorite || (state.Likes != nil) != tc.wantLikes {
+					t.Fatalf("persisted state = %+v, err = %v", state, err)
+				}
+			}
+		})
+	}
+}
+
 func TestHideFromResumeExcludesItemFromResumeWithoutClearingProgress(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -2566,7 +2607,7 @@ func TestHideFromResumeExcludesItemFromResumeWithoutClearingProgress(t *testing.
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	pct := 42.0
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID:         "u1",
 		SyntheticUserID:       "gateway-user",
 		ItemID:                "item-1",
@@ -2651,9 +2692,9 @@ func TestPersonalFiltersTranslateToBackendIDSets(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-1", IsFavorite: true})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "plain-1"})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "resume-1", PlaybackPositionTicks: 1000})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-1", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "plain-1"})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "resume-1", PlaybackPositionTicks: 1000})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2705,7 +2746,7 @@ func TestPersonalFiltersApplyToNonUserItemLists(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-played", Played: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-played", Played: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2739,7 +2780,7 @@ func TestPositivePersonalFilterResolvesAllIDsWithoutCap(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	for i := 0; i < personalIDBatchLimit+1; i++ {
-		_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-" + strconv.Itoa(i), ItemType: "Movie", IsFavorite: true})
+		_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-" + strconv.Itoa(i), ItemType: "Movie", IsFavorite: true})
 	}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
@@ -2764,7 +2805,7 @@ func TestAggregatePersonalFilterEndpointIsRejected(t *testing.T) {
 
 	store := NewMemoryStore()
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-1", ItemType: "Movie", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-1", ItemType: "Movie", IsFavorite: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2792,8 +2833,8 @@ func TestPositivePersonalFilterKeepsBackendOnlyFilters(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-foo", ItemType: "Movie", IsFavorite: true})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-bar", ItemType: "Movie", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-foo", ItemType: "Movie", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-bar", ItemType: "Movie", IsFavorite: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2816,7 +2857,7 @@ func TestPositivePersonalFilterBackendFailureReturnsBadGateway(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-1", IsFavorite: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "fav-1", IsFavorite: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2902,7 +2943,7 @@ func TestNegativePersonalFilterBackfillsFromUpstreamPages(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	for i := 0; i < 5; i++ {
-		_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-" + strconv.Itoa(i), ItemType: "Movie", Played: true})
+		_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "item-" + strconv.Itoa(i), ItemType: "Movie", Played: true})
 	}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
@@ -2964,7 +3005,7 @@ func TestNegativePersonalFilterDoesNotUndercountTotalWithBackendOnlyFilters(t *t
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "played-outside-search", ItemType: "Movie", Played: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "played-outside-search", ItemType: "Movie", Played: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -2994,7 +3035,7 @@ func TestLatestBackfillsWhenInitialItemsArePlayed(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	for i := 0; i < 10; i++ {
-		_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "latest-" + strconv.Itoa(i), Played: true})
+		_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "latest-" + strconv.Itoa(i), Played: true})
 	}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
@@ -3124,7 +3165,7 @@ func TestAggregateWithoutTrustedChildCountDoesNotReportComplete(t *testing.T) {
 	store := NewMemoryStore()
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-1", SeriesID: "show-1", Played: true})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-1", SeriesID: "show-1", Played: true})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -3162,10 +3203,10 @@ func TestFetchItemChildCountDoesNotPoisonCacheFromPartialItems(t *testing.T) {
 	store := &countingChildCountStore{MemoryStore: NewMemoryStore()}
 	configureTestUpstream(store.MemoryStore, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-1", SeriesID: "show-1", Played: true,
 	})
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{
 		GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-2", SeriesID: "show-1", Played: true,
 	})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -3224,7 +3265,7 @@ func TestNextUpUsesGatewaySeriesState(t *testing.T) {
 	configureTestUpstream(store, backend.URL+"/emby")
 	store.Sessions[HashToken("gateway-token")] = testSession()
 	lastPlayed := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
-	_ = store.SavePlaybackState(context.Background(), PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-1", ItemName: "Episode 1", ItemType: "Episode", SeriesID: "show-1", ParentIndexNumber: 1, IndexNumber: 1, Played: true, LastPlayedDate: &lastPlayed})
+	_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{GatewayUserID: "u1", SyntheticUserID: "gateway-user", ItemID: "ep-1", ItemName: "Episode 1", ItemType: "Episode", SeriesID: "show-1", ParentIndexNumber: 1, IndexNumber: 1, Played: true, LastPlayedDate: &lastPlayed})
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
 	defer gw.Close()
 
@@ -3268,7 +3309,7 @@ func TestNextUpContinuesFromLatestWatchedNotFirstUnplayed(t *testing.T) {
 	basePlayed := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
 	for _, n := range []int{1, 2, 3, 6, 7, 8} {
 		playedAt := basePlayed.Add(time.Duration(n) * time.Hour)
-		_ = store.SavePlaybackState(context.Background(), PlaybackState{
+		_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{
 			GatewayUserID:     "u1",
 			SyntheticUserID:   "gateway-user",
 			ItemID:            "ep-" + strconv.Itoa(n),
@@ -3321,19 +3362,19 @@ func TestNextUpContinuesFromLatestWatchedNotFirstUnplayed(t *testing.T) {
 func TestPlaybackStateNeedsMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		state *PlaybackState
+		state *domain.PlaybackState
 		want  bool
 	}{
 		{name: "nil", want: false},
-		{name: "blank identity", state: &PlaybackState{ItemID: "item-1", RunTimeTicks: 100}, want: true},
-		{name: "blank name", state: &PlaybackState{ItemType: "Movie"}, want: true},
-		{name: "blank type", state: &PlaybackState{ItemName: "Movie"}, want: true},
-		{name: "complete movie", state: &PlaybackState{ItemName: "Movie", ItemType: "Movie"}, want: false},
-		{name: "episode missing series", state: &PlaybackState{ItemName: "Ep 9", ItemType: "Episode", IndexNumber: 9, ParentIndexNumber: 1}, want: true},
-		{name: "episode with identity and series", state: &PlaybackState{ItemName: "Ep 9", ItemType: "Episode", SeriesID: "show-1"}, want: false},
-		{name: "complete episode", state: &PlaybackState{ItemName: "Ep 9", ItemType: "Episode", SeriesID: "show-1", IndexNumber: 9, ParentIndexNumber: 1}, want: false},
-		{name: "specials episode", state: &PlaybackState{ItemName: "Special", ItemType: "Episode", SeriesID: "show-1", IndexNumber: 1}, want: false},
-		{name: "populated s00e00", state: &PlaybackState{ItemName: "Special", ItemType: "Episode", SeriesID: "show-1", IndexNumber: 0, ParentIndexNumber: 0}, want: false},
+		{name: "blank identity", state: &domain.PlaybackState{ItemID: "item-1", RunTimeTicks: 100}, want: true},
+		{name: "blank name", state: &domain.PlaybackState{ItemType: "Movie"}, want: true},
+		{name: "blank type", state: &domain.PlaybackState{ItemName: "Movie"}, want: true},
+		{name: "complete movie", state: &domain.PlaybackState{ItemName: "Movie", ItemType: "Movie"}, want: false},
+		{name: "episode missing series", state: &domain.PlaybackState{ItemName: "Ep 9", ItemType: "Episode", IndexNumber: 9, ParentIndexNumber: 1}, want: true},
+		{name: "episode with identity and series", state: &domain.PlaybackState{ItemName: "Ep 9", ItemType: "Episode", SeriesID: "show-1"}, want: false},
+		{name: "complete episode", state: &domain.PlaybackState{ItemName: "Ep 9", ItemType: "Episode", SeriesID: "show-1", IndexNumber: 9, ParentIndexNumber: 1}, want: false},
+		{name: "specials episode", state: &domain.PlaybackState{ItemName: "Special", ItemType: "Episode", SeriesID: "show-1", IndexNumber: 1}, want: false},
+		{name: "populated s00e00", state: &domain.PlaybackState{ItemName: "Special", ItemType: "Episode", SeriesID: "show-1", IndexNumber: 0, ParentIndexNumber: 0}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := playbackStateNeedsMetadata(tc.state); got != tc.want {
@@ -3390,7 +3431,7 @@ func TestStoppedPlaybackEnrichesIncompleteEpisodeMetadataForNextUp(t *testing.T)
 	basePlayed := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
 	for _, n := range []int{1, 2, 3} {
 		playedAt := basePlayed.Add(time.Duration(n) * time.Hour)
-		_ = store.SavePlaybackState(context.Background(), PlaybackState{
+		_ = store.SavePlaybackState(context.Background(), domain.PlaybackState{
 			GatewayUserID:     "u1",
 			SyntheticUserID:   "gateway-user",
 			ItemID:            "ep-" + strconv.Itoa(n),
@@ -4192,7 +4233,7 @@ func TestCredentialQueryMalformedProxySkipsAllStoreOps(t *testing.T) {
 	defer backend.Close()
 
 	store := &countingOpsStore{MemoryStore: testStore(backend.URL + "/emby")}
-	store.PathPolicies = []PathPolicy{{
+	store.PathPolicies = []pathpolicy.Policy{{
 		ID: "deny-all", Method: "*", Path: "/**", Action: "deny", Priority: 1, Enabled: true,
 	}}
 	gw := httptest.NewServer(NewServer(Config{GatewayBasePath: "/emby"}, store))
@@ -4390,7 +4431,7 @@ type countingSessionStore struct {
 	existsHashes []string
 }
 
-func (c *countingSessionStore) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*Session, error) {
+func (c *countingSessionStore) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*domain.Session, error) {
 	c.mu.Lock()
 	c.hashes = append(c.hashes, tokenHash)
 	c.mu.Unlock()
@@ -4436,12 +4477,12 @@ type countingOpsStore struct {
 	audits     int
 }
 
-func (c *countingOpsStore) CheckPathPolicy(ctx context.Context, method, relativePath string) (PathPolicyDecision, error) {
+func (c *countingOpsStore) CheckPathPolicy(ctx context.Context, method, relativePath string) (pathpolicy.Decision, error) {
 	c.pathPolicy++
 	return c.MemoryStore.CheckPathPolicy(ctx, method, relativePath)
 }
 
-func (c *countingOpsStore) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*Session, error) {
+func (c *countingOpsStore) FindSessionByTokenHash(ctx context.Context, tokenHash string) (*domain.Session, error) {
 	c.finds++
 	return c.MemoryStore.FindSessionByTokenHash(ctx, tokenHash)
 }
@@ -4451,7 +4492,7 @@ func (c *countingOpsStore) SessionTokenExists(ctx context.Context, tokenHash str
 	return c.MemoryStore.SessionTokenExists(ctx, tokenHash)
 }
 
-func (c *countingOpsStore) RecordAudit(ctx context.Context, entry AuditLog) error {
+func (c *countingOpsStore) RecordAudit(ctx context.Context, entry domain.AuditLog) error {
 	c.audits++
 	return c.MemoryStore.RecordAudit(ctx, entry)
 }
@@ -4485,7 +4526,7 @@ type failingSaveStore struct {
 	*MemoryStore
 }
 
-func (f *failingSaveStore) SaveSession(ctx context.Context, session *Session, _ string) error {
+func (f *failingSaveStore) SaveSession(ctx context.Context, session *domain.Session, _ string) error {
 	return errors.New("save failed")
 }
 
@@ -4497,18 +4538,18 @@ type countingPlaybackStore struct {
 	listCalls     int
 }
 
-func (c *countingPlaybackStore) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*PlaybackState, error) {
+func (c *countingPlaybackStore) FindPlaybackState(ctx context.Context, gatewayUserID, itemID string) (*domain.PlaybackState, error) {
 	c.singleLookups++
 	return c.MemoryStore.FindPlaybackState(ctx, gatewayUserID, itemID)
 }
 
-func (c *countingPlaybackStore) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*PlaybackState, error) {
+func (c *countingPlaybackStore) ListPlaybackStatesByItemIDs(ctx context.Context, gatewayUserID string, itemIDs []string) (map[string]*domain.PlaybackState, error) {
 	c.batchLookups++
 	c.batchItemIDs = append([]string(nil), itemIDs...)
 	return c.MemoryStore.ListPlaybackStatesByItemIDs(ctx, gatewayUserID, itemIDs)
 }
 
-func (c *countingPlaybackStore) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter PlaybackStateFilter) ([]PlaybackState, error) {
+func (c *countingPlaybackStore) ListPlaybackStates(ctx context.Context, gatewayUserID string, filter domain.PlaybackStateFilter) ([]domain.PlaybackState, error) {
 	c.listCalls++
 	return c.MemoryStore.ListPlaybackStates(ctx, gatewayUserID, filter)
 }
@@ -4560,7 +4601,7 @@ func TestEmitBackendAuthObservations(t *testing.T) {
 	em := observe.NewEmitter(8)
 	defer em.Close()
 	s := NewServer(Config{GatewayBasePath: "/emby", Emitter: em}, NewMemoryStore())
-	session := &Session{GatewayUserID: "u1", GatewayUsername: "alice", GatewayTokenHash: "tok", Device: "dev"}
+	session := &domain.Session{GatewayUserID: "u1", GatewayUsername: "alice", GatewayTokenHash: "tok", Device: "dev"}
 
 	s.emitBackendAuthRefresh(session, "backend_token_refresh", http.StatusOK)
 	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeOK, "") {
@@ -4568,12 +4609,12 @@ func TestEmitBackendAuthObservations(t *testing.T) {
 	}
 
 	s.emitBackendAuthRefresh(session, "backend_token_refresh_failure", http.StatusUnauthorized)
-	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorRefreshFailed) {
+	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorRefreshFailed) {
 		t.Fatal("expected refresh_failed observation")
 	}
 
 	s.emitAuthUnavailable(session)
-	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorAuthUnavailable) {
+	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorAuthUnavailable) {
 		t.Fatal("expected auth_unavailable observation")
 	}
 
@@ -4591,7 +4632,7 @@ func TestBackendAuthRefreshFailureReportingSkipsParentCancellation(t *testing.T)
 	defer em.Close()
 	store := NewMemoryStore()
 	s := NewServer(Config{GatewayBasePath: "/emby", Emitter: em}, store)
-	session := &Session{GatewayUserID: "u1", GatewayUsername: "alice", GatewayTokenHash: "tok", Device: "dev"}
+	session := &domain.Session{GatewayUserID: "u1", GatewayUsername: "alice", GatewayTokenHash: "tok", Device: "dev"}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -4612,7 +4653,7 @@ func TestBackendAuthRefreshFailureReportingSkipsParentCancellation(t *testing.T)
 	if !hasAuditEvent(store, "backend_token_refresh_failure") {
 		t.Fatalf("confirmed live refresh failure was not audited: %#v", store.AuditLogs)
 	}
-	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorRefreshFailed) {
+	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorRefreshFailed) {
 		t.Fatal("expected refresh_failed observation for live request")
 	}
 }
@@ -4654,7 +4695,7 @@ func TestFetchBackendJSONEmitsConfirmedRefreshFailure(t *testing.T) {
 	if !hasAuditEvent(store, "backend_token_refresh_failure") {
 		t.Fatalf("missing refresh failure audit: %#v", store.AuditLogs)
 	}
-	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, telemetry.AuthErrorRefreshFailed) {
+	if !hasObserveEvent(t, em, observe.KindUpstreamAuthRefresh, observe.OutcomeError, observe.AuthErrorRefreshFailed) {
 		t.Fatal("expected refresh_failed observation from fetchBackendJSON")
 	}
 }
@@ -4694,7 +4735,7 @@ func fetchUserData(t *testing.T, url string) map[string]any {
 func testStore(backendBaseURL string) *MemoryStore {
 	store := NewMemoryStore()
 	store.Users["u1"] = MemoryUser{
-		GatewayUser: GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: "gateway-user", Enabled: true},
+		GatewayUser: domain.GatewayUser{ID: "u1", Username: "alice", SyntheticUserID: "gateway-user", Enabled: true},
 		Password:    "alice-pass",
 	}
 	configureTestUpstream(store, backendBaseURL)
@@ -4703,22 +4744,22 @@ func testStore(backendBaseURL string) *MemoryStore {
 
 func configureTestUpstream(store *MemoryStore, backendBaseURL string) {
 	now := time.Now().UTC()
-	store.UpstreamSources["source"] = UpstreamSource{
+	store.UpstreamSources["source"] = domain.UpstreamSource{
 		ID: "source", Key: "default", ServerID: "backend-server", BackendUsername: "shared", BackendPassword: "backend-pass",
 		BackendUserID: "backend-user", BackendToken: "backend-token", AuthGenerationID: "generation", TokenUpdatedAt: &now, LastLoginAt: &now,
 		ClientIdentity: backendIdentityForTest("backend-device"),
 	}
-	store.UpstreamEndpoints["endpoint"] = UpstreamEndpoint{ID: "endpoint", SourceID: "source", Key: "default", BaseURL: backendBaseURL, Enabled: true, Default: true}
+	store.UpstreamEndpoints["endpoint"] = domain.UpstreamEndpoint{ID: "endpoint", SourceID: "source", Key: "default", BaseURL: backendBaseURL, Enabled: true, Default: true}
 }
 
-func backendIdentityForTest(deviceID string) BackendClientIdentity {
-	identity := DefaultBackendClientIdentity()
+func backendIdentityForTest(deviceID string) domain.BackendClientIdentity {
+	identity := domain.DefaultBackendClientIdentity()
 	identity.DeviceID = deviceID
 	return identity
 }
 
-func testSession() *Session {
-	return &Session{
+func testSession() *domain.Session {
+	return &domain.Session{
 		GatewayTokenHash: HashToken("gateway-token"),
 		GatewayUserID:    "u1",
 		GatewayUsername:  "alice",

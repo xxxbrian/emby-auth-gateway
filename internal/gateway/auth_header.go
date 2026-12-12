@@ -3,8 +3,9 @@ package gateway
 import (
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 // TokenSource identifies where ExtractCredential found the selected token.
@@ -46,13 +47,13 @@ type ClientIdentity struct {
 // standalone headers and query parameters.
 func ExtractClientIdentity(r *http.Request) ClientIdentity {
 	var identity ClientIdentity
-	var auth AuthHeader
+	var auth domain.AuthHeader
 	hasAuth := false
 	if first := firstNonEmptyHeaderValue(r.Header, "X-Emby-Authorization"); first != "" {
-		auth = ParseEmbyAuthHeader(first)
+		auth = domain.ParseEmbyAuthHeader(first)
 		hasAuth = true
 	} else if first := firstNonEmptyHeaderValue(r.Header, "Authorization"); first != "" {
-		auth = ParseEmbyAuthHeader(first)
+		auth = domain.ParseEmbyAuthHeader(first)
 		hasAuth = true
 	}
 
@@ -128,86 +129,6 @@ func decodeDeviceName(raw string) string {
 	return raw
 }
 
-func ParseEmbyAuthHeader(value string) AuthHeader {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return AuthHeader{Fields: map[string]string{}}
-	}
-
-	parts := strings.SplitN(value, " ", 2)
-	header := AuthHeader{Scheme: parts[0], Fields: map[string]string{}}
-	if len(parts) == 1 {
-		return header
-	}
-
-	for _, part := range splitHeaderFields(parts[1]) {
-		key, val, ok := strings.Cut(part, "=")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		val = strings.Trim(strings.TrimSpace(val), "\"")
-		header.Fields[key] = val
-		switch strings.ToLower(key) {
-		case "userid":
-			header.UserID = val
-		case "client":
-			header.Client = val
-		case "device":
-			header.Device = val
-		case "deviceid":
-			header.DeviceID = val
-		case "version":
-			header.Version = val
-		case "token":
-			header.Token = val
-		}
-	}
-
-	return header
-}
-
-func (h AuthHeader) String() string {
-	scheme := h.Scheme
-	if scheme == "" {
-		scheme = "Emby"
-	}
-	fields := map[string]string{}
-	for k, v := range h.Fields {
-		fields[k] = v
-	}
-	if h.UserID != "" {
-		fields["UserId"] = h.UserID
-	}
-	if h.Client != "" {
-		fields["Client"] = h.Client
-	}
-	if h.Device != "" {
-		fields["Device"] = h.Device
-	}
-	if h.DeviceID != "" {
-		fields["DeviceId"] = h.DeviceID
-	}
-	if h.Version != "" {
-		fields["Version"] = h.Version
-	}
-	if h.Token != "" {
-		fields["Token"] = h.Token
-	}
-
-	keys := make([]string, 0, len(fields))
-	for k := range fields {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		parts = append(parts, k+"=\""+strings.ReplaceAll(fields[k], "\"", "")+"\"")
-	}
-	return scheme + " " + strings.Join(parts, ", ")
-}
-
 // ExtractToken returns the selected credential token using Emby-compatible precedence.
 // It is a compatibility wrapper around ExtractCredential.
 func ExtractToken(r *http.Request) string {
@@ -261,7 +182,7 @@ func ExtractCredential(r *http.Request) ExtractedCredential {
 // embyAuthHeaderToken reports whether value is a token-bearing Emby/MediaBrowser
 // authorization header field-value and returns its token.
 func embyAuthHeaderToken(value string) (string, bool) {
-	auth := ParseEmbyAuthHeader(value)
+	auth := domain.ParseEmbyAuthHeader(value)
 	token := strings.TrimSpace(auth.Token)
 	if token == "" {
 		return "", false
@@ -292,32 +213,4 @@ func firstNonEmptyQueryValue(values []string) string {
 
 func parseRawQuery(rawQuery string) (url.Values, error) {
 	return url.ParseQuery(rawQuery)
-}
-
-func splitHeaderFields(s string) []string {
-	var fields []string
-	var current strings.Builder
-	inQuote := false
-	for _, r := range s {
-		switch r {
-		case '"':
-			inQuote = !inQuote
-			current.WriteRune(r)
-		case ',':
-			if inQuote {
-				current.WriteRune(r)
-				continue
-			}
-			if part := strings.TrimSpace(current.String()); part != "" {
-				fields = append(fields, part)
-			}
-			current.Reset()
-		default:
-			current.WriteRune(r)
-		}
-	}
-	if part := strings.TrimSpace(current.String()); part != "" {
-		fields = append(fields, part)
-	}
-	return fields
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +39,9 @@ func TestServiceEnvTable(t *testing.T) {
 		check    func(t *testing.T, cfg serviceEnv)
 	}{
 		{name: "defaults", check: func(t *testing.T, cfg serviceEnv) {
+			if cfg.WebAssetsDir != "" || cfg.PublicURL != "" || cfg.ServerID != "emby-auth-gateway" {
+				t.Fatalf("unexpected Web or server defaults: %+v", cfg)
+			}
 			if cfg.MinResumePct != 0 || cfg.MaxResumePct != 0 || cfg.MinResumeDurationSeconds != 0 ||
 				cfg.AuditRetentionDays != 30 || cfg.MediaBuffer.Enabled || cfg.Audio.Enabled || cfg.Subtitles.Enabled {
 				t.Fatalf("defaults: %+v", cfg)
@@ -45,6 +50,17 @@ func TestServiceEnvTable(t *testing.T) {
 				t.Fatalf("retention = %+v", cfg.HistoryRetention)
 			}
 		}},
+		{name: "Web and proxy settings",
+			env: map[string]string{
+				"GATEWAY_WEB_ASSETS_DIR": "  /tmp/assets  ",
+				"GATEWAY_PUBLIC_URL":     "https://gateway.example.test/",
+				"GATEWAY_SERVER_ID":      " custom-server ",
+			},
+			check: func(t *testing.T, cfg serviceEnv) {
+				if cfg.WebAssetsDir != "/tmp/assets" || cfg.PublicURL != "https://gateway.example.test/" || cfg.ServerID != "custom-server" {
+					t.Fatalf("unexpected Web or server settings: %+v", cfg)
+				}
+			}},
 		{name: "invalid values warn and keep their fallbacks",
 			env: map[string]string{
 				"GATEWAY_ADMIN_HISTORY_PLAYBACK_DAYS": "-3", "GATEWAY_ADMIN_HISTORY_STREAM_DAYS": "junk-value-1",
@@ -252,11 +268,41 @@ func TestServiceEnvReadsEachKeyOnce(t *testing.T) {
 		}
 	}
 	for _, key := range []string{
+		"GATEWAY_PUBLIC_URL", "GATEWAY_WEB_ASSETS_DIR", "GATEWAY_SERVER_ID",
 		"GATEWAY_MEDIA_BUFFER_ENABLED", "GATEWAY_AUDIO_TRANSCODING_ENABLED", "GATEWAY_WEB_SUBTITLES_ENABLED",
 		"GATEWAY_ADMIN_AUDIT_RETENTION_DAYS", "GATEWAY_MIN_RESUME_PCT", "GATEWAY_ADMIN_HISTORY_MINUTE_DAYS",
 	} {
 		if counts[key] != 1 {
 			t.Fatalf("%s never parsed in the single pass: %v", key, counts)
 		}
+	}
+}
+
+func TestServiceEnvDerivationsKeepCompositionDefaults(t *testing.T) {
+	audio, enabled := audioEnv{Enabled: true}.transcodeConfig("boot-1")
+	if !enabled || audio.BootID != "boot-1" || audio.Workers != 0 || audio.CacheBytes != 0 || audio.FFmpegPath != "" {
+		t.Fatalf("audio config = %+v enabled=%v", audio, enabled)
+	}
+	if want := filepath.Join(os.TempDir(), "emby-gateway-audio-cache"); audio.CacheDir != want {
+		t.Fatalf("audio cache dir = %q want %q", audio.CacheDir, want)
+	}
+	if _, enabled := (audioEnv{}).transcodeConfig("boot-1"); enabled {
+		t.Fatal("disabled audio module reported enabled")
+	}
+
+	captions, enabled := subtitleEnv{Enabled: true, CacheBytes: 32 << 20, Dir: "/subs"}.subtitleConfig("boot-1")
+	if !enabled || captions.BootID != "boot-1" || captions.Workers != 1 || captions.CacheBytes != 32<<20 || captions.Dir != "/subs" ||
+		captions.PrepareTimeout != 1500*time.Millisecond || captions.WorkTimeout != 30*time.Second {
+		t.Fatalf("subtitle config = %+v enabled=%v", captions, enabled)
+	}
+	defaults, _ := subtitleEnv{Enabled: true}.subtitleConfig("boot-1")
+	if defaults.CacheBytes != 128<<20 {
+		t.Fatalf("subtitle cache default = %d", defaults.CacheBytes)
+	}
+	if want := filepath.Join(os.TempDir(), "emby-gateway-subtitles"); defaults.Dir != want {
+		t.Fatalf("subtitle dir default = %q want %q", defaults.Dir, want)
+	}
+	if _, enabled := (subtitleEnv{}).subtitleConfig("boot-1"); enabled {
+		t.Fatal("disabled subtitle module reported enabled")
 	}
 }

@@ -38,15 +38,6 @@ func productionMediaBufferMachineDeps() mediaBufferMachineDeps {
 	}
 }
 
-func injectMediaBufferStartup(env mediaBufferEnv, machine mediaBufferMachineDeps, inject func(*gateway.MediaBuffer)) error {
-	controller, err := resolveMediaBufferStartup(env, machine)
-	if err != nil {
-		return err
-	}
-	inject(controller)
-	return nil
-}
-
 // resolveMediaBufferStartup builds the controller from the typed settings.
 // Invalid values can no longer reach this point: the parse pass rejected
 // them before any service started.

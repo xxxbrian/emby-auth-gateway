@@ -16,7 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/observe"
+	"github.com/xxxbrian/emby-auth-gateway/internal/pathpolicy"
 	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
 	"github.com/xxxbrian/emby-auth-gateway/internal/version"
@@ -27,7 +29,11 @@ const gatewayVersionHeader = "X-Emby-Auth-Gateway-Version"
 
 type Server struct {
 	cfg                  Config
-	store                Store
+	upstream             UpstreamStore
+	auth                 AuthStore
+	policy               PolicyStore
+	personal             PersonalStore
+	audits               AuditStore
 	client               *http.Client
 	proxyClient          *http.Client
 	anonymousImageClient *http.Client
@@ -87,7 +93,7 @@ func NewServer(cfg Config, store Store) *Server {
 		}
 	}
 	proxyClient := newProxyClient(cfg.HTTPClient)
-	return &Server{cfg: cfg, store: store, client: client, proxyClient: proxyClient, anonymousImageClient: newAnonymousImageClient(proxyClient), emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageConcurrency), anonymousImageQueue: make(chan struct{}, 2*anonymousImageConcurrency)}
+	return &Server{cfg: cfg, upstream: store, auth: store, policy: store, personal: store, audits: store, client: client, proxyClient: proxyClient, anonymousImageClient: newAnonymousImageClient(proxyClient), emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageConcurrency), anonymousImageQueue: make(chan struct{}, 2*anonymousImageConcurrency)}
 }
 
 // Close cancels detached upstream authentication and joins its cleanup work.
@@ -121,7 +127,7 @@ func (s *Server) emit(ev observe.Event) {
 
 // noteSession refreshes session liveness for telemetry as soon as a request's
 // session is resolved. The request itself is counted when it finishes.
-func (s *Server) noteSession(session *Session) {
+func (s *Server) noteSession(session *domain.Session) {
 	if session == nil {
 		return
 	}
@@ -138,7 +144,6 @@ func (s *Server) emitUpstreamAttempt(started time.Time, status int, err error) {
 	ev := observe.Event{
 		Kind:       observe.KindUpstreamRequest,
 		DurationMS: time.Since(started).Milliseconds(),
-		Direction:  observe.DirectionUpstream,
 	}
 	if err != nil {
 		ev.Outcome = observe.OutcomeError
@@ -479,7 +484,7 @@ func (s *Server) prepareBackendUpgrade(ctx context.Context, ex *proxyExchange) u
 // 401 REST paths such as /System/Info), the default endpoint is probed first:
 // only its 401 justifies rotating the shared token for everyone.
 func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstreamRequestSnapshot, validateViaHandshake bool) (upstreamRequestSnapshot, bool, error) {
-	runtime, err := s.store.LoadDefaultUpstreamRuntime(ctx)
+	runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return upstream, false, err
 	}
@@ -547,7 +552,7 @@ func (s *Server) probeUpstreamAuth(ctx context.Context, baseURL string, upstream
 }
 
 type pathPolicyFailure struct {
-	decision PathPolicyDecision
+	decision pathpolicy.Decision
 	err      error
 }
 
@@ -555,7 +560,7 @@ func (e *pathPolicyFailure) Error() string { return "path policy blocked request
 func (e *pathPolicyFailure) Unwrap() error { return e.err }
 
 func (s *Server) checkPathPolicy(ctx context.Context, method, rel string) *pathPolicyFailure {
-	decision, err := s.store.CheckPathPolicy(ctx, method, rel)
+	decision, err := s.policy.CheckPathPolicy(ctx, method, rel)
 	if err != nil || !decision.Allowed {
 		return &pathPolicyFailure{decision: decision, err: err}
 	}
@@ -627,12 +632,12 @@ func pathHex(c byte) bool {
 // non-default endpoint; anything else falls back to the default endpoint.
 // A rule whose target endpoint is unavailable falls back to the default
 // endpoint so a stale/misconfigured rule can never break proxying.
-func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *UpstreamRuntime, method, rel string, webSocket bool) (upstreamRequestSnapshot, error) {
+func (s *Server) selectUpstreamSnapshot(ctx context.Context, runtime *domain.UpstreamRuntime, method, rel string, webSocket bool) (upstreamRequestSnapshot, error) {
 	transport := routepolicy.TransportHTTP
 	if webSocket {
 		transport = routepolicy.TransportWebSocket
 	}
-	rules, err := s.store.ListRouteRules(ctx)
+	rules, err := s.policy.ListRouteRules(ctx)
 	if err != nil {
 		return upstreamRequestSnapshot{}, err
 	}
@@ -674,9 +679,9 @@ func (s *Server) rewriteRequestHeaders(h http.Header, upstream upstreamRequestSn
 	}
 }
 
-func backendAuthHeader(identity BackendClientIdentity, userID, token string) AuthHeader {
+func backendAuthHeader(identity domain.BackendClientIdentity, userID, token string) domain.AuthHeader {
 	identity = identity.WithDefaults()
-	return AuthHeader{
+	return domain.AuthHeader{
 		Scheme:   "Emby",
 		UserID:   userID,
 		Client:   identity.Client,

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 	"github.com/xxxbrian/emby-auth-gateway/internal/embyweb"
 	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
@@ -394,6 +395,10 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title", wantIDs: []string{"show", "episode"},
 		},
 		{
+			name: "played container first page", target: itemsPath + "?IsPlayed=true&Limit=1", upstream: backendPath, ids: "show,episode",
+			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title", wantIDs: []string{"show"}, wantTotal: 2,
+		},
+		{
 			name: "unplayed container first", target: itemsPath + "?IsPlayed=false", upstream: backendPath,
 			response: `{"Items":[` + show + `,` + episode + `],"TotalRecordCount":2}`, wantTitle: "New title",
 		},
@@ -415,29 +420,34 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			h := newPersonalDataHarnessWithUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != test.upstream || r.URL.Query().Get("Ids") != test.ids || r.URL.Query().Has("ParentId") {
-					t.Errorf("upstream request = %q, want %s with Ids=%q", r.URL, test.upstream, test.ids)
+				query := r.URL.Query()
+				ids, response := test.ids, test.response
+				if test.name == "played container first page" && query.Get("EnableImages") != "false" {
+					ids, response = "show", `{"Items":[`+show+`],"TotalRecordCount":1}`
+				}
+				if r.URL.Path != test.upstream || query.Get("Ids") != ids || query.Has("ParentId") {
+					t.Errorf("upstream request = %q, want %s with Ids=%q", r.URL, test.upstream, ids)
 					http.NotFound(w, r)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(test.response))
+				_, _ = w.Write([]byte(response))
 			}))
 			user := h.loginUser(t, "alice", "syn-alice")
 			store := pbstore.New(h.app)
 			for index, id := range test.favoriteSeasons {
 				playedAt := time.Unix(1000-int64(index), 0).UTC()
-				state := gateway.PlaybackState{GatewayUserID: user.id, SyntheticUserID: user.syntheticID, ItemID: id,
+				state := domain.PlaybackState{GatewayUserID: user.id, SyntheticUserID: user.syntheticID, ItemID: id,
 					ItemType: "Season", SeriesID: test.favoriteSeries, Fingerprint: test.favoriteFingerprint,
 					IsFavorite: true, LastPlayedDate: &playedAt}
-				if _, err := store.UpdatePlaybackState(t.Context(), user.id, id, func(current *gateway.PlaybackState) { *current = state }); err != nil {
+				if _, err := store.UpdatePlaybackState(t.Context(), user.id, id, func(current *domain.PlaybackState) { *current = state }); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if test.wantTitle != "" {
 				playedAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 				showPlayedAt := playedAt.Add(time.Second)
-				episodeState := gateway.PlaybackState{
+				episodeState := domain.PlaybackState{
 					GatewayUserID: user.id, SyntheticUserID: user.syntheticID, ItemID: "episode",
 					ItemType: "Episode", SeriesID: "show", SeasonID: test.seasonID, ItemName: "Old title", Fingerprint: fingerprint,
 					Played: true, IsFavorite: true, PlayCount: 2, LastPlayedDate: &playedAt,
@@ -445,11 +455,11 @@ func TestGatewayPersonalReadCompatibilityWithPBStore(t *testing.T) {
 				if test.wantTitle == "New title" {
 					episodeState.OrphanedAt, episodeState.Fingerprint = &playedAt, "type=Episode|name=Old title|seriesid=show"
 				}
-				for _, state := range []gateway.PlaybackState{
+				for _, state := range []domain.PlaybackState{
 					{GatewayUserID: user.id, SyntheticUserID: user.syntheticID, ItemID: "show", ItemType: "Series", LastPlayedDate: &showPlayedAt},
 					episodeState,
 				} {
-					if _, err := store.UpdatePlaybackState(t.Context(), user.id, state.ItemID, func(current *gateway.PlaybackState) { *current = state }); err != nil {
+					if _, err := store.UpdatePlaybackState(t.Context(), user.id, state.ItemID, func(current *domain.PlaybackState) { *current = state }); err != nil {
 						t.Fatal(err)
 					}
 				}

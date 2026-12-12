@@ -27,7 +27,7 @@ func TestGatewayCLIProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Args = append([]string{os.Args[0]}, args...)
-	os.Exit(runGateway(args))
+	os.Exit(runGateway(args, newCLIApp))
 }
 
 func TestClassifiesDirectExecution(t *testing.T) {
@@ -262,10 +262,8 @@ func TestTerminateClearsBootstrapAfterHookError(t *testing.T) {
 }
 
 func TestTerminationFailureResetsAndFailsRun(t *testing.T) {
-	original := newCLIAppForRun
-	defer func() { newCLIAppForRun = original }()
 	var execution *pocketbase.PocketBase
-	newCLIAppForRun = func() *pocketbase.PocketBase {
+	newApp := func() *pocketbase.PocketBase {
 		app := newCLIApp()
 		app.OnTerminate().BindFunc(func(e *core.TerminateEvent) error {
 			return errors.New("terminate failure")
@@ -273,7 +271,7 @@ func TestTerminationFailureResetsAndFailsRun(t *testing.T) {
 		execution = app
 		return app
 	}
-	if code := runGateway([]string{"version"}); code != 1 {
+	if code := runGateway([]string{"version"}, newApp); code != 1 {
 		t.Fatalf("runGateway exit code = %d", code)
 	}
 	if execution == nil || execution.IsBootstrapped() {
@@ -534,6 +532,11 @@ func TestServeAudioStartupFailureNamesKeysWithoutEchoingPaths(t *testing.T) {
 		t.Skip("ffmpeg unavailable")
 	}
 	marker := "secretish-marker-value"
+	// LookPath succeeds, but the executable fails during the version check.
+	broken := filepath.Join(t.TempDir(), marker)
+	if err := os.WriteFile(broken, []byte("#!/missing/ffmpeg/interpreter\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cacheFile := filepath.Join(t.TempDir(), marker)
 	if err := os.WriteFile(cacheFile, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
@@ -541,6 +544,7 @@ func TestServeAudioStartupFailureNamesKeysWithoutEchoingPaths(t *testing.T) {
 	t.Setenv("GATEWAY_AUDIO_TRANSCODING_ENABLED", "true")
 	for _, tc := range []struct{ key, value string }{
 		{audioFFmpegPathEnv, filepath.Join(t.TempDir(), marker)},
+		{audioFFmpegPathEnv, broken},
 		{audioCacheDirEnv, cacheFile},
 	} {
 		t.Setenv(audioFFmpegPathEnv, ffmpeg)

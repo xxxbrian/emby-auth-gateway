@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
 
 func TestUpstreamAuthenticatorEnsureManagedSkipsHTTPAndCAS(t *testing.T) {
@@ -34,7 +36,7 @@ func TestUpstreamAuthenticatorPreContractRotatesWithFreshIdentity(t *testing.T) 
 		if r.URL.Path != "/Users/AuthenticateByName" {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
-		auth := ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
+		auth := domain.ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
 		sawHeader = auth.DeviceID == "NEW-DEVICE" && auth.Token == "" && auth.UserID == "" && r.Header.Get("User-Agent") == "agent"
 		body, _ := io.ReadAll(r.Body)
 		sawBody = string(body) == `{"Pw":"password","Username":"backend"}` || string(body) == `{"Username":"backend","Pw":"password"}`
@@ -264,7 +266,7 @@ func TestUpstreamAuthenticatorClientDoesNotShareCookies(t *testing.T) {
 
 func TestUpstreamAuthenticatorAcceptsNewerWinnerAfterCASSuccess(t *testing.T) {
 	store := &fakeUpstreamAuthStore{runtime: preContractRuntime()}
-	store.afterCAS = func(runtime *UpstreamRuntime) {
+	store.afterCAS = func(runtime *domain.UpstreamRuntime) {
 		runtime.Source.AuthGenerationID = "winner-generation"
 		runtime.Source.ClientIdentity.DeviceID = "WINNER"
 		runtime.Source.BackendUserID = "winner-user"
@@ -336,7 +338,7 @@ func TestUpstreamAuthenticatorFailureTokensAreGuardedlyLoggedOut(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/Sessions/Logout" {
 					logoutToken = r.Header.Get("X-Emby-Token")
-					auth := ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
+					auth := domain.ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
 					logoutDevice, logoutUser = auth.DeviceID, auth.UserID
 					return
 				}
@@ -358,8 +360,8 @@ func TestUpstreamAuthenticatorFailureTokensAreGuardedlyLoggedOut(t *testing.T) {
 
 func TestUpstreamAuthenticatorCASConflictAndAmbiguousOwnership(t *testing.T) {
 	t.Run("conflict cleans loser", func(t *testing.T) {
-		store := &fakeUpstreamAuthStore{runtime: preContractRuntime(), casErr: ErrUpstreamAuthConflict}
-		store.casHook = func(runtime *UpstreamRuntime) {
+		store := &fakeUpstreamAuthStore{runtime: preContractRuntime(), casErr: domain.ErrUpstreamAuthConflict}
+		store.casHook = func(runtime *domain.UpstreamRuntime) {
 			now := time.Now().UTC()
 			runtime.Source.AuthGenerationID = "winner-generation"
 			runtime.Source.BackendToken = "winner"
@@ -392,12 +394,12 @@ func TestUpstreamAuthenticatorRetiresOnlyManagedOldIdentity(t *testing.T) {
 		store := &fakeUpstreamAuthStore{runtime: managedRuntime("old")}
 		store.runtime.Source.ClientIdentity.DeviceID = "OLD-DEVICE"
 		release := make(chan struct{})
-		var logout AuthHeader
+		var logout domain.AuthHeader
 		var logoutToken string
 		auth := configuredAuth(store, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path == "/Sessions/Logout" {
 				logoutToken = r.Header.Get("X-Emby-Token")
-				logout = ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
+				logout = domain.ParseEmbyAuthHeader(r.Header.Get("X-Emby-Authorization"))
 				<-release
 				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
 			}
@@ -435,7 +437,7 @@ func TestUpstreamAuthenticatorGeneratorCollisionStopsBeforeLogin(t *testing.T) {
 }
 
 func TestUpstreamAuthenticatorCASLoserEqualWinnerSkipsLogout(t *testing.T) {
-	store := &fakeUpstreamAuthStore{runtime: preContractRuntime(), casErr: ErrUpstreamAuthConflict}
+	store := &fakeUpstreamAuthStore{runtime: preContractRuntime(), casErr: domain.ErrUpstreamAuthConflict}
 	store.casHook = makeManagedWinner("winner", "WINNER")
 	var logout string
 	server := lifecycleServer(t, &logout)
@@ -455,14 +457,14 @@ func TestUpstreamAuthenticatorCASLoserEqualWinnerSkipsLogout(t *testing.T) {
 }
 
 func TestUpstreamAuthenticatorCASReconciliationLoadFailureFailsClosed(t *testing.T) {
-	store := &fakeUpstreamAuthStore{runtime: preContractRuntime(), casErr: ErrStoreUnavailable}
-	store.casHook = func(*UpstreamRuntime) { store.loadErr = ErrStoreUnavailable }
+	store := &fakeUpstreamAuthStore{runtime: preContractRuntime(), casErr: domain.ErrStoreUnavailable}
+	store.casHook = func(*domain.UpstreamRuntime) { store.loadErr = domain.ErrStoreUnavailable }
 	var logout string
 	server := lifecycleServer(t, &logout)
 	defer server.Close()
 	store.setRuntimeEndpointBaseURL(server.URL)
 	_, err := configuredAuth(store, server.Client()).Ensure(context.Background())
-	if !errors.Is(err, ErrStoreUnavailable) || logout != "" {
+	if !errors.Is(err, domain.ErrStoreUnavailable) || logout != "" {
 		t.Fatalf("error=%v logout=%q", err, logout)
 	}
 }
@@ -521,8 +523,8 @@ func TestUpstreamAuthenticatorTerminalReadErrorAfterTokenCleansWithoutCAS(t *tes
 	}
 }
 
-func makeManagedWinner(token, device string) func(*UpstreamRuntime) {
-	return func(runtime *UpstreamRuntime) {
+func makeManagedWinner(token, device string) func(*domain.UpstreamRuntime) {
+	return func(runtime *domain.UpstreamRuntime) {
 		now := time.Now().UTC()
 		runtime.Source.AuthGenerationID = "winner-generation"
 		runtime.Source.BackendToken = token
@@ -568,16 +570,16 @@ func lifecycleServer(t *testing.T, logout *string) *httptest.Server {
 
 type fakeUpstreamAuthStore struct {
 	mu              sync.Mutex
-	runtime         *UpstreamRuntime
+	runtime         *domain.UpstreamRuntime
 	casCalls        int
 	casErr          error
-	afterCAS        func(*UpstreamRuntime)
-	casHook         func(*UpstreamRuntime)
+	afterCAS        func(*domain.UpstreamRuntime)
+	casHook         func(*domain.UpstreamRuntime)
 	persistOnCASErr bool
 	loadErr         error
 }
 
-func (s *fakeUpstreamAuthStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*UpstreamRuntime, error) {
+func (s *fakeUpstreamAuthStore) LoadDefaultUpstreamRuntime(ctx context.Context) (*domain.UpstreamRuntime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -588,24 +590,24 @@ func (s *fakeUpstreamAuthStore) LoadDefaultUpstreamRuntime(ctx context.Context) 
 	}
 	copy := *s.runtime
 	copy.Source = cloneUpstreamSource(s.runtime.Source)
-	copy.Endpoints = append(UpstreamEndpoints(nil), s.runtime.Endpoints...)
+	copy.Endpoints = append(domain.UpstreamEndpoints(nil), s.runtime.Endpoints...)
 	return &copy, nil
 }
 
-func (s *fakeUpstreamAuthStore) RecordUpstreamAuthFailure(ctx context.Context, expected *UpstreamRuntime, at time.Time, message string) error {
+func (s *fakeUpstreamAuthStore) RecordUpstreamAuthFailure(ctx context.Context, expected *domain.UpstreamRuntime, at time.Time, message string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !s.runtime.MatchesAuthConfiguration(expected) {
-		return ErrUpstreamAuthConflict
+		return domain.ErrUpstreamAuthConflict
 	}
 	s.runtime.Source.LastLoginAt, s.runtime.Source.LastLoginError = &at, message
 	return nil
 }
 
-func (s *fakeUpstreamAuthStore) CompareAndSwapUpstreamAuth(ctx context.Context, update UpstreamAuthUpdate) error {
+func (s *fakeUpstreamAuthStore) CompareAndSwapUpstreamAuth(ctx context.Context, update domain.UpstreamAuthUpdate) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -614,7 +616,7 @@ func (s *fakeUpstreamAuthStore) CompareAndSwapUpstreamAuth(ctx context.Context, 
 	s.casCalls++
 	if s.runtime.Source.AuthGenerationID != update.ExpectedGenerationID ||
 		(update.ExpectedRuntime != nil && !s.runtime.MatchesAuthConfiguration(update.ExpectedRuntime)) {
-		return ErrUpstreamAuthConflict
+		return domain.ErrUpstreamAuthConflict
 	}
 	if s.casErr != nil && !s.persistOnCASErr {
 		if s.casHook != nil {
@@ -636,14 +638,14 @@ func (s *fakeUpstreamAuthStore) CompareAndSwapUpstreamAuth(ctx context.Context, 
 	return s.casErr
 }
 
-func preContractRuntime() *UpstreamRuntime {
-	return &UpstreamRuntime{
-		Source:    UpstreamSource{ID: "source", Key: "default", ServerID: "server", BackendUsername: "backend", BackendPassword: "password", ClientIdentity: BackendClientIdentity{UserAgent: "agent", Client: "client", Device: "device", DeviceID: "OLD", Version: "1"}},
-		Endpoints: UpstreamEndpoints{{ID: "endpoint", SourceID: "source", Key: "primary", BaseURL: "http://invalid", Enabled: true, Default: true}},
+func preContractRuntime() *domain.UpstreamRuntime {
+	return &domain.UpstreamRuntime{
+		Source:    domain.UpstreamSource{ID: "source", Key: "default", ServerID: "server", BackendUsername: "backend", BackendPassword: "password", ClientIdentity: domain.BackendClientIdentity{UserAgent: "agent", Client: "client", Device: "device", DeviceID: "OLD", Version: "1"}},
+		Endpoints: domain.UpstreamEndpoints{{ID: "endpoint", SourceID: "source", Key: "primary", BaseURL: "http://invalid", Enabled: true, Default: true}},
 	}
 }
 
-func managedRuntime(token string) *UpstreamRuntime {
+func managedRuntime(token string) *domain.UpstreamRuntime {
 	runtime := preContractRuntime()
 	now := time.Now().UTC()
 	runtime.Source.AuthGenerationID = "generation"

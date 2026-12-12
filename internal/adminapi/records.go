@@ -115,7 +115,7 @@ func (s *Server) handleUserMedia(e *core.RequestEvent) error {
 					continue
 				}
 				page.Items[i].SourceRef = ""
-				if page.Items[i].MetadataStatus != "missing" {
+				if sourceErr != nil || page.Items[i].MetadataStatus != "missing" {
 					page.Items[i].MetadataStatus = status
 				}
 			}
