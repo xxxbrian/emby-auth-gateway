@@ -354,7 +354,8 @@ test('user library distinguishes unverified media and retries without linking to
     has_more: false,
   }));
   await open(page, '#/users/user-a?tab=library');
-  const rows = page.locator('main li');
+  const library = page.getByRole('tabpanel', { name: 'Library state' });
+  const rows = library.getByRole('listitem');
   const saved = rows.filter({ hasText: 'Saved title' });
   await expect(saved).toContainText('Media details are temporarily unavailable');
   await expect(saved.getByRole('button')).toHaveCount(0);
@@ -362,7 +363,7 @@ test('user library distinguishes unverified media and retries without linking to
   await expect(rows.filter({ hasText: 'Missing title' })).toContainText('No longer in the library');
   await expect(rows.filter({ hasText: 'Old title' })).toContainText('The library item changed since it was saved');
   verified = true;
-  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  const retry = library.getByRole('button', { name: 'Retry', exact: true });
   await retry.click();
   await expect(rows.getByRole('button', { name: 'View media: The Signal' })).toBeVisible();
   await expect(retry).toHaveCount(0);
