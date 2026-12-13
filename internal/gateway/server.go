@@ -42,6 +42,7 @@ type Server struct {
 	logins               *loginFailureLimiter
 	upstreamAuth         *upstreamAuthenticator
 	upgradeChecks        upgradeProbeCache
+	upgrades             upgradeRegistry
 	playbackGuards       *playbackGuardTracker
 	negativeCursors      negativeScanCursors
 	nextUpEpisodes       nextUpEpisodeCache
@@ -97,8 +98,9 @@ func NewServer(cfg Config, store Store) *Server {
 	return &Server{cfg: cfg, upstream: store, auth: store, policy: store, personal: store, audits: store, client: client, proxyClient: proxyClient, anonymousImageClient: newAnonymousImageClient(proxyClient), emitter: cfg.Emitter, meter: cfg.Meter, upstreamAuth: newUpstreamAuthenticator(store, client), logins: newLoginFailureLimiter(time.Now), playbackGuards: newPlaybackGuardTracker(), mediaBuffer: configuredMediaBuffer(cfg.MediaBuffer), mediaBufferLive: cfg.MediaBufferLive, anonymousImageNow: time.Now, anonymousImageSlots: make(chan struct{}, anonymousImageConcurrency), anonymousImageQueue: make(chan struct{}, 2*anonymousImageConcurrency)}
 }
 
-// Close cancels detached upstream authentication and joins its cleanup work.
+// Close cancels upgrades and joins detached upstream authentication cleanup.
 func (s *Server) Close() error {
+	s.upgrades.closeAll()
 	s.upstreamAuth.close()
 	if s.cfg.HTTPClient == nil {
 		s.client.CloseIdleConnections()
@@ -216,9 +218,25 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 	if gatewayToken == "" {
 		gatewayToken, _, cookieAuthenticated = resourceCookieToken(r, resourceKind)
 	}
+	webSocketUpgrade := ex.isWebSocketUpgrade()
+	if webSocketUpgrade && gatewayToken != "" {
+		ctx, release := s.upgrades.register(r.Context(), HashToken(gatewayToken))
+		defer release()
+		r = r.WithContext(ctx)
+		ex.r = r
+	}
 	session, status := s.activeSession(w, r, gatewayToken)
+	if webSocketUpgrade && r.Context().Err() != nil {
+		panic(http.ErrAbortHandler)
+	}
 	if status != http.StatusOK {
 		return
+	}
+	if webSocketUpgrade && !session.ExpiresAt.IsZero() {
+		ctx, cancel := context.WithDeadline(r.Context(), session.ExpiresAt)
+		defer cancel()
+		r = r.WithContext(ctx)
+		ex.r = r
 	}
 	ex.session, ex.clientToken, ex.cookieAuthenticated = session, gatewayToken, cookieAuthenticated
 	if err := s.guardProxyQueryCredentials(r.Context(), r.URL.RawQuery, gatewayToken); err != nil {
@@ -268,7 +286,6 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 		http.Error(w, "backend authentication failed", http.StatusBadGateway)
 		return
 	}
-	webSocketUpgrade := ex.isWebSocketUpgrade()
 	upstream, err := s.selectUpstreamSnapshot(r.Context(), runtime, r.Method, rel, webSocketUpgrade)
 	if err != nil {
 		http.Error(w, "backend authentication failed", http.StatusBadGateway)
@@ -445,7 +462,7 @@ var errUpstreamURL = errors.New("backend url unavailable")
 func (s *Server) handleUpgradeProxy(ex *proxyExchange, proxyURL *url.URL) {
 	started := time.Now()
 	r := ex.r.WithContext(withRedirectCredentialTokens(ex.r.Context(), ex.clientToken, ex.upstream.token))
-	trackedWriter := &upgradeResponseWriter{ResponseWriter: ex.w}
+	trackedWriter := &upgradeResponseWriter{ResponseWriter: ex.w, ctx: r.Context()}
 	proxy := &httputil.ReverseProxy{
 		Transport: &upgradeRetryTransport{base: s.proxyClient.Transport, ex: ex},
 		Rewrite: func(req *httputil.ProxyRequest) {
@@ -470,6 +487,9 @@ func (s *Server) handleUpgradeProxy(ex *proxyExchange, proxyURL *url.URL) {
 		},
 	}
 	proxy.ServeHTTP(trackedWriter, r)
+	if trackedWriter.stopDeadline != nil {
+		trackedWriter.stopDeadline()
+	}
 }
 
 // prepareBackendUpgrade is best-effort: a failed validity probe must not block

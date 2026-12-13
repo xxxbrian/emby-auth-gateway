@@ -238,7 +238,6 @@ func (runtime *gatewayRuntime) bindServe() {
 				return err
 			}
 			runtime.audio = audio
-			bindTranscodeSessionRetirement(e.App, audio)
 			registry.SetTranscodingProvider(audio.Snapshot)
 		}
 		var captions *subtitles.Manager
@@ -302,6 +301,7 @@ func (runtime *gatewayRuntime) bindServe() {
 			TrustedProxy:             trustedProxy,
 		}, runtime.store)
 		runtime.gateway = gw
+		bindSessionRetirement(e.App, gw.EndSession)
 		registry.SetMediaBufferProvider(gw.MediaBufferControllerSnapshot)
 		var webHandler http.Handler = web
 		if webMarker != nil {
@@ -347,15 +347,11 @@ func (runtime *gatewayRuntime) bindServe() {
 	})
 }
 
-// bindTranscodeSessionRetirement retires an owner's local audio conversion jobs
-// as soon as their PocketBase session record is committed as revoked or deleted.
-func bindTranscodeSessionRetirement(app core.App, audio *transcode.Manager) {
-	if audio == nil {
-		return
-	}
+// Only committed revocations and deletions should interrupt a live session.
+func bindSessionRetirement(app core.App, endSession func(string)) {
 	retire := func(record *core.Record) {
 		if owner := record.GetString("gateway_token_hash"); owner != "" {
-			audio.EndOwner(owner)
+			endSession(owner)
 		}
 	}
 	app.OnRecordAfterUpdateSuccess("gateway_sessions").BindFunc(func(e *core.RecordEvent) error {

@@ -34,7 +34,7 @@ func newPersonalDataHarness(t *testing.T, extraFixtures map[string]string) *pers
 	return newPersonalDataHarnessWithUpstream(t, newFixtureUpstream(t, extraFixtures))
 }
 
-func newPersonalDataHarnessWithUpstream(t *testing.T, upstreamHandler http.Handler) *personalDataHarness {
+func newTestAppWithUpstream(t *testing.T, upstreamHandler http.Handler) (core.App, *httptest.Server) {
 	t.Helper()
 	upstream := httptest.NewServer(upstreamHandler)
 	t.Cleanup(upstream.Close)
@@ -54,6 +54,12 @@ func newPersonalDataHarnessWithUpstream(t *testing.T, upstreamHandler http.Handl
 	saveFixtureRecord(t, app, fixtureRecord(t, app, "upstream_endpoints", map[string]any{
 		"source": src.Id, "key": "primary", "base_url": upstream.URL + "/emby", "enabled": true, "is_default": true,
 	}))
+	return app, upstream
+}
+
+func newPersonalDataHarnessWithUpstream(t *testing.T, upstreamHandler http.Handler) *personalDataHarness {
+	t.Helper()
+	app, upstream := newTestAppWithUpstream(t, upstreamHandler)
 	store := pbstore.New(app)
 	t.Cleanup(func() { store.CloseAudits(context.Background()) })
 	gw := gateway.NewServer(gateway.Config{GatewayBasePath: fixedGatewayBasePath, GatewayServerID: "gateway-test", HTTPClient: upstream.Client()}, store)
