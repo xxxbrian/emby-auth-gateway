@@ -137,7 +137,7 @@ func (a *audioSourceAccess) open(ctx context.Context, offset, length int64) (io.
 			status := response.StatusCode
 			_ = response.Body.Close()
 			if status == http.StatusUnauthorized {
-				refreshed, ok, _ := a.server.refreshAndAudit(ctx, upstream, nil)
+				refreshed, ok, _ := a.server.refreshAndAudit(ctx, upstream, httpUnauthorized, nil)
 				if !ok {
 					return nil, nil, transcode.ErrSource
 				}
