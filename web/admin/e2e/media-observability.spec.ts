@@ -82,7 +82,11 @@ function metrics(url: URL) {
   const names = ['rps', 'errors_per_min', 'error_rate', 'rejects_per_min', 'mbps_in', 'mbps_out', 'mbps_in_peak', 'mbps_out_peak', 'upstream_latency_avg_ms', 'upstream_latency_max_ms', 'upstream_error_rate', 'playbacks', 'sessions', 'transfers', 'transcodes', 'buffer_budget_bytes', 'buffer_owned_bytes', 'buffer_active', 'buffer_warning', 'buffer_critical', 'buffer_upstream_stalls', 'buffer_downstream_stalls', 'buffer_contention', 'buffer_starvation', 'buffer_health'];
   const series: Record<string, (number | null)[]> = {};
   names.forEach((n, i) => (series[n] = wave(i + 1)));
-  return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), step_seconds: step, resolution: '1m', t, series, totals: { covered_minutes: 1000, requests: 50000, errors: 12, rejects: 0, bytes_in: 1e10, bytes_out: 1e10, upstream_requests: 900, upstream_errors: 2, upstream_latency_avg_ms: 140, upstream_latency_max_ms: 2000, playbacks_peak: 3, mbps_out_peak: 80, buffer_warning_peak: 1, buffer_critical_peak: 0 }, boots: [{ t: t[0], boot_id: 'a' }, { t: t[Math.floor(t.length / 2)], boot_id: 'b' }] };
+  return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), step_seconds: step, resolution: '1m', t, series, totals: { covered_minutes: 1000, requests: 50000, errors: 12, rejects: 0, bytes_in: 1e10, bytes_out: 1e10, upstream_requests: 900, upstream_errors: 2, upstream_latency_avg_ms: 140, upstream_latency_max_ms: 2000, playbacks_peak: 3, mbps_out_peak: 80, buffer_warning_peak: 1, buffer_critical_peak: 0 }, boots: [
+    { t: t[0], boot_id: 'a', resolution: '1m' },
+    { t: t[Math.floor(t.length / 2)], boot_id: 'b', resolution: '1m' },
+    { t: Math.floor(t[Math.floor(t.length / 2)] / 3600) * 3600 + 3600, boot_id: 'c', resolution: '1h' },
+  ] };
 }
 
 interface Options {
@@ -188,6 +192,15 @@ function collectErrors(page: Page): string[] {
   });
   return errors;
 }
+
+interface DrawnLabel {
+  x: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+type ChartCanvas = HTMLCanvasElement & { restartLabels?: Record<string, DrawnLabel> };
 
 // Most tests run against the standard mock; ones with custom routes register them after, so theirs win.
 test.beforeEach(async ({ page }) => {
@@ -571,11 +584,30 @@ test('a stream link from before a restart says so', async ({ page }) => {
 
 test('history charts render with legends, gaps and restart markers', async ({ page }) => {
   await mockAPI(page);
+  await page.addInitScript(() => {
+    const fillText = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
+      if (typeof text === 'string' && text.startsWith('restart')) {
+        const labels = ((this.canvas as ChartCanvas).restartLabels ??= {});
+        const bounds = this.measureText(text);
+        labels[text] = { x, right: x + bounds.width, top: y - bounds.actualBoundingBoxAscent, bottom: y + bounds.actualBoundingBoxDescent };
+      }
+      fillText.call(this, text, x, y, maxWidth);
+    };
+  });
   const errors = collectErrors(page);
   await open(page, '#/traffic?range=24h');
   const chart = page.getByRole('region', { name: 'Outbound bandwidth' });
   await expect(chart.locator('canvas').first()).toBeVisible();
   await expect(chart.getByText('Peak second')).toBeVisible();
+
+  // These two markers are close enough to need separate label rows.
+  const drawn = () => chart.locator('canvas').first().evaluate((canvas: ChartCanvas) => canvas.restartLabels ?? {});
+  await expect.poll(async () => Object.keys(await drawn())).toEqual(['restart', 'restart (hour only)']);
+  const { restart: minute, 'restart (hour only)': hour } = await drawn();
+  expect(hour.x).toBeLessThan(minute.right);
+  expect(hour.top).toBeGreaterThan(minute.bottom);
+
   await page.getByRole('button', { name: 'Time range' }).click();
   await page.getByRole('option', { name: 'Last 7 days' }).click();
   await expect(page).toHaveURL(/range=7d/);

@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -154,6 +155,32 @@ func seedMinutes(t *testing.T, app core.App, from time.Time, n int, boot string,
 	}
 }
 
+func dropMinutes(t *testing.T, app core.App, from, to time.Time) {
+	t.Helper()
+	if _, err := app.DB().NewQuery("DELETE FROM " + collectionRollups + " WHERE resolution = '1m' AND bucket >= {:from} AND bucket < {:to}").
+		Bind(dbx.Params{"from": dateString(from), "to": dateString(to)}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func queryMetrics(t *testing.T, app core.App, now, from, to time.Time) MetricsResult {
+	t.Helper()
+	q := NewReader(app, DefaultRetention())
+	q.now = func() time.Time { return now }
+	res, err := q.Metrics(t.Context(), from, to, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func wantBoots(t *testing.T, got []BootMarker, want ...BootMarker) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("boots = %+v, want %+v", got, want)
+	}
+}
+
 func TestHourRollupAggregatesClosedHours(t *testing.T) {
 	app := historyApp(t)
 	seedMinutes(t, app, t0, 60, "boot-a", 30)
@@ -243,10 +270,110 @@ func TestMetricsQueryUsesHourRowsBeyondMinuteRetention(t *testing.T) {
 	if res.Totals.Requests != 3615 || res.Totals.CoveredMinutes != 61 {
 		t.Fatalf("totals = %+v", res.Totals)
 	}
-	if len(res.Boots) != 2 || res.Boots[0] != (BootMarker{T: t0.Unix(), BootID: "boot-a"}) ||
-		res.Boots[1] != (BootMarker{T: recent.Unix(), BootID: "boot-b"}) {
-		t.Fatalf("boots after minute retention = %+v", res.Boots)
+	wantBoots(t, res.Boots,
+		BootMarker{T: t0.Unix(), BootID: "boot-a", Resolution: resolutionHour},
+		BootMarker{T: recent.Unix(), BootID: "boot-b", Resolution: resolutionMinute})
+}
+
+func TestBootMarkersPickEvidencePerHour(t *testing.T) {
+	app := historyApp(t)
+	seedMinutes(t, app, t0, 10, "boot-a", 60)
+	seedMinutes(t, app, t0.Add(time.Hour), 30, "boot-b", 60)
+	seedMinutes(t, app, t0.Add(2*time.Hour), 20, "boot-c", 60)
+	rollNow := t0.Add(3*time.Hour + 3*time.Minute)
+	roll := newTestRecorder(app, &fakeSource{boot: "boot-c"}, &rollNow)
+	roll.Step(rollNow)
+	// 11:00 keeps only its hour row, between two hours that still have minutes.
+	dropMinutes(t, app, t0.Add(time.Hour), t0.Add(2*time.Hour))
+
+	res := queryMetrics(t, app, t0.Add(40*24*time.Hour), t0.Add(-time.Hour), t0.Add(4*time.Hour))
+	wantBoots(t, res.Boots,
+		BootMarker{T: t0.Unix(), BootID: "boot-a", Resolution: resolutionMinute},
+		BootMarker{T: t0.Add(time.Hour).Unix(), BootID: "boot-b", Resolution: resolutionHour},
+		BootMarker{T: t0.Add(2 * time.Hour).Unix(), BootID: "boot-c", Resolution: resolutionMinute})
+	if res.Totals.CoveredMinutes != 60 || res.Totals.Requests != 3600 {
+		t.Fatalf("totals = %+v", res.Totals)
 	}
+}
+
+// Retained minutes keep every restart inside one hour; once only the hour row
+// survives it can name just that hour's last boot, at the hour start.
+func TestBootMarkersRestartsWithinOneHour(t *testing.T) {
+	app := historyApp(t)
+	hour := t0
+	seedMinutes(t, app, hour, 20, "boot-a", 60)
+	seedMinutes(t, app, hour.Add(20*time.Minute), 20, "boot-x", 60)
+	seedMinutes(t, app, hour.Add(40*time.Minute), 20, "boot-y", 60)
+	rollNow := hour.Add(time.Hour + 3*time.Minute)
+	roll := newTestRecorder(app, &fakeSource{boot: "boot-y"}, &rollNow)
+	roll.Step(rollNow)
+	now := hour.Add(40 * 24 * time.Hour)
+
+	res := queryMetrics(t, app, now, hour.Add(-time.Hour), hour.Add(2*time.Hour))
+	wantBoots(t, res.Boots,
+		BootMarker{T: hour.Unix(), BootID: "boot-a", Resolution: resolutionMinute},
+		BootMarker{T: hour.Add(20 * time.Minute).Unix(), BootID: "boot-x", Resolution: resolutionMinute},
+		BootMarker{T: hour.Add(40 * time.Minute).Unix(), BootID: "boot-y", Resolution: resolutionMinute})
+	if res.Totals.CoveredMinutes != 60 || res.Totals.Requests != 3600 {
+		t.Fatalf("minute totals = %+v", res.Totals)
+	}
+
+	dropMinutes(t, app, hour, hour.Add(20*time.Minute))
+	partial := queryMetrics(t, app, now, hour.Add(-time.Hour), hour.Add(2*time.Hour))
+	wantBoots(t, partial.Boots, res.Boots[1:]...)
+	if partial.Totals != res.Totals {
+		t.Fatalf("totals after partial expiry = %+v, want %+v", partial.Totals, res.Totals)
+	}
+
+	dropMinutes(t, app, hour, hour.Add(time.Hour))
+	archived := queryMetrics(t, app, now, hour.Add(-time.Hour), hour.Add(2*time.Hour))
+	wantBoots(t, archived.Boots, BootMarker{T: hour.Unix(), BootID: "boot-y", Resolution: resolutionHour})
+	if archived.Totals.CoveredMinutes != 60 || archived.Totals.Requests != 3600 {
+		t.Fatalf("archived totals = %+v", archived.Totals)
+	}
+}
+
+// An archived hour row can be a boot's first appearance while the same boot
+// also has minutes later; the marker stays at the first record, once.
+func TestBootMarkersKeepFirstArchivedRecord(t *testing.T) {
+	app := historyApp(t)
+	hour := t0
+	seedMinutes(t, app, hour, 20, "boot-a", 60)
+	seedMinutes(t, app, hour.Add(20*time.Minute), 20, "boot-y", 60)
+	seedMinutes(t, app, hour.Add(time.Hour), 5, "boot-y", 60)
+	rollNow := hour.Add(2*time.Hour + 3*time.Minute)
+	roll := newTestRecorder(app, &fakeSource{boot: "boot-y"}, &rollNow)
+	roll.Step(rollNow)
+	dropMinutes(t, app, hour, hour.Add(time.Hour))
+
+	res := queryMetrics(t, app, hour.Add(40*24*time.Hour), hour.Add(-time.Hour), hour.Add(3*time.Hour))
+	wantBoots(t, res.Boots, BootMarker{T: hour.Unix(), BootID: "boot-y", Resolution: resolutionHour})
+	if res.Totals.CoveredMinutes != 45 || res.Totals.Requests != 45*60 {
+		t.Fatalf("totals = %+v", res.Totals)
+	}
+}
+
+// An hour row speaks for the whole hour, so it cannot stand in for an hour the
+// range clips: minutes after to would leak a restart before its time.
+func TestBootMarkersNeedCompleteHourForHourFallback(t *testing.T) {
+	app := historyApp(t)
+	seedMinutes(t, app, t0.Add(-time.Hour), 60, "boot-prev", 60)
+	seedMinutes(t, app, t0.Add(30*time.Minute), 30, "boot-late", 60)
+	rollNow := t0.Add(time.Hour + 3*time.Minute)
+	roll := newTestRecorder(app, &fakeSource{boot: "boot-late"}, &rollNow)
+	roll.Step(rollNow)
+	// 10:00 keeps only its hour row, whose last boot began at 10:30.
+	dropMinutes(t, app, t0, t0.Add(time.Hour))
+	now := t0.Add(40 * 24 * time.Hour)
+
+	clipped := queryMetrics(t, app, now, t0.Add(-time.Hour), t0.Add(30*time.Minute))
+	wantBoots(t, clipped.Boots, BootMarker{T: t0.Add(-time.Hour).Unix(), BootID: "boot-prev", Resolution: resolutionMinute})
+
+	// The same archive is usable once the range covers all of 10:00.
+	whole := queryMetrics(t, app, now, t0.Add(-time.Hour), t0.Add(2*time.Hour))
+	wantBoots(t, whole.Boots,
+		BootMarker{T: t0.Add(-time.Hour).Unix(), BootID: "boot-prev", Resolution: resolutionMinute},
+		BootMarker{T: t0.Unix(), BootID: "boot-late", Resolution: resolutionHour})
 }
 
 func TestRecorderTracksPlaybackLifecycleAndBytes(t *testing.T) {

@@ -78,8 +78,9 @@ type MetricTotals struct {
 }
 
 type BootMarker struct {
-	T      int64  `json:"t"`
-	BootID string `json:"boot_id"`
+	T          int64  `json:"t"`
+	BootID     string `json:"boot_id"`
+	Resolution string `json:"resolution"`
 }
 
 // SeriesNames lists every series returned by Metrics.
@@ -133,7 +134,7 @@ func (q *Reader) Metrics(ctx context.Context, from, to time.Time, requested time
 	stepSec := int64(step / time.Second)
 	origin := from.Unix() / stepSec * stepSec
 	n := int((to.Unix() - origin + stepSec - 1) / stepSec)
-	res := MetricsResult{From: from, To: to, StepSeconds: stepSec, Resolution: resolutionMinute, T: make([]int64, n), Series: map[string][]*float64{}, Boots: []BootMarker{}}
+	res := MetricsResult{From: from, To: to, StepSeconds: stepSec, Resolution: resolutionMinute, T: make([]int64, n), Series: map[string][]*float64{}}
 	for i := range res.T {
 		res.T[i] = origin + int64(i)*stepSec
 	}
@@ -186,23 +187,8 @@ func (q *Reader) Metrics(ctx context.Context, from, to time.Time, requested time
 		res.Totals.UpstreamAvgMS = float64(totals.UpstreamLatencySumMS) / float64(totals.UpstreamRequests)
 	}
 
-	var boots []struct {
-		BootID string `db:"boot_id"`
-		First  string `db:"first"`
-	}
-	if err := db.NewQuery(`SELECT boot_id, min(bucket) AS first FROM (
-		SELECT boot_id, bucket FROM metric_rollups WHERE resolution = '1m' AND bucket >= {:from} AND bucket < {:to}
-		UNION ALL
-		SELECT boot_id, bucket FROM metric_rollups WHERE resolution = '1h' AND bucket >= {:from} AND bucket < {:to}
-		AND bucket < coalesce((SELECT strftime('%Y-%m-%d %H:00:00.000Z', min(bucket)) FROM metric_rollups WHERE resolution = '1m'), {:to})
-	) GROUP BY boot_id ORDER BY first, boot_id`).
-		Bind(dbx.Params{"from": dateString(from), "to": dateString(to)}).All(&boots); err != nil {
+	if res.Boots, err = bootMarkers(db, from, to); err != nil {
 		return MetricsResult{}, err
-	}
-	for _, b := range boots {
-		if t, ok := parseDate(b.First); ok {
-			res.Boots = append(res.Boots, BootMarker{T: t.Unix(), BootID: b.BootID})
-		}
 	}
 	var earliest struct {
 		Bucket string `db:"bucket"`
@@ -212,6 +198,41 @@ func (q *Reader) Metrics(ctx context.Context, from, to time.Time, requested time
 		res.Earliest = &t
 	}
 	return res, nil
+}
+
+// An hour identifies only its last boot. Use it only for a complete hour
+// without minute evidence, so a later restart cannot appear before its time.
+func bootMarkers(db ctxDB, from, to time.Time) ([]BootMarker, error) {
+	var rows []struct {
+		BootID     string `db:"boot_id"`
+		First      string `db:"first"`
+		Resolution string `db:"resolution"`
+	}
+	// With one min() SQLite takes resolution from the same row. Bucket times
+	// are unique within each resolution and the two sets are disjoint.
+	err := db.NewQuery(`SELECT boot_id, min(bucket) AS first, resolution FROM (
+		SELECT boot_id, bucket, resolution FROM metric_rollups
+		WHERE resolution = '1m' AND bucket >= {:from} AND bucket < {:to}
+		UNION ALL
+		SELECT h.boot_id, h.bucket, h.resolution FROM metric_rollups h
+		WHERE h.resolution = '1h' AND h.bucket >= {:from} AND h.bucket < {:hourEnd}
+		AND NOT EXISTS (
+			SELECT 1 FROM metric_rollups m WHERE m.resolution = '1m'
+			AND m.bucket >= h.bucket AND m.bucket < strftime('%Y-%m-%d %H:00:00.000Z', h.bucket, '+1 hour')
+		)
+	) GROUP BY boot_id ORDER BY first, boot_id`).Bind(dbx.Params{
+		"from": dateString(from), "to": dateString(to), "hourEnd": dateString(to.Truncate(time.Hour)),
+	}).All(&rows)
+	if err != nil {
+		return nil, err
+	}
+	markers := make([]BootMarker, 0, len(rows))
+	for _, row := range rows {
+		if t, ok := parseDate(row.First); ok {
+			markers = append(markers, BootMarker{T: t.Unix(), BootID: row.BootID, Resolution: row.Resolution})
+		}
+	}
+	return markers, nil
 }
 
 // ctxDB applies one context to every raw query.
