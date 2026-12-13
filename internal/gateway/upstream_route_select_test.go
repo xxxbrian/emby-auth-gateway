@@ -206,7 +206,7 @@ func TestGatewayWebSocketRoutesToRuleEndpointEndToEnd(t *testing.T) {
 			t.Fatalf("hijack cdn: %v", err)
 		}
 		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\ncdn-upgrade-ok")
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x89\x00")
 		_ = rw.Flush()
 	}))
 	defer cdn.Close()
