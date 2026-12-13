@@ -173,6 +173,7 @@ export const zh: Record<MessageKey, string> = {
   'chart.avg': '平均',
   'chart.latest': '最新',
   'chart.restart': '重启',
+  'chart.restart_hour': '重启（小时精度）',
   'chart.bandwidth': '带宽',
   'chart.bandwidth_out': '出口带宽',
   'chart.bandwidth_in': '入口带宽',

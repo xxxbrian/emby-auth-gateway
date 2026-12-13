@@ -83,9 +83,12 @@ that carried them.
 `history.Reader` serves bounded queries: `/history/metrics` returns columnar
 series with an automatic step (≤ 360 points; minute rows inside minute
 retention, hour rows beyond it), `null` for minutes with no row so restarts and
-downtime appear as gaps, plus boot markers. Markers use retained minute rows
-and fall back to the boot ID stored on older hour rows. An archived hour
-exposes its last recorded boot ID at the hour boundary.
+downtime appear as gaps, plus boot markers. Each marker reports the first
+observation of a boot in the range and its `resolution`. Each UTC hour with
+retained minute rows uses those observations (`1m`). For a full hour in the
+range with no remaining minutes, the chart marks the hour's last recorded
+boot as approximate (`1h`). The timestamp identifies the start of that hour.
+Earlier restarts within the same archived hour cannot be recovered.
 
 ### Live feed
 

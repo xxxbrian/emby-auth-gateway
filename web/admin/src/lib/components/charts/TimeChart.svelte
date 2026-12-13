@@ -200,12 +200,16 @@
           (u) => {
             if (!markers.length) return;
             const ctx = u.ctx;
+            const dpr = devicePixelRatio;
             ctx.save();
             ctx.strokeStyle = cssVar('--ink-3');
             ctx.fillStyle = cssVar('--ink-3');
             ctx.setLineDash([3, 3]);
             ctx.lineWidth = 1;
-            ctx.font = `${10 * devicePixelRatio}px ui-monospace, Menlo, monospace`;
+            ctx.font = `${10 * dpr}px ui-monospace, Menlo, monospace`;
+            // Markers arrive in time order. Keep two label rows and always
+            // draw the line, even if neither row has room for another label.
+            const nextFree = [u.bbox.left, u.bbox.left];
             for (const m of markers) {
               const x = Math.round(u.valToPos(m.t, 'x', true));
               if (x <= u.bbox.left + 2 || x > u.bbox.left + u.bbox.width) continue;
@@ -213,7 +217,12 @@
               ctx.moveTo(x, u.bbox.top);
               ctx.lineTo(x, u.bbox.top + u.bbox.height);
               ctx.stroke();
-              ctx.fillText(m.label, x + 4 * devicePixelRatio, u.bbox.top + 10 * devicePixelRatio);
+              const width = ctx.measureText(m.label).width;
+              const left = Math.min(x + 4 * dpr, u.bbox.left + u.bbox.width - width);
+              const row = nextFree.findIndex((edge) => left >= edge);
+              if (row < 0) continue;
+              nextFree[row] = left + width + 4 * dpr;
+              ctx.fillText(m.label, left, u.bbox.top + (10 + row * 14) * dpr);
             }
             ctx.restore();
           },

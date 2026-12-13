@@ -152,7 +152,9 @@ export interface MetricsResult {
     buffer_warning_peak: number;
     buffer_critical_peak: number;
   };
-  boots: { t: number; boot_id: string }[];
+  // Each marker names the resolution its time came from: '1h' marks an hour
+  // row, so the restart happened somewhere inside that hour.
+  boots: { t: number; boot_id: string; resolution: '1m' | '1h' }[];
   earliest?: string;
 }
 

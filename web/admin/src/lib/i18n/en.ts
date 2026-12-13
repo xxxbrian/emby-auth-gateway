@@ -172,6 +172,7 @@ export const en = {
   'chart.avg': 'Average',
   'chart.latest': 'latest',
   'chart.restart': 'restart',
+  'chart.restart_hour': 'restart (hour only)',
   'chart.bandwidth': 'Bandwidth',
   'chart.bandwidth_out': 'Outbound bandwidth',
   'chart.bandwidth_in': 'Inbound bandwidth',

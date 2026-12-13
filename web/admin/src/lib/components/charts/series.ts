@@ -15,8 +15,9 @@ export function pick(m: MetricsResult | undefined, defs: { key: string; label: M
   }));
 }
 
-/** Restart markers inside the chart (the first boot at the range start is implied). */
+/** Restart markers inside the chart (the first boot at the range start is the
+ * baseline and implied). Hour-row boots are approximate: mark them as such. */
 export function bootMarkers(m: MetricsResult | undefined): { t: number; label: string }[] {
   if (!m || m.boots.length < 2) return [];
-  return m.boots.slice(1).map((b) => ({ t: b.t, label: t('chart.restart') }));
+  return m.boots.slice(1).map((b) => ({ t: b.t, label: t(b.resolution === '1h' ? 'chart.restart_hour' : 'chart.restart') }));
 }
