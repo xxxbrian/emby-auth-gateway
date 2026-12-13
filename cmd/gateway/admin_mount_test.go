@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xxxbrian/emby-auth-gateway/internal/adminauth"
+	"github.com/xxxbrian/emby-auth-gateway/internal/adminui"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbschema"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 	"github.com/xxxbrian/emby-auth-gateway/internal/telemetry"
@@ -249,6 +251,58 @@ func TestIsSuperuserAuthRateLimitedPath(t *testing.T) {
 		path := "/api/collections/" + tc.collection + "/" + tc.action
 		if got := isSuperuserAuthRateLimitedPath(path, ids); got != tc.want {
 			t.Errorf("classification of %q = %v, want %v", path, got, tc.want)
+		}
+	}
+}
+
+func TestAdminCachesOnlyEmbeddedFingerprintedAssets(t *testing.T) {
+	app := newTestApp(t)
+	r := newTestRouter(t, app, true)
+	if _, err := mountAdmin(r, app, adminConfig{}, nil, noReconfigureGate, false, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	mux, err := r.BuildMux()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(method, path, nil))
+		return rr
+	}
+
+	for _, ext := range []string{"js", "css"} {
+		assets, err := fs.Glob(adminui.Dist, "dist/assets/*."+ext)
+		if err != nil || len(assets) == 0 {
+			t.Fatalf("missing embedded %s assets: %v", ext, err)
+		}
+		for _, asset := range assets {
+			path := "/admin/" + strings.TrimPrefix(asset, "dist/")
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				rr := request(method, path+"?v=1")
+				h := rr.Header()
+				if rr.Code != http.StatusOK || h.Get("Cache-Control") != "private, max-age=31536000, immutable" {
+					t.Fatalf("%s %s: status=%d cache=%q", method, path, rr.Code, h.Get("Cache-Control"))
+				}
+				if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Content-Security-Policy") == "" {
+					t.Fatalf("missing security headers for %s", path)
+				}
+				if strings.HasPrefix(h.Get("Content-Type"), "text/html") {
+					t.Fatalf("%s returned the HTML fallback", path)
+				}
+			}
+		}
+		path := "/admin/" + strings.TrimPrefix(assets[0], "dist/")
+		if got := request(http.MethodPost, path).Header().Get("Cache-Control"); got != "private, no-store" {
+			t.Errorf("POST %s: cache=%q", path, got)
+		}
+	}
+	for _, path := range []string{
+		"/admin/", "/admin/index.html", "/admin/users", "/admin/assets/missing-12345678.js", "/admin/api/v1/system",
+	} {
+		rr := request(http.MethodGet, path)
+		if got := rr.Header().Get("Cache-Control"); got != "private, no-store" {
+			t.Errorf("%s: status=%d cache=%q", path, rr.Code, got)
 		}
 	}
 }
