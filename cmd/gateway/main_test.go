@@ -14,6 +14,7 @@ import (
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
+	"github.com/xxxbrian/emby-auth-gateway/internal/gateway"
 	"github.com/xxxbrian/emby-auth-gateway/internal/pbstore"
 	"github.com/xxxbrian/emby-auth-gateway/internal/transcode"
 )
@@ -176,7 +177,9 @@ func TestBindTranscodeSessionRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = audio.Close() })
-	bindTranscodeSessionRetirement(app, audio)
+	gw := gateway.NewServer(gateway.Config{Transcoder: audio}, pbstore.New(app))
+	t.Cleanup(func() { _ = gw.Close() })
+	bindSessionRetirement(app, gw.EndSession)
 
 	aliceID := createTestUser(t, app)
 	bobID := createTestUserWithName(t, app, "bob", "peer-user")

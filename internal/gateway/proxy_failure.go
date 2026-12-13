@@ -82,6 +82,8 @@ func isTimeoutError(err error) bool {
 
 type upgradeResponseWriter struct {
 	http.ResponseWriter
+	ctx                 context.Context // upgrade request lifetime, required by Hijack
+	stopDeadline        func() bool
 	informationalHeader http.Header
 	finalResponse       atomic.Bool
 	hijacked            atomic.Bool
@@ -114,6 +116,9 @@ func (w *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, readWriter, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err == nil {
 		w.hijacked.Store(true)
+		// ReverseProxy closes the backend on cancellation. Interrupt a blocked
+		// client write too, leaving ownership of both connections with the proxy.
+		w.stopDeadline = context.AfterFunc(w.ctx, func() { _ = conn.SetDeadline(time.Now()) })
 	}
 	return conn, readWriter, err
 }

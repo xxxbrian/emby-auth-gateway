@@ -295,8 +295,51 @@ func TestUpgradeProxyRejectsNonSwitchingResponses(t *testing.T) {
 	}
 }
 
+type upgradePipeWriter struct {
+	http.ResponseWriter
+	client net.Conn
+}
+
+func (w upgradePipeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.client, bufio.NewReadWriter(bufio.NewReader(w.client), bufio.NewWriter(w.client)), nil
+}
+
+func TestUpgradeCancellationInterruptsBlockedClientWrite(t *testing.T) {
+	client, peer := net.Pipe()
+	defer client.Close()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	writer := &upgradeResponseWriter{
+		ResponseWriter: upgradePipeWriter{httptest.NewRecorder(), client},
+		ctx:            ctx,
+	}
+	conn, _, err := writer.Hijack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("handshake"))
+		done <- err
+	}()
+	// The peer reads only the first byte, so the write cannot complete.
+	if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !isTimeoutError(err) {
+			t.Fatalf("expected interrupted write, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("write remained blocked after cancellation")
+	}
+}
+
 func TestUpgradeResponseWriterDoesNotFinalizeOtherInformationalResponses(t *testing.T) {
-	writer := &upgradeResponseWriter{ResponseWriter: httptest.NewRecorder()}
+	writer := &upgradeResponseWriter{ResponseWriter: httptest.NewRecorder(), ctx: t.Context()}
 	writer.WriteHeader(http.StatusEarlyHints)
 	if writer.finalResponse.Load() {
 		t.Fatal("non-final informational response marked final")
