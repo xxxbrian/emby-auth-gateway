@@ -28,17 +28,23 @@ func newUpstreamCommand(app core.App) *cobra.Command {
 
 func newUpstreamCreateCommand(app core.App) *cobra.Command {
 	opts := controlplane.UpstreamReconfigureInput{AllowCreate: true}
+	var password passwordInput
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create or update singleton upstream configuration",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			operationCtx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
-			defer cancel()
+			value, err := password.read(cmd)
+			if err != nil {
+				return err
+			}
+			opts.BackendPassword = value
 			if err := validateUpstreamFlags(opts); err != nil {
 				return err
 			}
-			if err := app.Bootstrap(); err != nil {
+			operationCtx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+			defer cancel()
+			if err := bootstrapForPasswordWrite(app); err != nil {
 				return err
 			}
 			if _, err := controlplane.ReconfigureUpstream(operationCtx, app, opts); err != nil {
@@ -51,14 +57,13 @@ func newUpstreamCreateCommand(app core.App) *cobra.Command {
 	defaults := domain.DefaultBackendClientIdentity()
 	cmd.Flags().StringVar(&opts.EmbyBaseURL, "emby-url", "", "Real Emby base URL")
 	cmd.Flags().StringVar(&opts.BackendUsername, "backend-username", "", "Controlled real Emby username")
-	cmd.Flags().StringVar(&opts.BackendPassword, "backend-password", "", "Controlled real Emby password")
+	password.bind(cmd, "backend-password", "Controlled real Emby password")
 	cmd.Flags().StringVar(&opts.BackendUserAgent, "backend-user-agent", defaults.UserAgent, "User-Agent sent to the backend Emby server")
 	cmd.Flags().StringVar(&opts.BackendAuthorizationClient, "backend-authorization-client", defaults.Client, "Client value sent in X-Emby-Authorization")
 	cmd.Flags().StringVar(&opts.BackendAuthorizationDevice, "backend-authorization-device", defaults.Device, "Device value sent in X-Emby-Authorization")
 	cmd.Flags().StringVar(&opts.BackendAuthorizationVersion, "backend-authorization-version", defaults.Version, "Version value sent in X-Emby-Authorization")
 	_ = cmd.MarkFlagRequired("emby-url")
 	_ = cmd.MarkFlagRequired("backend-username")
-	_ = cmd.MarkFlagRequired("backend-password")
 	return cmd
 }
 
