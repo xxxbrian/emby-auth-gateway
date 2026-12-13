@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -53,9 +54,11 @@ type Registry struct {
 
 	mu sync.RWMutex
 
-	sessions  map[string]*sessionState
-	playbacks map[string]*playbackState
-	upstream  upstreamState
+	sessions       map[string]*sessionState
+	sessionExpiry  expiryQueue
+	playbacks      map[string]*playbackState
+	playbackExpiry expiryQueue
+	upstream       upstreamState
 
 	// heapMu serializes the heap check-and-refresh as a leaf lock so /live
 	// frames share one reading.
@@ -464,7 +467,7 @@ func (r *Registry) touchSessionLocked(at time.Time, ev observe.Event) {
 	s.UserID = firstNonEmpty(ev.UserID, s.UserID)
 	s.Username = firstNonEmpty(ev.Username, s.Username)
 	s.Device = firstNonEmpty(ev.Device, s.Device)
-	s.LastSeen = at
+	r.sessionExpiry.touch(&s.expiry, ev.SessionID, &s.LastSeen, at)
 }
 
 // recordRejectLocked counts a capacity rejection. The rejected request
@@ -572,23 +575,23 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 		return
 	}
 	event := strings.ToLower(strings.TrimSpace(ev.PlaybackEvent))
-	if ev.Outcome == observe.OutcomeDenied {
-		delete(r.playbacks, key)
-		return
-	}
-	if event == observe.PlaybackStopped {
-		if p := r.playbacks[key]; p != nil {
+	p := r.playbacks[key]
+	if ev.Outcome == observe.OutcomeDenied || event == observe.PlaybackStopped {
+		if p == nil {
+			return
+		}
+		if ev.Outcome != observe.OutcomeDenied {
 			final := p.Playback
 			if ev.PositionTicks > 0 {
 				final.PositionTicks = ev.PositionTicks
 			}
 			final.LastSeen = at
 			r.stopped.Push(final)
-			delete(r.playbacks, key)
 		}
+		heap.Remove(&r.playbackExpiry, p.expiry.index)
+		delete(r.playbacks, key)
 		return
 	}
-	p := r.playbacks[key]
 	if p == nil {
 		p = &playbackState{Playback: Playback{
 			SourceRef: ev.SourceRef,
@@ -631,19 +634,8 @@ func (r *Registry) recordPlaybackLocked(at time.Time, ev observe.Event) {
 	} else if ev.UpstreamPlayback || event == observe.PlaybackPlaying {
 		p.Transcoding = nil
 	}
-	p.LastSeen = at
-
-	if ev.SessionID != "" {
-		s := r.sessions[ev.SessionID]
-		if s == nil {
-			s = &sessionState{SessionID: ev.SessionID}
-			r.sessions[ev.SessionID] = s
-		}
-		s.UserID = firstNonEmpty(ev.UserID, s.UserID)
-		s.Username = firstNonEmpty(ev.Username, s.Username)
-		s.Device = firstNonEmpty(ev.Device, s.Device)
-		s.LastSeen = at
-	}
+	r.playbackExpiry.touch(&p.expiry, key, &p.LastSeen, at)
+	r.touchSessionLocked(at, ev)
 }
 
 // activeTransferCountLocked returns the live meter transfer count. Caller
@@ -676,18 +668,8 @@ func readHeapBytes() uint64 {
 }
 
 func (r *Registry) expireLocked(now time.Time) {
-	sessionCutoff := now.Add(-sessionTTL)
-	for id, s := range r.sessions {
-		if s.LastSeen.Before(sessionCutoff) {
-			delete(r.sessions, id)
-		}
-	}
-	playbackCutoff := now.Add(-playbackTTL)
-	for id, p := range r.playbacks {
-		if p.LastSeen.Before(playbackCutoff) {
-			delete(r.playbacks, id)
-		}
-	}
+	expireBefore(&r.sessionExpiry, r.sessions, now.Add(-sessionTTL))
+	expireBefore(&r.playbackExpiry, r.playbacks, now.Add(-playbackTTL))
 }
 
 func playbackKey(ev observe.Event) string {

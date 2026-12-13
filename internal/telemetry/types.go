@@ -126,6 +126,7 @@ type MediaBufferReference struct {
 }
 
 type sessionState struct {
+	expiry    expiryEntry
 	SessionID string
 	UserID    string
 	Username  string
@@ -134,6 +135,7 @@ type sessionState struct {
 }
 
 type playbackState struct {
+	expiry expiryEntry
 	Playback
 }
 

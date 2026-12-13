@@ -89,6 +89,33 @@ func TestSessionTTL(t *testing.T) {
 	}
 }
 
+func TestExpiryQueuesTrackOnlyActiveRecords(t *testing.T) {
+	r := New(nil)
+	ev := observe.Event{Kind: observe.KindPlayback, PlaybackEvent: observe.PlaybackProgress, SessionID: "one"}
+	base := time.Unix(1_800_000_000, 0)
+	for i := range 1000 {
+		ev.At = base.Add(time.Duration(i) * time.Millisecond)
+		ev.ItemID = []string{"a", "b", "c"}[i%3]
+		r.handle(ev)
+	}
+	if len(r.sessionExpiry) != 1 || len(r.playbackExpiry) != 3 {
+		t.Fatalf("after renewals: %d sessions and %d playbacks queued", len(r.sessionExpiry), len(r.playbackExpiry))
+	}
+	ev.PlaybackEvent = observe.PlaybackStopped
+	r.handle(ev)
+	ev.ItemID = "b"
+	ev.Outcome = observe.OutcomeDenied
+	r.handle(ev)
+	ev.ItemID = "c"
+	if len(r.playbackExpiry) != 1 || r.playbackExpiry[0].key != playbackKey(ev) {
+		t.Fatal("stopped or denied playback retained in expiry queue")
+	}
+	r.now = func() time.Time { return base.Add(sessionTTL + time.Second) }
+	if r.ActiveSessionCount() != 0 || len(r.sessionExpiry) != 0 || len(r.playbackExpiry) != 0 {
+		t.Fatal("expired records retained in queues")
+	}
+}
+
 func TestMediaTransferOpenAndComplete(t *testing.T) {
 	r := New(nil)
 	// Active transfers are meter-backed (unique handles), not event-derived keys.
