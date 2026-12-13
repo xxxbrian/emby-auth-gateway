@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const maxUpgradeMessage = 1 << 20
+const (
+	maxUpgradeMessage = 1 << 20
+	maxUpgradeDrain   = 16 << 20
+)
 
 var errInvalidUpgradeFrame = errors.New("invalid backend websocket frame")
 
@@ -53,6 +56,7 @@ type upgradeEvents struct {
 	rw          proxyRewriter
 	credentials map[string]struct{}
 	message     []byte
+	messageSize int
 	output      []byte
 	fragmented  bool
 	closed      bool
@@ -117,18 +121,33 @@ func (c *upgradeEvents) readFrame() error {
 	if err != nil {
 		return err
 	}
-	if size > maxUpgradeMessage-len(c.message) {
+	if size > maxUpgradeDrain-c.messageSize {
 		return errInvalidUpgradeFrame
 	}
+	c.fragmented = !final
+	c.messageSize += size
+	if c.messageSize > maxUpgradeMessage {
+		// A large library scan can exceed the JSON budget. Drain through
+		// FIN without buffering the rest or losing the next notification.
+		c.message = nil
+		if final {
+			c.messageSize = 0
+		}
+		_, err := io.CopyN(io.Discard, c.ReadWriteCloser, int64(size))
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
 	start := len(c.message)
-	c.message = slices.Grow(c.message, size)[:start+size]
+	c.message = slices.Grow(c.message, size)[:c.messageSize]
 	if _, err := io.ReadFull(c.ReadWriteCloser, c.message[start:]); err != nil {
 		return err
 	}
-	c.fragmented = !final
 	if final {
 		c.output = c.upgradeEvent(c.message)
 		c.message = nil
+		c.messageSize = 0
 	}
 	return nil
 }
@@ -150,7 +169,7 @@ func upgradePayloadSize(r io.Reader, size byte) (int, error) {
 			return 0, err
 		}
 		n := binary.BigEndian.Uint64(extended[:])
-		if n <= 65535 || n > maxUpgradeMessage {
+		if n <= 65535 || n > maxUpgradeDrain {
 			return 0, errInvalidUpgradeFrame
 		}
 		return int(n), nil
@@ -241,7 +260,9 @@ func (c *upgradeEvents) stripPrivateFields(v any) any {
 	case map[string]any:
 		for key, value := range x {
 			switch strings.ToLower(key) {
-			case "userdata", "userdatalist", "user", "sessions", "accesstoken", "token", "api_key", "apikey":
+			case "userdata", "userdatalist", "user", "sessions",
+				"sessionid", "controllingsessionid", "playsessionid", "deviceid",
+				"accesstoken", "token", "api_key", "apikey":
 				delete(x, key)
 				continue
 			}

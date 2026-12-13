@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 type frameSource struct {
@@ -70,9 +71,42 @@ func TestUpgradeFrameSplitUTF8AndControl(t *testing.T) {
 	}
 }
 
+func TestUpgradeSkipsLargeEventsAndResumesAtMessageBoundary(t *testing.T) {
+	h := newUpgradeLifecycleHarness(t, time.Hour)
+	tunnel := h.open(t, "gateway-token")
+	large := strings.Repeat("x", maxUpgradeMessage)
+	wire := upgradeTextFrame([]byte(`{"MessageType":"Sessions","Data":"` + large + `"}`))
+	const prefix = `{"MessageType":"LibraryChanged","Data":"`
+	first := upgradeTextFrame([]byte(prefix + large[:len(large)-len(prefix)]))
+	first[0] = 1
+	wire = append(wire, first...)
+	wire = append(wire, 0, 1, 'x')
+	wire = append(wire, 0x89, 0, 0x80, 2, '"', '}')
+	wire = append(wire, upgradeTextFrame(routedEventJSON("Playstate", "after-large"))...)
+	wire = append(wire, upgradeTextFrame(routedEventJSON("LibraryChanged", "next-update"))...)
+	if _, err := tunnel.backend.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	if payload, opcode, _ := readWSFrame(t, tunnel.client); opcode != wsPing || len(payload) != 0 {
+		t.Fatal("expected ping while skipping a fragmented notification")
+	}
+	h.requireRoutedEvent(t, tunnel, "Playstate", "after-large")
+	h.requireRoutedEvent(t, tunnel, "LibraryChanged", "next-update")
+}
+
+func TestUpgradeFrameDrainLimitSpansFragments(t *testing.T) {
+	first := upgradeTextFrame(make([]byte, maxUpgradeMessage+1))
+	first[0] = 1
+	// The second fragment alone would fit. Reject the combined length
+	// from the header, before waiting for the rest of its payload.
+	remaining := binary.BigEndian.AppendUint64([]byte{0x80, 127}, maxUpgradeDrain-maxUpgradeMessage)
+	out, err := io.ReadAll(frameStream(append(first, remaining...)))
+	if err != errInvalidUpgradeFrame || len(out) != 0 {
+		t.Fatalf("got %d bytes, err %v", len(out), err)
+	}
+}
+
 func TestUpgradeFrameRejectsInvalidOrOversizedInput(t *testing.T) {
-	full := upgradeTextFrame(make([]byte, maxUpgradeMessage))
-	full[0] = 1
 	for name, wire := range map[string][]byte{
 		"reserved bit":       {0xc1, 0},
 		"masked":             {0x81, 0x80},
@@ -88,7 +122,7 @@ func TestUpgradeFrameRejectsInvalidOrOversizedInput(t *testing.T) {
 		"overlong length":    {0x81, 126, 0, 125},
 		"overlong long size": {0x81, 127, 0, 0, 0, 0, 0, 0, 255, 255},
 		"huge":               {0x81, 127, 128, 0, 0, 0, 0, 0, 0, 0},
-		"fragment overflow":  append(full, 0x80, 1, 'x'),
+		"truncated drain":    binary.BigEndian.AppendUint64([]byte{0x81, 127}, maxUpgradeMessage+1),
 		"truncated payload":  {0x81, 3, 'a'},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -112,7 +146,10 @@ func TestUpgradeEventsRequireUnambiguousNotification(t *testing.T) {
 	} {
 		wire = append(wire, upgradeTextFrame([]byte(invalid))...)
 	}
-	wire = append(wire, upgradeTextFrame([]byte(`{"MessageType":"Play","Data":{"UserData":{"Played":true},"Tracks":[{"Token":"backend-token","Id":"item"}],"backend-token":"value"}}`))...)
+	wire = append(wire, upgradeTextFrame([]byte(`{"MessageType":"Play","Data":{
+		"UserData":{"Played":true},"Tracks":[{"Token":"backend-token","Id":"item","DeviceId":"private"}],
+		"sessionId":"private","ControllingSessionId":"private","PlaySessionId":"private","backend-token":"value"
+	}}`))...)
 	got, err := io.ReadAll(frameStream(wire))
 	want := upgradeTextFrame([]byte(`{"Data":{"Tracks":[{"Id":"item"}]},"MessageType":"Play"}`))
 	if err != nil || !bytes.Equal(got, want) {
