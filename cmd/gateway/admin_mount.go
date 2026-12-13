@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/router"
 )
+
+var adminHashedAsset = regexp.MustCompile(`^assets/[^/]+-[A-Za-z0-9_-]{8}\.(js|css)$`)
 
 // adminConfig is loaded from environment for the public admin control plane.
 // Admin is always mounted. CSRF uses same-origin checks (request Origin vs Host),
@@ -101,6 +104,13 @@ func mountAdmin(
 		}
 		h := e.Response.Header()
 		h.Set("Cache-Control", "private, no-store")
+		// Static serves index.html for missing chunks, even when the URL has a hash.
+		name := e.Request.PathValue(apis.StaticWildcardParam)
+		if (e.Request.Method == http.MethodGet || e.Request.Method == http.MethodHead) && adminHashedAsset.MatchString(name) {
+			if file, err := fs.Stat(dist, name); err == nil && file.Mode().IsRegular() {
+				h.Set("Cache-Control", "private, max-age=31536000, immutable")
+			}
+		}
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
