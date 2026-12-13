@@ -215,6 +215,10 @@ type MediaBufferLivePageDTO struct {
 // MediaBufferControllerSnapshot is the narrow, O(1) provider contract. The
 // provider owns all controller locking and returns one coherent composition.
 type MediaBufferControllerSnapshot struct {
+	// LiveCoverage reports whether all current requests have an attached live
+	// row. Providers without attachment counts leave it empty for a live scan.
+	LiveCoverage MediaBufferObservation
+
 	Enabled                                                                                            bool
 	Available                                                                                          bool
 	HardBudgetBytes, AllocatedBytes, OwnedBytes, FreeBytes, UnallocatedOptionalBytes, PrivateBaseBytes int64

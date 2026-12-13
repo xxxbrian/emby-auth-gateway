@@ -582,6 +582,29 @@ test('a stream link from before a restart says so', async ({ page }) => {
   await expect(page.getByText(/gateway restarted after this link was created/i)).toBeVisible();
 });
 
+test('a limited stream snapshot adds the observation hint until a complete one replaces it', async ({ page }) => {
+  await page.clock.install();
+  await mockAPI(page);
+  // The live overview stays complete; the same-boot stream snapshot alone reports limited.
+  let observation: 'limited' | 'complete' = 'limited';
+  await page.route(/\/admin\/api\/v1\/media-buffer\/streams(\?.*)?$/, (route) =>
+    json(route, { boot_id: 'boot-qa', items: [stream], next_cursor: '', has_more: false, observation_completeness: observation }),
+  );
+
+  await open(page, '#/performance?tab=buffer');
+  const hint = page.getByText(/not individually observed|没有被单独观测/);
+  await expect(hint).toHaveCount(1);
+
+  // The stream list polls every 3 s: advance the clock instead of waiting, retrying past async settle.
+  observation = 'complete';
+  await expect
+    .poll(async () => {
+      await page.clock.fastForward(3_100);
+      return hint.count();
+    }, { timeout: 10_000 })
+    .toBe(0);
+});
+
 test('history charts render with legends, gaps and restart markers', async ({ page }) => {
   await mockAPI(page);
   await page.addInitScript(() => {

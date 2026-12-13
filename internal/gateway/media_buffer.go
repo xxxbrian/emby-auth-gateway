@@ -35,6 +35,7 @@ type mediaBuffer struct {
 	nextRequestID    uint64
 	nextChunkID      uint64
 	nextGrant        uint64
+	observedRequests int
 	baseOnlyRequests int
 	indebtedRequests int
 	requestDebtBytes int64
@@ -79,6 +80,7 @@ type mediaBufferSnapshot struct {
 	Owned            int64
 	Free             int64
 	ActiveRequests   int
+	ObservedRequests int
 	BaseOnlyRequests int
 	IndebtedRequests int
 	RequestDebtBytes int64
@@ -149,6 +151,7 @@ func (b *mediaBuffer) Snapshot() mediaBufferSnapshot {
 		Owned:            b.owned,
 		Free:             int64(len(b.free)) * mediaBufferChunkSize,
 		ActiveRequests:   len(b.requests),
+		ObservedRequests: b.observedRequests,
 		BaseOnlyRequests: b.baseOnlyRequests,
 		IndebtedRequests: b.indebtedRequests,
 		RequestDebtBytes: b.requestDebtBytes,
@@ -165,6 +168,11 @@ func (r *mediaBufferRequest) attachLive(state *mediaBufferLiveState) {
 	defer b.mu.Unlock()
 	if r.closed {
 		return
+	}
+	if r.live == nil && state != nil {
+		b.observedRequests++
+	} else if r.live != nil && state == nil {
+		b.observedRequests--
 	}
 	r.live = state
 	b.projectRequestLocked(r)
@@ -285,6 +293,9 @@ func (b *mediaBuffer) unregisterLocked(r *mediaBufferRequest) error {
 	if index < 0 {
 		err = errMediaBufferCopyState
 	} else {
+		if r.live != nil {
+			b.observedRequests--
+		}
 		b.removeRequestCountersLocked(r)
 		b.requests = slices.Delete(b.requests, index, index+1)
 	}

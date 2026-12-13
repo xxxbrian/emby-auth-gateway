@@ -824,9 +824,10 @@ most one additional raw slot solely to establish `has_more`. It MUST NOT copy an
 sort the whole membership, scan prior pages, or retry by scanning. Default limit
 is 50; maximum is 200. The response contains `boot_id`, `items`, `next_cursor`,
 `has_more`, and `observation_completeness`. IDs are unique and strictly
-ascending. The response's completeness status is aggregate observation state;
-it does not imply that every returned row was captured at one instant. Page work
-is O(log N + limit + 1).
+ascending. The stream list reads coverage from the current controller snapshot.
+An active request counts as unobserved until it attaches a live row or closes,
+including when the registry is at capacity. Individual rows may change between
+the snapshot and the page read. Page work is O(log N + limit + 1).
 
 `next_cursor` MUST contain the last raw ID consumed among the at-most-`limit`
 examined slots, including a terminal slot. The optional one-slot lookahead is not

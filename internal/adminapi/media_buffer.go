@@ -103,33 +103,23 @@ func decodeMediaBufferCursor(raw string) (mediaBufferCursor, bool) {
 	return c, true
 }
 
-func (s *Server) mediaBufferReady(e *core.RequestEvent) (string, int, error) {
+func (s *Server) mediaBufferReady() (string, telemetry.MediaBufferControllerSnapshot, error) {
 	boot := s.cfg.BootID
 	if s.cfg.Telemetry != nil {
 		boot = s.cfg.Telemetry.BootID()
 	}
-	expected := false
-	if s.cfg.MediaBufferEnabled != nil {
-		expected = s.cfg.MediaBufferEnabled()
-	} else if s.cfg.Telemetry != nil {
-		// Without explicit wiring, only an enabled aggregate can establish that
-		// buffering is expected. A nil provider otherwise remains disabled.
-		expected = s.cfg.Telemetry.MediaBufferAggregateSnapshot().Enabled
+	if s.cfg.MediaBufferEnabled != nil && !s.cfg.MediaBufferEnabled() {
+		return boot, telemetry.MediaBufferControllerSnapshot{}, nil
 	}
-	if !expected {
-		return boot, -1, nil
+	controller := s.cfg.Telemetry.MediaBufferControllerSnapshot()
+	if !controller.Available {
+		if s.cfg.MediaBufferEnabled != nil {
+			return boot, controller, mediaBufferError(http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
+		}
+		// Without explicit wiring an absent provider means buffering is disabled.
+		return boot, telemetry.MediaBufferControllerSnapshot{}, nil
 	}
-	if s.cfg.Telemetry == nil {
-		return boot, 0, mediaBufferError(http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
-	}
-	a := s.cfg.Telemetry.MediaBufferAggregateSnapshot()
-	if a.ObservationCompleteness == telemetry.ObservationUnavailable {
-		return boot, 0, mediaBufferError(http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
-	}
-	if !a.Enabled {
-		return boot, -1, nil
-	}
-	return boot, 1, nil
+	return boot, controller, nil
 }
 
 func (s *Server) handleMediaBufferStreams(e *core.RequestEvent) error {
@@ -146,17 +136,17 @@ func (s *Server) handleMediaBufferStreams(e *core.RequestEvent) error {
 		}
 		parsedCursor = c
 	}
-	boot, state, err := s.mediaBufferReady(e)
+	boot, controller, err := s.mediaBufferReady()
 	if err != nil {
 		return err
 	}
 	if rawCursor != "" && parsedCursor.BootID != boot {
 		return mediaBufferError(http.StatusConflict, "stale_cursor", "cursor belongs to another boot")
 	}
-	if state <= 0 || s.cfg.Telemetry == nil {
+	if !controller.Enabled {
 		return writeBoundedJSON(e, http.StatusOK, telemetry.MediaBufferLivePageDTO{BootID: boot, Items: []telemetry.MediaBufferStream{}, ObservationCompleteness: telemetry.ObservationUnavailable})
 	}
-	page := s.cfg.Telemetry.MediaBufferLivePage(parsedCursor.RawID, limit)
+	page := s.cfg.Telemetry.MediaBufferLivePage(parsedCursor.RawID, limit, controller)
 	if page.NextCursor != "0" {
 		page.NextCursor = encodeMediaBufferCursor(boot, mustUint(page.NextCursor))
 	} else {
@@ -173,18 +163,15 @@ func (s *Server) handleMediaBufferStreamDetail(e *core.RequestEvent) error {
 	if parseErr != nil || id == 0 {
 		return mediaBufferError(http.StatusBadRequest, "invalid_stream_id", "stream_id must be an unsigned decimal")
 	}
-	boot, state, err := s.mediaBufferReady(e)
+	boot, controller, err := s.mediaBufferReady()
 	if err != nil {
 		return err
 	}
 	if requested := e.Request.URL.Query().Get("boot_id"); requested != "" && requested != boot {
 		return mediaBufferError(http.StatusConflict, "stale_boot", "boot_id is stale")
 	}
-	if state < 0 || s.cfg.Telemetry == nil {
+	if !controller.Enabled {
 		return writeBoundedJSON(e, http.StatusOK, map[string]any{"boot_id": boot, "item": nil})
-	}
-	if state == 0 {
-		return mediaBufferError(http.StatusServiceUnavailable, "provider_unavailable", "media buffer provider unavailable")
 	}
 	item, ok := s.cfg.Telemetry.MediaBufferStreamDetail(id)
 	if !ok {

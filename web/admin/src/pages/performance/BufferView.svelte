@@ -28,11 +28,13 @@
   let agg = $derived(live.frame?.overview.media_buffer);
 
   const streams = createQuery(() => ({
-    queryKey: ['buffer', 'streams'],
+    queryKey: ['buffer', 'streams', live.frame?.overview.boot_id],
     queryFn: ({ signal }) => api<BufferStreamsPage>('/media-buffer/streams', { query: { limit: 200 }, signal }),
     refetchInterval: 3000,
     enabled: !!agg?.enabled,
   }));
+  let limited = $derived(agg?.observation_completeness === 'limited'
+    || (streams.data?.boot_id === live.frame?.overview.boot_id && streams.data?.observation_completeness === 'limited'));
   let summary = $derived(agg ? bufferSummary(agg, streams.data?.items.length ?? 0) : null);
 
   let range = $derived(rollingRange());
@@ -69,7 +71,7 @@
     <div class="min-w-0">
       <p class="font-medium">{summary.title}</p>
       {#each summary.lines as line (line)}<p class="mt-0.5 text-sm text-ink-2">{line}</p>{/each}
-      {#if agg.observation_completeness === 'limited'}<p class="mt-1 text-xs text-ink-3">{t('buffer.limited')}</p>{/if}
+      {#if limited}<p class="mt-1 text-xs text-ink-3">{t('buffer.limited')}</p>{/if}
     </div>
   </div>
 {/if}
