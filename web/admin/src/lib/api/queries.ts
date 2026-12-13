@@ -24,6 +24,17 @@ onSessionEnd(() => {
   queryClient.clear();
 });
 
+/** Keep the first occurrence when a record moves across a page boundary. */
+export function uniquePageItems<T extends { id: string }>(pages: { items: T[] }[] = []): T[] {
+  const byID = new Map<string, T>();
+  for (const page of pages) {
+    for (const item of page.items) {
+      if (!byID.has(item.id)) byID.set(item.id, item);
+    }
+  }
+  return Array.from(byID.values());
+}
+
 /** Minute-aligned ISO bucket key so rolling ranges share cache entries cleanly. */
 export function minuteBucket(d: Date | null | undefined, round: 'floor' | 'ceil' = 'floor'): string {
   if (!d) return '';

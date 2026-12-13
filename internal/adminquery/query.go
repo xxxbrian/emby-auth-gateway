@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
 )
@@ -137,24 +136,6 @@ type UpstreamDTO struct {
 	EndpointActive               bool   `json:"endpoint_active,omitempty"`
 }
 
-// ListUsers returns gateway users (hard-capped at MaxListLimit).
-func (q *Querier) ListUsers(ctx context.Context) ([]UserDTO, error) {
-	if err := q.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer q.release()
-
-	records, err := q.app.FindRecordsByFilter("users", "", "username", MaxListLimit, 0)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]UserDTO, 0, len(records))
-	for _, r := range records {
-		out = append(out, userFromRecord(r))
-	}
-	return out, nil
-}
-
 // GetUser returns one gateway user by id.
 func (q *Querier) GetUser(ctx context.Context, id string) (UserDTO, error) {
 	if err := q.acquire(ctx); err != nil {
@@ -174,41 +155,6 @@ func (q *Querier) GetUser(ctx context.Context, id string) (UserDTO, error) {
 		return UserDTO{}, err
 	}
 	return userFromRecord(r), nil
-}
-
-// ListSessions returns gateway sessions, optionally filtered by user id.
-// Always hard-capped at MaxListLimit (including when filtered by user).
-// Active = revoked_at empty and expires_at > now.
-func (q *Querier) ListSessions(ctx context.Context, userID string) ([]SessionDTO, error) {
-	if err := q.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer q.release()
-
-	userID = strings.TrimSpace(userID)
-	var records []*core.Record
-	var err error
-	if userID != "" {
-		records, err = q.app.FindRecordsByFilter(
-			"gateway_sessions",
-			"gateway_user = {:user}",
-			"-created",
-			MaxListLimit,
-			0,
-			dbx.Params{"user": userID},
-		)
-	} else {
-		records, err = q.app.FindRecordsByFilter("gateway_sessions", "", "-created", MaxListLimit, 0)
-	}
-	if err != nil {
-		return nil, err
-	}
-	now := q.now()
-	out := make([]SessionDTO, 0, len(records))
-	for _, r := range records {
-		out = append(out, sessionFromRecord(r, now))
-	}
-	return out, nil
 }
 
 // ListPolicies returns path policies.

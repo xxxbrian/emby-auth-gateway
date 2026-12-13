@@ -147,6 +147,10 @@ test('create a user, reject a duplicate, then disable and re-enable it', async (
   await expect(page.getByRole('dialog').getByRole('alert')).toContainText(/already exists/i);
   await page.keyboard.press('Escape');
 
+  const search = page.getByRole('searchbox', { name: 'Search users' });
+  await search.fill(`${name}-missing`);
+  await expect(page.getByText('No users match your search')).toBeVisible();
+  await search.fill(body.synthetic_user_id.toUpperCase());
   await page.getByRole('link', { name: new RegExp(name) }).first().click();
   await expect(page.getByRole('heading', { name, level: 1 })).toBeVisible();
   await page.getByRole('button', { name: 'Disable' }).click();

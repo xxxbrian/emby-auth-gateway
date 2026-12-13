@@ -6,13 +6,19 @@
     query,
     class: klass = '',
   }: {
-    query: { error: unknown; refetch: () => unknown };
+    query: { error: unknown; refetch: () => unknown; isFetchNextPageError?: boolean; fetchNextPage?: () => unknown };
     class?: string;
   } = $props();
+
+  function retry() {
+    // Refetch only reloads pages that have already succeeded.
+    if (query.isFetchNextPageError && query.fetchNextPage) return query.fetchNextPage();
+    return query.refetch();
+  }
 </script>
 
 {#if klass}
-  <div class={klass}><ErrorState error={query.error} onretry={() => query.refetch()} /></div>
+  <div class={klass}><ErrorState error={query.error} onretry={retry} /></div>
 {:else}
-  <ErrorState error={query.error} onretry={() => query.refetch()} />
+  <ErrorState error={query.error} onretry={retry} />
 {/if}

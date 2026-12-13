@@ -3,11 +3,12 @@
   // Playback page (all users) and on a user's page (userId set).
   import { createInfiniteQuery } from '@tanstack/svelte-query';
   import { api } from '../../api/client.svelte';
-  import { minuteBucket } from '../../api/queries';
+  import { minuteBucket, uniquePageItems } from '../../api/queries';
   import type { HistoryPlayback, Page } from '../../api/types';
   import { bytes, dateTime, duration, relative, clock } from '../../format';
   import { t, tx } from '../../i18n/index.svelte';
   import { href, setQuery } from '../../router.svelte';
+  import { clockState } from '../../time.svelte';
   import { cachedMedia } from '../../media.svelte';
   import MediaTitle from './MediaTitle.svelte';
   import Badge from '../ui/Badge.svelte';
@@ -27,6 +28,8 @@
   });
   const list = createInfiniteQuery(() => ({
     queryKey: ['history', 'playbacks', userId ?? '', search, bounds.from, bounds.to],
+    // User detail has no rolling range. Refresh its loaded pages without changing the key.
+    refetchInterval: userId && !from && !to ? 60_000 : false,
     initialPageParam: '',
     queryFn: ({ pageParam, signal }) =>
       api<Page<HistoryPlayback>>('/history/playbacks', {
@@ -36,7 +39,7 @@
     getNextPageParam: (last: Page<HistoryPlayback>) => (last.has_more ? last.next_cursor : undefined),
   }));
 
-  let rows = $derived(list.data?.pages.flatMap((p) => p.items) ?? []);
+  let rows = $derived(uniquePageItems(list.data?.pages));
 
   // Session span: first to last report, pauses included.
   function span(p: HistoryPlayback): number {
@@ -112,7 +115,7 @@
           <MediaTitle id={p.item_id} source={p.source_ref} fallback={p.item_name} user={p.user_id} />
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
             {#if showUser}<a class="link" href={href(`/users/${encodeURIComponent(p.user_id)}`)}>{p.username || p.user_id}</a>{/if}
-            <span>{relative(p.started_at)}</span>
+            <span>{relative(p.started_at, clockState.now)}</span>
             <span>{p.active ? t('history.status.active') : duration(span(p))}</span>
             <span>{progress(p)}</span>
             <button type="button" class="ml-auto text-ink" onclick={() => open(p)}>{t('common.details')}</button>
@@ -121,5 +124,9 @@
       {/each}
     </ul>
   </div>
-  <LoadMore query={list} class="mt-3 flex justify-center" />
+  {#if list.error}
+    <QueryState query={list} class="mt-3" />
+  {:else}
+    <LoadMore query={list} class="mt-3 flex justify-center" />
+  {/if}
 {/if}
