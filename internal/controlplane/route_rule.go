@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 )
@@ -37,7 +38,7 @@ func ListRouteRules(ctx context.Context, app core.App) ([]RouteRuleDTO, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	records, err := app.FindRecordsByFilter("route_rules", "", "-priority", 0, 0)
+	records, err := readRecords(ctx, app, "route_rules", nil, "priority DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +139,10 @@ func EndpointByID(ctx context.Context, app core.App, id string) (EndpointDTO, er
 	if err := ctx.Err(); err != nil {
 		return EndpointDTO{}, err
 	}
-	record, err := app.FindRecordById(UpstreamEndpoints, strings.TrimSpace(id))
+	record, err := app.FindRecordById(UpstreamEndpoints, strings.TrimSpace(id), func(q *dbx.SelectQuery) error {
+		q.WithContext(ctx)
+		return nil
+	})
 	if err != nil {
 		return EndpointDTO{}, err
 	}

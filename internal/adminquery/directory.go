@@ -70,9 +70,6 @@ type SessionListFilter struct {
 // active session count.
 func (q *Querier) ListUsersPage(ctx context.Context, f UserListFilter) (UserPage, error) {
 	page := UserPage{Items: []UserListRow{}}
-	ctx, cancel := context.WithTimeout(ctx, AuditQueryTimeout)
-	defer cancel()
-
 	term := strings.TrimSpace(f.Query)
 	if strings.ContainsRune(term, 0) || !utf8.ValidString(term) {
 		return page, invalidQuery("invalid search query")
@@ -81,10 +78,11 @@ func (q *Querier) ListUsersPage(ctx context.Context, f UserListFilter) (UserPage
 		return page, invalidQuery("search query is too long")
 	}
 	limit := directoryLimit(f.Limit)
-	if err := q.acquire(ctx); err != nil {
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
 		return page, err
 	}
-	defer q.release()
+	defer release()
 	now := q.now()
 	var match dbx.Expression
 	if term != "" {
@@ -142,18 +140,16 @@ func (q *Querier) ListUsersPage(ctx context.Context, f UserListFilter) (UserPage
 // ListSessionsPage returns one page of gateway sessions, newest first.
 func (q *Querier) ListSessionsPage(ctx context.Context, f SessionListFilter) (SessionPage, error) {
 	page := SessionPage{Items: []SessionDTO{}}
-	ctx, cancel := context.WithTimeout(ctx, AuditQueryTimeout)
-	defer cancel()
-
 	userID := strings.TrimSpace(f.UserID)
 	if len(userID) > 80 {
 		return page, invalidQuery("invalid user id")
 	}
 	limit := directoryLimit(f.Limit)
-	if err := q.acquire(ctx); err != nil {
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
 		return page, err
 	}
-	defer q.release()
+	defer release()
 	now := q.now()
 	var scopeFilter dbx.Expression
 	if userID != "" {

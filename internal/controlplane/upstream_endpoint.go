@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/domain"
 )
@@ -54,14 +55,14 @@ func ListEndpoints(ctx context.Context, app core.App) ([]EndpointDTO, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	state, err := LoadUpstreamState(app)
+	state, err := LoadUpstreamStateContext(ctx, app)
 	if err != nil {
 		return nil, err
 	}
 	if state.Source == nil {
 		return nil, nil
 	}
-	records, err := app.FindRecordsByFilter(UpstreamEndpoints, "source = {:source}", "created", 0, 0, map[string]any{"source": state.Source.Id})
+	records, err := readRecords(ctx, app, UpstreamEndpoints, dbx.HashExp{"source": state.Source.Id}, "created")
 	if err != nil {
 		return nil, err
 	}

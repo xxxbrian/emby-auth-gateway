@@ -231,6 +231,34 @@ func TestAdminSuperuserIPPolicy(t *testing.T) {
 	}
 }
 
+func TestSessionLookupTimeoutRetainsSession(t *testing.T) {
+	t.Parallel()
+	f := newReauthFixture(t, noMediaGate)
+	db := f.app.ConcurrentDB().(*dbx.DB).DB()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Free the connection even if a regression causes the lookup to ignore cancellation.
+	guard := time.AfterFunc(2*time.Second, func() { _ = conn.Close() })
+	defer guard.Stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	req := withSameOrigin(httptest.NewRequestWithContext(ctx, http.MethodGet, "/admin/api/v1/session", nil))
+	req.AddCookie(f.cookie)
+	recorder := httptest.NewRecorder()
+	f.h.ServeHTTP(recorder, req)
+	decodeEnvelope(t, recorder, http.StatusServiceUnavailable, "query_timeout")
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if res := f.do(t, http.MethodGet, "/admin/api/v1/session", nil, nil); res.Code != http.StatusOK {
+		t.Fatalf("session after recovery returned %d", res.Code)
+	}
+}
+
 func TestSessionLookupRetainsSessionOnDatabaseError(t *testing.T) {
 	t.Parallel()
 	f := newReauthFixture(t, noMediaGate)

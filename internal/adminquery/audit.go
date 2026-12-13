@@ -55,13 +55,8 @@ func decodeRecordCursor(raw, scope string) (recordCursor, error) {
 	return c, nil
 }
 
+// queryRecords runs within the caller's beginRead scope.
 func (q *Querier) queryRecords(ctx context.Context, name, filter, sort string, limit int, params dbx.Params) ([]*core.Record, error) {
-	ctx, cancel := context.WithTimeout(ctx, AuditQueryTimeout)
-	defer cancel()
-	if err := q.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer q.release()
 	collection, err := q.app.FindCachedCollectionByNameOrId(name)
 	if err != nil {
 		return nil, err
@@ -147,6 +142,11 @@ func (q *Querier) ListAuditPage(ctx context.Context, f AuditFilter) (AuditPage, 
 		filter += " && (created < {:cursor_time} || (created = {:cursor_time} && id < {:cursor_id}))"
 		params["cursor_time"], params["cursor_id"] = c.Time, c.ID
 	}
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
+		return p, err
+	}
+	defer release()
 	records, err := q.queryRecords(ctx, "audit_logs", filter, "-created,-id", f.Limit+1, params)
 	if err != nil {
 		return p, err
@@ -168,6 +168,11 @@ func (q *Querier) GetAudit(ctx context.Context, id string) (AuditDTO, error) {
 	if len(id) > 80 || id == "" {
 		return AuditDTO{}, invalidQuery("invalid audit id")
 	}
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
+		return AuditDTO{}, err
+	}
+	defer release()
 	records, err := q.queryRecords(ctx, "audit_logs", "id = {:id}", "", 1, dbx.Params{"id": id})
 	if err != nil {
 		return AuditDTO{}, err

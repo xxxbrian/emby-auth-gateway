@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tools/hook"
@@ -278,7 +279,14 @@ func findSuperuserToken(e *core.RequestEvent, token string) (*core.Record, error
 	if err != nil || id == "" || collectionID == "" || claims[core.TokenClaimType] != core.TokenTypeAuth {
 		return nil, errInvalidSuperuserToken
 	}
-	record, err := e.App.FindRecordById(core.CollectionNameSuperusers, id)
+	// Authentication also runs before the first bounded read and during SSE
+	// revalidation. Limit the lookup without shortening the stream lifetime.
+	ctx, cancel := context.WithTimeout(e.Request.Context(), adminquery.QueryTimeout)
+	defer cancel()
+	record, err := e.App.FindRecordById(core.CollectionNameSuperusers, id, func(q *dbx.SelectQuery) error {
+		q.WithContext(ctx)
+		return nil
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errInvalidSuperuserToken
 	}
@@ -619,11 +627,11 @@ func (s *Server) handlePreviewPolicy(e *core.RequestEvent) error {
 	if method == "" || path == "" {
 		return e.BadRequestError("method and path are required", nil)
 	}
-	dec, err := controlplane.PreviewPolicy(e.Request.Context(), e.App, method, path)
+	dec, err := s.cfg.Query.PreviewPolicy(e.Request.Context(), method, path)
 	if err != nil {
 		return e.InternalServerError("preview failed", err)
 	}
-	return e.JSON(http.StatusOK, controlplane.NewPolicyDecisionDTO(dec))
+	return e.JSON(http.StatusOK, dec)
 }
 
 func (s *Server) handleGetUpstream(e *core.RequestEvent) error {
@@ -710,11 +718,7 @@ func (s *Server) handleCreateUser(e *core.RequestEvent) error {
 		return err
 	}
 	// Always return UserDTO for the created user (never bare {ok:true}).
-	rec, err := e.App.FindFirstRecordByData("users", "username", strings.TrimSpace(body.Username))
-	if err != nil {
-		return e.InternalServerError("created user lookup failed", err)
-	}
-	user, err := s.cfg.Query.GetUser(e.Request.Context(), rec.Id)
+	user, err := s.cfg.Query.GetUserByUsername(e.Request.Context(), body.Username)
 	if err != nil {
 		return e.InternalServerError("created user lookup failed", err)
 	}

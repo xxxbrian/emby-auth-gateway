@@ -101,7 +101,7 @@ func ListPolicies(ctx context.Context, app core.App) ([]pathpolicy.Policy, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	records, err := app.FindRecordsByFilter("path_policies", "", "priority", 0, 0)
+	records, err := readRecords(ctx, app, "path_policies", nil, "priority")
 	if err != nil {
 		return nil, err
 	}
