@@ -386,9 +386,14 @@ test('session pages keep the selected scope and update device counts after sign-
     { id: 'last', device: 'Kitchen', active: true },
   ];
   const activeCount = () => devices.filter((s) => s.active).length;
+  const owner = (id: string) => id === 'new' ? 'bob' : 'alice';
   await page.route(/\/admin\/api\/v1\/users(\?.*)?$/, (route) => json(route, {
-    items: [{ id: 'user-a', username: 'alice', synthetic_user_id: 'alice', enabled: true, created: iso(-3600), updated: iso(-3600), active_sessions: activeCount() }],
-    total: 1, user_count: 1, active_count: activeCount(), has_more: false, next_cursor: '',
+    items: ['alice', 'bob'].map((username) => ({
+      id: `user-${username[0]}`, username, synthetic_user_id: username, enabled: true,
+      created: iso(-3600), updated: iso(-3600),
+      active_sessions: devices.filter((d) => d.active && owner(d.id) === username).length,
+    })),
+    total: 2, user_count: 2, active_count: activeCount(), has_more: false, next_cursor: '',
   }));
   await page.route(/\/admin\/api\/v1\/sessions(\?.*)?$/, (route) => {
     const params = new URL(route.request().url()).searchParams;
@@ -396,7 +401,7 @@ test('session pages keep the selected scope and update device counts after sign-
     const start = Number(params.get('cursor'));
     const more = start + 1 < rows.length;
     const items = rows.slice(start, start + 1).map((d) => ({
-      ...d, gateway_user_id: 'user-a', gateway_username: 'alice', created: iso(-3600), expires_at: iso(d.active ? 3600 : -1),
+      ...d, gateway_user_id: `user-${owner(d.id)[0]}`, gateway_username: owner(d.id), created: iso(-3600), expires_at: iso(d.active ? 3600 : -1),
     }));
     return json(route, { items, has_more: more, next_cursor: more ? String(start + 1) : '', total: rows.length, active_count: activeCount() });
   });
@@ -421,12 +426,23 @@ test('session pages keep the selected scope and update device counts after sign-
   await expect(page.getByRole('tabpanel')).toContainText(/\b1 device/);
   await page.getByRole('tab', { name: /Signed-in devices/ }).click();
   await expect(panel).toContainText('Living room');
+  // A login offsets an expiry, so the global total cannot signal the change.
   devices[1].active = false;
+  devices.push({ id: 'new', device: 'Office', active: true });
+  await page.clock.fastForward(31_000);
+  await expect(panel).toContainText('Office');
+  await page.getByRole('tab', { name: /Users/ }).click();
+  const userRows = page.getByRole('tabpanel').getByRole('listitem');
+  await expect(userRows.filter({ hasText: 'alice' })).toContainText('0 devices');
+  await expect(userRows.filter({ hasText: 'bob' })).toContainText(/\b1 device/);
+  await page.getByRole('tab', { name: /Signed-in devices/ }).click();
+  await expect(panel).toContainText('Office');
+  devices[3].active = false;
   await page.clock.fastForward(31_000);
   await expect(panel).toContainText('No sessions');
   await expect(page.getByRole('tab', { name: /Signed-in devices/ })).toContainText('0');
   await page.getByRole('tab', { name: /Users/ }).click();
-  await expect(page.getByRole('tabpanel')).toContainText('0 devices');
+  await expect(userRows.filter({ hasText: 'bob' })).toContainText('0 devices');
 });
 
 test('device pages keep the user filter when loading older sessions', async ({ page }) => {

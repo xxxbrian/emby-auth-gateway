@@ -45,10 +45,8 @@
   let watching = $derived(new Set(live.frame?.playbacks.map((p) => p.user_id) ?? []));
 
   function selectTab(id: string) {
-    if (id === 'users' && activeCount !== users.data?.pages[0]?.active_count) {
-      // A device expired while the sessions tab was open. Refresh per-user counts too.
-      void users.refetch();
-    }
+    // A login and an expiry can change two user rows while the total stays the same.
+    if (id === 'users' && tab === 'sessions') void users.refetch();
     setQuery({ tab: id === 'users' ? null : id });
   }
 

@@ -122,16 +122,16 @@ func (q *Querier) ListUsersPage(ctx context.Context, f UserListFilter) (UserPage
 	if page.HasMore {
 		page.NextCursor = encodeUserCursor(scope, records[len(records)-1])
 	}
-	if err := q.app.DB().Select("count(*)").From("users").WithContext(ctx).Row(&page.UserCount); err != nil {
+	if err := q.app.RecordQuery("users").Select("count(*)").WithContext(ctx).Row(&page.UserCount); err != nil {
 		return page, err
 	}
 	page.Total = page.UserCount
 	if match != nil {
-		if err := q.app.DB().Select("count(*)").From("users").Where(match).WithContext(ctx).Row(&page.Total); err != nil {
+		if err := q.app.RecordQuery("users").Select("count(*)").Where(match).WithContext(ctx).Row(&page.Total); err != nil {
 			return page, err
 		}
 	}
-	activeCount := q.app.DB().Select("count(*)").From("gateway_sessions").
+	activeCount := q.app.RecordQuery("gateway_sessions").Select("count(*)").
 		Where(dbx.NewExp(sessionActiveWhere, dbx.Params{"now": dateString(now)})).WithContext(ctx)
 	if err := activeCount.Row(&page.ActiveCount); err != nil {
 		return page, err
@@ -191,8 +191,9 @@ func (q *Querier) ListSessionsPage(ctx context.Context, f SessionListFilter) (Se
 	if page.HasMore {
 		page.NextCursor = encodeRecordCursor(scope, records[len(records)-1], "created")
 	}
-	summary := q.app.DB().Select("count(*)", "count(*) FILTER (WHERE "+sessionActiveWhere+")").
-		From("gateway_sessions").Where(scopeFilter).Bind(params).WithContext(ctx)
+	summary := q.app.RecordQuery("gateway_sessions").
+		Select("count(*)", "count(*) FILTER (WHERE "+sessionActiveWhere+")").
+		Where(scopeFilter).Bind(params).WithContext(ctx)
 	if err := summary.Row(&page.Total, &page.ActiveCount); err != nil {
 		return page, err
 	}
@@ -280,7 +281,7 @@ func (q *Querier) activeSessionCounts(ctx context.Context, userIDs []any, now ti
 		return counts, nil
 	}
 	var rows []sessionCount
-	query := q.app.DB().Select("gateway_user", "count(*) AS total").From("gateway_sessions").
+	query := q.app.RecordQuery("gateway_sessions").Select("gateway_user", "count(*) AS total").
 		Where(dbx.In("gateway_user", userIDs...)).
 		AndWhere(dbx.NewExp(sessionActiveWhere, dbx.Params{"now": dateString(now)})).
 		GroupBy("gateway_user").WithContext(ctx)
