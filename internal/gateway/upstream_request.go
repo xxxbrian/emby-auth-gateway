@@ -81,12 +81,11 @@ type refreshAudit struct {
 }
 
 // refreshAndAudit rotates the shared backend token once
-// refreshAfterUnauthorized confirms global expiry, and audits the outcome
+// checkUpstreamAuth confirms global expiry, and audits the outcome
 // when audit is non-nil. ok reports a confirmed, successful refresh; only
 // then is the returned snapshot different from upstream.
-func (s *Server) refreshAndAudit(ctx context.Context, upstream upstreamRequestSnapshot, audit *refreshAudit) (upstreamRequestSnapshot, bool, error) {
-	webSocket := audit != nil && audit.ex.isWebSocketUpgrade()
-	refreshed, confirmed, err := s.refreshAfterUnauthorized(ctx, upstream, webSocket)
+func (s *Server) refreshAndAudit(ctx context.Context, upstream upstreamRequestSnapshot, check authCheck, audit *refreshAudit) (upstreamRequestSnapshot, bool, error) {
+	refreshed, confirmed, err := s.checkUpstreamAuth(ctx, upstream, check)
 	if confirmed && err == nil {
 		if audit != nil {
 			s.auditBackendTokenRefresh(audit.ex, audit.path, "backend_token_refresh", "backend token refreshed "+audit.when, http.StatusOK)
@@ -120,7 +119,7 @@ type upstreamResult struct {
 	refreshErr error
 }
 
-// doUpstreamWithRefresh sends call and, on a 401 that refreshAfterUnauthorized
+// doUpstreamWithRefresh sends call and, on a 401 that checkUpstreamAuth
 // confirms as global token expiry, closes that response and retries once with
 // the refreshed snapshot. When the refresh is not confirmed or fails, the 401
 // response is returned. Errors are build errors or *upstreamAttemptError.
@@ -137,7 +136,7 @@ func (s *Server) doUpstreamWithRefresh(ctx context.Context, upstream upstreamReq
 	if resp.StatusCode != http.StatusUnauthorized || (call.noRetry != nil && call.noRetry(resp)) {
 		return result, nil
 	}
-	refreshed, ok, refreshErr := s.refreshAndAudit(ctx, upstream, call.audit)
+	refreshed, ok, refreshErr := s.refreshAndAudit(ctx, upstream, httpUnauthorized, call.audit)
 	if !ok {
 		result.refreshErr = refreshErr
 		return result, nil

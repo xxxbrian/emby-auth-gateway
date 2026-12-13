@@ -41,6 +41,7 @@ type Server struct {
 	meter                TrafficMeter
 	logins               *loginFailureLimiter
 	upstreamAuth         *upstreamAuthenticator
+	upgradeChecks        upgradeProbeCache
 	playbackGuards       *playbackGuardTracker
 	negativeCursors      negativeScanCursors
 	nextUpEpisodes       nextUpEpisodeCache
@@ -462,6 +463,9 @@ func (s *Server) handleUpgradeProxy(ex *proxyExchange, proxyURL *url.URL) {
 			if trackedWriter.finalResponse.Load() || trackedWriter.hijacked.Load() {
 				return
 			}
+			// Some origins close the connection or return 403 on expiry. Check
+			// again on reconnect without treating that response as a shared 401.
+			s.upgradeChecks.invalidate(ex.upstream)
 			s.handlePreHeaderProxyFailure(ex, err, proxyFailureDetails{Event: "proxy_backend_unavailable", AuditMessage: "backend unavailable", ClientBody: "backend unavailable", FallbackKind: "upstream_request_error", Duration: time.Since(started)})
 		},
 	}
@@ -471,11 +475,19 @@ func (s *Server) handleUpgradeProxy(ex *proxyExchange, proxyURL *url.URL) {
 // prepareBackendUpgrade is best-effort: a failed validity probe must not block
 // a usable websocket handshake.
 func (s *Server) prepareBackendUpgrade(ctx context.Context, ex *proxyExchange) upstreamRequestSnapshot {
-	upstream, _, _ := s.refreshAndAudit(ctx, ex.upstream, ex.refreshAudit("before upgrade", ""))
+	upstream, _, _ := s.refreshAndAudit(ctx, ex.upstream, upgradePreflight, ex.refreshAudit("before upgrade", ""))
 	return upstream
 }
 
-// refreshAfterUnauthorized confirms that a route-specific 401 reflects shared
+type authCheck uint8
+
+const (
+	httpUnauthorized authCheck = iota
+	upgradeUnauthorized
+	upgradePreflight
+)
+
+// checkUpstreamAuth confirms that a route-specific 401 reflects shared
 // source credentials before rotating them. Probe failures deliberately leave
 // the original response in place, since they do not establish global expiry.
 //
@@ -483,7 +495,8 @@ func (s *Server) prepareBackendUpgrade(ctx context.Context, ex *proxyExchange) u
 // request was routed to a non-default endpoint (e.g. a WS-only CDN that may
 // 401 REST paths such as /System/Info), the default endpoint is probed first:
 // only its 401 justifies rotating the shared token for everyone.
-func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstreamRequestSnapshot, validateViaHandshake bool) (upstreamRequestSnapshot, bool, error) {
+func (s *Server) checkUpstreamAuth(ctx context.Context, upstream upstreamRequestSnapshot, check authCheck) (upstreamRequestSnapshot, bool, error) {
+	validateViaHandshake := check != httpUnauthorized
 	runtime, err := s.upstream.LoadDefaultUpstreamRuntime(ctx)
 	if err != nil {
 		return upstream, false, err
@@ -498,8 +511,15 @@ func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstream
 	if err := s.upstreamAuth.backoffError(runtime); err != nil {
 		return upstream, true, err
 	}
-	unauthorized, err := s.probeUpstreamAuth(ctx, runtime.Endpoints.Default().BaseURL, current, func(status int) bool { return status == http.StatusUnauthorized })
-	if err != nil || !unauthorized {
+	defaultURL := runtime.Endpoints.Default().BaseURL
+	var status int
+	if check == upgradePreflight {
+		status, err = s.upgradeChecks.probe(ctx, defaultURL, current, s.probeUpstreamAuth)
+	} else {
+		s.upgradeChecks.invalidate(current)
+		status, err = s.probeUpstreamAuth(ctx, defaultURL, current)
+	}
+	if err != nil || status != http.StatusUnauthorized {
 		return upstream, false, err
 	}
 	// Authoritative endpoint confirms the shared token is expired. Refresh it.
@@ -518,10 +538,8 @@ func (s *Server) refreshAfterUnauthorized(ctx context.Context, upstream upstream
 
 func (s *Server) validateRefreshedToken(ctx context.Context, upstream, refreshed upstreamRequestSnapshot, skipProbe bool) (upstreamRequestSnapshot, bool, error) {
 	if !skipProbe {
-		accepted, err := s.probeUpstreamAuth(ctx, refreshed.baseURL, refreshed, func(status int) bool {
-			return status >= http.StatusOK && status < http.StatusMultipleChoices
-		})
-		if err != nil || !accepted {
+		status, err := s.probeUpstreamAuth(ctx, refreshed.baseURL, refreshed)
+		if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
 			return upstream, false, err
 		}
 	}
@@ -530,25 +548,25 @@ func (s *Server) validateRefreshedToken(ctx context.Context, upstream, refreshed
 
 // probeUpstreamAuth checks credentials on the chosen endpoint without cookies
 // or redirects. The caller decides which response establishes the auth state.
-func (s *Server) probeUpstreamAuth(ctx context.Context, baseURL string, upstream upstreamRequestSnapshot, accept func(int) bool) (bool, error) {
+func (s *Server) probeUpstreamAuth(ctx context.Context, baseURL string, upstream upstreamRequestSnapshot) (int, error) {
 	u, err := backendURL(baseURL, "/System/Info")
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, upstreamAuthTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	s.rewriteRequestHeaders(req.Header, upstream)
 	resp, err := s.upstreamAuth.client.Do(req)
 	wrapResponseBodyOnce(resp)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer resp.Body.Close()
-	return accept(resp.StatusCode), nil
+	return resp.StatusCode, nil
 }
 
 type pathPolicyFailure struct {

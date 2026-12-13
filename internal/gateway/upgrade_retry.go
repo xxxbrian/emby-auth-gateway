@@ -21,7 +21,7 @@ func (t *upgradeRetryTransport) RoundTrip(req *http.Request) (*http.Response, er
 	ex := t.ex
 	// Refresh must not inherit ReverseProxy's internal trace context. The retry
 	// itself keeps req.Context so its cancellation/tracing remains intact.
-	refreshed, ok, _ := ex.server.refreshAndAudit(ex.r.Context(), ex.upstream, ex.refreshAudit("after upgrade unauthorized response", ""))
+	refreshed, ok, _ := ex.server.refreshAndAudit(ex.r.Context(), ex.upstream, upgradeUnauthorized, ex.refreshAudit("after upgrade unauthorized response", ""))
 	if !ok {
 		return resp, nil
 	}

@@ -335,9 +335,9 @@ func TestRefreshAfterUnauthorizedDoesNotRotateWhenOnlyRoutedEndpoint401s(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	refreshed, confirmed, err := server.refreshAfterUnauthorized(context.Background(), cfSnapshot, true)
+	refreshed, confirmed, err := server.checkUpstreamAuth(context.Background(), cfSnapshot, upgradeUnauthorized)
 	if err != nil {
-		t.Fatalf("refreshAfterUnauthorized: %v", err)
+		t.Fatalf("checkUpstreamAuth: %v", err)
 	}
 	if confirmed {
 		t.Fatalf("token rotated even though default endpoint is healthy (logins=%d)", logins)
@@ -390,9 +390,9 @@ func TestRefreshAfterUnauthorizedRotatesWhenDefaultEndpoint401s(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refreshed, confirmed, err := server.refreshAfterUnauthorized(context.Background(), snapshot, false)
+	refreshed, confirmed, err := server.checkUpstreamAuth(context.Background(), snapshot, httpUnauthorized)
 	if err != nil {
-		t.Fatalf("refreshAfterUnauthorized: %v", err)
+		t.Fatalf("checkUpstreamAuth: %v", err)
 	}
 	if !confirmed {
 		t.Fatal("expected confirmed rotation for genuinely expired token")
