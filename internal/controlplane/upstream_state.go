@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -29,15 +30,20 @@ type UpstreamState struct {
 
 // LoadUpstreamState loads the default upstream source and related endpoints.
 func LoadUpstreamState(app core.App) (UpstreamState, error) {
+	return LoadUpstreamStateContext(context.Background(), app)
+}
+
+// LoadUpstreamStateContext loads the default upstream source and related
+// endpoints, binding ctx to every read so a cancelled caller stops waiting on
+// the database. Missing configuration stays a nil source, not an error.
+func LoadUpstreamStateContext(ctx context.Context, app core.App) (UpstreamState, error) {
 	state := UpstreamState{}
-	source, err := app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
-	if err == nil {
-		state.Source = source
-	}
+	source, err := defaultSource(ctx, app)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return state, err
 	}
-	endpoints, err := app.FindRecordsByFilter(UpstreamEndpoints, "", "id", 0, 0, nil)
+	state.Source = source
+	endpoints, err := readRecords(ctx, app, UpstreamEndpoints, nil, "id")
 	if err != nil {
 		return state, err
 	}
@@ -47,13 +53,45 @@ func LoadUpstreamState(app core.App) (UpstreamState, error) {
 		return state, fmt.Errorf("refusing setup: orphan upstream endpoint rows exist")
 	}
 	if state.Source != nil {
-		state.Endpoints, err = app.FindRecordsByFilter(UpstreamEndpoints, "source = {:source}", "id", 0, 0, dbx.Params{"source": state.Source.Id})
+		state.Endpoints, err = readRecords(ctx, app, UpstreamEndpoints, dbx.HashExp{"source": state.Source.Id}, "id")
 		if err != nil {
 			return state, err
 		}
 	}
 	state.Fingerprint = upstreamFingerprint(state)
 	return state, nil
+}
+
+func defaultSource(ctx context.Context, app core.App) (*core.Record, error) {
+	if ctx.Done() == nil {
+		return app.FindFirstRecordByData(UpstreamSources, "key", DefaultUpstreamKey)
+	}
+	source := &core.Record{}
+	err := app.RecordQuery(UpstreamSources).WithContext(ctx).
+		AndWhere(dbx.HashExp{"key": DefaultUpstreamKey}).Limit(1).One(source)
+	if err != nil {
+		return nil, err
+	}
+	return source, nil
+}
+
+// readRecords uses fixed collection names and sort expressions from the control plane.
+func readRecords(ctx context.Context, app core.App, name string, match dbx.HashExp, order string) ([]*core.Record, error) {
+	collection, err := app.FindCachedCollectionByNameOrId(name)
+	if err != nil {
+		return nil, err
+	}
+	query := app.RecordQuery(collection).OrderBy(order)
+	if match != nil {
+		query.AndWhere(match)
+	}
+	// Leave PocketBase's configured query timeout in effect for background callers.
+	if ctx.Done() != nil {
+		query.WithContext(ctx)
+	}
+	var records []*core.Record
+	err = query.All(&records)
+	return records, err
 }
 
 func upstreamFingerprint(state UpstreamState) string {

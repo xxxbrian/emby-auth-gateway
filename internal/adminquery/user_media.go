@@ -50,6 +50,11 @@ func (q *Querier) ListUserMedia(ctx context.Context, userID, view, cursor string
 	if limit <= 0 || limit > 100 {
 		limit = 100
 	}
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
+		return p, err
+	}
+	defer release()
 	users, err := q.queryRecords(ctx, "users", "id = {:user}", "", 1, dbx.Params{"user": userID})
 	if err != nil {
 		return p, err

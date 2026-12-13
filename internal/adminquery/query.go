@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
 )
@@ -18,7 +19,7 @@ const (
 	MaxListLimit       = 500
 	MaxAuditLimit      = 100
 	MaxAuditWindow     = 24 * time.Hour
-	AuditQueryTimeout  = 2 * time.Second
+	QueryTimeout       = 2 * time.Second
 )
 
 // Querier runs bounded admin reads.
@@ -40,22 +41,21 @@ func New(app core.App, maxConcurrent int) *Querier {
 	}
 }
 
-func (q *Querier) acquire(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
+// beginRead gives queueing and all statements in one read a single deadline.
+func (q *Querier) beginRead(parent context.Context) (context.Context, func(), error) {
+	if err := parent.Err(); err != nil {
+		return nil, nil, err
 	}
+	ctx, cancel := context.WithTimeout(parent, QueryTimeout)
 	select {
 	case q.sem <- struct{}{}:
-		return nil
+		return ctx, func() {
+			cancel()
+			<-q.sem
+		}, nil
 	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (q *Querier) release() {
-	select {
-	case <-q.sem:
-	default:
+		cancel()
+		return nil, nil, ctx.Err()
 	}
 }
 
@@ -138,16 +138,25 @@ type UpstreamDTO struct {
 
 // GetUser returns one gateway user by id.
 func (q *Querier) GetUser(ctx context.Context, id string) (UserDTO, error) {
-	if err := q.acquire(ctx); err != nil {
-		return UserDTO{}, err
-	}
-	defer q.release()
-
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return UserDTO{}, invalidQuery("user id is required")
 	}
-	r, err := q.app.FindRecordById("users", id)
+	return q.getUser(ctx, dbx.HashExp{"id": id})
+}
+
+func (q *Querier) GetUserByUsername(ctx context.Context, username string) (UserDTO, error) {
+	return q.getUser(ctx, dbx.HashExp{"username": strings.TrimSpace(username)})
+}
+
+func (q *Querier) getUser(ctx context.Context, match dbx.HashExp) (UserDTO, error) {
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
+		return UserDTO{}, err
+	}
+	defer release()
+	r := &core.Record{}
+	err = q.app.RecordQuery("users").WithContext(ctx).AndWhere(match).Limit(1).One(r)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UserDTO{}, ErrRecordNotFound
 	}
@@ -159,10 +168,11 @@ func (q *Querier) GetUser(ctx context.Context, id string) (UserDTO, error) {
 
 // ListPolicies returns path policies.
 func (q *Querier) ListPolicies(ctx context.Context) ([]controlplane.PolicyDTO, error) {
-	if err := q.acquire(ctx); err != nil {
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
 		return nil, err
 	}
-	defer q.release()
+	defer release()
 	policies, err := controlplane.ListPolicies(ctx, q.app)
 	if err != nil {
 		return nil, err
@@ -170,14 +180,46 @@ func (q *Querier) ListPolicies(ctx context.Context) ([]controlplane.PolicyDTO, e
 	return controlplane.NewPolicyDTOs(policies), nil
 }
 
+func (q *Querier) PreviewPolicy(ctx context.Context, method, path string) (controlplane.PolicyDecisionDTO, error) {
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
+		return controlplane.PolicyDecisionDTO{}, err
+	}
+	defer release()
+	decision, err := controlplane.PreviewPolicy(ctx, q.app, method, path)
+	if err != nil {
+		return controlplane.PolicyDecisionDTO{}, err
+	}
+	return controlplane.NewPolicyDecisionDTO(decision), nil
+}
+
+func (q *Querier) ListEndpoints(ctx context.Context) ([]controlplane.EndpointDTO, error) {
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return controlplane.ListEndpoints(ctx, q.app)
+}
+
+func (q *Querier) ListRouteRules(ctx context.Context) ([]controlplane.RouteRuleDTO, error) {
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return controlplane.ListRouteRules(ctx, q.app)
+}
+
 // GetUpstream returns a redacted upstream DTO (never secrets).
 func (q *Querier) GetUpstream(ctx context.Context) (UpstreamDTO, error) {
-	if err := q.acquire(ctx); err != nil {
+	ctx, release, err := q.beginRead(ctx)
+	if err != nil {
 		return UpstreamDTO{}, err
 	}
-	defer q.release()
+	defer release()
 
-	state, err := controlplane.LoadUpstreamState(q.app)
+	state, err := controlplane.LoadUpstreamStateContext(ctx, q.app)
 	if err != nil {
 		return UpstreamDTO{}, err
 	}

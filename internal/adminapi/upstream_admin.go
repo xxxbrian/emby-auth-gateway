@@ -1,10 +1,12 @@
 package adminapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/xxxbrian/emby-auth-gateway/internal/adminquery"
 	"github.com/xxxbrian/emby-auth-gateway/internal/controlplane"
 	"github.com/xxxbrian/emby-auth-gateway/internal/routepolicy"
 )
@@ -12,7 +14,7 @@ import (
 // --- upstream endpoint admin ---
 
 func (s *Server) handleListEndpoints(e *core.RequestEvent) error {
-	items, err := controlplane.ListEndpoints(e.Request.Context(), e.App)
+	items, err := s.cfg.Query.ListEndpoints(e.Request.Context())
 	if err != nil {
 		return e.InternalServerError("list endpoints failed", err)
 	}
@@ -82,14 +84,16 @@ func (s *Server) handleDeleteEndpoint(e *core.RequestEvent) error {
 
 func (s *Server) handleProbeEndpointWebSocket(e *core.RequestEvent) error {
 	id := e.Request.PathValue("id")
-	endpoint, err := controlplane.EndpointByID(e.Request.Context(), e.App, id)
+	ctx, cancel := context.WithTimeout(e.Request.Context(), adminquery.QueryTimeout)
+	defer cancel()
+	endpoint, err := controlplane.EndpointByID(ctx, e.App, id)
 	if err != nil {
 		return err
 	}
 	// Probe as a real Emby client would: present the shared backend token.
 	// Anonymous probes can falsely report "not capable" on ingress/CDN layers
 	// that require credentials before the WebSocket upgrade succeeds.
-	state, err := controlplane.LoadUpstreamState(e.App)
+	state, err := controlplane.LoadUpstreamStateContext(ctx, e.App)
 	if err != nil {
 		return err
 	}
@@ -115,7 +119,7 @@ func (s *Server) handleProbeEndpointWebSocket(e *core.RequestEvent) error {
 // --- route rule admin ---
 
 func (s *Server) handleListRouteRules(e *core.RequestEvent) error {
-	items, err := controlplane.ListRouteRules(e.Request.Context(), e.App)
+	items, err := s.cfg.Query.ListRouteRules(e.Request.Context())
 	if err != nil {
 		return e.InternalServerError("list route rules failed", err)
 	}
@@ -135,7 +139,7 @@ func (s *Server) handlePreviewRouteRule(e *core.RequestEvent) error {
 	if req.Path == "" {
 		return e.BadRequestError("path is required", nil)
 	}
-	items, err := controlplane.ListRouteRules(e.Request.Context(), e.App)
+	items, err := s.cfg.Query.ListRouteRules(e.Request.Context())
 	if err != nil {
 		return e.InternalServerError("route rule preview failed", err)
 	}
