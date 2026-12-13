@@ -294,6 +294,9 @@ func (s *Server) handleProxy(ex *proxyExchange) {
 	ex.setUpstream(upstream)
 	if webSocketUpgrade {
 		upstream = s.prepareBackendUpgrade(r.Context(), ex)
+		if upstream.token != ex.upstream.token {
+			ex.r = r.WithContext(withRedirectCredentialTokens(r.Context(), ex.upstream.token))
+		}
 		ex.setUpstream(upstream)
 	}
 	proxyURL, err := ex.proxyURL(upstream)
@@ -469,12 +472,10 @@ func (s *Server) handleUpgradeProxy(ex *proxyExchange, proxyURL *url.URL) {
 			req.Out.URL = proxyURL
 			req.Out.Host = proxyURL.Host
 			s.rewriteRequestHeaders(req.Out.Header, ex.upstream)
+			req.Out.Header.Del("Sec-WebSocket-Extensions")
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			if resp.StatusCode != http.StatusSwitchingProtocols {
-				return errors.New("backend did not switch protocols")
-			}
-			return nil
+			return ex.prepareUpgradeResponse(resp, credentialTokensFromContext(r.Context()))
 		},
 		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
 			if trackedWriter.finalResponse.Load() || trackedWriter.hijacked.Load() {

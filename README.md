@@ -506,6 +506,8 @@ Hermetic HTTP canary/CORS smoke is the automated stand-in in CI.
 - Gateway users are client identities only. Ordinary `users` records cannot access the PocketBase API and must not be used as an administrator boundary.
 - Gateway tokens are stored only as SHA-256 hashes.
 - WebSocket connections close when their gateway session expires, is revoked, or is deleted. Logging out on one device closes all connections using that token. Disabling a user or resetting their password revokes all of that user's sessions.
+- WebSocket clients receive library changes, remote playback commands (`Play`, `Playstate`, `GeneralCommand`), keepalives, server restart and shutdown notices, and package installation results. The gateway filters shared-account activity, session lists, personal updates and unknown event types. Third-party clients that rely on custom events may miss those updates.
+- The gateway negotiates WebSockets without compression. It accepts upstream text messages up to 1 MiB across all fragments. Binary messages, oversized messages and invalid framing end the connection.
 - Backend Emby passwords and backend Emby session tokens are stored as plaintext fields in PocketBase so administrators can configure and inspect backend records in the Admin UI. PocketBase superuser access or direct database file access is secret access.
 - Do not expose the real Emby backend directly to untrusted clients when testing gateway isolation.
 - On the public reverse proxy, expose `/emby` (and `/emby/web` when enabled). Keep PocketBase `/_/` and `/api` on a private management origin/network — path blocks on the public Emby Web origin alone are insufficient against same-origin JS.

@@ -460,7 +460,7 @@ func TestGatewayWebSocketUpgradeProxy(t *testing.T) {
 				t.Fatalf("hijack backend: %v", err)
 			}
 			defer conn.Close()
-			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nbackend-upgrade-ok")
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x89\x00")
 			_ = rw.Flush()
 		default:
 			t.Fatalf("unexpected backend request %s %s", r.Method, r.URL.String())
