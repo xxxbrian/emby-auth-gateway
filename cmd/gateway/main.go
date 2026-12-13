@@ -116,6 +116,9 @@ func validateCommand(app *pocketbase.PocketBase, args []string) (commandMode, er
 	if err := command.ValidateRequiredFlags(); err != nil {
 		return commandDirect, err
 	}
+	if err := command.ValidateFlagGroups(); err != nil {
+		return commandDirect, err
+	}
 	positionals := command.Flags().Args()
 	if command.Args != nil {
 		if err := command.ValidateArgs(positionals); err != nil {

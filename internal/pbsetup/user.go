@@ -19,17 +19,23 @@ type userOptions struct {
 
 func newUserCommand(app core.App) *cobra.Command {
 	var opts userOptions
+	var password passwordInput
 	cmd := &cobra.Command{
 		Use:   "user",
 		Short: "Create or update a gateway user",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			operationCtx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
-			defer cancel()
+			value, err := password.read(cmd)
+			if err != nil {
+				return err
+			}
+			opts.GatewayPassword = value
 			if err := opts.validate(); err != nil {
 				return err
 			}
-			if err := app.Bootstrap(); err != nil {
+			operationCtx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+			defer cancel()
+			if err := bootstrapForPasswordWrite(app); err != nil {
 				return err
 			}
 			if err := runUser(operationCtx, app, opts); err != nil {
@@ -40,10 +46,9 @@ func newUserCommand(app core.App) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&opts.GatewayUsername, "gateway-username", "", "Gateway username exposed to Emby clients")
-	cmd.Flags().StringVar(&opts.GatewayPassword, "gateway-password", "", "Gateway user password")
+	password.bind(cmd, "gateway-password", "Gateway user password")
 	cmd.Flags().StringVar(&opts.SyntheticUserID, "synthetic-user-id", "", "Optional Emby user ID (32 lowercase hex characters on create)")
 	_ = cmd.MarkFlagRequired("gateway-username")
-	_ = cmd.MarkFlagRequired("gateway-password")
 	return cmd
 }
 

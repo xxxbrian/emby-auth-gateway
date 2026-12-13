@@ -249,12 +249,16 @@ For a fresh installation, create the singleton upstream, then create gateway use
 ./bin/gateway setup upstream create \
   --emby-url http://localhost:8096/emby \
   --backend-username real-emby-user \
-  --backend-password 'replace-with-a-strong-password'
+  --backend-password-file /run/secrets/emby_password
 
 ./bin/gateway setup user \
   --gateway-username alice \
-  --gateway-password 'replace-with-a-strong-password'
+  --gateway-password-stdin < /run/secrets/alice_password
 ```
+
+Choose one password source per command. Use `--backend-password-file` or `--backend-password-stdin` for the upstream account and `--gateway-password-file` or `--gateway-password-stdin` for a gateway user. Supply one nonempty line of up to 64 KiB. The command reads through EOF and removes one trailing LF or CRLF, preserving spaces.
+
+Existing scripts can still use `--backend-password` and `--gateway-password`. Values passed directly on the command line can appear in shell history and process listings.
 
 The gateway generates a 32-character lowercase hexadecimal Emby user ID for each new user. Use `--synthetic-user-id` to supply an ID in that format. When updating a user, omit the flag to keep the stored ID.
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,6 +84,48 @@ func TestMalformedDirectCLIExitStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assertGatewayCLIExitCode(t, 1, tc.args...)
 		})
+	}
+}
+
+func TestSetupSyntaxChecksPasswordSourcesBeforeReading(t *testing.T) {
+	base := []string{"setup", "user", "--gateway-username", "alice"}
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, flags := range [][]string{nil, {"--gateway-password-stdin", "--gateway-password-file", missing}} {
+		if _, err := validateCommand(newCLIApp(), append(base, flags...)); err == nil {
+			t.Fatalf("accepted invalid password sources %v", flags)
+		}
+	}
+	if _, err := validateCommand(newCLIApp(), append(base, "--gateway-password-file", missing)); err != nil {
+		t.Fatalf("syntax validation must not open the password file: %v", err)
+	}
+}
+
+func TestSetupUpstreamKeepsSecretsOutOfDevSQLLogs(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/System/Info/Public":
+			_, _ = w.Write([]byte(`{"Id":"fixture"}`))
+		case "/Users/AuthenticateByName":
+			_, _ = w.Write([]byte(`{"AccessToken":"fixture-access-token","ServerId":"fixture","User":{"Id":"user"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "password")
+	if err := os.WriteFile(file, []byte("fixture-upstream-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := gatewayCLIOutput(t, "--dev", "--dir", filepath.Join(dir, "data"),
+		"setup", "upstream", "create", "--emby-url", origin.URL,
+		"--backend-username", "fixture", "--backend-password-file", file)
+	if err != nil || !strings.Contains(string(output), "configured singleton upstream") {
+		t.Fatalf("setup upstream create failed: %v", err)
+	}
+	if strings.Contains(string(output), "fixture-upstream-secret") || strings.Contains(string(output), "fixture-access-token") {
+		t.Fatal("setup printed an upstream credential in development mode")
 	}
 }
 
