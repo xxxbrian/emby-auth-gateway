@@ -993,6 +993,9 @@ func TestMediaBufferServerObservationDropHasNoTransferLink(t *testing.T) {
 		if len(active) != 1 || active[0].MediaBuffer != nil {
 			t.Fatalf("dropped observation transfer=%+v", active)
 		}
+		if got := server.MediaBufferControllerSnapshot().LiveCoverage; got != telemetry.ObservationLimited {
+			t.Fatalf("coverage during registration drop = %s", got)
+		}
 	}}
 	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/emby/Videos/item/stream", nil)
 	body := newMediaBufferServerBody(bytes.NewBufferString("media"))
@@ -1005,6 +1008,9 @@ func TestMediaBufferServerObservationDropHasNoTransferLink(t *testing.T) {
 	}
 	if _, ok := registry.TryCompletion(); ok {
 		t.Fatal("dropped observation offered completion")
+	}
+	if got := server.MediaBufferControllerSnapshot().LiveCoverage; got != telemetry.ObservationComplete {
+		t.Fatalf("coverage after dropped request ended = %s", got)
 	}
 }
 

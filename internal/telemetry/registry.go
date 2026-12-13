@@ -74,17 +74,15 @@ type Registry struct {
 
 	startedSampling atomic.Bool
 
-	mediaMu            sync.RWMutex
-	mediaProvider      MediaBufferControllerProvider
-	mediaMin           *mediaBufferGaugeRing
-	mediaDone          *mediaBufferCompletionQueue
-	mediaTicker        func() (<-chan time.Time, func())
-	mediaLatest        MediaBufferAggregate
-	mediaLatestPresent bool
-	transcodeMu        sync.RWMutex
-	transcodeProvider  func() transcode.Observation
-	subtitleMu         sync.RWMutex
-	subtitleProvider   func() subtitles.Snapshot
+	mediaMu           sync.RWMutex
+	mediaProvider     MediaBufferControllerProvider
+	mediaMin          *mediaBufferGaugeRing
+	mediaDone         *mediaBufferCompletionQueue
+	mediaTicker       func() (<-chan time.Time, func())
+	transcodeMu       sync.RWMutex
+	transcodeProvider func() transcode.Observation
+	subtitleMu        sync.RWMutex
+	subtitleProvider  func() subtitles.Snapshot
 }
 
 // New creates a Registry bound to emitter. A nil emitter is allowed.

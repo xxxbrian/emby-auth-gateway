@@ -9,9 +9,14 @@ func (s *Server) MediaBufferControllerSnapshot() telemetry.MediaBufferController
 		return telemetry.MediaBufferControllerSnapshot{}
 	}
 	snapshot := s.mediaBuffer.Snapshot()
+	coverage := telemetry.ObservationComplete
+	if snapshot.ObservedRequests < snapshot.ActiveRequests {
+		coverage = telemetry.ObservationLimited
+	}
 	return telemetry.MediaBufferControllerSnapshot{
 		Enabled:                  snapshot.Enabled,
 		Available:                true,
+		LiveCoverage:             coverage,
 		HardBudgetBytes:          snapshot.HardBudget,
 		AllocatedBytes:           snapshot.Allocated,
 		OwnedBytes:               snapshot.Owned,

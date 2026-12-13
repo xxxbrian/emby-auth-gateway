@@ -228,15 +228,7 @@ func (r *Registry) SampleMediaBufferOnce(at time.Time) bool {
 		return false
 	}
 	at = at.UTC()
-	r.mediaMu.RLock()
-	provider := r.mediaProvider
-	r.mediaMu.RUnlock()
-	if provider == nil {
-		r.drainMediaBufferCompletions(at)
-		r.mediaBufferLive.CompactTerminal()
-		return false
-	}
-	controller := provider()
+	controller := r.MediaBufferControllerSnapshot()
 	if !controller.Available {
 		r.drainMediaBufferCompletions(at)
 		r.mediaBufferLive.CompactTerminal()
@@ -246,8 +238,6 @@ func (r *Registry) SampleMediaBufferOnce(at time.Time) bool {
 	r.drainMediaBufferCompletions(at)
 	r.mediaMu.Lock()
 	r.mediaMin.put(at, aggregate)
-	r.mediaLatest = cloneAggregate(aggregate)
-	r.mediaLatestPresent = true
 	r.mediaMu.Unlock()
 	r.mediaBufferLive.CompactTerminal()
 	return true
@@ -355,25 +345,31 @@ func conditionReached(s MediaBufferLiveSnapshot, now time.Time, c MediaBufferWai
 	return streamHealthFor(s, now, c)
 }
 
-// MediaBufferAggregateSnapshot executes a fresh bounded provider/live scan.
-func (r *Registry) MediaBufferAggregateSnapshot() MediaBufferAggregate {
+// MediaBufferControllerSnapshot reads the provider once outside registry locks.
+func (r *Registry) MediaBufferControllerSnapshot() MediaBufferControllerSnapshot {
 	if r == nil {
-		return MediaBufferAggregate{Health: MediaBufferHealthDisabled, ObservationCompleteness: ObservationUnavailable, HealthReasons: []string{}}
+		return MediaBufferControllerSnapshot{}
 	}
 	r.mediaMu.RLock()
 	p := r.mediaProvider
 	r.mediaMu.RUnlock()
 	if p == nil {
-		return MediaBufferAggregate{Health: MediaBufferHealthDisabled, ObservationCompleteness: ObservationUnavailable, HealthReasons: []string{}}
+		return MediaBufferControllerSnapshot{}
 	}
-	c := p()
+	return p()
+}
+
+// MediaBufferAggregateSnapshot executes a fresh bounded provider/live scan.
+func (r *Registry) MediaBufferAggregateSnapshot() MediaBufferAggregate {
+	c := r.MediaBufferControllerSnapshot()
 	if !c.Available {
 		return MediaBufferAggregate{Health: MediaBufferHealthDisabled, ObservationCompleteness: ObservationUnavailable, HealthReasons: []string{}}
 	}
 	return r.mediaBufferLive.aggregateCycle(c, r.now())
 }
 
-func (r *Registry) MediaBufferLivePage(cursor uint64, limit int) MediaBufferLivePageDTO {
+// MediaBufferLivePage uses the same provider snapshot that established readiness.
+func (r *Registry) MediaBufferLivePage(cursor uint64, limit int, controller MediaBufferControllerSnapshot) MediaBufferLivePageDTO {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -391,14 +387,19 @@ func (r *Registry) MediaBufferLivePage(cursor uint64, limit int) MediaBufferLive
 		}
 		items = append(items, mediaBufferStreamDTO(r.bootID, s, bytesRead, bytesWritten, now, r.started))
 	}
-	completeness := ObservationUnavailable
-	r.mediaMu.RLock()
-	if r.mediaLatestPresent {
-		completeness = r.mediaLatest.ObservationCompleteness
+	completeness := controller.LiveCoverage
+	if completeness == "" {
+		completeness = r.mediaBufferLive.aggregateCycle(controller, now).ObservationCompleteness
 	}
-	r.mediaMu.RUnlock()
-	return MediaBufferLivePageDTO{BootID: r.bootID, Items: items, NextCursor: idString(raw.NextCursor), HasMore: raw.HasMore, ObservationCompleteness: completeness}
+	return MediaBufferLivePageDTO{
+		BootID:                  r.bootID,
+		Items:                   items,
+		NextCursor:              idString(raw.NextCursor),
+		HasMore:                 raw.HasMore,
+		ObservationCompleteness: completeness,
+	}
 }
+
 func (r *Registry) MediaBufferStreamDetail(streamID uint64) (MediaBufferStream, bool) {
 	state, ok := r.mediaBufferLive.Detail(streamID)
 	if !ok {

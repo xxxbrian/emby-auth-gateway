@@ -21,6 +21,7 @@ func TestServerMediaBufferControllerSnapshotCopiesController(t *testing.T) {
 	second := controller.controller.register()
 	c := controller.controller.Snapshot()
 	want := telemetry.MediaBufferControllerSnapshot{
+		LiveCoverage:             telemetry.ObservationLimited,
 		Enabled:                  c.Enabled,
 		Available:                true,
 		HardBudgetBytes:          c.HardBudget,
@@ -47,6 +48,37 @@ func TestServerMediaBufferControllerSnapshotCopiesController(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeMediaBufferRequests(t, first, second)
+}
+
+func TestMediaBufferLiveCoverageFollowsRequestLifetime(t *testing.T) {
+	registry := telemetry.New(nil)
+	controller := mustMediaBuffer(t, mediaBufferChunkSize)
+	server := NewServer(Config{
+		MediaBuffer:     &MediaBuffer{controller: controller},
+		MediaBufferLive: registry.MediaBufferLive(),
+	}, NewMemoryStore())
+	registry.SetMediaBufferProvider(server.MediaBufferControllerSnapshot)
+	assertCoverage := func(want telemetry.MediaBufferObservation) {
+		t.Helper()
+		snapshot := registry.MediaBufferControllerSnapshot()
+		page := registry.MediaBufferLivePage(0, 1, snapshot)
+		aggregate := registry.MediaBufferAggregateSnapshot()
+		if page.ObservationCompleteness != want || aggregate.ObservationCompleteness != want {
+			t.Fatalf("page=%s aggregate=%s want %s", page.ObservationCompleteness, aggregate.ObservationCompleteness, want)
+		}
+	}
+	assertCoverage(telemetry.ObservationComplete)
+	first, live := server.registerMediaBufferRequest("/Videos/item/stream", nil, "direct")
+	first.attachLive(live)
+	assertCoverage(telemetry.ObservationComplete)
+	second := controller.register()
+	assertCoverage(telemetry.ObservationLimited)
+	if _, _, err := first.closeAndCaptureTerminal(live); err != nil {
+		t.Fatal(err)
+	}
+	assertCoverage(telemetry.ObservationLimited)
+	closeMediaBufferRequests(t, second)
+	assertCoverage(telemetry.ObservationComplete)
 }
 
 func TestServerMediaBufferControllerSnapshotProvider(t *testing.T) {

@@ -69,6 +69,20 @@ func TestMediaBufferLiveRegistryFixedCapacityGuardAndBacking(t *testing.T) {
 	}
 }
 
+func TestMediaBufferLivePageDoesNotScanOutsideWindow(t *testing.T) {
+	r := New(nil)
+	r.mediaBufferLive.Register(&testMediaBufferLiveState{id: 1})
+	// A full snapshot of this off-page row panics.
+	r.mediaBufferLive.Register(&blockingTerminalMediaBufferState{id: 2})
+	controller := MediaBufferControllerSnapshot{
+		Available: true, Enabled: true, ActiveRequests: 3, LiveCoverage: ObservationLimited,
+	}
+	page := r.MediaBufferLivePage(0, 1, controller)
+	if len(page.Items) != 1 || !page.HasMore || page.ObservationCompleteness != ObservationLimited {
+		t.Fatalf("unexpected first page: %+v", page)
+	}
+}
+
 func TestMediaBufferLiveRegistryPageDetailAndTerminalProgress(t *testing.T) {
 	r := newMediaBufferLiveRegistry("boot")
 	states := make([]*testMediaBufferLiveState, 4)
