@@ -656,8 +656,13 @@ func (s *Store) ListPlaybackStates(ctx context.Context, gatewayUserID string, fi
 		query.AndWhere(dbx.HashExp{"is_favorite": *filter.Favorite})
 	}
 	if filter.Resumable != nil {
-		query.AndWhere(dbx.NewExp(`(playback_position_ticks > 0 AND NOT hide_from_resume
-			AND NOT (played AND LOWER(item_type) IN ('series', 'season'))) = {:resumable}`, dbx.Params{"resumable": *filter.Resumable}))
+		var resumable dbx.Expression = dbx.NewExp(`(playback_position_ticks > 0 AND NOT hide_from_resume
+			AND NOT (played AND LOWER(item_type) IN ('series', 'season'))) = {:resumable}`, dbx.Params{"resumable": *filter.Resumable})
+		if filter.IncludeNextUpCandidates && *filter.Resumable {
+			resumable = dbx.Or(resumable, dbx.NewExp(`LOWER(TRIM(item_type)) IN ('', 'episode')
+				OR (hide_from_resume AND LOWER(TRIM(item_type)) IN ('series', 'season'))`))
+		}
+		query.AndWhere(resumable)
 	}
 	for _, scope := range [...]struct{ field, id string }{{"series_id", filter.SeriesID}, {"season_id", filter.SeasonID}} {
 		if scope.id == "" {

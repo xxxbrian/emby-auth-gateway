@@ -173,8 +173,9 @@ func TestNextUpDeepPagesCountEligibleEpisodesAndBreakTies(t *testing.T) {
 	requireNextUpPage(t, server, nextUpPagePath+"&Limit=1", 0, len(want), want[0])
 	cold := episodeCalls.Load()
 	requireNextUpPage(t, server, nextUpPagePath+"&startindex=27&limit=3", 27, len(want), want[27:30]...)
-	if warm := episodeCalls.Load() - cold; cold != activeSeries || warm > activeSeries-nextUpCacheEntries {
-		t.Errorf("episode fetches cold/warm = %d/%d, want %d/at most %d", cold, warm, activeSeries, activeSeries-nextUpCacheEntries)
+	// Only the failed lookup for series-001 should be retried.
+	if warm := episodeCalls.Load() - cold; cold != activeSeries || warm != 1 {
+		t.Errorf("episode fetches cold/warm = %d/%d, want %d/1", cold, warm, activeSeries)
 	}
 	requireNextUpPage(t, server, nextUpPagePath+"&StartIndex=30&Limit=3", 30, len(want), want[30:33]...)
 	requireNextUpPage(t, server, nextUpPagePath+"&StartIndex=27&Limit=3", 27, len(want), want[27:30]...)
@@ -517,6 +518,20 @@ func TestNextUpEpisodeCacheExpiresAndEvicts(t *testing.T) {
 	retained := cache.snapshot(now.Add(time.Second))
 	if _, oldest := retained[nextUpEpisodeKey{seriesID: "0"}]; oldest || len(retained) != nextUpCacheEntries {
 		t.Errorf("cache entries = %d, oldest retained = %v, want %d and false", len(retained), oldest, nextUpCacheEntries)
+	}
+}
+
+func TestNextUpCacheSharesEpisodeBudgetAcrossSeries(t *testing.T) {
+	var cache nextUpEpisodeCache
+	now := time.Now()
+	const fullLists = nextUpCacheEpisodes / nextUpCacheListLimit
+	for i := range fullLists + 1 {
+		key := nextUpEpisodeKey{seriesID: strconv.Itoa(i)}
+		cache.remember(key, make([]map[string]any, nextUpCacheListLimit), now.Add(time.Duration(i)*time.Millisecond))
+	}
+	retained := cache.snapshot(now.Add(time.Second))
+	if _, oldest := retained[nextUpEpisodeKey{seriesID: "0"}]; oldest || len(retained) != fullLists {
+		t.Fatalf("oldest retained = %v, entries = %d, want false and %d", oldest, len(retained), fullLists)
 	}
 }
 

@@ -1,10 +1,14 @@
 package gateway
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -252,6 +256,7 @@ func TestResumeNextUpAfterPlaybackStopsNearEnd(t *testing.T) {
 	playbackLifecycleRequest(t, server, http.MethodPost, "/Sessions/Playing/Stopped",
 		`{"ItemId":"one","PositionTicks":17500000000}`, http.StatusNoContent)
 	check("", "two")
+	check("&IncludeNextUp=invalid", "two")
 	check("&ParentId=show&IncludeItemTypes=Episode", "two")
 	check("&SeriesId=other")
 	check("&includenextup=false")
@@ -260,6 +265,91 @@ func TestResumeNextUpAfterPlaybackStopsNearEnd(t *testing.T) {
 	check("")
 	playbackLifecycleRequest(t, server, http.MethodPost, hidePath+"false", "", http.StatusOK)
 	check("", "two")
+}
+
+func TestResumeNextUpWarmPagesRespectCurrentSeasonVisibility(t *testing.T) {
+	const shows = 120
+	catalog := newResumeNextUpCatalog()
+	states := make([]domain.PlaybackState, 0, shows)
+	now := time.Now()
+	for i := range shows {
+		name := fmt.Sprintf("show-%03d", i)
+		next := resumeNextUpEpisode(name, name+"-next", 1, 2)
+		next["SeasonId"] = name + "-season"
+		catalog.series(name, resumeNextUpEpisode(name, name+"-watched", 1, 1), next)
+		states = append(states, nextUpTestState(name, now.Add(-time.Duration(i)*time.Minute)))
+	}
+	var calls atomic.Int32
+	serve := catalog.handler(t)
+	store := newPersonalTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/Episodes") {
+			calls.Add(1)
+		}
+		serve(w, r)
+	}, states...)
+	server := NewServer(Config{GatewayBasePath: "/emby"}, store)
+	const path = "/Users/gateway-user/Items/Resume?MediaTypes=Video&Recursive=true&Limit=1"
+	requireNextUpPage(t, server, path, 0, shows, "show-000-next")
+	requireNextUpPage(t, server, path+"&StartIndex=119", 119, shows, "show-119-next")
+	_, err := store.UpdatePlaybackState(t.Context(), testSession().GatewayUserID, "show-000-season", func(state *domain.PlaybackState) {
+		state.ItemType = "Season"
+		state.HideFromResume = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireNextUpPage(t, server, path, 0, shows-1, "show-001-next")
+	if got := calls.Load(); got != shows {
+		t.Fatalf("episode catalog requests = %d, want %d across all three reads", got, shows)
+	}
+}
+
+func TestResumeNextUpInterruptedScanRestartsFromVerifiedCatalogs(t *testing.T) {
+	t.Parallel()
+	// Interrupt a partially completed batch. Its successful lookup should
+	// be reusable along with those from the first batch.
+	const shows = nextUpFetchConcurrency + 2
+	catalog := newResumeNextUpCatalog()
+	catalog.add(resumeNextUpMovie("film"))
+	now := time.Now()
+	states := []domain.PlaybackState{resumeNextUpState("film", "Movie", "", now, false, 100)}
+	for i := range shows {
+		id := fmt.Sprintf("show-%d", i)
+		catalog.series(id, resumeNextUpEpisode(id, id+"-watched", 1, 1), resumeNextUpEpisode(id, id+"-next", 1, 2))
+		states = append(states, nextUpTestState(id, now.Add(-time.Duration(i+1)*time.Hour)))
+	}
+	var calls atomic.Int32
+	serve := catalog.handler(t)
+	server := newPersonalTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/Episodes") && calls.Add(1) == shows {
+			<-r.Context().Done()
+			return
+		}
+		serve(w, r)
+	}, states...)
+
+	const path = "/Users/gateway-user/Items/Resume?MediaTypes=Video&Limit=30"
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/emby"+path, nil)
+	req.Header.Set("X-Emby-Token", "gateway-token")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	var page struct {
+		Items            []any
+		TotalRecordCount int
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil ||
+		page.TotalRecordCount != 1 || !slices.Equal(itemIDsFromResponse(page.Items), []string{"film"}) {
+		t.Fatalf("interrupted scan returned %d, %s", rec.Code, rec.Body.String())
+	}
+	if got := calls.Swap(0); got != shows {
+		t.Fatalf("first request made %d catalog calls, want %d", got, shows)
+	}
+	ids, total := getResumeNextUp(t, server, "MediaTypes=Video&Limit=30")
+	if total != len(states) || len(ids) != total || calls.Load() != 1 {
+		t.Fatalf("retry returned %v, total %d, with %d catalog requests", ids, total, calls.Load())
+	}
 }
 
 func TestResumeNextUpVerifiesLibraryBeforePaging(t *testing.T) {

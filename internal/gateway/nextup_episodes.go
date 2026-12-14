@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"maps"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -11,8 +13,10 @@ import (
 const (
 	nextUpFetchConcurrency = 4
 	nextUpEpisodeCacheTTL  = 30 * time.Second
-	nextUpCacheEntries     = 64
-	nextUpCacheListLimit   = 256
+	nextUpCacheEntries     = 256
+	nextUpCacheListLimit   = 1024
+	// Keep the original 64 x 256 episode budget, shared across series.
+	nextUpCacheEpisodes = 16_384
 )
 
 type nextUpEpisodeList struct {
@@ -69,17 +73,25 @@ func (cache *nextUpEpisodeCache) remember(key nextUpEpisodeKey, items []map[stri
 	if cache.entries == nil {
 		cache.entries = make(map[nextUpEpisodeKey]nextUpCachedEpisodes)
 	}
-	var oldestKey nextUpEpisodeKey
-	var oldest time.Time
+	episodes := len(items)
 	for existingKey, entry := range cache.entries {
-		if !now.Before(entry.expiresAt) {
+		if existingKey == key || !now.Before(entry.expiresAt) {
 			delete(cache.entries, existingKey)
-		} else if oldest.IsZero() || entry.expiresAt.Before(oldest) {
-			oldestKey, oldest = existingKey, entry.expiresAt
+		} else {
+			episodes += len(entry.items)
 		}
 	}
-	if _, exists := cache.entries[key]; !exists && len(cache.entries) >= nextUpCacheEntries {
-		delete(cache.entries, oldestKey)
+	if len(cache.entries) >= nextUpCacheEntries || episodes > nextUpCacheEpisodes {
+		oldestFirst := slices.SortedFunc(maps.Keys(cache.entries), func(a, b nextUpEpisodeKey) int {
+			return cache.entries[a].expiresAt.Compare(cache.entries[b].expiresAt)
+		})
+		for _, oldest := range oldestFirst {
+			episodes -= len(cache.entries[oldest].items)
+			delete(cache.entries, oldest)
+			if episodes <= nextUpCacheEpisodes && len(cache.entries) < nextUpCacheEntries {
+				break
+			}
+		}
 	}
 	cache.entries[key] = nextUpCachedEpisodes{items: items, expiresAt: now.Add(nextUpEpisodeCacheTTL)}
 }
@@ -114,9 +126,15 @@ func (cache *nextUpEpisodeCache) acquire(ctx context.Context) bool {
 func (s *Server) loadNextUpEpisodes(ctx context.Context, ex *proxyExchange, seriesID string, query url.Values) nextUpEpisodeList {
 	cache := &s.nextUpEpisodes
 	if !cache.acquire(ctx) {
-		return nextUpEpisodeList{}
+		return nextUpEpisodeList{upstream: ex.upstream}
 	}
 	defer func() { <-cache.slots }()
+	if ex.route.kind == routeResumeItems {
+		// One stalled show must not consume the whole Resume budget.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
 	items, complete, upstream := s.fetchCompleteEpisodes(ctx, ex, "/Shows/"+url.PathEscape(seriesID)+"/Episodes", query)
 	totalKnown := complete
 	for index, item := range items {
