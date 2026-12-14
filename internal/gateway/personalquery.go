@@ -252,11 +252,11 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 			fresh, err := s.candidateMembershipAggregates(ex, containers, entries, byID)
 			return !reflect.DeepEqual(membership, fresh), err
 		},
-	}, func(entries []resolvedItem) ([]resolvedItem, error) {
+	}, func(entries []resolvedItem) ([]resolvedItem, int, error) {
 		eligible := slices.DeleteFunc(slices.Clone(entries), func(entry resolvedItem) bool { return entry.outcome != resolutionKeep })
 		eligible, err := s.filterResolvedPersonalItemsWithBackend(ctx, ex, eligible, pq)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		containers = containers[:0]
 		var countCandidates []map[string]any
@@ -274,11 +274,11 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 		}
 		membership, err = s.candidateMembershipAggregates(ex, containers, entries, byID)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		err = counts.resolveMembership(ctx, ex, countCandidates, membership, false)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		resolved := slices.DeleteFunc(eligible, func(entry resolvedItem) bool {
 			item, state := entry.item, *entry.state
@@ -300,7 +300,8 @@ func (s *Server) writePositivePersonalItems(ex *proxyExchange, pq personalQuery)
 			}
 		}
 		sortResolvedPersonalItems(resolved, pq)
-		return resolved, nil
+		paged, total := pageSlice(resolved, pq.page)
+		return paged, total, nil
 	})
 	if err != nil {
 		writePersonalError(w, "items unavailable", err)

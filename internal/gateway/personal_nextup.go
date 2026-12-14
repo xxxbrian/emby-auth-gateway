@@ -50,21 +50,28 @@ func (s *Server) writeNextUpItems(ex *proxyExchange) {
 	}
 	page := localPageFromQuery(query)
 	page.limit = min(max(intQueryFold(query, "Limit", nextUpDefaultLimit), 1), nextUpMaxLimit)
-	items, total := s.nextUpPage(ctx, ex, query, states, page)
+	entries, _, total := s.nextUpPage(ctx, ex, query, states, page, nil)
 	if ctx.Err() == nil {
+		items := s.rewritePersonalPage(ctx, ex, entries, domain.PlaybackAggregates{})
 		writeJSON(w, http.StatusOK, map[string]any{"Items": items, "TotalRecordCount": total, "StartIndex": page.start})
 	}
 }
 
-func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, states []domain.PlaybackState, page localPage) ([]map[string]any, int) {
-	empty := []map[string]any{}
+// nextUpPage selects one page across recommendations and any in-progress
+// items. Only the latter still need the Resume pager's projection and refresh.
+func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, states []domain.PlaybackState, page localPage, progress []resolvedItem) ([]resolvedItem, []resolvedItem, int) {
+	fallback, count := pageSlice(progress, page)
 	seriesID := strings.TrimSpace(query.Get("SeriesId"))
-	if seriesID == "" && !slices.ContainsFunc(states, func(state domain.PlaybackState) bool { return nextUpActive(&state) }) {
-		return empty, 0
+	resume := ex.route.kind == routeResumeItems
+	if ctx.Err() != nil {
+		return nil, fallback, count
+	}
+	if !resume && seriesID == "" && !slices.ContainsFunc(states, func(state domain.PlaybackState) bool { return nextUpActive(&state) }) {
+		return nil, fallback, count
 	}
 	upstream, err := s.personalUpstreamSnapshot(ctx, ex.session)
 	if err != nil {
-		return empty, 0
+		return nil, fallback, count
 	}
 	for range nextUpScanAttempts {
 		if ctx.Err() != nil {
@@ -76,20 +83,33 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 			now: time.Now().UTC(), states: playbackStatesByID(working), changes: map[string][]map[string]any{},
 		}
 		series := []string{seriesID}
-		if seriesID == "" {
+		if seriesID == "" || resume {
 			if snapshot := s.repairNextUpStates(ctx, ex, nextUpEpisodeQuery(query), &scan); snapshot != upstream {
 				upstream = snapshot
 				continue
 			}
 			series = activeNextUpSeries(working)
+			if resume {
+				series = resumeNextUpSeries(series, progress, seriesID, scan.states)
+			}
 		}
 		results, snapshot := s.nextUpResults(ctx, ex, query, series, &scan)
 		if snapshot != upstream {
 			upstream = snapshot
 			continue
 		}
-		paged, total := pageSlice(results, page)
+		if resume {
+			results, snapshot = s.resumeRecommendations(ctx, ex, query, results, scan.states)
+			if snapshot != upstream {
+				upstream = snapshot
+				continue
+			}
+		}
+		paged, resumed, total := splitResumePage(progress, results, page)
 		items, snapshot := s.hydrateNextUpPage(ctx, ex, query, paged, &scan)
+		if ctx.Err() != nil {
+			return nil, fallback, count
+		}
 		if snapshot != upstream {
 			upstream = snapshot
 			continue
@@ -109,7 +129,7 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 		}
 		for id := range scan.changes {
 			if ctx.Err() != nil {
-				return empty, 0
+				return nil, fallback, count
 			}
 			if persisted == nil {
 				s.noteOverlayFailure(ctx, ex)
@@ -121,27 +141,20 @@ func (s *Server) nextUpPage(ctx context.Context, ex *proxyExchange, query url.Va
 		if len(scan.counts) != 0 && ctx.Err() == nil {
 			_ = s.personal.SaveItemChildCounts(ctx, scan.counts)
 		}
-		rewrite := ex.responseRewriter()
-		filterSubtitles := !ex.subtitlesFiltered && s.isSubtitleWebRequest(ex.r, ex.session)
+		entries := make([]resolvedItem, len(items))
 		for index, item := range items {
-			if filterSubtitles {
-				s.filterWebSubtitles(ctx, ex, item, false)
-			}
-			items[index] = rewrite.rewriteJSONValue(item).(map[string]any)
-			if isBaseItemJSON(item) {
-				id, _ := stringField(items[index], "Id")
-				overlayItemUserData(items[index], scan.states[id], domain.PlaybackAggregates{})
-			}
+			id, _ := stringField(item, "Id")
+			entries[index] = resolvedItem{item: item, state: scan.states[id], upstream: upstream, outcome: resolutionKeep, recency: paged[index].recency}
 		}
-		return items, total
+		return entries, resumed, total
 	}
-	return empty, 0
+	return nil, fallback, count
 }
 
 func (s *Server) repairNextUpStates(ctx context.Context, ex *proxyExchange, query url.Values, scan *nextUpScan) upstreamRequestSnapshot {
 	var enrich, orphans []*domain.PlaybackState
 	for _, state := range scan.states {
-		if !nextUpActive(state) {
+		if !nextUpActive(state) || (ex.route.kind == routeResumeItems && state.IsResumable()) {
 			continue
 		}
 		if state.OrphanedAt != nil {
@@ -192,14 +205,20 @@ func (scan *nextUpScan) observe(state *domain.PlaybackState, item map[string]any
 }
 
 func activeNextUpSeries(states []domain.PlaybackState) []string {
-	series := make(map[string]struct{})
+	series := make(map[string]time.Time)
 	for index := range states {
 		state := &states[index]
 		if state.SeriesID != "" && state.OrphanedAt == nil && nextUpActive(state) {
-			series[state.SeriesID] = struct{}{}
+			stamp := stateRecency(*state)
+			if latest, ok := series[state.SeriesID]; !ok || stamp.After(latest) {
+				series[state.SeriesID] = stamp
+			}
 		}
 	}
-	return slices.Sorted(maps.Keys(series))
+	// Resolve recent series first so a slow catalog still yields useful results.
+	return slices.SortedFunc(maps.Keys(series), func(a, b string) int {
+		return cmp.Or(series[b].Compare(series[a]), cmp.Compare(a, b))
+	})
 }
 
 func nextUpActive(state *domain.PlaybackState) bool {
@@ -209,14 +228,22 @@ func nextUpActive(state *domain.PlaybackState) bool {
 }
 
 func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url.Values, series []string, scan *nextUpScan) ([]nextUpResult, upstreamRequestSnapshot) {
+	// Leave time to fetch the requested fields for the page even if a slow
+	// series prevents the optional Resume scan from completing.
+	if ex.route.kind == routeResumeItems {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+	}
 	episodeQuery := nextUpEpisodeQuery(query)
 	episodeQuery.Set("UserId", ex.session.SyntheticUserID)
-	explicit, unscoped := strings.TrimSpace(query.Get("SeriesId")) != "", !hasRestrictiveScope(episodeQuery)
+	explicit := ex.route.kind == routeNextUp && strings.TrimSpace(query.Get("SeriesId")) != ""
+	unscoped := !hasRestrictiveScope(episodeQuery)
 	retained := s.nextUpEpisodes.snapshot(scan.now)
 	results := make([]nextUpResult, 0, len(series))
 	for batch := range slices.Chunk(series, nextUpFetchConcurrency) {
 		if ctx.Err() != nil {
-			return nil, ex.upstream
+			break
 		}
 		var workers sync.WaitGroup
 		var lists [nextUpFetchConcurrency]nextUpEpisodeList
@@ -231,11 +258,11 @@ func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url
 			})
 		}
 		workers.Wait()
-		if ctx.Err() != nil {
-			return nil, ex.upstream
-		}
 		for index, seriesID := range batch {
 			list := lists[index]
+			if ctx.Err() != nil && !list.complete {
+				continue
+			}
 			if list.upstream != ex.upstream {
 				return nil, list.upstream
 			}
@@ -336,9 +363,18 @@ func (result nextUpResult) matchesProjection(id string, projected map[string]any
 
 func (s *Server) hydrateNextUpPage(ctx context.Context, ex *proxyExchange, query url.Values, page []nextUpResult, scan *nextUpScan) ([]map[string]any, upstreamRequestSnapshot) {
 	items := make([]map[string]any, 0, len(page))
-	if len(page) == 0 {
-		return items, ex.upstream
+	for batch := range slices.Chunk(page, personalIDBatchLimit) {
+		hydrated, snapshot := s.hydrateNextUpBatch(ctx, ex, query, batch, scan)
+		if snapshot != ex.upstream {
+			return nil, snapshot
+		}
+		items = append(items, hydrated...)
 	}
+	return items, ex.upstream
+}
+
+func (s *Server) hydrateNextUpBatch(ctx context.Context, ex *proxyExchange, query url.Values, page []nextUpResult, scan *nextUpScan) ([]map[string]any, upstreamRequestSnapshot) {
+	items := make([]map[string]any, 0, len(page))
 	projection := queryForIDResolution(query, true)
 	for _, name := range []string{"Fields", "EnableImages", "EnableImageTypes", "ImageTypeLimit"} {
 		if values := takeQueryValuesFold(projection, name); len(values) > 0 {

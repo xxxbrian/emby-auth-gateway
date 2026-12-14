@@ -476,27 +476,30 @@ func hasRestrictiveScope(q url.Values) bool {
 }
 
 func itemMatchesResolutionQuery(item map[string]any, q url.Values) bool {
+	if seriesID := strings.TrimSpace(q.Get("SeriesId")); seriesID != "" {
+		itemSeriesID, _ := stringField(item, "SeriesId")
+		if itemSeriesID != seriesID {
+			return false
+		}
+	}
+	mediaType, _ := stringField(item, "MediaType")
+	itemType, _ := stringField(item, "Type")
+	return matchesResolutionTypes(mediaType, itemType, q)
+}
+
+func matchesResolutionTypes(mediaType, itemType string, q url.Values) bool {
 	if mediaTypes := lowerSet(splitFilterValues(q["MediaTypes"])); len(mediaTypes) > 0 {
-		mediaType, _ := stringField(item, "MediaType")
 		if !mediaTypes[strings.ToLower(mediaType)] {
 			return false
 		}
 	}
 	if includeTypes := lowerSet(splitFilterValues(q["IncludeItemTypes"])); len(includeTypes) > 0 {
-		itemType, _ := stringField(item, "Type")
 		if !includeTypes[strings.ToLower(itemType)] {
 			return false
 		}
 	}
 	if excludeTypes := lowerSet(splitFilterValues(q["ExcludeItemTypes"])); len(excludeTypes) > 0 {
-		itemType, _ := stringField(item, "Type")
 		if excludeTypes[strings.ToLower(itemType)] {
-			return false
-		}
-	}
-	if seriesID := strings.TrimSpace(q.Get("SeriesId")); seriesID != "" {
-		itemSeriesID, _ := stringField(item, "SeriesId")
-		if itemSeriesID != seriesID {
 			return false
 		}
 	}

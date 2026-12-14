@@ -64,6 +64,17 @@ Fully validated anonymous images with a declared length below 128 KiB can be cac
 
 Anonymous image validation is best-effort at startup and during metadata refresh. A missing, malformed, mismatched, or temporarily unavailable singleton endpoint does not block authenticated service; anonymous item images return `503 no-store` until a successful validation publishes the active origin.
 
+## Continue Watching
+
+`GET /emby/Users/{userId}/Items/Resume` includes the next unwatched episode
+of each started series by default, including when a client omits `IncludeNextUp`.
+An unfinished episode takes priority for that series. The gateway sorts the
+combined list by the user's viewing activity before applying `StartIndex` and
+`Limit`. Clients with a separate `Shows/NextUp` row can send `IncludeNextUp=false`
+to request only items with saved playback progress. The gateway checks recent
+series first. If the upstream catalog is slow or unavailable, the response can
+omit unverified recommendations while still returning saved progress.
+
 ## Optional audio conversion
 
 The gateway can convert incompatible audio locally while copying the original
