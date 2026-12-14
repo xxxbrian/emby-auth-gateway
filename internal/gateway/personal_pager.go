@@ -44,7 +44,7 @@ func pageSlice[T any](items []T, page localPage) ([]T, int) {
 	return items[start : start+page.limit], total
 }
 
-func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req itemResolutionRequest, selectItems func([]resolvedItem) ([]resolvedItem, error)) ([]resolvedItem, int, error) {
+func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req itemResolutionRequest, selectPage func([]resolvedItem) ([]resolvedItem, int, error)) ([]resolvedItem, int, error) {
 	ctx := ex.r.Context()
 	if page != (localPage{}) || (len(req.sortBy) > 0 && !hasExplicitItemFields(req.query)) {
 		req.projectionWindow = &localPage{}
@@ -63,11 +63,10 @@ func (s *Server) resolveCandidatePage(ex *proxyExchange, page localPage, req ite
 	}
 	now := time.Now().UTC()
 	for range personalPageAttempts {
-		kept, err := selectItems(verified)
+		paged, total, err := selectPage(verified)
 		if err != nil {
 			return nil, 0, err
 		}
-		paged, total := pageSlice(kept, page)
 		if req.projectionWindow != nil && len(paged) != 0 {
 			if err := s.hydrateCandidates(ex, req, paged, byID); err != nil {
 				return nil, 0, err
