@@ -29,6 +29,10 @@ func TestPersonalCandidateQueriesAndAggregates(t *testing.T) {
 		{ItemID: "container", ItemType: "sErIeS", SeriesID: "series", SeasonID: "season", Played: true, IsFavorite: true, PlaybackPositionTicks: 40, LastPlayedDate: &late},
 		{ItemID: "another-season", ItemType: "Episode", SeriesID: "series", SeasonID: "other-season", Played: true, LastPlayedDate: &late},
 		{ItemID: "another-series", ItemType: "Episode", SeriesID: "other-series", SeasonID: "other-season", Played: true},
+		{ItemID: "watched-film", ItemType: "Movie", Played: true},
+		{ItemID: "saved-film", ItemType: "Movie", IsFavorite: true},
+		{ItemID: "hidden-season", ItemType: "Season", HideFromResume: true},
+		{ItemID: "in-progress", ItemType: "Movie", PlaybackPositionTicks: 10},
 		{ItemID: "bob", GatewayUserID: bob, ItemType: "Episode", SeriesID: "series", SeasonID: "season", Played: true, IsFavorite: true, PlaybackPositionTicks: 50},
 	} {
 		state.GatewayUserID = cmp.Or(state.GatewayUserID, alice)
@@ -54,13 +58,17 @@ func TestPersonalCandidateQueriesAndAggregates(t *testing.T) {
 		want   []string
 	}{
 		{"resumable", domain.PlaybackStateFilter{Resumable: &yes, Played: &yes, Favorite: &yes, SeriesID: "series", SeasonID: "season"}, []string{"legacy"}},
-		{"orphan repair candidates", domain.PlaybackStateFilter{Resumable: &yes, IncludeOrphaned: true}, []string{"legacy", "orphan"}},
+		{"orphan repair candidates", domain.PlaybackStateFilter{Resumable: &yes, IncludeOrphaned: true}, []string{"in-progress", "legacy", "orphan"}},
 		{"non-resumable", domain.PlaybackStateFilter{Resumable: &no, SeriesID: "series", SeasonID: "season"}, []string{"container", "hidden"}},
 		{"unplayed", domain.PlaybackStateFilter{Played: &no, Favorite: &no, SeriesID: "series"}, []string{"hidden"}},
+		{"resume with recommendations", domain.PlaybackStateFilter{Resumable: &yes, IncludeNextUpCandidates: true}, []string{"another-season", "another-series", "hidden", "hidden-season", "in-progress", "legacy"}},
 	} {
 		states, err := store.ListPlaybackStates(t.Context(), alice, test.filter)
 		got := make([]string, 0, len(states))
 		for _, state := range states {
+			if !test.filter.Matches(state) {
+				t.Errorf("%s: unexpected SQL match for %s", test.name, state.ItemID)
+			}
 			got = append(got, state.ItemID)
 		}
 		slices.Sort(got)
@@ -68,7 +76,7 @@ func TestPersonalCandidateQueriesAndAggregates(t *testing.T) {
 			t.Errorf("%s candidates = %v, err = %v, want %v", test.name, got, err, test.want)
 		}
 	}
-	if len(queries) != 4 {
+	if len(queries) != 5 {
 		t.Fatalf("candidate queries = %v, want one per list", queries)
 	}
 	from, where, _ := strings.Cut(queries[0], " where ")

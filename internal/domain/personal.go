@@ -51,6 +51,7 @@ type PlaybackStateFilter struct {
 
 	IncludeUnscoped            bool
 	IncludeContainerCandidates bool
+	IncludeNextUpCandidates    bool
 }
 
 func (s PlaybackState) IsResumable() bool {
@@ -70,7 +71,13 @@ func (f PlaybackStateFilter) Matches(state PlaybackState) bool {
 		return false
 	}
 	if f.Resumable != nil && state.IsResumable() != *f.Resumable {
-		return false
+		// Episode history and hidden containers can affect the next episode
+		// even when there is no saved position. Older rows can lack a type.
+		kind := strings.TrimSpace(state.ItemType)
+		candidate := kind == "" || strings.EqualFold(kind, "Episode") || (state.HideFromResume && IsPlaybackContainer(kind))
+		if !f.IncludeNextUpCandidates || !*f.Resumable || !candidate {
+			return false
+		}
 	}
 	if f.SeriesID != "" && state.SeriesID != f.SeriesID && !(f.IncludeUnscoped && state.SeriesID == "") {
 		return false

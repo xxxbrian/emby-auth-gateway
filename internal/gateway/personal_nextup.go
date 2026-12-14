@@ -228,11 +228,11 @@ func nextUpActive(state *domain.PlaybackState) bool {
 }
 
 func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url.Values, series []string, scan *nextUpScan) ([]nextUpResult, upstreamRequestSnapshot) {
-	// Leave time to fetch the requested fields for the page even if a slow
-	// series prevents the optional Resume scan from completing.
-	if ex.route.kind == routeResumeItems {
+	if deadline, ok := ctx.Deadline(); ok && ex.route.kind == routeResumeItems {
+		// Leave room to commit verified metadata even if the scan times out.
+		// Otherwise the next request must re-fetch the same unverified IDs.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 4*time.Second)
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-250*time.Millisecond))
 		defer cancel()
 	}
 	episodeQuery := nextUpEpisodeQuery(query)
@@ -241,18 +241,28 @@ func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url
 	unscoped := !hasRestrictiveScope(episodeQuery)
 	retained := s.nextUpEpisodes.snapshot(scan.now)
 	results := make([]nextUpResult, 0, len(series))
-	for batch := range slices.Chunk(series, nextUpFetchConcurrency) {
+	selectEpisode := func(id string, list nextUpEpisodeList) {
+		if item, recency := scan.chooseEpisode(id, list, explicit); item != nil {
+			results = append(results, nextUpResult{item: item, seriesID: id, recency: recency})
+		}
+	}
+	// Cache hits do not occupy fetch slots in a partially warm catalog.
+	missing := make([]string, 0, len(series))
+	for _, id := range series {
+		key := nextUpListKey(ex.upstream, id, episodeQuery)
+		if items, ok := retained[key]; ok && scan.canReuseEpisodes(id, items) {
+			selectEpisode(id, nextUpEpisodeList{items: items, complete: true, cached: true})
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	for batch := range slices.Chunk(missing, nextUpFetchConcurrency) {
 		if ctx.Err() != nil {
-			break
+			return nil, ex.upstream
 		}
 		var workers sync.WaitGroup
 		var lists [nextUpFetchConcurrency]nextUpEpisodeList
 		for index, id := range batch {
-			key := nextUpListKey(ex.upstream, id, episodeQuery)
-			if items, ok := retained[key]; ok && scan.canReuseEpisodes(id, items) {
-				lists[index] = nextUpEpisodeList{items: items, upstream: ex.upstream, complete: true, cached: true}
-				continue
-			}
 			workers.Go(func() {
 				lists[index] = s.loadNextUpEpisodes(ctx, ex, id, episodeQuery)
 			})
@@ -269,9 +279,11 @@ func (s *Server) nextUpResults(ctx context.Context, ex *proxyExchange, query url
 			if unscoped && list.learnChildCount && len(list.items) > 0 {
 				scan.counts = append(scan.counts, domain.ItemChildCount{ItemID: episodeCountKey("Series", seriesID), ChildCount: len(list.items)})
 			}
-			if item, recency := scan.chooseEpisode(seriesID, list, explicit); item != nil {
-				results = append(results, nextUpResult{item: item, seriesID: seriesID, recency: recency})
-			}
+			selectEpisode(seriesID, list)
+		}
+		if ctx.Err() != nil {
+			// Keep verified metadata from this batch, but never page a prefix.
+			return nil, ex.upstream
 		}
 	}
 	slices.SortFunc(results, func(left, right nextUpResult) int {

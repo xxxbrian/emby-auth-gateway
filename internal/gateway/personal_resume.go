@@ -22,18 +22,26 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 	resumable := true
 	filter := domain.PlaybackStateFilter{Resumable: &resumable, IncludeOrphaned: true}
 	lookup := filter
-	includeNextUp := resumeIncludesNextUp(query)
-	if includeNextUp {
-		lookup.Resumable = nil
+	lookup.IncludeNextUpCandidates = resumeIncludesNextUp(query)
+	// Share one budget across local candidate reads, catalog scans, and
+	// pagination retries. Saved progress uses the full request lifetime.
+	ctx := r.Context()
+	if lookup.IncludeNextUpCandidates {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 	}
-	states, err := s.personal.ListPlaybackStates(r.Context(), session.GatewayUserID, lookup)
+	states, err := s.personal.ListPlaybackStates(ctx, session.GatewayUserID, lookup)
+	if err != nil && ctx.Err() != nil && r.Context().Err() == nil {
+		states, err = s.personal.ListPlaybackStates(r.Context(), session.GatewayUserID, filter)
+	}
 	if err != nil {
 		http.Error(w, "resume unavailable", http.StatusInternalServerError)
 		return
 	}
 	progress := states
 	hasFinishedEpisode := false
-	if includeNextUp {
+	if lookup.IncludeNextUpCandidates {
 		progress = nil
 		for i := range states {
 			if states[i].IsResumable() {
@@ -47,14 +55,6 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 		return stateRecency(b).Compare(stateRecency(a))
 	})
 	page := localPageFromQuery(query)
-	// Recommendations are optional. Share one deadline across pager retries
-	// and keep the original request context for playback progress.
-	ctx := r.Context()
-	if hasFinishedEpisode {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
 	var next []resolvedItem
 	paged, total, err := s.resolveCandidatePage(ex, page, itemResolutionRequest{
 		ids:         playbackStateIDs(progress),
@@ -105,7 +105,7 @@ func (s *Server) writeResumeItems(ex *proxyExchange) {
 
 func resumeIncludesNextUp(query url.Values) bool {
 	if raw := strings.TrimSpace(firstQueryValueFold(query, "IncludeNextUp")); raw != "" {
-		if enabled, _ := strconv.ParseBool(raw); !enabled {
+		if enabled, err := strconv.ParseBool(raw); err == nil && !enabled {
 			return false
 		}
 	}
@@ -127,6 +127,10 @@ func resumeNextUpSeries(series []string, progress []resolvedItem, only string, s
 func (s *Server) resumeRecommendations(ctx context.Context, ex *proxyExchange, query url.Values, next []nextUpResult, states map[string]*domain.PlaybackState) ([]nextUpResult, upstreamRequestSnapshot) {
 	next = slices.DeleteFunc(next, func(result nextUpResult) bool {
 		id, _ := stringField(result.item, "Id")
+		seasonID, _ := stringField(result.item, "SeasonId")
+		if season := states[seasonID]; season != nil && season.HideFromResume {
+			return true
+		}
 		state := states[id]
 		return state != nil && (state.HideFromResume || state.IsResumable())
 	})

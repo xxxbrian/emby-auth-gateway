@@ -72,8 +72,10 @@ An unfinished episode takes priority for that series. The gateway sorts the
 combined list by the user's viewing activity before applying `StartIndex` and
 `Limit`. Clients with a separate `Shows/NextUp` row can send `IncludeNextUp=false`
 to request only items with saved playback progress. The gateway checks recent
-series first. If the upstream catalog is slow or unavailable, the response can
-omit unverified recommendations while still returning saved progress.
+series first and skips individual shows whose episode lists are unavailable.
+If the five-second recommendation budget runs out, the page and its total
+cover saved progress only. A retry can reuse verified episode lists for up
+to 30 seconds. The gateway reads the user's latest viewing state on each request.
 
 ## Optional audio conversion
 
